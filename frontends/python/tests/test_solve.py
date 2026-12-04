@@ -2,8 +2,6 @@
 
 import dataclasses
 import functools
-import os
-import platform
 
 import jact
 import jax
@@ -14,7 +12,6 @@ from jact import cashflows as cf
 from jact import probability as prob
 
 import smkov
-from smkov import _core
 from smkov._lowering import InputLayout, lower_function
 
 SPACE = jact.StateSpace(
@@ -541,16 +538,34 @@ def test_arguments_are_checked():
         smkov.solve(MODEL, "healthy", 2, 4, age=jnp.zeros((0,)))
 
 
-def test_model_functions_run_as_machine_code():
+def test_tables_may_hold_numbers_that_are_not_finite(same_result):
+    limits = jnp.asarray([0.0, 40.0, 60.0, jnp.inf])
+    rates = jnp.asarray([jnp.nan, 0.01, 0.02, 0.05, jnp.nan])
+
+    def rate(t, d, *, age):
+        return rates[jnp.searchsorted(limits, age[:, None] + t)] + 0.001 * d
+
+    model = jact.StateSpace(["alive", "dead"], [("alive", "dead")]).build(
+        transitions={("alive", "dead"): rate}
+    )
+    options = {"initial": "alive", "horizon": 5, "steps_per_unit": 12}
+    age = jnp.asarray([30.0, 38.0, 58.0])
+    actual = smkov.solve(model, engine="smkov", age=age, **options)
+    same_result(actual, jact.solve(model, age=age, **options))
+
+
+def test_model_functions_run_as_machine_code(has_machine_code):
     layout = InputLayout(((3,),), (np.dtype("float64"),), 3, 12)
-    if platform.machine().lower() not in ("amd64", "x86_64"):
-        pytest.skip("machine code is written for x86-64 only")
-    if "-DSMKOV_NO_DISPATCH" in os.environ.get("CXXFLAGS", ""):
-        pytest.skip("the portable build has no machine code")
-    for rate in (onset, healthy_death, disabled_death):
-        assert _core.is_machine_code(_native(lambda t, d, a, f=rate: f(t, d, age=a), layout))
+    if not has_machine_code:
+        pytest.skip("this build has no machine code")
+    table = jnp.asarray([[0.01, 0.02], [0.03, 0.05], [0.04, 0.01]])
 
+    def from_table(t, d, *, age):
+        """Reads the numbers of one column, which are not adjacent in the table."""
+        return table[jnp.searchsorted(jnp.asarray([40.0, 60.0]), age[:, None] + t), 1] + 0 * d
 
-def _native(function, layout):
-    (lowered,) = lower_function(lambda *a: function(*a)[None], layout, uses_duration=True)
-    return lowered.native(lambda position, index: np.ones(3))
+    for rate in (onset, healthy_death, disabled_death, from_table):
+        (function,) = lower_function(
+            lambda t, d, a, f=rate: f(t, d, age=a)[None], layout, uses_duration=True
+        )
+        assert function.is_machine_code

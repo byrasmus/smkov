@@ -310,12 +310,10 @@ def test_input_is_checked():
         smkov.glm(ETA, {"sex": ["male"] * ROWS})
     with pytest.raises(ValueError, match="family must be one of"):
         smkov.glm(ETA, TERMS, "normal")
-    with pytest.raises(ValueError, match="pair of two terms"):
+    with pytest.raises(ValueError, match="two or more different terms"):
         smkov.glm(ETA, TERMS, interactions=["age"])
     with pytest.raises(ValueError, match="'height'"):
         smkov.glm(ETA, TERMS, interactions=[("age", "height")])
-    with pytest.raises(ValueError, match="one value per observation"):
-        smkov.glm(ETA, {"age": X})
     with pytest.raises(ValueError):
         smkov.glm(ETA - 10, {"age": AGE}, "poisson")
     with pytest.raises(ValueError):

@@ -2,6 +2,9 @@
 
 #include "smkov/glm.h"
 
+#include <algorithm>
+#include <numeric>
+
 #include "python_support.h"
 #include "smkov/gpu/glm_opencl.h"
 
@@ -62,15 +65,19 @@ glm::DesignBlock read_block(PyObject* object, Design& design) {
   return block;
 }
 
+std::size_t read_rows(PyObject* object) {
+  const std::size_t rows = PyLong_AsSize_t(object);
+  if (rows == static_cast<std::size_t>(-1) && PyErr_Occurred() != nullptr) {
+    throw PythonError{};
+  }
+  return rows;
+}
+
 // (rows, columns, terms, has intercept, blocks)
 Design read_design(PyObject* object) {
   const TupleView parts(object);
-  const Py_ssize_t rows = PyLong_AsSsize_t(parts[0]);
-  if (rows == -1 && PyErr_Occurred() != nullptr) {
-    throw PythonError{};
-  }
   Design design;
-  design.matrix.n_rows = static_cast<std::size_t>(rows);
+  design.matrix.n_rows = read_rows(parts[0]);
   design.matrix.n_cols = to_int(parts[1]);
   design.matrix.n_terms = to_int(parts[2]);
   design.matrix.has_intercept = to_bool(parts[3]);
@@ -126,12 +133,58 @@ const double* optional_rows(PyObject* object, Design& design) {
   return is_none(object) ? nullptr : borrow(object, design.matrix.n_rows, design.columns);
 }
 
+// What the standard errors of predictions need.
+struct Uncertainty {
+  bool known = false;
+  std::vector<double> r_matrix;
+  std::vector<int> pivot;
+  int rank = 0;
+  double dispersion = 1.0;
+
+  const double* r_matrix_or_null() const {
+    return known ? r_matrix.data() : nullptr;
+  }
+  const int* pivot_or_null() const {
+    return known ? pivot.data() : nullptr;
+  }
+};
+
+// None or (R matrix, pivot, rank, dispersion)
+Uncertainty read_uncertainty(PyObject* object, std::size_t columns) {
+  Uncertainty out;
+  if (is_none(object)) {
+    return out;
+  }
+  const TupleView parts(object);
+  const TupleView order(parts[1]);
+  out.known = true;
+  out.r_matrix = ArrayView<double>(parts[0]).copy();
+  for (std::size_t i = 0; i < order.size(); ++i) {
+    out.pivot.push_back(to_int(order[i]));
+  }
+  if (out.r_matrix.size() != columns * columns || out.pivot.size() != columns) {
+    smkov::fail("internal: the R matrix and pivot must match the design columns.");
+  }
+  out.rank = to_int(parts[2]);
+  out.dispersion = to_double(parts[3]);
+  return out;
+}
+
+Ref predictions_to_python(std::vector<double> fitted, std::vector<double> errors, bool has_errors) {
+  Ref out(PyTuple_New(2));
+  set_item(out.get(), 0, to_python(std::move(fitted)));
+  set_item(out.get(), 1, has_errors ? to_python(std::move(errors)) : Ref(Py_NewRef(Py_None)));
+  return out;
+}
+
 Ref fit_to_python(glm::FitResult fit, const smkov::gpu::GlmGpuReport& device) {
   Ref out(PyDict_New());
   set_entry(out, "pivot", make_tuple(fit.pivot.size(), [&](std::size_t i) {
               return Ref(PyLong_FromLong(fit.pivot[i]));
             }));
   set_entry(out, "coefficients", to_python(std::move(fit.coefficients)));
+  set_entry(out, "column_means", to_python(std::move(fit.col_means)));
+  set_entry(out, "observations", Ref(PyLong_FromSize_t(fit.n_obs_positive)));
   set_entry(out, "r_matrix", to_python(std::move(fit.r_mat)));
   set_entry(out, "rank", Ref(PyLong_FromLong(fit.rank)));
   set_entry(out, "iterations", Ref(PyLong_FromLong(fit.iter)));
@@ -193,38 +246,125 @@ PyObject* predict_glm(PyObject*, PyObject* args) noexcept {
     const glm::FamilySpec family = read_family(parts[3]);
     const bool response_scale = to_bool(parts[4]);
     const int threads = to_int(parts[6]);
-    std::vector<double> r_matrix;
-    std::vector<int> pivot;
-    int rank = 0;
-    double dispersion = 1.0;
-    const bool want_errors = !is_none(parts[5]);
-    if (want_errors) {
-      const TupleView uncertainty(parts[5]);
-      const TupleView order(uncertainty[1]);
-      r_matrix = ArrayView<double>(uncertainty[0]).copy();
-      for (std::size_t i = 0; i < order.size(); ++i) {
-        pivot.push_back(to_int(order[i]));
-      }
-      if (r_matrix.size() != columns * columns || pivot.size() != columns) {
-        smkov::fail("internal: the R matrix and pivot must match the design columns.");
-      }
-      rank = to_int(uncertainty[2]);
-      dispersion = to_double(uncertainty[3]);
-    }
-
+    const Uncertainty uncertainty = read_uncertainty(parts[5], columns);
     std::vector<double> fitted(rows);
-    std::vector<double> errors(want_errors ? rows : 0);
+    std::vector<double> errors(uncertainty.known ? rows : 0);
     {
       AllowThreads unlocked;
       glm::predict_glm(design.matrix, coefficients.data(), offset, family, response_scale,
-                       want_errors ? r_matrix.data() : nullptr,
-                       want_errors ? pivot.data() : nullptr, rank, dispersion, threads,
-                       fitted.data(), want_errors ? errors.data() : nullptr);
+                       uncertainty.r_matrix_or_null(), uncertainty.pivot_or_null(),
+                       uncertainty.rank, uncertainty.dispersion, threads, fitted.data(),
+                       uncertainty.known ? errors.data() : nullptr);
     }
-    Ref out(PyTuple_New(2));
-    set_item(out.get(), 0, to_python(std::move(fitted)));
-    set_item(out.get(), 1, want_errors ? to_python(std::move(errors)) : Ref(Py_NewRef(Py_None)));
+    return predictions_to_python(std::move(fitted), std::move(errors), uncertainty.known);
+  });
+}
+
+// (design, coefficients, column means, uncertainty, threads), where uncertainty is as in
+// predict_glm(). Returns (contributions, standard errors or None), with one row per term.
+PyObject* predict_glm_terms(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    const Design design = read_design(parts[0]);
+    const std::size_t rows = design.matrix.n_rows;
+    const std::size_t columns = static_cast<std::size_t>(design.matrix.n_cols);
+    const ArrayView<double> coefficients(parts[1]);
+    const ArrayView<double> means(parts[2]);
+    if (coefficients.size() != columns || means.size() != columns) {
+      smkov::fail("internal: one coefficient and one mean per design column are required.");
+    }
+    const Uncertainty uncertainty = read_uncertainty(parts[3], columns);
+    const int threads = to_int(parts[4]);
+    std::vector<int> terms(static_cast<std::size_t>(design.matrix.n_terms));
+    std::iota(terms.begin(), terms.end(), 1);
+    std::vector<double> fitted(rows * terms.size());
+    std::vector<double> errors(uncertainty.known ? fitted.size() : 0);
+    {
+      AllowThreads unlocked;
+      glm::predict_terms_glm(design.matrix, coefficients.data(), means.data(), terms.data(),
+                             design.matrix.n_terms, uncertainty.r_matrix_or_null(),
+                             uncertainty.pivot_or_null(), uncertainty.rank, uncertainty.dispersion,
+                             threads, fitted.data(), uncertainty.known ? errors.data() : nullptr);
+    }
+    return predictions_to_python(std::move(fitted), std::move(errors), uncertainty.known);
+  });
+}
+
+int read_spline_degree(PyObject* item) {
+  const int degree = to_int(item);
+  if (!glm::can_evaluate_spline_degree(degree)) {
+    smkov::fail("A spline of degree %d is not supported. Use a lower degree.", degree);
+  }
+  return degree;
+}
+
+// (values, knots, lower boundary, upper boundary, degree, natural, threads).
+// Returns the basis of a spline without a constant, one column after another.
+PyObject* spline_basis(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    const ArrayView<double> values(parts[0]);
+    const double lower = to_double(parts[2]);
+    const double upper = to_double(parts[3]);
+    const int degree = read_spline_degree(parts[4]);
+    const glm::SplineBasis basis = glm::prepare_spline_basis(
+        ArrayView<double>(parts[1]).copy(), lower, upper, degree, to_bool(parts[5]), false);
+    const bool has_outside =
+        std::any_of(values.data(), values.data() + values.size(),
+                    [lower, upper](double value) { return value < lower || value > upper; });
+    std::vector<double> out(values.size() * static_cast<std::size_t>(basis.columns));
+    glm::evaluate_spline_basis(basis, values.data(), values.size(), has_outside, to_int(parts[6]),
+                               out.data());
+    return to_python(std::move(out));
+  });
+}
+
+// (knots, lower boundary, upper boundary, degree, natural).
+// Returns (breaks, columns, pieces), where a piece is (pivot, coefficients by power and column).
+PyObject* spline_polynomial(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    glm::SplinePolynomial polynomial = glm::spline_polynomial(
+        ArrayView<double>(parts[0]).copy(), to_double(parts[1]), to_double(parts[2]),
+        read_spline_degree(parts[3]), to_bool(parts[4]), false);
+    Ref out(PyTuple_New(3));
+    set_item(out.get(), 0, to_python(std::move(polynomial.breaks)));
+    set_item(out.get(), 1, Ref(PyLong_FromLong(polynomial.columns)));
+    set_item(out.get(), 2, make_tuple(polynomial.pieces.size(), [&](std::size_t i) {
+               Ref piece(PyTuple_New(2));
+               set_item(piece.get(), 0, Ref(PyFloat_FromDouble(polynomial.pieces[i].pivot)));
+               set_item(piece.get(), 1, to_python(std::move(polynomial.pieces[i].coefficients)));
+               return piece;
+             }));
     return out;
+  });
+}
+
+// (parts, rows, threads), where a part is (factor or None, columns).
+// Returns the columns of the interaction, one after another.
+PyObject* expand_interaction(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView arguments(args);
+    const TupleView items(arguments[0]);
+    Design held;
+    held.matrix.n_rows = read_rows(arguments[1]);
+    std::vector<glm::InteractionPart> parts(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const TupleView item(items[i]);
+      if (is_none(item[0])) {
+        parts[i].columns = borrow_columns(item[1], held);
+        continue;
+      }
+      const TupleView factor(item[0]);
+      parts[i].codes = borrow(factor[0], held.matrix.n_rows, held.codes);
+      parts[i].n_levels = to_int(factor[1]);
+      parts[i].ref_level = to_int(factor[2]);
+    }
+    const auto width = static_cast<std::size_t>(glm::interaction_width(parts));
+    std::vector<double> out(held.matrix.n_rows * width);
+    glm::expand_interaction(parts, held.matrix.n_rows, nullptr, held.matrix.n_rows, out.data(),
+                            to_int(arguments[2]));
+    return to_python(std::move(out));
   });
 }
 

@@ -10,9 +10,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+import scipy.special
 
 from . import _core, _design
-from ._design import Term
+from ._terms import FactorTerm, Term, make_term, numbers
 
 DEFAULT_LINKS = {
     "gaussian": "identity",
@@ -38,6 +39,8 @@ INVERSE_LINKS: dict[str, Callable[[Any], Any]] = {
     "sqrt": jnp.square,
     "1/mu^2": lambda eta: 1 / jnp.sqrt(eta),
 }
+# Families whose AIC counts an estimated dispersion as a parameter.
+ESTIMATED_DISPERSION = ("gaussian", "gamma", "inverse.gaussian")
 
 
 @dataclass(frozen=True)
@@ -53,8 +56,12 @@ class GLMFit:
         Estimated dispersion, or 1 for the binomial, Poisson and negative binomial families.
     theta
         The negative binomial parameter, or None for other families.
+    observations
+        Number of observations with a positive weight.
     device
         Name of the GPU that ran the fit, or ``"cpu"``.
+
+    ``print(fit)`` shows the estimates with standard errors and p-values.
     """
 
     coefficients: dict[str, float]
@@ -67,15 +74,33 @@ class GLMFit:
     df_residual: float
     df_null: float
     theta: float | None
+    observations: int
     iterations: int
     converged: bool
     device: str
     _terms: tuple[Term, ...] = field(repr=False)
-    _interactions: tuple[tuple[str, str], ...] = field(repr=False)
+    _interactions: tuple[tuple[str, ...], ...] = field(repr=False)
     _intercept: bool = field(repr=False)
     _penalised: bool = field(repr=False)
     _native_family: tuple[Any, ...] = field(repr=False)
     _decomposition: tuple[np.ndarray, tuple[int, ...], int] = field(repr=False)
+    _column_means: np.ndarray = field(repr=False)
+    _estimated_theta: bool = field(repr=False)
+
+    @property
+    def log_likelihood(self) -> float:
+        """The log-likelihood of the estimates, or NaN for a family without one."""
+        return self._parameters - self.aic / 2
+
+    @property
+    def bic(self) -> float:
+        """The Bayesian information criterion, or NaN for a family without a likelihood."""
+        return math.log(self.observations) * self._parameters - 2 * self.log_likelihood
+
+    @property
+    def _parameters(self) -> int:
+        rank = self._decomposition[2]
+        return rank + (self.family in ESTIMATED_DISPERSION or self._estimated_theta)
 
     @property
     def standard_errors(self) -> dict[str, float]:
@@ -95,6 +120,39 @@ class GLMFit:
         covariance[np.ix_(kept, kept)] = self.dispersion * inverse @ inverse.T
         return covariance
 
+    def __str__(self) -> str:
+        family = f"{self.family} family, {self.link} link, {self.observations} observations"
+        rows = [["", "estimate"]]
+        rows += [[name, f"{value:.6g}"] for name, value in self.coefficients.items()]
+        if not self._penalised:
+            normal = self.family in ("binomial", "poisson", "negbin")
+            rows[0] += ["std. error", "z" if normal else "t", "p-value"]
+            for row, value, error in zip(
+                rows[1:], self.coefficients.values(), self.standard_errors.values(), strict=True
+            ):
+                ratio = value / error if error > 0 else math.nan
+                tail = -abs(ratio)
+                probability = (
+                    scipy.special.ndtr(tail)
+                    if normal
+                    else scipy.special.stdtr(self.df_residual, tail)
+                )
+                row += [f"{error:.4g}", f"{ratio:.3f}", f"{2 * probability:.4g}"]
+        widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+        lines = [
+            "  ".join(
+                cell.ljust(width) if position == 0 else cell.rjust(width)
+                for position, (cell, width) in enumerate(zip(row, widths, strict=True))
+            ).rstrip()
+            for row in rows
+        ]
+        fit = (
+            f"deviance {self.deviance:.6g} on {self.df_residual:g} degrees of freedom"
+            f" (null {self.null_deviance:.6g} on {self.df_null:g}), AIC {self.aic:.6g}"
+        )
+        warning = [] if self.converged else ["The fit did not converge."]
+        return "\n".join([family, *lines, fit, *warning])
+
     def predict(
         self,
         terms: Mapping[str, Any],
@@ -107,43 +165,61 @@ class GLMFit:
         """Predictions for new values of the terms.
 
         ``scale`` is ``"response"`` for the mean or ``"link"`` for the linear predictor.
+        ``"terms"`` gives a dictionary with the part of the linear predictor that comes from
+        each term and interaction, relative to its mean in the data of the fit.
         With ``standard_errors=True`` the result is the pair (predictions, standard errors).
         """
-        if scale not in ("response", "link"):
-            raise ValueError(f"scale must be 'response' or 'link', got {scale!r}.")
+        if scale not in ("response", "link", "terms"):
+            raise ValueError(f"scale must be 'response', 'link' or 'terms', got {scale!r}.")
+        if scale == "terms" and offset is not None:
+            raise ValueError("An offset is not part of any term. Leave it out for scale='terms'.")
         if standard_errors:
             self._check_unpenalised()
+        threads = _core.default_threads() if threads is None else threads
         known = tuple(term.encode(_design.require(terms, term.name)) for term in self._terms)
         rows = _design.row_count(known)
-        design = _design.build(known, self._interactions, self._intercept, rows)
-        predictions, errors = _core.predict_glm(
-            design.native,
-            np.asarray(list(self.coefficients.values()), dtype=np.float64),
-            None if offset is None else _design.numbers(offset, "offset", rows),
-            self._native_family,
-            scale == "response",
-            (*self._decomposition, self.dispersion) if standard_errors else None,
-            _core.default_threads() if threads is None else threads,
-        )
-        predictions = np.frombuffer(predictions, dtype=np.float64)
-        if not standard_errors:
-            return predictions
-        return predictions, np.frombuffer(errors, dtype=np.float64)
+        design = _design.build(known, self._interactions, self._intercept, rows, threads)
+        estimates = np.asarray(list(self.coefficients.values()), dtype=np.float64)
+        uncertainty = (*self._decomposition, self.dispersion) if standard_errors else None
+        if scale == "terms":
+            # As in R, the parts are relative to a mean only if an intercept takes it up.
+            means = self._column_means if self._intercept else np.zeros_like(estimates)
+            found = _core.predict_glm_terms(design.native, estimates, means, uncertainty, threads)
+        else:
+            found = _core.predict_glm(
+                design.native,
+                estimates,
+                None if offset is None else numbers(offset, "offset", rows),
+                self._native_family,
+                scale == "response",
+                uncertainty,
+                threads,
+            )
+
+        def arrange(buffer: Any) -> Any:
+            values = np.frombuffer(buffer, dtype=np.float64)
+            if scale != "terms":
+                return values
+            return dict(zip(design.blocks, values.reshape(-1, rows), strict=True))
+
+        predictions, errors = found
+        return (arrange(predictions), arrange(errors)) if standard_errors else arrange(predictions)
 
     def encode(self, name: str, values: Any) -> np.ndarray:
         """The codes of a factor's values, for use as a solve input."""
         for term in self._terms:
-            if term.name == name and term.levels is not None:
-                return term.encode(values).values - 1
+            if term.name == name and isinstance(term, FactorTerm):
+                return term.codes(values) - 1
         raise ValueError(f"'{name}' is not a factor of this model.")
 
     def intensity(self, terms: Callable[..., Mapping[str, Any]]) -> Callable[..., jax.Array]:
         """The fitted mean as an intensity or payment of a JACT model.
 
         ``terms(t, d, **inputs)`` returns the value of each term, shaped like any other
-        intensity. The values of a factor are the codes from ``encode()``. An offset is
-        not part of the intensity, so a model of events with the log of the exposure as
-        offset gives the rate per unit of exposure.
+        intensity. The values of a ``Factor`` are the codes from ``encode()``, and those of
+        ``Bins`` and ``Spline`` are the numbers themselves. A term with several columns has
+        them in an extra last axis. An offset is not part of the intensity, so a model of
+        events with the log of the exposure as offset gives the rate per unit of exposure.
         """
         inverse_link = _inverse_link(self.link)
         estimates = np.nan_to_num(np.asarray(list(self.coefficients.values())), nan=0.0)
@@ -174,7 +250,7 @@ def glm(
     family: str = "gaussian",
     link: str | None = None,
     *,
-    interactions: Sequence[tuple[str, str]] = (),
+    interactions: Sequence[Sequence[str]] = (),
     intercept: bool = True,
     weights: Any = None,
     offset: Any = None,
@@ -197,7 +273,8 @@ def glm(
     terms
         One array per explanatory variable. Text becomes a factor with sorted levels and
         the first level as reference. Use ``smkov.Factor`` for numeric codes or another
-        reference level.
+        reference level, ``smkov.Bins`` for intervals of a number and ``smkov.Spline`` for a
+        smooth function of it. An array with two axes gives one column per second index.
     family
         ``"gaussian"``, ``"binomial"``, ``"poisson"``, ``"gamma"``, ``"inverse.gaussian"``,
         ``"tweedie"``, ``"negbin"``, ``"quasibinomial"`` or ``"quasipoisson"``.
@@ -205,7 +282,8 @@ def glm(
         Such as ``"log"``, ``"logit"``, ``"identity"`` or ``"mu^0.3"``. The default is the
         log link for count and Tweedie models and the canonical link elsewhere.
     interactions
-        Pairs of names from ``terms``.
+        Products of two or more terms, given by their names. A product of three usually
+        goes with the products of two that it contains.
     intercept
         Without an intercept, the first factor has a coefficient for every level.
     offset
@@ -229,21 +307,22 @@ def glm(
     link, power = _core.parse_link(DEFAULT_LINKS[family] if link is None else link)
     if link == "power":
         link = f"mu^{power!r}"
-    response = _design.numbers(y, "y")
-    known = tuple(_design.make_term(name, values, len(response)) for name, values in terms.items())
-    pairs = _design.check_interactions(known, interactions)
-    design = _design.build(known, pairs, intercept, len(response))
+    threads = _core.default_threads() if threads is None else threads
+    response = numbers(y, "y")
+    known = tuple(make_term(name, values, len(response)) for name, values in terms.items())
+    products = _design.check_interactions(known, interactions)
+    design = _design.build(known, products, intercept, len(response), threads)
     estimate_theta = family == "negbin" and theta is None
     fit = _core.fit_glm(
         design.native,
         response,
-        None if weights is None else _design.numbers(weights, "weights", len(response)),
-        None if offset is None else _design.numbers(offset, "offset", len(response)),
+        None if weights is None else numbers(weights, "weights", len(response)),
+        None if offset is None else numbers(offset, "offset", len(response)),
         (family, link, var_power, theta, estimate_theta),
         (
             max_iterations,
             tolerance,
-            _core.default_threads() if threads is None else threads,
+            threads,
             alpha,
             penalty,
             None,
@@ -258,8 +337,8 @@ def glm(
         link=link,
         theta=theta,
         device=fit["device"] if fit["used_gpu"] else "cpu",
-        _terms=tuple(term.without_values() for term in known),
-        _interactions=pairs,
+        _terms=tuple(term.without_data() for term in known),
+        _interactions=products,
         _intercept=intercept,
         _penalised=penalty > 0,
         _native_family=(family, link, var_power, theta, False),
@@ -268,6 +347,8 @@ def glm(
             fit["pivot"],
             fit["rank"],
         ),
+        _column_means=np.frombuffer(fit["column_means"], dtype=np.float64),
+        _estimated_theta=estimate_theta,
         **{
             name: fit[name]
             for name in (
@@ -277,6 +358,7 @@ def glm(
                 "dispersion",
                 "df_residual",
                 "df_null",
+                "observations",
                 "iterations",
                 "converged",
             )

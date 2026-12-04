@@ -1,9 +1,12 @@
 """The compiled extension. Its arguments are the tuples that native/*.cpp describe."""
 
+from collections.abc import Callable
 from typing import Any
 
 class Buffer:
     """A one-dimensional float64 buffer that owns a native result."""
+
+BUILD_COMPILER: str
 
 def default_threads() -> int: ...
 def fit_glm(
@@ -16,7 +19,25 @@ def fit_glm(
     device: tuple[Any, ...],
     /,
 ) -> dict[str, Any]: ...
+def ir_function(
+    nodes: tuple[Any, ...],
+    output: int,
+    data_names: tuple[str, ...],
+    parameter_names: tuple[str, ...],
+    /,
+) -> Any: ...
+def forget_kernels() -> None: ...
 def is_machine_code(function: Any, /) -> bool: ...
+def kernel_flags(probe: Callable[[tuple[str, ...]], bool], /) -> str: ...
+def load_kernel(
+    structure: str,
+    flags: str,
+    include: str,
+    cache: str,
+    version_file: str,
+    compile: Callable[[str, str, str], tuple[bool, tuple[str, ...]]] | None,
+    /,
+) -> str | None: ...
 def parse_link(name: str, /) -> tuple[str, float]: ...
 def predict_glm(
     design: tuple[Any, ...],
@@ -28,6 +49,28 @@ def predict_glm(
     threads: int,
     /,
 ) -> tuple[Any, Any]: ...
+def predict_glm_terms(
+    design: tuple[Any, ...],
+    coefficients: Any,
+    means: Any,
+    uncertainty: tuple[Any, ...] | None,
+    threads: int,
+    /,
+) -> tuple[Any, Any]: ...
+def spline_basis(
+    values: Any,
+    knots: Any,
+    lower: float,
+    upper: float,
+    degree: int,
+    natural: bool,
+    threads: int,
+    /,
+) -> Any: ...
+def spline_polynomial(
+    knots: Any, lower: float, upper: float, degree: int, natural: bool, /
+) -> tuple[Any, int, tuple[tuple[float, Any], ...]]: ...
+def expand_interaction(parts: tuple[Any, ...], rows: int, threads: int, /) -> Any: ...
 def solve(
     model: tuple[Any, ...],
     grid: tuple[Any, ...],
@@ -36,5 +79,6 @@ def solve(
     cashflows: tuple[Any, ...],
     outputs: tuple[Any, ...],
     threads: int,
+    use_kernels: bool,
     /,
-) -> tuple[Any, Any]: ...
+) -> tuple[Any, Any, tuple[str, float] | None]: ...

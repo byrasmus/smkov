@@ -89,6 +89,7 @@ class Program:
     individuals: int
     input_names: tuple[str, ...]
     threads: int
+    kernel: str
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,7 @@ def lower_solve(
     cashflow_views: Mapping[str, cf.CashflowView] | None,
     grid: Grid,
     threads: int,
+    kernel: str,
 ) -> Program:
     """Lower every function of a solve, or raise UnsupportedFunctionError."""
     if probability is not None and type(probability) not in PROBABILITY_TYPES:
@@ -238,6 +240,7 @@ def lower_solve(
         individuals=individuals,
         input_names=tuple(_input_name(path) for path, _ in paths),
         threads=threads,
+        kernel=kernel,
     )
     if cashflows is None:
         return program

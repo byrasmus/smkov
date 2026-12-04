@@ -504,7 +504,6 @@ class Interpreter:
         table = operand[tuple(known)]
         if not computed:
             return self.lift(table), inside
-        table = table if is_symbolic(table) else self.vector(table)
         return self._lookup_window(table, computed, sizes), inside
 
     def _lookup_window(
@@ -516,6 +515,8 @@ class Interpreter:
         rows = np.transpose(table, (*known, *axes)).reshape(
             *(table.shape[axis] for axis in known), -1
         )
+        # Machine code reads a row from memory only if its numbers are adjacent.
+        rows = rows if is_symbolic(rows) else self.vector(rows)
         strides = [math.prod(lengths[position + 1 :]) for position in range(len(axes))]
         terms = [
             self.map("*", start, stride) if stride > 1 else start

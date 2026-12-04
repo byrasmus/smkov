@@ -12,11 +12,13 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 import jax
 import numpy as np
 
+from . import _core
 from ._expression import Graph, Node
 from ._interpreter import Interpreter, UnsupportedFunctionError, object_array
 
@@ -49,6 +51,26 @@ class LoweredFunction:
     nodes: tuple[Node, ...]
     vectors: tuple[np.ndarray, ...]
 
+    @cached_property
+    def _prepared(self) -> tuple[Any, tuple[Any, ...], tuple[int, ...]]:
+        """The native function, and the solve inputs that it reads as columns and scalars."""
+        data: dict[str, tuple[int, tuple[int, ...]]] = {}
+        scalars: dict[str, int] = {}
+        nodes = []
+        for node in self.nodes:
+            name = None
+            if node.op == "leaf":
+                name = _leaf_name(node.leaf, data, scalars)
+            nodes.append((node.op, node.arguments, node.value, name))
+        parameters = (*(f"p{index}" for index in range(len(self.vectors))), *scalars)
+        handle = _core.ir_function(tuple(nodes), len(nodes) - 1, tuple(data), parameters)
+        return handle, tuple(data.values()), tuple(scalars.values())
+
+    @property
+    def is_machine_code(self) -> bool:
+        """Whether the function runs as machine code on this computer."""
+        return self.nodes[-1].op == "const" or _core.is_machine_code(self._prepared[0])
+
     def native(self, column: Callable[[int, tuple[int, ...]], np.ndarray]) -> Any:
         """The argument of `_core` for this function.
 
@@ -58,34 +80,24 @@ class LoweredFunction:
         last = self.nodes[-1]
         if last.op == "const":
             return last.value
-        data: dict[str, np.ndarray] = {}
-        parameters = {f"p{index}": values for index, values in enumerate(self.vectors)}
-        nodes = []
-        for node in self.nodes:
-            name = None
-            if node.op == "leaf":
-                name = _leaf_name(node.leaf, column, data, parameters)
-            nodes.append((node.op, node.arguments, node.value, name))
-        return tuple(nodes), len(nodes) - 1, tuple(data.items()), tuple(parameters.items())
+        handle, data, scalars = self._prepared
+        parameters = (*self.vectors, *(column(position, ()) for position in scalars))
+        return handle, tuple(column(*source) for source in data), parameters
 
 
 def _leaf_name(
-    leaf: tuple[Any, ...],
-    column: Callable[[int, tuple[int, ...]], np.ndarray],
-    data: dict[str, np.ndarray],
-    parameters: dict[str, np.ndarray],
+    leaf: tuple[Any, ...], data: dict[str, tuple[int, tuple[int, ...]]], scalars: dict[str, int]
 ) -> str:
-    """The IR name of a leaf. Collects the arrays that the names refer to."""
+    """The IR name of a leaf. Collects the solve inputs that the names refer to."""
     kind = leaf[0]
     if kind == "vector":
         return f"p{leaf[1]}[{leaf[2] + 1}]"
     if kind == "scalar":
-        name = f"s{leaf[1]}"
-        parameters.setdefault(name, column(leaf[1], ()))
-        return f"{name}[1]"
+        scalars[f"s{leaf[1]}"] = leaf[1]
+        return f"s{leaf[1]}[1]"
     if kind == "column":
         name = "_".join(map(str, (f"x{leaf[1]}", *leaf[2])))
-        data.setdefault(name, column(leaf[1], leaf[2]))
+        data[name] = (leaf[1], leaf[2])
         return name
     return kind
 

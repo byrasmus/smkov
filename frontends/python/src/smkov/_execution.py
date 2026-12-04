@@ -10,7 +10,7 @@ import jact
 import jax
 import numpy as np
 
-from . import _core
+from . import _core, _kernels
 from ._program import (
     VIEW_BY_KIND,
     VIEW_BY_STATE,
@@ -35,7 +35,7 @@ def run_program(program: Program, arrays: SolveArrays) -> jact.ModelResult[Any]:
     events = [_snap_event(program, event) for event in arrays.events]
     native = _native_functions(program, arrays.inputs)
     grid = program.grid
-    states, outputs = _core.solve(
+    arguments = (
         (program.states, tuple((a, b, native(rate)) for a, b, rate in program.transitions)),
         (
             grid.horizon,
@@ -62,7 +62,18 @@ def run_program(program: Program, arrays: SolveArrays) -> jact.ModelResult[Any]:
             ),
         ),
         program.threads,
+        program.kernel != "generic",
     )
+    states, outputs, missing = _core.solve(*arguments)
+    if missing is not None:
+        structure, seconds = missing
+        if program.kernel == "compiled":
+            _kernels.compile_kernel(structure)
+            states, outputs, missing = _core.solve(*arguments)
+            if missing is not None:
+                raise _kernels.KernelError("internal: the engine did not use the compiled kernel.")
+        else:
+            _kernels.note_solve(structure, seconds)
     return _collect(program, states, outputs, totals)
 
 
@@ -155,7 +166,7 @@ def _collect(
     order = [states.index(state) for state in program.reachable]
 
     def read(dimensions: tuple[int, ...], buffer: Any) -> np.ndarray:
-        values = np.frombuffer(buffer, dtype=np.float64).reshape(dimensions, order="F")
+        values = np.frombuffer(buffer, dtype=np.float64).reshape(dimensions)
         if totals is not None:
             # The individual is the first axis of terminal values and the second elsewhere.
             axis = 0 if values.ndim == 1 else 1

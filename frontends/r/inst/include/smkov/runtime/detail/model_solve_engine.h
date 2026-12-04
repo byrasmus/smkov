@@ -147,13 +147,14 @@ inline ExprSpec tabulate(const Function& fn, const batch::Context& ctx, SolveSto
                          int threads = 1) {
   if (fn.ir_binding) {
     storage.owners.push_back(fn.ir_binding);
-    return evaluate_ir_function(*fn.ir_binding, fn.axes, ctx, threads, storage);
+    return evaluate_ir_function(*fn.ir_binding, ctx, threads, storage);
   }
   if (fn.native_binding) {
     const auto& nb = *fn.native_binding;
     storage.owners.push_back(fn.native_binding);
-    return {{{bind_native_factor(nb.row_fn, nb.points_fn, nb.x, nb.x_len, nb.nx, nb.par, nb.par_len,
-                                 fn.axes, nb.owner, ctx, threads, storage)}}};
+    const NativeCall call{nb.row_fn, nb.points_fn, nullptr, nb.x,
+                          nb.x_len,  nb.nx,        nb.par,  nb.par_len};
+    return {{{bind_native_factor(call, fn.axes, 1.0, nb.owner, ctx, threads, storage)}}};
   }
   FactorSpec factor;
   if (!fn.evaluate) {
@@ -318,10 +319,11 @@ inline Result collect(Solution& solved, const Description& d, const SolveRequest
         const auto first = terminals.begin() + static_cast<std::size_t>(terminal++) * s.B;
         values.arrays.push_back({name, {"individual"}, {s.B}, {first, first + s.B}});
       } else {
-        values.arrays.push_back({name,
-                                 {"interval", "individual"},
-                                 {intervals, s.B},
-                                 std::vector<double>(static_cast<std::size_t>(intervals) * s.B)});
+        values.arrays.push_back(
+            {name,
+             {"interval", "individual"},
+             {intervals, s.B},
+             threading::make_zeros(static_cast<std::size_t>(intervals) * s.B, threads)});
         streams.push_back(values.arrays.back().values.data());
       }
     }

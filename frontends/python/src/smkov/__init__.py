@@ -2,14 +2,27 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
-from ._design import Factor
 from ._glm import GLMFit, glm
 from ._interpreter import UnsupportedFunctionError
+from ._kernels import KernelError, KernelStatus, kernels
 from ._solve import FallbackWarning, solve
+from ._terms import Bins, Factor, Spline
 
 try:
     __version__ = version("smkov")
 except PackageNotFoundError:  # the source tree without an installation
     __version__ = "0.0.0"
 
-__all__ = ["Factor", "FallbackWarning", "GLMFit", "UnsupportedFunctionError", "glm", "solve"]
+__all__ = [
+    "Bins",
+    "Factor",
+    "FallbackWarning",
+    "GLMFit",
+    "KernelError",
+    "KernelStatus",
+    "Spline",
+    "UnsupportedFunctionError",
+    "glm",
+    "kernels",
+    "solve",
+]

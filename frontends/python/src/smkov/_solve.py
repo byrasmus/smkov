@@ -41,6 +41,7 @@ def solve(
     derived: jact.typing.Derived | None = None,
     threads: int | None = None,
     engine: str = "auto",
+    kernel: str = "auto",
     **inputs: Any,
 ) -> jact.ModelResult[Any]:
     """Solve a JACT model on the native smkov engine.
@@ -59,9 +60,17 @@ def solve(
         ``"auto"`` runs the model in JACT, with a ``FallbackWarning``, when one of its
         functions cannot be translated to a formula per individual and duration.
         ``"smkov"`` raises ``UnsupportedFunctionError`` instead.
+    kernel
+        With ``"auto"`` a background thread compiles the solver for the structure of the
+        model when its solves have taken half a second, and later solves use it. It can
+        change the last digits of the results. ``"compiled"`` compiles it now and raises
+        ``KernelError`` if that fails. ``"generic"`` never compiles. ``kernels()`` shows
+        what happened.
     """
     if engine not in ("auto", "smkov"):
         raise ValueError(f"engine must be 'auto' or 'smkov', got {engine!r}.")
+    if kernel not in ("auto", "compiled", "generic"):
+        raise ValueError(f"kernel must be 'auto', 'compiled' or 'generic', got {kernel!r}.")
     if "devices" in inputs:
         raise TypeError("smkov.solve() runs on the CPU and takes threads= instead of devices=.")
     threads = _core.default_threads() if threads is None else threads
@@ -95,6 +104,7 @@ def solve(
                 cashflow_views,
                 grid,
                 threads,
+                kernel,
             )
             if not traced:
                 return run_program(program, _arrays(program, model, distribution, values, fields))

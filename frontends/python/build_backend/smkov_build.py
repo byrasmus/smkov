@@ -1,6 +1,6 @@
 """PEP 517 build backend of the smkov package.
 
-The extension is three C++ files over the header-only engine, so a build is one
+The extension is a few C++ files over the header-only engine, so a build is one
 compiler call per file and one link. The backend needs only the standard library,
 builds a stable-ABI extension, and also works with GCC and Clang on Windows.
 
@@ -13,6 +13,8 @@ import base64
 import hashlib
 import os
 import platform
+import posixpath
+import re
 import shlex
 import shutil
 import subprocess
@@ -29,7 +31,8 @@ PROJECT = Path(__file__).resolve().parents[1]
 # A checkout builds against the repository's headers, a source archive against its copy.
 REPOSITORY = PROJECT.parents[1]
 HEADER_LAYERS = ("core", "compiler", "runtime")
-SOURCES = ("module.cpp", "solve.cpp", "glm.cpp")
+SOURCES = ("module.cpp", "solve.cpp", "kernels.cpp", "glm.cpp")
+INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', re.MULTILINE)
 LIMITED_API = "0x030C0000"
 EXTENSION = "_core.pyd" if sys.platform == "win32" else "_core.abi3.so"
 
@@ -61,6 +64,31 @@ def _compiler() -> list[str]:
     )
 
 
+def _build_compiler_define(compiler: list[str]) -> str:
+    """Tells the package which compiler can make its kernels."""
+    program = Path(shutil.which(compiler[0]) or compiler[0]).as_posix()
+    command = " ".join(f'"{part}"' if " " in part else part for part in (program, *compiler[1:]))
+    quoted = command.replace("\\", "\\\\").replace('"', '\\"')
+    return f'-DSMKOV_BUILD_COMPILER="{quoted}"'
+
+
+def _kernel_headers() -> dict[str, Path]:
+    """The headers that a kernel is compiled from, by their path below the include directory."""
+    found: dict[str, Path] = {}
+    pending = ["smkov/fused.h"]
+    while pending:
+        name = posixpath.normpath(pending.pop())
+        if name in found:
+            continue
+        paths = [root / name for root in _include_directories() if (root / name).is_file()]
+        if not paths:
+            continue
+        found[name] = paths[0]
+        for quoted, angled in INCLUDE.findall(paths[0].read_text(encoding="utf-8")):
+            pending.append(f"{posixpath.dirname(name)}/{quoted}" if quoted else angled)
+    return found
+
+
 def _platform_flags(compiler: list[str]) -> tuple[list[str], list[str]]:
     """Compiler and linker options of this platform."""
     if sys.platform == "win32":
@@ -69,8 +97,10 @@ def _platform_flags(compiler: list[str]) -> tuple[list[str], list[str]]:
         ).stdout
         # GCC on Windows does not align the stack for AVX, so loads must not assume it.
         unaligned = ["-DSMKOV_WIN_AVX2", "-Wa,-muse-unaligned-vector-move"]
+        # Python never unloads an extension module, so its threads can live as long.
+        pool = ["-DSMKOV_USE_THREAD_POOL"]
         libraries = Path(sys.base_prefix)
-        return unaligned if "x86_64" in machine else [], [
+        return pool + (unaligned if "x86_64" in machine else []), [
             "-shared",
             "-static",
             str(libraries / "python3.dll"),
@@ -93,6 +123,7 @@ def compile_extension(directory: Path) -> Path:
         "-std=c++17",
         "-O2",
         f"-DPy_LIMITED_API={LIMITED_API}",
+        _build_compiler_define(compiler),
         *compile_flags,
         *includes,
         *shlex.split(os.environ.get("CXXFLAGS", "")),
@@ -180,6 +211,8 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None) 
         for path in sorted(package.iterdir())
         if path.suffix in {".py", ".pyi", ".typed"}
     }
+    for name, path in sorted(_kernel_headers().items()):
+        files[f"smkov/include/{name}"] = path.read_bytes()
     with tempfile.TemporaryDirectory() as directory:
         files[f"smkov/{EXTENSION}"] = compile_extension(Path(directory)).read_bytes()
     return _write_wheel(wheel_directory, files)

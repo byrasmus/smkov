@@ -244,16 +244,7 @@ class Solver {
         if (spec.rec_out[type] != nullptr) {
           rec_ptr[type] = spec.rec_out[type];
         } else {
-          const size_t n_el = static_cast<size_t>(len);
-          rec[type].resize(n_el);
-          const int zteam = (n_el >= 131072u) ? std::max(1, smkov::threading::max_threads()) : 1;
-          if (zteam > 1) {
-            smkov::threading::for_static(zteam, n_el, [&](int, size_t beg, size_t end) {
-              std::fill(rec[type].data() + beg, rec[type].data() + end, 0.0);
-            });
-          } else {
-            std::fill(rec[type].begin(), rec[type].end(), 0.0);
-          }
+          rec[type] = smkov::threading::make_zeros(static_cast<size_t>(len), n_slots);
           rec_ptr[type] = rec[type].data();
         }
       }
@@ -261,16 +252,7 @@ class Solver {
       if (slen > 2e9)
         fail("The streamed cashflows need %.0f values per batch; use a smaller `batch_size`.",
              slen);
-      const size_t n_strm = static_cast<size_t>(slen);
-      stream_rec.resize(n_strm);
-      const int steam = (n_strm >= 131072u) ? std::max(1, smkov::threading::max_threads()) : 1;
-      if (steam > 1) {
-        smkov::threading::for_static(steam, n_strm, [&](int, size_t beg, size_t end) {
-          std::fill(stream_rec.data() + beg, stream_rec.data() + end, 0.0);
-        });
-      } else {
-        std::fill(stream_rec.begin(), stream_rec.end(), 0.0);
-      }
+      stream_rec = smkov::threading::make_zeros(static_cast<size_t>(slen), n_slots);
     } else {
       n_slots = B;
     }

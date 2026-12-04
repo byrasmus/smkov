@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <new>
 #include <string>
 #include <utility>
@@ -225,6 +226,7 @@ inline void set_entry(const Ref& dict, const char* key, Ref value) {
 
 // Moves engine results into a Python object that exposes them as a writable
 // one-dimensional float64 buffer without copying.
+Ref to_python(std::shared_ptr<double> values, std::size_t size);
 Ref to_python(std::vector<double> values);
 int add_buffer_type(PyObject* module);
 
@@ -249,9 +251,17 @@ PyObject* translate_errors(Body&& body) noexcept {
 
 PyObject* solve(PyObject* module, PyObject* args) noexcept;
 PyObject* default_threads(PyObject* module, PyObject* args) noexcept;
+PyObject* ir_function(PyObject* module, PyObject* args) noexcept;
 PyObject* is_machine_code(PyObject* module, PyObject* args) noexcept;
 PyObject* fit_glm(PyObject* module, PyObject* args) noexcept;
 PyObject* predict_glm(PyObject* module, PyObject* args) noexcept;
+PyObject* predict_glm_terms(PyObject* module, PyObject* args) noexcept;
+PyObject* spline_basis(PyObject* module, PyObject* args) noexcept;
+PyObject* spline_polynomial(PyObject* module, PyObject* args) noexcept;
+PyObject* expand_interaction(PyObject* module, PyObject* args) noexcept;
+PyObject* kernel_flags(PyObject* module, PyObject* args) noexcept;
+PyObject* load_kernel(PyObject* module, PyObject* args) noexcept;
+PyObject* forget_kernels(PyObject* module, PyObject* args) noexcept;
 PyObject* parse_link(PyObject* module, PyObject* args) noexcept;
 
 }  // namespace smkov_python

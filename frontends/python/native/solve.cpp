@@ -2,9 +2,10 @@
 
 #include "smkov/solve.h"
 
+#include "kernels.h"
 #include "python_support.h"
+#include "smkov/row_major.h"
 #include "smkov/runtime/builtin_kernels.h"
-#include "smkov/runtime/ir_cache.h"
 
 SMKOV_DEFINE_BUILTIN_KERNELS()
 
@@ -12,23 +13,6 @@ namespace smkov_python {
 namespace {
 
 namespace model = smkov::model;
-
-struct NamedArrays {
-  std::vector<std::string> names;
-  std::vector<ArrayView<double>> arrays;
-};
-
-// ((name, array), ...)
-NamedArrays read_named_arrays(PyObject* object) {
-  const TupleView entries(object);
-  NamedArrays out;
-  for (std::size_t i = 0; i < entries.size(); ++i) {
-    const TupleView entry(entries[i]);
-    out.names.push_back(to_string(entry[0]));
-    out.arrays.emplace_back(entry[1]);
-  }
-  return out;
-}
 
 // ((op, (argument, ...), constant, leaf name or None), ...)
 smkov::ir::Graph read_graph(PyObject* object) {
@@ -52,30 +36,37 @@ smkov::ir::Graph read_graph(PyObject* object) {
   return graph;
 }
 
-// A number, or (nodes, output node, data columns, parameter vectors).
+constexpr const char* kFunctionCapsule = "smkov.IrFunction";
+using FunctionHandle = std::shared_ptr<const model::IrFunction>;
+
+// A number, or (function handle, data columns, parameter vectors) in the order of its names.
 model::Function read_function(PyObject* object, int individuals) {
   if (!PyTuple_Check(object)) {
     return model::Function(to_double(object));
   }
   const TupleView parts(object);
-  smkov::ir::Graph graph = read_graph(parts[0]);
-  NamedArrays data = read_named_arrays(parts[2]);
-  NamedArrays parameters = read_named_arrays(parts[3]);
+  auto* handle = static_cast<FunctionHandle*>(PyCapsule_GetPointer(parts[0], kFunctionCapsule));
+  if (handle == nullptr) {
+    throw PythonError{};
+  }
+  const auto& names = (*handle)->data_names();
+  const TupleView data(parts[1]);
+  std::vector<ArrayView<double>> arrays;
   std::vector<const double*> columns;
-  for (std::size_t i = 0; i < data.arrays.size(); ++i) {
-    if (data.arrays[i].size() != static_cast<std::size_t>(individuals)) {
+  for (std::size_t i = 0; i < data.size(); ++i) {
+    arrays.emplace_back(data[i]);
+    if (arrays.back().size() != static_cast<std::size_t>(individuals)) {
       smkov::fail("internal: data column '%s' does not have one value per individual.",
-                  data.names[i].c_str());
+                  i < names.size() ? names[i].c_str() : "");
     }
-    columns.push_back(data.arrays[i].data());
+    columns.push_back(arrays.back().data());
   }
+  const TupleView parameters(parts[2]);
   std::vector<std::vector<double>> values;
-  for (const auto& array : parameters.arrays) {
-    values.push_back(array.copy());
+  for (std::size_t i = 0; i < parameters.size(); ++i) {
+    values.push_back(ArrayView<double>(parameters[i]).copy());
   }
-  return model::Function::from_ir(std::move(graph), to_int(parts[1]), std::move(data.names),
-                                  columns, individuals, std::move(parameters.names),
-                                  std::move(values));
+  return model::Function::bind(*handle, columns, individuals, std::move(values), true);
 }
 
 std::vector<std::string> read_names(PyObject* object) {
@@ -209,26 +200,39 @@ std::vector<model::Output> read_outputs(PyObject* object, int individuals) {
   return out;
 }
 
-Ref array_to_python(model::ResultArray& array) {
+// The values in NumPy's order.
+Ref values_to_python(model::ResultArray& array, int threads) {
+  const std::size_t size = array.values.size();
+  if (array.dimensions.size() < 2) {
+    return to_python(std::move(array.values));
+  }
+  // Left uninitialised, so that the copying threads are the first to touch the memory.
+  std::shared_ptr<double> values(new double[size], std::default_delete<double[]>());
+  smkov::to_row_major(array.values.data(), array.dimensions, values.get(), threads);
+  return to_python(std::move(values), size);
+}
+
+Ref array_to_python(model::ResultArray& array, int threads) {
   Ref out(PyTuple_New(3));
   set_item(out.get(), 0, to_python(array.name));
   set_item(out.get(), 1, make_tuple(array.dimensions.size(), [&](std::size_t axis) {
              return Ref(PyLong_FromLong(array.dimensions[axis]));
            }));
-  set_item(out.get(), 2, to_python(std::move(array.values)));
+  set_item(out.get(), 2, values_to_python(array, threads));
   return out;
 }
 
-// (states, ((array name, dimensions, values), ...) for each output)
-Ref result_to_python(model::Result result) {
-  Ref out(PyTuple_New(2));
+// (states, ((array name, dimensions, values), ...) for each output, missing kernel)
+Ref result_to_python(model::Result result, int threads, Ref missing_kernel) {
+  Ref out(PyTuple_New(3));
+  set_item(out.get(), 2, std::move(missing_kernel));
   set_item(out.get(), 0, make_tuple(result.states.size(), [&](std::size_t state) {
              return to_python(result.states[state]);
            }));
   set_item(out.get(), 1, make_tuple(result.outputs.size(), [&](std::size_t output) {
              auto& arrays = result.outputs[output].arrays;
              return make_tuple(arrays.size(),
-                               [&](std::size_t i) { return array_to_python(arrays[i]); });
+                               [&](std::size_t i) { return array_to_python(arrays[i], threads); });
            }));
   return out;
 }
@@ -248,15 +252,40 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
     const model::Cashflows cashflows = read_cashflows(parts[4], individuals);
 
     model::Execution execution(to_int(parts[6]));
-    execution.kernel_provider = smkov::runtime::builtin_kernel_provider;
+    // The structure of the model, if no kernel is compiled for it.
+    std::string missing;
+    std::shared_ptr<const smkov::runtime::LoadedFusedKernel> compiled;
+    smkov::KernelEntry entry;
+    if (to_bool(parts[7])) {
+      execution.kernel_provider = [&](const char* structure) -> const smkov::KernelEntry* {
+        if (const auto* builtin = smkov::runtime::builtin_kernel_provider(structure)) {
+          return builtin;
+        }
+        compiled = find_compiled_kernel(structure);
+        if (compiled == nullptr) {
+          missing = structure;
+          return nullptr;
+        }
+        entry = {compiled->solve, compiled->work, compiled->check, nullptr, compiled->lanes, true};
+        return &entry;
+      };
+    }
 
     model::Result result;
+    const double start = smkov::detail::wall_time();
     {
       AllowThreads unlocked;
       execution.interrupt = [&unlocked] { unlocked.check_signals(); };
       result = model::solve(prepared, request, cashflows, execution);
     }
-    return result_to_python(std::move(result));
+    Ref missing_kernel(Py_NewRef(Py_None));
+    if (!missing.empty()) {
+      const double seconds = smkov::detail::wall_time() - start;
+      missing_kernel = make_tuple(2, [&](std::size_t i) {
+        return i == 0 ? to_python(missing) : Ref(PyFloat_FromDouble(seconds));
+      });
+    }
+    return result_to_python(std::move(result), execution.threads, std::move(missing_kernel));
   });
 }
 
@@ -264,19 +293,35 @@ PyObject* default_threads(PyObject*, PyObject*) noexcept {
   return PyLong_FromLong(smkov::threading::max_threads());
 }
 
+// (nodes, output node, data column names, parameter names)
+PyObject* ir_function(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    auto handle = std::make_unique<FunctionHandle>(std::make_shared<const model::IrFunction>(
+        read_graph(parts[0]), to_int(parts[1]), read_names(parts[2]), read_names(parts[3]), true,
+        true));
+    Ref capsule(PyCapsule_New(handle.get(), kFunctionCapsule, [](PyObject* object) {
+      delete static_cast<FunctionHandle*>(PyCapsule_GetPointer(object, kFunctionCapsule));
+    }));
+    handle.release();
+    return capsule;
+  });
+}
+
 PyObject* is_machine_code(PyObject*, PyObject* args) noexcept {
   return translate_errors([args] {
-    const TupleView arguments(args);
-    const TupleView parts(arguments[0]);
-    const smkov::ir::Graph graph = read_graph(parts[0]);
-    const int output = to_int(parts[1]);
-    const std::vector<std::string> data = read_named_arrays(parts[2]).names;
-    const std::vector<std::string> parameters = read_named_arrays(parts[3]).names;
-    const std::string key =
-        smkov::runtime::ir_compile_cache_key(graph, output, data, parameters, true);
-    const auto compiled = smkov::runtime::compile_ir_cached(graph, output, data, parameters, true,
-                                                            smkov::jit::StageConfig{}, key);
-    return Ref(PyBool_FromLong(compiled && compiled->is_jit() ? 1 : 0));
+    const TupleView parts(args);
+    auto* handle = static_cast<FunctionHandle*>(PyCapsule_GetPointer(parts[0], kFunctionCapsule));
+    if (handle == nullptr) {
+      throw PythonError{};
+    }
+    bool compiled = true;
+    for (const auto& term : (*handle)->terms()) {
+      for (const auto& factor : term) {
+        compiled = compiled && (factor.module == nullptr || factor.module->is_jit());
+      }
+    }
+    return Ref(PyBool_FromLong(compiled ? 1 : 0));
   });
 }
 

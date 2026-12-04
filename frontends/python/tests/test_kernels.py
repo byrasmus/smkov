@@ -1,0 +1,194 @@
+"""Solver kernels compiled in the background."""
+
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import jact
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jact import cashflows as cf
+from jact import probability as prob
+
+import smkov
+from smkov import _core, _kernels
+
+try:
+    _kernels._compiler()
+except smkov.KernelError as error:
+    if os.environ.get("CI"):
+        raise
+    pytestmark = pytest.mark.skip(reason=str(error))
+
+SPACE = jact.StateSpace(
+    ["active", "ill", "gone"], [("active", "ill"), ("ill", "active"), ("ill", "gone")]
+)
+MODEL = SPACE.build(
+    transitions={
+        ("active", "ill"): lambda t, d, *, age, **_: 0.1 * jnp.exp(0.01 * (age[:, None] + t)),
+        ("ill", "active"): lambda t, d, **_: 0.9 * jnp.exp(-d),
+        ("ill", "gone"): lambda t, d, *, age, **_: 0.001 * age[:, None] * (1 + jnp.exp(-2 * d)),
+    }
+)
+CASHFLOWS = SPACE.cashflows(
+    {
+        "benefit": cf.StateRate({"ill": lambda t, d, **_: 1.0 + d}),
+        "claim": cf.TransitionLump({("ill", "gone"): lambda t, d, **_: 10.0 + t}),
+    }
+)
+AGE = jnp.linspace(30.0, 60.0, 9)
+
+
+def solve(kernel, horizon=4, age=AGE, **options):
+    options.setdefault("probability", prob.Full())
+    return smkov.solve(
+        MODEL,
+        initial="active",
+        horizon=horizon,
+        steps_per_unit=12,
+        record_every=6,
+        cashflows=CASHFLOWS,
+        cashflow_views={"all": cf.Raw(), "total": cf.Total(terminal=True)},
+        kernel=kernel,
+        age=age,
+        **options,
+    )
+
+
+@pytest.fixture
+def fresh(monkeypatch, tmp_path):
+    """No kernel is known, in memory or on disk."""
+    _kernels.kernels(wait=True)
+    _core.forget_kernels()
+    monkeypatch.setattr(_kernels, "_kernels", {})
+    monkeypatch.setenv("SMKOV_CACHE_DIR", str(tmp_path / "cache"))
+    yield
+    _kernels.kernels(wait=True)
+    _core.forget_kernels()
+
+
+@pytest.fixture
+def without_kernel(monkeypatch):
+    """The structures of the solves that had no kernel."""
+    missed = []
+    note = _kernels.note_solve
+
+    def record(structure, seconds):
+        missed.append(structure)
+        note(structure, seconds)
+
+    monkeypatch.setattr(_kernels, "note_solve", record)
+    return missed
+
+
+def test_compiled_kernel_gives_the_numbers_of_the_generic_solver(
+    fresh, without_kernel, same_result
+):
+    for people in (1, 3, 9):
+        age = AGE[:people]
+        compiled = solve("compiled", age=age)
+        same_result(solve("auto", age=age), compiled)
+        same_result(compiled, solve("generic", age=age))
+    total = jax.jit(lambda age: solve("compiled", age=age).cashflows["total"])(AGE)
+    np.testing.assert_allclose(total, compiled.cashflows["total"], rtol=1e-15)
+    assert without_kernel == []  # so the kernel ran
+    assert {kernel.state for kernel in smkov.kernels()} == {"ready"}
+
+
+def test_generic_solves_ask_for_no_kernel(fresh, without_kernel):
+    solve("generic")
+    assert without_kernel == []
+    assert smkov.kernels() == ()
+
+
+def test_a_structure_is_compiled_when_its_solves_have_taken_enough_time(
+    fresh, without_kernel, monkeypatch, same_result
+):
+    monkeypatch.setattr(_kernels, "COMPILE_AFTER", 1e9)
+    before = solve("auto")
+    solve("auto")
+    assert len(without_kernel) == 2
+    (waiting,) = smkov.kernels(wait=True)
+    assert waiting.state == "waiting"
+    assert waiting.seconds > 0
+
+    monkeypatch.setattr(_kernels, "COMPILE_AFTER", 0.0)
+    solve("auto")
+    (ready,) = smkov.kernels(wait=True, timeout=300)
+    assert (ready.state, ready.reason) == ("ready", None)
+    same_result(solve("auto"), before)
+    assert len(without_kernel) == 3
+
+
+def test_kernels_are_found_on_disk(fresh, without_kernel, monkeypatch):
+    solve("compiled")
+    _core.forget_kernels()
+    monkeypatch.setattr(_kernels, "_kernels", {})
+    monkeypatch.setattr(_kernels, "_compile", None)  # so it cannot compile again
+    solve("auto")
+    # The first solve has made the background thread look for it.
+    deadline = time.monotonic() + 60
+    while smkov.kernels()[0].state != "ready" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    solve("auto")
+    assert len(without_kernel) == 1
+
+
+def test_a_failing_compiler_is_reported_and_changes_no_numbers(
+    fresh, monkeypatch, tmp_path, same_result
+):
+    monkeypatch.setattr(_kernels, "_flags", None)
+    monkeypatch.setenv("SMKOV_CXX", f'"{sys.executable}" -c "raise SystemExit(1)"')
+    with pytest.raises(smkov.KernelError, match="No kernel could be compiled"):
+        solve("compiled")
+    (failed,) = smkov.kernels()
+    assert failed.state == "failed"
+    assert failed.reason
+    same_result(solve("auto"), solve("generic"))
+
+    monkeypatch.setenv("SMKOV_CXX", str(tmp_path / "missing-compiler"))
+    with pytest.raises(smkov.KernelError, match="SMKOV_CXX was not found"):
+        solve("compiled", horizon=5)
+
+
+def test_an_interrupted_compilation_can_be_repeated(fresh, monkeypatch):
+    compile_source = _kernels._compile
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_kernels, "_compile", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        solve("compiled")
+    assert [kernel.state for kernel in smkov.kernels(wait=True, timeout=1)] == ["waiting"]
+    monkeypatch.setattr(_kernels, "_compile", compile_source)
+    solve("compiled")
+    assert [kernel.state for kernel in smkov.kernels()] == ["ready"]
+
+
+def test_the_number_of_remembered_structures_is_limited(fresh, monkeypatch):
+    monkeypatch.setattr(_kernels, "MAX_KERNELS", 3)
+    with _kernels._lock:
+        _kernels._remember(smkov.KernelStatus("first", "compiling", 0.0))
+        for name in "abcde":
+            _kernels._remember(smkov.KernelStatus(name, "waiting", 0.0))
+        assert list(_kernels._kernels) == ["first", "d", "e"]
+        _kernels._kernels.clear()
+
+
+def test_solves_and_compilations_at_the_same_time(fresh, monkeypatch, same_result):
+    """Other threads keep their numbers while a kernel takes over."""
+    monkeypatch.setattr(_kernels, "COMPILE_AFTER", 0.0)
+    expected = solve("generic")
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda _: solve("auto"), range(40)))
+    for result in results:
+        same_result(result, expected)
+
+
+def test_kernel_argument_is_checked():
+    with pytest.raises(ValueError, match="kernel must be"):
+        solve("fast")
