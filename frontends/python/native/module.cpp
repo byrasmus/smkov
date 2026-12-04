@@ -64,6 +64,8 @@ PyMethodDef methods[] = {
      "The polynomial pieces of a spline's columns."},
     {"expand_interaction", expand_interaction, METH_VARARGS,
      "The design columns of an interaction of any terms."},
+    {"pack_forest", pack_forest, METH_VARARGS,
+     "Check the trees of a saved XGBoost model and list their distinct nodes."},
     {"parse_link", parse_link, METH_VARARGS, "The (name, power) of a link."},
     {nullptr, nullptr, 0, nullptr}};
 

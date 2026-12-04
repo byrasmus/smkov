@@ -27,6 +27,16 @@ inline float xgb_float(double value) {
   return static_cast<float>(value);
 }
 
+// The smallest double that rounds to `threshold` or above in single precision. A feature is
+// below the threshold of a split exactly when its double is below this number.
+inline double xgb_double_threshold(float threshold) {
+  const float below = std::nextafter(threshold, -std::numeric_limits<float>::infinity());
+  const double middle = 0.5 * (static_cast<double>(below) + static_cast<double>(threshold));
+  return xgb_float(middle) == threshold
+             ? middle
+             : std::nextafter(middle, std::numeric_limits<double>::infinity());
+}
+
 // Following the same branch at every visited split is sufficient to
 // reproduce a score. Intersect those branch ranges in float precision.
 template <bool Track>

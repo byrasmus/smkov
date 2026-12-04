@@ -31,7 +31,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 # A checkout builds against the repository's headers, a source archive against its copy.
 REPOSITORY = PROJECT.parents[1]
 HEADER_LAYERS = ("core", "compiler", "runtime")
-SOURCES = ("module.cpp", "solve.cpp", "kernels.cpp", "glm.cpp")
+SOURCES = ("module.cpp", "solve.cpp", "kernels.cpp", "glm.cpp", "xgboost.cpp")
 INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', re.MULTILINE)
 LIMITED_API = "0x030C0000"
 EXTENSION = "_core.pyd" if sys.platform == "win32" else "_core.abi3.so"

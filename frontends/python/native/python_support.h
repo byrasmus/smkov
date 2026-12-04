@@ -259,6 +259,7 @@ PyObject* predict_glm_terms(PyObject* module, PyObject* args) noexcept;
 PyObject* spline_basis(PyObject* module, PyObject* args) noexcept;
 PyObject* spline_polynomial(PyObject* module, PyObject* args) noexcept;
 PyObject* expand_interaction(PyObject* module, PyObject* args) noexcept;
+PyObject* pack_forest(PyObject* module, PyObject* args) noexcept;
 PyObject* kernel_flags(PyObject* module, PyObject* args) noexcept;
 PyObject* load_kernel(PyObject* module, PyObject* args) noexcept;
 PyObject* forget_kernels(PyObject* module, PyObject* args) noexcept;

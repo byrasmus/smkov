@@ -7,6 +7,7 @@ from ._interpreter import UnsupportedFunctionError
 from ._kernels import KernelError, KernelStatus, kernels
 from ._solve import FallbackWarning, solve
 from ._terms import Bins, Factor, Spline
+from ._xgboost import XGBoostModel, read_xgboost
 
 try:
     __version__ = version("smkov")
@@ -22,7 +23,9 @@ __all__ = [
     "KernelStatus",
     "Spline",
     "UnsupportedFunctionError",
+    "XGBoostModel",
     "glm",
     "kernels",
+    "read_xgboost",
     "solve",
 ]

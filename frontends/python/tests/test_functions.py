@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jact import cashflows as cf
+from jax.scipy.interpolate import RegularGridInterpolator
 
 import smkov
 
@@ -57,11 +58,20 @@ FUNCTIONS = {
     "switch": lambda x, k: jax.vmap(
         lambda i, v: jax.lax.switch(i, [jnp.sin, jnp.cos, lambda u: u], v)
     )(k.ravel(), jnp.broadcast_to(x, k.shape).ravel()).reshape(k.shape),
+    "surface": lambda x, k: RegularGridInterpolator(
+        (jnp.asarray([-3.0, 0, 2, 8]), jnp.asarray([-2.0, 1, 5])),
+        jnp.asarray([[1.0, 4, 2], [8, 5, 7], [3, 9, 6], [2, 1, 4]]),
+        bounds_error=False,
+        fill_value=None,
+    )(jnp.stack([x, k.astype(float)], axis=-1)),
     "table": lambda x, k: jnp.asarray([1.0, 2, 4, 8, 16, 32, 64])[k],
     "take": lambda x, k: jnp.take(jnp.asarray([1.0, 2, 4]), k, mode="clip"),
     "tan": lambda x, k: jnp.tan(x),
     "tanh": lambda x, k: jnp.tanh(x),
     "where": lambda x, k: jnp.where(x > 0, jnp.log(jnp.where(x > 0, x, 1)), -1.0),
+    "unstack": lambda x, k: sum(
+        (i + 1) * part for i, part in enumerate(jnp.unstack(jnp.stack([x, x * x, -x], -1), axis=-1))
+    ),
     "wide sum": lambda x, k: (x[..., None] * jnp.arange(5.0)).sum(-1),
 }
 

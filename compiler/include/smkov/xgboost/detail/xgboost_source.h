@@ -128,7 +128,6 @@ inline std::string specialized_source(const std::vector<Node>& nodes, const std:
 
 inline constexpr std::size_t kParHeaderLen = 4u;
 inline constexpr double kMaxPathsCells = 2e9;
-inline constexpr double kFloatLimit = static_cast<double>(std::numeric_limits<float>::max());
 
 // Single-pass validated forest builder: packs trees, maps feature names to
 // solver input codes (time, duration, covariate columns), builds the parameter
@@ -146,11 +145,7 @@ struct BuiltForest {
 inline BuiltForest build_forest(const std::vector<Tree>& trees,
                                 const std::vector<std::string>& features, double base,
                                 bool log_link, const char* label) {
-  const double min_log_base = std::ldexp(1.0, -150);
-  if (!std::isfinite(base) || std::fabs(base) >= kFloatLimit ||
-      (log_link && base <= min_log_base)) {
-    fail("%s: invalid scalar base_score.", label);
-  }
+  check_base_score(base, log_link, label);
   const int n_features = static_cast<int>(features.size());
   std::vector<int> first_idx(static_cast<std::size_t>(n_features), 0);
   std::unordered_map<std::string, int> seen_name;

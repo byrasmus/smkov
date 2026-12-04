@@ -2,15 +2,28 @@
 
 import re
 import runpy
+import warnings
 from pathlib import Path
 
+import jact
+import jax.numpy as jnp
 import numpy as np
+import pytest
+
+import smkov
 
 EXAMPLES = Path(__file__).parents[1] / "examples"
 
 
+def run(name):
+    """The variables of an example, whose model must run in the smkov engine."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", smkov.FallbackWarning)
+        return runpy.run_path(str(EXAMPLES / name))
+
+
 def test_portfolio_example():
-    result = runpy.run_path(str(EXAMPLES / "portfolio.py"))["result"]
+    result = run("portfolio.py")["result"]
     expected = [
         [0.96640269748309082, 0.014457886499728527, 0.019139416017180708],
         [0.89482629252263568, 0.032181150510158262, 0.07299255696720619],
@@ -27,6 +40,53 @@ def test_portfolio_example():
         [-411210.40723285219, -423575.41655188246, -226535.14978543884],
         rtol=1e-12,
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "horizon", "age"),
+    [
+        ("glm.py", 20, [35.0, 50.0, 65.0]),
+        ("neural_net.py", 20, [35.0, 50.0, 65.0]),
+        ("rate_tables.py", 15, [35.0, 50.0, 62.0]),
+        ("xgboost_cox.py", 10, [45.0, 60.0, 65.0]),
+    ],
+)
+def test_example_gives_the_numbers_of_jact(name, horizon, age):
+    scope = run(name)
+    space = scope["space"]
+    expected = jact.solve(
+        scope["model"], space.states[0], horizon, 12, record_every=12, age=jnp.asarray(age)
+    )
+    every = horizon // (len(scope["result"].probability) - 1)
+    np.testing.assert_allclose(
+        scope["result"].probability, expected.probability[::every], rtol=1e-11, atol=1e-12
+    )
+
+
+def test_glm_example_recovers_the_rates():
+    scope = run("glm.py")
+    onset = scope["onset_fit"]
+    truth = {"(Intercept)": -5.6 - 0.045 * 30, "age": 0.045}
+    for name, value in truth.items():
+        assert abs(onset.coefficients[name] - value) < 4 * onset.standard_errors[name]
+    mortality = scope["mortality_fit"]
+    for name, value in {"duration[(1, 3]]": -0.9, "duration[(3, 25]]": -1.3}.items():
+        assert abs(mortality.coefficients[name] - value) < 4 * mortality.standard_errors[name]
+
+
+def test_neural_net_example_learns_the_rate():
+    scope = run("neural_net.py")
+    rate = scope["rate_of"](scope["network"], scope["attained_age"], scope["duration"])
+    assert np.mean(np.abs(np.log(rate / scope["true_rate"]))) < 0.1
+
+
+def test_xgboost_example_gives_the_numbers_of_r():
+    result = run("xgboost_cox.py")["result"]
+    # From inst/examples/xgboost.R, which adds the scores in single precision.
+    np.testing.assert_allclose(
+        result.probability[-1, :, 0], [0.9218506, 0.8789459, 0.6192760], atol=1e-7
+    )
+    np.testing.assert_allclose(result.cashflows["pv"], [7099.318, 11005.538, 34812.039], atol=2e-3)
 
 
 def test_readme_example():

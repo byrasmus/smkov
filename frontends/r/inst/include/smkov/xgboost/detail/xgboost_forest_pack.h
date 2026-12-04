@@ -50,6 +50,7 @@ struct Node {
 };
 
 constexpr int kLeaf = -3;
+inline constexpr double kFloatLimit = static_cast<double>(std::numeric_limits<float>::max());
 constexpr int kTime = -1;
 constexpr int kDuration = -2;
 
@@ -136,6 +137,20 @@ inline int pack_tree(const Tree& tree, const int* features, int n_features, cons
 }
 
 }  // namespace detail
+
+// The base_score of a model must be a finite float, and positive with a log link.
+inline void check_base_score(double base, bool log_link, const char* label) {
+  if (!std::isfinite(base) || std::fabs(base) >= kFloatLimit ||
+      (log_link && base <= std::ldexp(1.0, -150))) {
+    fail("%s: invalid scalar base_score.", label);
+  }
+}
+
+// The score of a forest before its first tree.
+inline float initial_score(double base, bool log_link) {
+  const float value = smkov::detail::xgb_float(base);
+  return log_link ? std::log(value) : value;
+}
 
 // Pack the trees of a forest. features[f] is the feature a split on feature f
 // reads (n_features values): f itself, or the first feature of the same name.

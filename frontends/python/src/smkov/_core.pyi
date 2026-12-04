@@ -71,6 +71,9 @@ def spline_polynomial(
     knots: Any, lower: float, upper: float, degree: int, natural: bool, /
 ) -> tuple[Any, int, tuple[tuple[float, Any], ...]]: ...
 def expand_interaction(parts: tuple[Any, ...], rows: int, threads: int, /) -> Any: ...
+def pack_forest(
+    trees: tuple[Any, ...], features: int, base: float, log_link: bool, label: str, /
+) -> tuple[float, Any, Any, Any, Any, Any, Any]: ...
 def solve(
     model: tuple[Any, ...],
     grid: tuple[Any, ...],

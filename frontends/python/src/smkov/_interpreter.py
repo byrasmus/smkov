@@ -177,6 +177,8 @@ class Interpreter:
             return self._run_cond(params, inputs)
         if name == "split":
             return np.split(inputs[0], np.cumsum(params["sizes"])[:-1], axis=params["axis"])
+        if name == "unstack":
+            return list(np.moveaxis(inputs[0], params["axis"], 0))
         if name in UNARY:
             return [self.map(UNARY[name], inputs[0])]
         if name in BINARY:
@@ -263,20 +265,26 @@ class Interpreter:
         _require_boolean(dtypes)
         return self.map("not", array)
 
-    def _lower_eq(self, _params, _dtypes, left, right):
-        return _map(self._equal, self.lift(left), self.lift(right))
+    def _lower_eq(self, _params, dtypes, left, right):
+        return self._compare("==", dtypes[0], left, right)
 
-    def _equal(self, left: int, right: int) -> int:
-        if left == right:
-            raise UnsupportedFunctionError("tests for NaN")
-        return self.graph.add("==", left, right)
+    def _lower_ne(self, _params, dtypes, left, right):
+        return self._compare("!=", dtypes[0], left, right)
 
-    def _lower_ne(self, _params, _dtypes, left, right):
-        return _map(self._unequal, self.lift(left), self.lift(right))
+    def _compare(self, op: str, dtype: Any, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        is_float = np.issubdtype(dtype, np.floating)
 
-    def _unequal(self, left: int, right: int) -> int:
-        # x != x is how JAX writes isnan(x). _select_node() removes the harmless uses.
-        return self.graph.add("isnan", left) if left == right else self.graph.add("!=", left, right)
+        def compare(a: int, b: int) -> int:
+            if a != b:
+                return self.graph.add(op, a, b)
+            if not is_float:
+                return self.graph.constant(float(op == "=="))
+            if op == "==":
+                raise UnsupportedFunctionError("tests for NaN")
+            # x != x is how JAX writes isnan(x). _select_node() removes the harmless uses.
+            return self.graph.add("isnan", a)
+
+        return _map(compare, self.lift(left), self.lift(right))
 
     def _lower_integer_pow(self, params, _dtypes, base):
         return self.map("^", base, params["y"])
