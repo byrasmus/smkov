@@ -71,6 +71,7 @@ struct SolveStorage {
   std::vector<SharedTable> shared;
   std::deque<std::vector<double>> par_blocks;
   std::vector<std::shared_ptr<const void>> owners;
+  std::vector<RowFunction> row_functions;
   double zero = 0.0;
   double dummy_x = 0.0;
 };
@@ -291,6 +292,26 @@ inline FactorSpec bind_native_factor(NativeCall call, unsigned axes, double scal
   return factor;
 }
 
+inline RowFunction describe_row_function(const IrFunction& function, const IrFunction::Factor& part,
+                                         const std::vector<double>& par_block) {
+  RowFunction row;
+  row.fn = part.module->row_fn();
+  row.par = par_block.data();
+  row.graph = part.graph;
+  row.out = part.out;
+  row.data_names = function.data_names();
+  const auto& names = function.param_names();
+  const auto layout =
+      part.module->is_jit() ? runtime::ParLayout::Module : runtime::ParLayout::IrInterp;
+  const auto offsets =
+      runtime::extract_par_offsets(layout, par_block.data(), par_block.size(), names.size());
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    row.par_offsets.emplace(names[i], offsets[i]);
+  }
+  row.par_len = runtime::par_payload_length(par_block.size());
+  return row;
+}
+
 inline ExprSpec evaluate_ir_function(const Function::IrBinding& irb, const batch::Context& ctx,
                                      int threads, SolveStorage& storage) {
   std::vector<const double*> groups;
@@ -322,6 +343,9 @@ inline ExprSpec evaluate_ir_function(const Function::IrBinding& irb, const batch
       call.par_len = par_block.size();
       factors.push_back(
           bind_native_factor(call, part.axes, part.scale, part.module, ctx, threads, storage));
+      if (factors.back().fn != nullptr) {
+        storage.row_functions.push_back(describe_row_function(*irb.function, part, par_block));
+      }
     }
     expr.terms.push_back(std::move(factors));
   }

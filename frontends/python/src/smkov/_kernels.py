@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import functools
 import os
 import queue
 import shlex
@@ -286,9 +287,21 @@ def _include_directory() -> Path:
     raise KernelError("The smkov headers are missing. Reinstall the package.")
 
 
-def _cache_directory() -> Path:
-    if os.environ.get("SMKOV_CACHE_DIR"):
-        return Path(os.environ["SMKOV_CACHE_DIR"])
+@functools.cache
+def program_directory(configured: str | None) -> str:
+    """Where OpenCL programs are kept, next to the kernels. Empty if it cannot be created."""
+    directory = _cache_directory(configured) / "opencl"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return ""
+    return str(directory)
+
+
+def _cache_directory(configured: str | None = None) -> Path:
+    configured = configured or os.environ.get("SMKOV_CACHE_DIR")
+    if configured:
+        return Path(configured)
     if sys.platform == "win32":
         root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     elif sys.platform == "darwin":

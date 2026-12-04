@@ -122,7 +122,8 @@ SolveReport Runner::solve(smkov::Solver& s, const SolveOptions& opt, RunCpu&& ru
   }
 
   detail::KernelFactorData tables;
-  const WorkloadShape shape = detail::inspect_workload(s, &global_ir_registry(), tables);
+  const IrRegistry* functions = opt.functions != nullptr ? opt.functions : &global_ir_registry();
+  const WorkloadShape shape = detail::inspect_workload(s, functions, tables);
   const ExecutionPlan plan =
       choose_plan(host, device, shape, opt.preference, opt.force_1d, opt.force_2d, opt.max_chunk_B,
                   &global_plan_cache(), opt.precision, opt.force_cohort);

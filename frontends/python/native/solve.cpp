@@ -4,6 +4,7 @@
 
 #include "kernels.h"
 #include "python_support.h"
+#include "smkov/gpu/model.h"
 #include "smkov/row_major.h"
 #include "smkov/runtime/builtin_kernels.h"
 
@@ -222,10 +223,12 @@ Ref array_to_python(model::ResultArray& array, int threads) {
   return out;
 }
 
-// (states, ((array name, dimensions, values), ...) for each output, missing kernel)
-Ref result_to_python(model::Result result, int threads, Ref missing_kernel) {
-  Ref out(PyTuple_New(3));
+// (states, ((array name, dimensions, values), ...) for each output, missing kernel,
+// why a GPU that started the solve did not finish it)
+Ref result_to_python(model::Result result, int threads, Ref missing_kernel, Ref gpu_failure) {
+  Ref out(PyTuple_New(4));
   set_item(out.get(), 2, std::move(missing_kernel));
+  set_item(out.get(), 3, std::move(gpu_failure));
   set_item(out.get(), 0, make_tuple(result.states.size(), [&](std::size_t state) {
              return to_python(result.states[state]);
            }));
@@ -235,6 +238,17 @@ Ref result_to_python(model::Result result, int threads, Ref missing_kernel) {
                                [&](std::size_t i) { return array_to_python(arrays[i], threads); });
            }));
   return out;
+}
+
+// "auto", "cpu" or "gpu". "gpu" does not fall back to the CPU.
+smkov::gpu::SolveOptions read_device(PyObject* object) {
+  const std::string mode = to_string(object);
+  smkov::gpu::SolveOptions options;
+  if (!smkov::gpu::parse_device_mode(mode, options)) {
+    smkov::fail("internal: unknown device '%s'.", mode.c_str());
+  }
+  options.allow_cpu_fallback = mode == "auto";
+  return options;
 }
 
 }  // namespace
@@ -271,11 +285,17 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
       };
     }
 
+    const smkov::gpu::SolveOptions device = read_device(parts[8]);
+    const std::string program_directory = to_string(parts[9]);
+    smkov::gpu::SolveReport report;
     model::Result result;
     const double start = smkov::detail::wall_time();
     {
       AllowThreads unlocked;
       execution.interrupt = [&unlocked] { unlocked.check_signals(); };
+      if (device.preference != smkov::gpu::DevicePreference::Cpu) {
+        smkov::gpu::use_device(execution, device, report, program_directory);
+      }
       result = model::solve(prepared, request, cashflows, execution);
     }
     Ref missing_kernel(Py_NewRef(Py_None));
@@ -285,7 +305,12 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
         return i == 0 ? to_python(missing) : Ref(PyFloat_FromDouble(seconds));
       });
     }
-    return result_to_python(std::move(result), execution.threads, std::move(missing_kernel));
+    Ref failure(Py_NewRef(Py_None));
+    if (report.fell_back_to_cpu) {
+      failure = to_python(report.fallback_reason);
+    }
+    return result_to_python(std::move(result), execution.threads, std::move(missing_kernel),
+                            std::move(failure));
   });
 }
 

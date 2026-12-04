@@ -42,12 +42,13 @@ def solve(
     threads: int | None = None,
     engine: str = "auto",
     kernel: str = "auto",
+    device: str = "auto",
     **inputs: Any,
 ) -> jact.ModelResult[Any]:
     """Solve a JACT model on the native smkov engine.
 
     The arguments and the result are those of ``jact.solve()``. The engine evaluates in
-    float64 on the CPU and returns NumPy arrays. Inside ``jax.jit`` the result has JAX's
+    float64 and returns NumPy arrays. Inside ``jax.jit`` the result has JAX's
     default float type, and the functions of the model are translated once, while JAX
     traces the call. Derivatives come from ``jact.solve()``.
 
@@ -66,13 +67,20 @@ def solve(
         change the last digits of the results. ``"compiled"`` compiles it now and raises
         ``KernelError`` if that fails. ``"generic"`` never compiles. ``kernels()`` shows
         what happened.
+    device
+        ``"auto"`` runs large solves on an OpenCL GPU with float64 when that is expected to
+        be faster, ``"cpu"`` never does. ``"gpu"`` gives an error if the solve cannot run there.
     """
     if engine not in ("auto", "smkov"):
         raise ValueError(f"engine must be 'auto' or 'smkov', got {engine!r}.")
     if kernel not in ("auto", "compiled", "generic"):
         raise ValueError(f"kernel must be 'auto', 'compiled' or 'generic', got {kernel!r}.")
+    if device not in ("auto", "cpu", "gpu"):
+        raise ValueError(f"device must be 'auto', 'cpu' or 'gpu', got {device!r}.")
+    if device == "gpu" and kernel == "compiled":
+        raise ValueError("kernel='compiled' is for solves on the CPU. Use one of the two.")
     if "devices" in inputs:
-        raise TypeError("smkov.solve() runs on the CPU and takes threads= instead of devices=.")
+        raise TypeError("smkov.solve() takes threads= and device= instead of devices=.")
     threads = _core.default_threads() if threads is None else threads
     _jact.check_positive_integer("threads", threads)
     grid = _make_grid(
@@ -105,11 +113,12 @@ def solve(
                 grid,
                 threads,
                 kernel,
+                device,
             )
             if not traced:
                 return run_program(program, _arrays(program, model, distribution, values, fields))
         except UnsupportedFunctionError as error:
-            if engine == "smkov":
+            if engine == "smkov" or device == "gpu":
                 raise
             reason = f"{error}."
             program = None

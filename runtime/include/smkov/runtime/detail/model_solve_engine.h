@@ -39,10 +39,12 @@ struct Solution {
 // point mass and its duration (one value or one per individual); `output`
 // is a smkov::plan::Output (or -1 for no probabilities). `interrupt`, if
 // given, runs on the calling thread between blocks of individuals and may
-// throw to stop a long solve (smkov::solve_whole()).
+// throw to stop a long solve (smkov::solve_whole()). `rows` are the functions
+// of the answers that the solver calls, for `execution.device`.
 inline Solution run(const Description& d, const plan::Grid& grid, int B,
                     const std::vector<InitialState>& initial, const Answer& answer, int output,
-                    const EventValues& events, const Execution& execution) {
+                    const EventValues& events, const Execution& execution,
+                    const std::vector<RowFunction>& rows = {}) {
   Solution s;
   s.plan = plan_model(d);
   const Planned& p = s.plan;
@@ -127,19 +129,27 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
     o.need_density = plan::needs_density(output);
   }
   s.solver = std::make_unique<Solver>(b.assemble(state_answers, task_answers, o));
-  const KernelEntry* resolved = execution.kernel;
-  KernelEntry provided{};
-  if (resolved == nullptr && execution.kernel_provider && s.solver->io.structure != nullptr) {
-    if (const KernelEntry* found = execution.kernel_provider(s.solver->io.structure)) {
-      provided = *found;
-      provided.group = execution.group;
-      resolved = &provided;
+  const auto run_cpu = [&](int threads) {
+    const KernelEntry* resolved = execution.kernel;
+    KernelEntry provided{};
+    if (resolved == nullptr && execution.kernel_provider && s.solver->io.structure != nullptr) {
+      if (const KernelEntry* found = execution.kernel_provider(s.solver->io.structure)) {
+        provided = *found;
+        provided.group = execution.group;
+        resolved = &provided;
+      }
     }
+    const double seconds = solve_whole(*s.solver, threads, resolved, [&execution] {
+      if (execution.interrupt)
+        execution.interrupt();
+    });
+    return 1e3 * seconds;
+  };
+  if (execution.device) {
+    execution.device(*s.solver, rows, run_cpu);
+  } else {
+    run_cpu(execution.threads);
   }
-  solve_whole(*s.solver, execution.threads, resolved, [&execution] {
-    if (execution.interrupt)
-      execution.interrupt();
-  });
   return s;
 }
 

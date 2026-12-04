@@ -39,4 +39,5 @@ endif()
 
 if(SMKOV_BUILD_GPU_EXAMPLES)
   smkov_add_test(gpu_solve runtime/gpu_solve.cpp smkov::gpu)
+  smkov_add_test(gpu_model runtime/gpu_model.cpp smkov::gpu)
 endif()

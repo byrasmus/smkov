@@ -32,10 +32,13 @@ enum AxisMask : unsigned { kTimeAxis = 1, kDurationAxis = 2, kIndividualAxis = 4
 class IrFunction {
  public:
   // One factor of a product: `scale`, times the value of `module` unless that is null.
+  // The module evaluates node `out` of the graph.
   struct Factor {
     unsigned axes = 0;
     double scale = 1.0;
     std::shared_ptr<smkov::jit::CompiledIr> module;
+    std::shared_ptr<const ir::Graph> graph;
+    int out = -1;
   };
   using Terms = std::vector<std::vector<Factor>>;
 
@@ -116,10 +119,21 @@ class IrFunction {
           }
           terms.push_back(std::move(factors));
         }
-        return terms;
+        return share_graph(std::move(terms), std::move(graph));
       }
     }
-    return {{compile(graph, out, axes_)}};
+    Terms terms{{compile(graph, out, axes_)}};
+    return share_graph(std::move(terms), std::move(graph));
+  }
+
+  static Terms share_graph(Terms terms, ir::Graph graph) {
+    const auto shared = std::make_shared<const ir::Graph>(std::move(graph));
+    for (auto& term : terms) {
+      for (auto& factor : term) {
+        factor.graph = shared;
+      }
+    }
+    return terms;
   }
 
   // The product of the factors of one axis set. Its constants are applied to the table, so that
@@ -171,6 +185,7 @@ class IrFunction {
     }
     Factor factor;
     factor.axes = axes;
+    factor.out = out;
     const std::string key =
         runtime::ir_compile_cache_key(graph, out, data_names_, param_names_, allow_jit_);
     factor.module = runtime::compile_ir_cached(graph, out, data_names_, param_names_, allow_jit_,

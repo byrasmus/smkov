@@ -78,6 +78,7 @@ struct SolveOptions {
   bool simulate_gpu_failure = false;  // legacy flag: maps to ExecutionError
   SimulatedFailure sim_failure = SimulatedFailure::None;
   bool simulate_unavailable = false;
+  const IrRegistry* functions = nullptr;  // of the solver's row functions, default the global one
 };
 
 // Apply a canonical device mode string ("auto", "cpu", "gpu", "gpu:1d",

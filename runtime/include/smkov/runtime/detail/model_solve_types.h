@@ -278,12 +278,29 @@ struct SolveRequest {
   std::vector<Output> outputs{ProbabilityOutput{}};
 };
 
+// A function that a solver calls for each row of durations, as a device needs it.
+struct RowFunction {
+  sm_row_fn fn = nullptr;
+  const double* par = nullptr;
+  std::shared_ptr<const ir::Graph> graph;
+  int out = -1;
+  std::vector<std::string> data_names;     // the columns of a covariate row
+  std::map<std::string, int> par_offsets;  // the first element of each parameter in `par`
+  std::size_t par_len = 0;
+};
+
+// Runs solve_whole() with a number of threads and returns the milliseconds it took.
+using RunOnCpu = std::function<double(int threads)>;
+
 struct Execution {
   int threads = 1;
   std::function<void()> interrupt;  // called on the calling thread, may throw
   const KernelEntry* kernel = nullptr;
   std::function<const KernelEntry*(const char* structure)> kernel_provider;
   bool group = true;
+  // Solves the prepared solver in place of solve_whole(), for example on a GPU
+  // (smkov/gpu/model.h).
+  std::function<void(Solver&, const std::vector<RowFunction>&, const RunOnCpu&)> device;
 
   Execution() = default;
   Execution(int threads_in, std::function<void()> interrupt_in = {})

@@ -72,7 +72,7 @@ inline Result solve(const Model& model, const SolveRequest& request,
     return cashflows.components[component].payments[payment].event;
   };
   auto solved = detail::run(description, grid, request.individuals, request.initial, answer,
-                            probability, events, execution);
+                            probability, events, execution, storage.row_functions);
   return detail::collect(solved, description, request, grid, execution.threads);
 }
 

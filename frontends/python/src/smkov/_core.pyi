@@ -83,5 +83,7 @@ def solve(
     outputs: tuple[Any, ...],
     threads: int,
     use_kernels: bool,
+    device: str,
+    program_directory: str,
     /,
-) -> tuple[Any, Any, tuple[str, float] | None]: ...
+) -> tuple[Any, Any, tuple[str, float] | None, str | None]: ...

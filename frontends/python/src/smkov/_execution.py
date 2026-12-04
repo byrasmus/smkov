@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -63,13 +65,21 @@ def run_program(program: Program, arrays: SolveArrays) -> jact.ModelResult[Any]:
         ),
         program.threads,
         program.kernel != "generic",
+        "cpu" if program.kernel == "compiled" else program.device,
+        _kernels.program_directory(os.environ.get("SMKOV_CACHE_DIR")),
     )
-    states, outputs, missing = _core.solve(*arguments)
+    states, outputs, missing, gpu_failure = _core.solve(*arguments)
+    if gpu_failure is not None:
+        warnings.warn(
+            f"The GPU did not finish a solve, so it ran on the CPU. {gpu_failure}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     if missing is not None:
         structure, seconds = missing
         if program.kernel == "compiled":
             _kernels.compile_kernel(structure)
-            states, outputs, missing = _core.solve(*arguments)
+            states, outputs, missing, _ = _core.solve(*arguments)
             if missing is not None:
                 raise _kernels.KernelError("internal: the engine did not use the compiled kernel.")
         else:

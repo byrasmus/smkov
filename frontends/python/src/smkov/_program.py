@@ -90,6 +90,7 @@ class Program:
     input_names: tuple[str, ...]
     threads: int
     kernel: str
+    device: str
 
 
 @dataclass(frozen=True)
@@ -212,6 +213,7 @@ def lower_solve(
     grid: Grid,
     threads: int,
     kernel: str,
+    device: str,
 ) -> Program:
     """Lower every function of a solve, or raise UnsupportedFunctionError."""
     if probability is not None and type(probability) not in PROBABILITY_TYPES:
@@ -241,6 +243,7 @@ def lower_solve(
         input_names=tuple(_input_name(path) for path, _ in paths),
         threads=threads,
         kernel=kernel,
+        device=device,
     )
     if cashflows is None:
         return program

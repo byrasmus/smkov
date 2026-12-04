@@ -46,6 +46,7 @@ def test_portfolio_example():
     ("name", "horizon", "age"),
     [
         ("glm.py", 20, [35.0, 50.0, 65.0]),
+        ("gpu.py", 20, np.linspace(30, 60, 2000)),
         ("neural_net.py", 20, [35.0, 50.0, 65.0]),
         ("rate_tables.py", 15, [35.0, 50.0, 62.0]),
         ("xgboost_cox.py", 10, [45.0, 60.0, 65.0]),
