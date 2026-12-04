@@ -233,7 +233,7 @@ def build_sdist(sdist_directory, config_settings=None) -> str:
         ("native", {".cpp", ".h"}),
         ("build_backend", {".py"}),
         ("tests", {".py"}),
-        ("examples", {".py"}),
+        ("examples", {".py", ".json"}),
     ):
         for path in sorted((PROJECT / folder).iterdir()):
             if path.suffix in suffixes:

@@ -18,6 +18,7 @@ from . import _core, _jact
 from ._execution import result_structure, run_program
 from ._interpreter import UnsupportedFunctionError
 from ._program import Grid, Program, SolveArrays, lower_solve
+from ._program_cache import cached_program, inputs_key
 
 
 class FallbackWarning(UserWarning):
@@ -48,9 +49,12 @@ def solve(
     """Solve a JACT model on the native smkov engine.
 
     The arguments and the result are those of ``jact.solve()``. The engine evaluates in
-    float64 and returns NumPy arrays. Inside ``jax.jit`` the result has JAX's
-    default float type, and the functions of the model are translated once, while JAX
-    traces the call. Derivatives come from ``jact.solve()``.
+    float64 and returns NumPy arrays. Inside ``jax.jit`` the result has JAX's default
+    float type. Derivatives come from ``jact.solve()``.
+
+    The functions of the model are translated once, and later calls with the same function
+    objects and input shapes use the translation, as in ``jax.jit``. Define a function again
+    after a change to the numbers that it captures, or pass them as solve inputs.
 
     Parameters
     ----------
@@ -101,22 +105,18 @@ def solve(
         distribution = _jact.initial_distribution(initial, initial_duration)
         values = {name: _jact.as_field_value(value, name) for name, value in inputs.items()}
         try:
-            program = lower_solve(
-                model,
-                _initial_states(model, distribution),
-                values,
-                _individuals(model, distribution, values),
-                fields,
-                probability,
-                cashflows,
-                cashflow_views,
-                grid,
-                threads,
-                kernel,
-                device,
-            )
+            initial_states = _initial_states(model, distribution)
+            individuals = _individuals(model, distribution, values)
+            static = (probability, cashflows, cashflow_views, grid, threads, kernel, device)
+
+            def lower() -> Program:
+                return lower_solve(model, initial_states, values, individuals, fields, *static)
+
             if not traced:
+                known = (initial_states, individuals, fields.nodes, *static)
+                program = cached_program(model, inputs_key(values), known, lower)
                 return run_program(program, _arrays(program, model, distribution, values, fields))
+            program = lower()
         except UnsupportedFunctionError as error:
             if engine == "smkov" or device == "gpu":
                 raise
