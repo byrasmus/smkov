@@ -73,7 +73,8 @@ domain-specific `detail/` headers. Consumers include the public facades.
   transitions, initial conditions, cashflows, and output requests, with direct
   support for constants, `smkov::ir::Graph` expressions (axis splitting +
   in-process JIT/bytecode), compile-time `SM_POINT_FUNCTION` / `sm_row_fn`
-  evaluators, scalar callbacks, and optional fused-kernel providers.
+  evaluators, scalar callbacks, and optional fused-kernel providers. `gpu/model.h` lets it choose
+  between the CPU and an OpenCL GPU, where `smkov::ir::Graph` functions of three axes run as OpenCL C.
 - `view_frame.h`: Defines the row order and keys of cashflow tables. It selects
   intervals and individuals from the native view buffers and extracts the
   requested components for long tables.
@@ -257,10 +258,13 @@ exports only its own include tree to C clients.
     It evaluates the function's jaxpr for two shapes with `_interpreter.py` and requires
     the same expression (`_expression.py`) for every element. A trace for the shape of
     the solve must be the same program.
-  - `_program.py` lowers all functions of a solve. `_execution.py` runs the result with
-    numbers and shapes it as the modelling library does. One module holds all
+  - `_program.py` lowers all functions of a solve, and `_program_cache.py` keeps the programs of
+    recent solves by the identity of their functions. `_execution.py` runs a program with
+    numbers and shapes the result as the modelling library does. One module holds all
     imports of that library's internal functions.
-  - `_glm.py` and `_design.py` fit and evaluate GLMs.
+  - `_kernels.py` compiles fused kernels in a background thread and keeps them on disk.
+  - `_glm.py`, `_design.py` and `_terms.py` fit and evaluate GLMs. `_xgboost.py` reads saved
+    tree models and evaluates them in JAX.
 - **`build_backend/`:** PEP 517 backend without dependencies. A checkout compiles against
   the native trees, and a source archive contains a copy of their headers.
 

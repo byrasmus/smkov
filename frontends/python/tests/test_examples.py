@@ -92,7 +92,7 @@ def test_xgboost_example_gives_the_numbers_of_r():
 
 def test_readme_example():
     readme = (EXAMPLES.parent / "README.md").read_text(encoding="utf-8")
-    (code,) = re.findall(r"```python\n(.*?)```", readme, flags=re.DOTALL)
+    code = "".join(re.findall(r"```python\n(.*?)```", readme, flags=re.DOTALL))
     scope = {}
     exec(compile(code, "README.md", "exec"), scope)
     probability = scope["result"].probability
