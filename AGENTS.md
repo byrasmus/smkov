@@ -29,6 +29,27 @@ defines the Git workflow for people and agents.
   release pull request, finalize NEWS, and verify the tag. Publish only
   from the merged, verified commit.
 
+## Equal frontends on one engine
+
+R, Python, C++ and C are equal. Each gets the same care for features, speed, error
+messages, examples, documentation and tests.
+
+- **Same functionality.** A feature is finished when every frontend has it, with the usual
+  names and types of its language. If one frontend has to wait, add the gap and the reason to
+  the [coverage table](docs/architecture.md#frontend-coverage) in the same change. Close a
+  gap before you add a feature that makes it wider.
+- **One way to run a function.** A frontend translates the functions of its language to a
+  `smkov::ir::Graph` and hands it to the runtime with its data and parameters.
+  `compiler/` and `runtime/` own the passes, the machine code, the bytecode, the OpenCL source
+  and their caches. A frontend has no optimizer, code generator or evaluator of its own.
+  If an operation or a speed-up is missing, add it to the IR, so that every frontend gets it.
+- **Same numbers.** The same model and inputs give the same results in every frontend.
+  Shared workflows have an example per language with the same model, inputs and
+  expected values, and a change updates all of them.
+- **Same evidence.** Test the shared behavior once in the native layer, and test in each
+  frontend that its own path reaches it: the graph ran as machine code where the
+  platform has it, and the kernel or GPU was used when it was requested.
+
 ## Checks against silent errors
 
 The costly errors in this repository return a plausible number. No test fails,
@@ -74,6 +95,7 @@ and scalar, compiled and generic kernels, batches and single people, CPU and GPU
 
 ### Before you open a pull request
 
+- [ ] R, Python, C++ and C have the new feature, or the coverage table names the gap.
 - [ ] Each fixed bug has a regression test that fails without the fix.
 - [ ] A refactor gives byte-identical generated code or bit-identical results.
 - [ ] Changes to IR passes, lowering, emitters, the evaluator or `fastmath` pass

@@ -314,6 +314,27 @@ exports only its own include tree to C clients.
    Python package owns the translation of JAX functions into `smkov::ir`, factor
    coding of GLM terms and JAX integration.
 
+### Frontend coverage
+
+Every frontend should support the same functionality. All of them have the cashflow
+types, shared payment cores, probability outputs, views and duration limits, and all of them run
+rates given as `smkov::ir` graphs through the same JIT and bytecode. The table lists the gaps.
+They are work to do, not design decisions.
+
+| Capability | R | Python | C++ | C |
+|---|---|---|---|---|
+| Compiled C++ rate functions | `sm_cpp()`, `sm_native()` | missing | `Function::from_point()` | `smkov_v1_bind_native()` |
+| GLM fits | `sm_glm()` | `smkov.glm()` | `smkov/glm.h` | missing |
+| Saved XGBoost models | `sm_xgboost()` | `smkov.read_xgboost()` | from node arrays, `smkov/xgboost_forest.h` | missing |
+| Projections on an OpenCL GPU | `device =` | `device=` | `gpu::use_device()` | missing |
+| List of devices | `sm_devices()` | missing | `gpu::Runner::devices()` | missing |
+| Kernels compiled for a model | automatic | automatic | with a kernel provider | built-in kernels only |
+| One horizon per person | `solve_model(horizon = )` | missing | planning only, `smkov/portfolio_plan.h` | missing |
+| Totals over the portfolio | `solve_model(aggregate = )` | missing | `smkov/aggregate.h` | missing |
+| Results as tables with keys | `as.data.frame()`, `view_table()` | missing | `smkov/prob_frame.h`, `smkov/view_frame.h` | missing |
+| Report on how a solve ran | `sm_report()` | `smkov.kernels()` only | `gpu::SolveReport` only | missing |
+| Derivatives | missing | `jax.grad` | missing | missing |
+
 ## 8. Runtime options (`frontends/r/`)
 
 | Option | Default | Effect |
