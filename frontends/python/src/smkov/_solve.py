@@ -1,0 +1,235 @@
+"""smkov.solve(): a drop-in for jact.solve() on the native engine."""
+
+from __future__ import annotations
+
+import warnings
+from collections.abc import Mapping
+from contextlib import nullcontext
+from typing import Any
+
+import jact
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jact.cashflows import CashflowDeclaration, CashflowView
+from jact.probability import StateProbability
+
+from . import _core, _jact
+from ._execution import result_structure, run_program
+from ._interpreter import UnsupportedFunctionError
+from ._program import Grid, Program, SolveArrays, lower_solve
+
+
+class FallbackWarning(UserWarning):
+    """A solve ran in JACT because smkov cannot run one of its functions."""
+
+
+def solve(
+    model: jact.Model,
+    initial: Any,
+    horizon: int,
+    steps_per_unit: int,
+    initial_duration: Any = 0.0,
+    probability: Any = StateProbability(),  # noqa: B008
+    cashflows: CashflowDeclaration | None = None,
+    cashflow_views: Mapping[str, CashflowView] | None = None,
+    record_every: int = 1,
+    *,
+    intensity_duration_limit: float | None = None,
+    payment_duration_limit: float | None = None,
+    probability_duration_limit: float | None = None,
+    derived: jact.typing.Derived | None = None,
+    threads: int | None = None,
+    engine: str = "auto",
+    **inputs: Any,
+) -> jact.ModelResult[Any]:
+    """Solve a JACT model on the native smkov engine.
+
+    The arguments and the result are those of ``jact.solve()``. The engine evaluates in
+    float64 on the CPU and returns NumPy arrays. Inside ``jax.jit`` the result has JAX's
+    default float type, and the functions of the model are translated once, while JAX
+    traces the call. Derivatives come from ``jact.solve()``.
+
+    Parameters
+    ----------
+    threads
+        Number of CPU threads. The default is all processors, or fewer if
+        ``OMP_NUM_THREADS`` says so.
+    engine
+        ``"auto"`` runs the model in JACT, with a ``FallbackWarning``, when one of its
+        functions cannot be translated to a formula per individual and duration.
+        ``"smkov"`` raises ``UnsupportedFunctionError`` instead.
+    """
+    if engine not in ("auto", "smkov"):
+        raise ValueError(f"engine must be 'auto' or 'smkov', got {engine!r}.")
+    if "devices" in inputs:
+        raise TypeError("smkov.solve() runs on the CPU and takes threads= instead of devices=.")
+    threads = _core.default_threads() if threads is None else threads
+    _jact.check_positive_integer("threads", threads)
+    grid = _make_grid(
+        horizon,
+        steps_per_unit,
+        record_every,
+        probability_duration_limit,
+        intensity_duration_limit,
+        payment_duration_limit,
+    )
+    _check_cashflows(model, cashflows, cashflow_views)
+    fields = _jact.FieldGraph.build(
+        model.derived, None if cashflows is None else cashflows.derived, derived, inputs
+    )
+    traced = _is_traced((inputs, initial, initial_duration))
+    # Numbers keep their own precision. Traced values follow the precision of their trace.
+    with nullcontext() if traced else jax.enable_x64(True):
+        distribution = _jact.initial_distribution(initial, initial_duration)
+        values = {name: _jact.as_field_value(value, name) for name, value in inputs.items()}
+        try:
+            program = lower_solve(
+                model,
+                _initial_states(model, distribution),
+                values,
+                _individuals(model, distribution, values),
+                fields,
+                probability,
+                cashflows,
+                cashflow_views,
+                grid,
+                threads,
+            )
+            if not traced:
+                return run_program(program, _arrays(program, model, distribution, values, fields))
+        except UnsupportedFunctionError as error:
+            if engine == "smkov":
+                raise
+            reason = f"{error}."
+            program = None
+
+    def reference(values: dict[str, Any], distribution: jact.InitialDistribution) -> Any:
+        return jact.solve(
+            model,
+            distribution,
+            horizon,
+            steps_per_unit,
+            probability=probability,
+            cashflows=cashflows,
+            cashflow_views=cashflow_views,
+            record_every=record_every,
+            intensity_duration_limit=intensity_duration_limit,
+            payment_duration_limit=payment_duration_limit,
+            probability_duration_limit=probability_duration_limit,
+            derived=derived,
+            **values,
+        )
+
+    if program is None:
+        warnings.warn(
+            f"{reason} The model runs in JACT. Use engine='smkov' to get an error instead.",
+            FallbackWarning,
+            stacklevel=2,
+        )
+        return reference(inputs, _jact.initial_distribution(initial, initial_duration))
+    return _solve_traced(program, model, distribution, values, fields, reference)
+
+
+def _make_grid(horizon: int, steps_per_unit: int, record_every: int, *limits: float | None) -> Grid:
+    horizon = _jact.check_positive_integer("horizon", horizon)
+    steps_per_unit = _jact.check_positive_integer("steps_per_unit", steps_per_unit)
+    record_every = _jact.check_positive_integer("record_every", record_every)
+    if horizon * steps_per_unit % record_every != 0:
+        raise ValueError("record_every must divide horizon * steps_per_unit.")
+    names = ("probability", "intensity", "payment")
+    checked = (
+        _jact.check_duration_limit(f"{name}_duration_limit", limit)
+        for name, limit in zip(names, limits, strict=True)
+    )
+    return Grid(horizon, steps_per_unit, record_every, *checked)
+
+
+def _check_cashflows(model: jact.Model, cashflows: Any, cashflow_views: Any) -> None:
+    if cashflows is None:
+        if cashflow_views is not None:
+            raise ValueError("cashflow_views requires cashflows.")
+        return
+    if not isinstance(cashflows, CashflowDeclaration):
+        raise TypeError("cashflows must be a CashflowDeclaration or None.")
+    if cashflows.state_space is not model.state_space:
+        raise ValueError("cashflows must be declared from model.state_space.")
+
+
+def _is_traced(tree: Any) -> bool:
+    return any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree.leaves(tree))
+
+
+def _initial_states(model: jact.Model, distribution: jact.InitialDistribution) -> tuple[str, ...]:
+    states = tuple(model.state_space.states)
+    distribution.validate_for_model(states)
+    return tuple(distribution.active_initial_states(states))
+
+
+def _individuals(
+    model: jact.Model, distribution: jact.InitialDistribution, values: dict[str, Any]
+) -> int:
+    from_initial = distribution.canonicalize(model.state_space.states).batch_size
+    from_inputs = _jact.input_batch_size(values)
+    if 0 in (from_initial, from_inputs):
+        raise ValueError("The solve inputs have no individuals. Pass at least one.")
+    if None not in (from_initial, from_inputs) and from_initial != from_inputs:
+        raise ValueError(
+            f"The initial distribution has {from_initial} individuals, "
+            f"but the solve inputs have {from_inputs}."
+        )
+    return from_initial or from_inputs or 1
+
+
+def _arrays(
+    program: Program,
+    model: jact.Model,
+    distribution: jact.InitialDistribution,
+    values: dict[str, Any],
+    fields: _jact.FieldGraph,
+) -> SolveArrays:
+    """The arrays that a solve needs at run time, computed by JAX."""
+    canonical = distribution.canonicalize(model.state_space.states)
+    event_fields = fields.input_only(values) if program.event_sources else {}
+    events = tuple(
+        jnp.asarray(source(**event_fields)) if callable(source) else np.float64(source)
+        for source in program.event_sources
+    )
+    return SolveArrays(
+        tuple(jax.tree.leaves(values)),
+        tuple(map(jnp.asarray, canonical.masses)),
+        tuple(map(jnp.asarray, canonical.durations)),
+        events,
+    )
+
+
+def _solve_traced(
+    program: Program,
+    model: jact.Model,
+    distribution: jact.InitialDistribution,
+    values: dict[str, Any],
+    fields: _jact.FieldGraph,
+    reference: Any,
+) -> jact.ModelResult[Any]:
+    """A call of the engine inside a JAX computation."""
+    dtype = jnp.result_type(float)
+    structure = result_structure(program, dtype)
+
+    def host(arrays: tuple[Any, ...]) -> Any:
+        result = run_program(program, SolveArrays(*arrays))
+        return jax.tree.map(lambda array: np.asarray(array, dtype=dtype, order="C"), result)
+
+    @jax.custom_jvp
+    def run(values: dict[str, Any], distribution: jact.InitialDistribution) -> Any:
+        arrays = _arrays(program, model, distribution, values, fields)
+        parts = (arrays.inputs, arrays.masses, arrays.durations, arrays.events)
+        return jax.pure_callback(host, structure, parts, vmap_method="sequential")
+
+    @run.defjvp
+    def differentiate(primals: Any, tangents: Any) -> Any:
+        def solve_in_jact(values: dict[str, Any], distribution: jact.InitialDistribution) -> Any:
+            return jax.tree.map(lambda x: x.astype(dtype), reference(values, distribution))
+
+        return jax.jvp(solve_in_jact, primals, tangents)
+
+    return run(values, distribution)

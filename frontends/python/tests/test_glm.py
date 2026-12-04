@@ -1,0 +1,329 @@
+"""smkov.glm() against a dense Newton solver and the equations of the estimates."""
+
+import itertools
+import math
+
+import jact
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+import smkov
+
+RNG = np.random.default_rng(1)
+ROWS = 400
+AGE = RNG.uniform(20, 70, ROWS)
+INCOME = RNG.normal(size=ROWS)
+SEX = RNG.choice(["female", "male"], ROWS)
+REGION = RNG.choice(["east", "north", "west"], ROWS)
+EXPOSURE = RNG.uniform(0.5, 2.0, ROWS)
+TERMS = {
+    "age": AGE,
+    "income": INCOME,
+    "sex": SEX,
+    "region": smkov.Factor(REGION, reference="north"),
+}
+INTERACTIONS = [("age", "sex"), ("sex", "region"), ("age", "income"), ("region", "income")]
+
+
+def dense_design(age, income, sex, region):
+    """The design matrix of TERMS and INTERACTIONS, written out by hand."""
+    male = sex == "male"
+    east, west = region == "east", region == "west"
+    return np.column_stack(
+        [
+            np.ones(len(age)),
+            age,
+            income,
+            male,
+            east,
+            west,
+            age * male,
+            male * east,
+            male * west,
+            age * income,
+            income * east,
+            income * west,
+        ]
+    ).astype(float)
+
+
+X = dense_design(AGE, INCOME, SEX, REGION)
+NAMES = (
+    "(Intercept) age income sex[male] region[east] region[west] age:sex[male]".split(),
+    "sex[male]:region[east] sex[male]:region[west] age:income".split(),
+    "region[east]:income region[west]:income".split(),
+)
+ETA = -0.5 + 0.02 * (AGE - 45) + 0.3 * (SEX == "male") + 0.2 * INCOME
+
+# family, link, response, variance of the mean, mean of eta
+CASES = {
+    "gaussian": ("gaussian", "identity", ETA + RNG.normal(size=ROWS), lambda m: 1 + 0 * m),
+    "poisson": ("poisson", "log", RNG.poisson(np.exp(ETA)), lambda m: m),
+    "binomial": ("binomial", "logit", RNG.uniform(size=ROWS) < 0.4, lambda m: m * (1 - m)),
+    "cloglog": ("binomial", "cloglog", RNG.uniform(size=ROWS) < 0.3, lambda m: m * (1 - m)),
+    "gamma": ("gamma", "log", RNG.gamma(3, np.exp(ETA) / 3), lambda m: m**2),
+    "tweedie": ("tweedie", "log", RNG.poisson(np.exp(ETA)) * 1.7, lambda m: m**1.5),
+    "inverse gaussian": ("inverse.gaussian", "log", RNG.wald(np.exp(ETA), 4), lambda m: m**3),
+    "quasipoisson": ("quasipoisson", "log", 2 * RNG.poisson(np.exp(ETA) / 2), lambda m: m),
+    "quasibinomial": (
+        "quasibinomial",
+        "logit",
+        RNG.binomial(5, 0.4, ROWS) / 5,
+        lambda m: m * (1 - m),
+    ),
+    "negbin": ("negbin", "log", RNG.poisson(np.exp(ETA)), lambda m: m + m**2 / 2.5),
+}
+
+
+def fit_case(name, **arguments):
+    family, link, response, variance = CASES[name]
+    theta = 2.5 if family == "negbin" else None
+    fit = smkov.glm(
+        response, TERMS, family, link, interactions=INTERACTIONS, theta=theta, **arguments
+    )
+    return fit, np.asarray(response, dtype=float), variance, smkov._glm.INVERSE_LINKS[link]
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_estimates_solve_the_score_equations(name):
+    weights = RNG.uniform(0.5, 2, ROWS) if name in ("gaussian", "gamma") else np.ones(ROWS)
+    offset = 0.1 * np.log(EXPOSURE)
+    fit, response, variance, mean = fit_case(
+        name, weights=weights, offset=offset, tolerance=1e-17, max_iterations=100
+    )
+    assert fit.converged
+    assert tuple(fit.coefficients) == tuple(itertools.chain(*NAMES))
+    beta = np.asarray(list(fit.coefficients.values()))
+    eta = X @ beta + offset
+    mu = np.asarray(mean(eta))
+    slope = np.asarray(jax.vmap(jax.grad(mean))(eta))
+    residual = weights * slope * (response - mu) / variance(mu)
+    size = np.abs(X * (weights * slope * (response + mu) / variance(mu))[:, None]).sum(axis=0)
+    np.testing.assert_allclose(X.T @ residual / size, 0, atol=1e-9)
+
+    information = (X * (weights * slope**2 / variance(mu))[:, None]).T @ X
+    dispersion = 1.0
+    if name not in ("poisson", "binomial", "cloglog", "negbin"):
+        dispersion = (weights * (response - mu) ** 2 / variance(mu)).sum() / (ROWS - X.shape[1])
+    np.testing.assert_allclose(fit.dispersion, dispersion, rtol=1e-8)
+    covariance = dispersion * np.linalg.inv(information)
+    scale = np.sqrt(np.diag(covariance))
+    np.testing.assert_allclose(
+        fit.covariance / np.outer(scale, scale), covariance / np.outer(scale, scale), atol=1e-7
+    )
+    np.testing.assert_allclose(list(fit.standard_errors.values()), scale, rtol=1e-7)
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_predictions_use_new_values(name):
+    fit, _, _, mean = fit_case(name)
+    new = {
+        "age": np.asarray([25.0, 40, 66]),
+        "income": np.asarray([0.5, -1, 0]),
+        "sex": np.asarray(["male", "female", "male"]),
+        "region": ["west", "north", "east"],
+    }
+    design = dense_design(*(np.asarray(values) for values in new.values()))
+    eta = design @ list(fit.coefficients.values()) + 0.25
+    linear, errors = fit.predict(new, offset=np.full(3, 0.25), scale="link", standard_errors=True)
+    np.testing.assert_allclose(linear, eta, rtol=1e-12)
+    np.testing.assert_allclose(
+        errors, np.sqrt(np.einsum("ij,jk,ik->i", design, fit.covariance, design)), rtol=1e-8
+    )
+    np.testing.assert_allclose(fit.predict(new, offset=np.full(3, 0.25)), mean(eta), rtol=1e-12)
+
+
+def test_saturated_rates_are_events_per_exposure():
+    cells = list(itertools.product(["a", "b", "c"], ["x", "y"]))
+    events = np.asarray([3, 8, 2, 9, 4, 7])
+    exposure = np.asarray([10.0, 20, 5, 30, 8, 9])
+    first, second = zip(*cells, strict=True)
+    terms = {"first": first, "second": second}
+    fit = smkov.glm(
+        events,
+        terms,
+        "poisson",
+        offset=np.log(exposure),
+        interactions=[("first", "second")],
+        tolerance=1e-14,
+        max_iterations=50,
+    )
+    np.testing.assert_allclose(fit.predict(terms), events / exposure, rtol=1e-10)
+    assert abs(fit.deviance) < 1e-10
+
+
+def test_redundant_column_gets_no_estimate():
+    terms = {"age": AGE, "twice": 2 * AGE, "income": INCOME}
+    fit = smkov.glm(ETA, terms)
+    assert [name for name, value in fit.coefficients.items() if math.isnan(value)] == ["twice"]
+    expected = smkov.glm(ETA, {"age": AGE, "income": INCOME}).predict(terms)
+    np.testing.assert_allclose(fit.predict(terms), expected, rtol=1e-9)
+    assert math.isnan(fit.standard_errors["twice"])
+    assert not math.isnan(fit.standard_errors["age"])
+    rate = fit.intensity(lambda t, d: {name: jnp.asarray(v) for name, v in terms.items()})
+    np.testing.assert_allclose(rate(0.0, 0.0), expected, rtol=1e-9)
+
+
+def test_ridge_equals_its_closed_form():
+    design = np.column_stack([np.ones(ROWS), AGE / 50, INCOME])
+    fit = smkov.glm(ETA, {"age": AGE / 50, "income": INCOME}, penalty=0.3)
+    expected = np.linalg.solve(
+        design.T @ design + ROWS * 0.3 * np.diag([0.0, 1, 1]), design.T @ ETA
+    )
+    np.testing.assert_allclose(list(fit.coefficients.values()), expected, rtol=1e-8)
+    with pytest.raises(ValueError, match="no standard errors"):
+        _ = fit.covariance
+
+
+def test_lasso_satisfies_its_optimality_conditions():
+    noise = np.random.default_rng(2).normal(size=(2, ROWS))
+    columns = np.stack([AGE / 50, INCOME, *noise])
+    terms = dict(zip("abcd", columns, strict=True))
+    fit = smkov.glm(ETA, terms, alpha=1.0, penalty=0.05, tolerance=1e-14, max_iterations=1000)
+    intercept, *slopes = fit.coefficients.values()
+    residual = ETA - intercept - np.asarray(slopes) @ columns
+    gradient = columns @ residual / ROWS
+    active = np.asarray(slopes) != 0
+    assert active.any() and not active.all()
+    np.testing.assert_allclose(residual.mean(), 0, atol=1e-7)
+    np.testing.assert_allclose(gradient[active], 0.05 * np.sign(slopes)[active], atol=1e-7)
+    assert (np.abs(gradient[~active]) <= 0.05 + 1e-7).all()
+
+
+def test_fit_without_intercept():
+    fit = smkov.glm(ETA, {"age": AGE, "income": INCOME}, intercept=False)
+    expected = np.linalg.lstsq(np.column_stack([AGE, INCOME]), ETA, rcond=None)[0]
+    np.testing.assert_allclose(list(fit.coefficients.values()), expected, rtol=1e-10)
+
+
+def test_without_intercept_the_first_factor_has_every_level():
+    region = np.where(np.arange(ROWS) % 3 == 0, "north", "south")
+    terms = {"age": AGE, "sex": SEX, "region": region}
+    pairs = [("sex", "region"), ("sex", "age")]
+    without = smkov.glm(ETA, terms, interactions=pairs, intercept=False)
+    female, male, south = SEX == "female", SEX == "male", region == "south"
+    columns = {
+        "age": AGE,
+        "sex[female]": female,
+        "sex[male]": male,
+        "region[south]": south,
+        "sex[male]:region[south]": male & south,
+        "sex[male]:age": male * AGE,
+    }
+    expected = np.linalg.lstsq(np.column_stack(list(columns.values())), ETA, rcond=None)[0]
+    assert list(without.coefficients) == list(columns)
+    np.testing.assert_allclose(list(without.coefficients.values()), expected, rtol=1e-9)
+    # An intercept is another basis of the same columns.
+    fitted = smkov.glm(ETA, terms, interactions=pairs).predict(terms)
+    np.testing.assert_allclose(without.predict(terms), fitted, rtol=1e-9)
+    codes = {name: without.encode(name, terms[name]) for name in ("sex", "region")}
+    intensity = without.intensity(lambda t, d: {"age": AGE, **codes})
+    np.testing.assert_allclose(intensity(0.0, 0.0), fitted, rtol=1e-9)
+
+
+def test_estimated_theta_maximises_the_likelihood():
+    counts = RNG.negative_binomial(2, 0.4, 2000)
+    fit = smkov.glm(counts, {}, "negbin", tolerance=1e-12, max_iterations=100)
+
+    def log_likelihood(theta):
+        gamma = jax.scipy.special.gammaln
+        mu = counts.mean()
+        return jnp.sum(
+            gamma(counts + theta)
+            - gamma(theta)
+            + theta * jnp.log(theta / (theta + mu))
+            + counts * jnp.log(mu / (theta + mu))
+        )
+
+    curvature = abs(jax.grad(jax.grad(log_likelihood))(fit.theta))
+    assert abs(jax.grad(log_likelihood)(fit.theta)) / curvature < 1e-4 * fit.theta
+
+
+@pytest.mark.parametrize(
+    "link",
+    ["identity", "log", "logit", "probit", "cauchit", "cloglog", "inverse", "sqrt"]
+    + ["1/mu^2", "mu^0.3"],
+)
+def test_intensity_equals_predictions_for_every_link(link):
+    mean = 0.3 + 0.2 * RNG.uniform(size=ROWS)
+    family = "binomial" if link in ("logit", "probit", "cauchit", "cloglog") else "gaussian"
+    fit = smkov.glm(mean, TERMS, family, link, interactions=INTERACTIONS, max_iterations=100)
+    codes = {name: jnp.asarray(fit.encode(name, TERMS[name])) for name in ("sex", "region")}
+    rate = fit.intensity(lambda t, d: {"age": AGE, "income": INCOME, **codes})
+    np.testing.assert_allclose(rate(0.0, 0.0), fit.predict(TERMS), rtol=1e-11)
+
+
+def test_fitted_rates_run_in_the_engine():
+    """From data to a projection: the death rate per person-year, then survival."""
+    events = RNG.poisson(0.01 * np.exp(0.05 * (AGE - 45)) * EXPOSURE * 20)
+    fit = smkov.glm(
+        events,
+        {"age": AGE, "sex": SEX},
+        "poisson",
+        offset=np.log(20 * EXPOSURE),
+        interactions=[("age", "sex")],
+    )
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    rate = fit.intensity(lambda t, d, *, age, sex: {"age": age[:, None] + t, "sex": sex[:, None]})
+    model = space.build(transitions={("alive", "dead"): rate})
+    sexes = np.asarray(["male", "female"])
+    result = smkov.solve(
+        model,
+        "alive",
+        10,
+        12,
+        engine="smkov",
+        age=jnp.asarray([40.0, 60.0]),
+        sex=jnp.asarray(fit.encode("sex", sexes)),
+    )
+    midpoints = (np.arange(120) + 0.5) / 12
+    for person, age in enumerate([40.0, 60.0]):
+        rates = fit.predict({"age": age + midpoints, "sex": np.repeat(sexes[person], 120)})
+        np.testing.assert_allclose(
+            result.probability[-1, person, 0], np.exp(-rates.sum() / 12), rtol=1e-12
+        )
+
+
+def test_thread_count_and_device():
+    one = smkov.glm(ETA, TERMS, threads=1, device="cpu")
+    two = smkov.glm(ETA, TERMS, threads=2, device="cpu")
+    assert one.device == two.device == "cpu"
+    np.testing.assert_allclose(
+        list(one.coefficients.values()), list(two.coefficients.values()), rtol=1e-12
+    )
+
+
+def test_input_is_checked():
+    with pytest.raises(ValueError, match="cannot estimate theta"):
+        smkov.glm(EXPOSURE.round(), {"age": AGE}, "negbin", device="gpu")
+    with pytest.raises(ValueError, match="'age' must be finite"):
+        smkov.glm(ETA, {"age": np.where(AGE > 69, np.nan, AGE)})
+    with pytest.raises(ValueError, match="'y' must be finite"):
+        smkov.glm(np.where(AGE > 69, np.nan, ETA), {"age": AGE})
+    with pytest.raises(ValueError, match="400 observations"):
+        smkov.glm(ETA, {"age": AGE[1:]})
+    with pytest.raises(ValueError, match="missing values"):
+        smkov.glm(ETA, {"sex": [None, *SEX[1:]]})
+    with pytest.raises(ValueError, match="at least two"):
+        smkov.glm(ETA, {"sex": ["male"] * ROWS})
+    with pytest.raises(ValueError, match="family must be one of"):
+        smkov.glm(ETA, TERMS, "normal")
+    with pytest.raises(ValueError, match="pair of two terms"):
+        smkov.glm(ETA, TERMS, interactions=["age"])
+    with pytest.raises(ValueError, match="'height'"):
+        smkov.glm(ETA, TERMS, interactions=[("age", "height")])
+    with pytest.raises(ValueError, match="one value per observation"):
+        smkov.glm(ETA, {"age": X})
+    with pytest.raises(ValueError):
+        smkov.glm(ETA - 10, {"age": AGE}, "poisson")
+    with pytest.raises(ValueError):
+        smkov.glm(ETA, {"age": AGE}, weights=-EXPOSURE)
+    fit = smkov.glm(ETA, {"age": AGE, "sex": SEX})
+    with pytest.raises(ValueError, match="'other', which is not one of its levels"):
+        fit.predict({"age": [1.0], "sex": ["other"]})
+    with pytest.raises(ValueError, match="needs a value for the term 'sex'"):
+        fit.predict({"age": [1.0]})
+    with pytest.raises(ValueError, match="same number of values"):
+        fit.predict({"age": [1.0, 2.0], "sex": ["male"]})

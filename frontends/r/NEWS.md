@@ -1,5 +1,8 @@
 # smkov (development version)
 
+- New Python package in `frontends/python/` of the repository. It runs
+  multi-state models written with JAX on the same engine as this package and fits
+  GLMs for their intensities.
 - `as_sm_glm()` converts a fit from `stats::glm()` or `MASS::glm.nb()` without
   fitting again. `predict()` then runs in the C++ engine without the model matrix
   of `newdata`, and the object is smaller to store.

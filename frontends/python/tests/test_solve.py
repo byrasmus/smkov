@@ -1,0 +1,556 @@
+"""smkov.solve() against jact.solve(), element by element."""
+
+import dataclasses
+import functools
+import os
+import platform
+
+import jact
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jact import cashflows as cf
+from jact import probability as prob
+
+import smkov
+from smkov import _core
+from smkov._lowering import InputLayout, lower_function
+
+SPACE = jact.StateSpace(
+    ["healthy", "disabled", "dead"],
+    [("healthy", "disabled"), ("healthy", "dead"), ("disabled", "healthy"), ("disabled", "dead")],
+)
+AGE = jnp.asarray([30.0, 45.5, 60.0])
+DURATION = jnp.asarray([0.0, 0.5, 1.25])
+
+
+def onset(t, d, *, age, **_):
+    return 0.004 * jnp.exp(0.06 * (age[:, None] + t - 20))
+
+
+def healthy_death(t, d, *, age, **_):
+    return 0.0005 * jnp.exp(0.09 * (age[:, None] + t - 20))
+
+
+def recovery(t, d, **_):
+    return 0.8 * jnp.exp(-0.7 * d) + 0.05
+
+
+def disabled_death(t, d, *, age, **_):
+    return healthy_death(t, d, age=age) * (1 + 0.5 * jnp.exp(-d))
+
+
+MODEL = SPACE.build(
+    transitions={
+        ("healthy", "disabled"): onset,
+        ("healthy", "dead"): healthy_death,
+        ("disabled", "healthy"): recovery,
+        ("disabled", "dead"): disabled_death,
+    }
+)
+CASHFLOWS = SPACE.cashflows(
+    {
+        "premium": cf.StateRate({"healthy": lambda t, d, **_: -1.0}),
+        "benefit": cf.StateRate({"disabled": lambda t, d, **_: jnp.where(d >= 0.25, 12.0, 0.0)}),
+        "claim": cf.TransitionLump(
+            {
+                ("healthy", "dead"): lambda t, d, *, age, **_: 100.0 - age[:, None],
+                ("disabled", "dead"): lambda t, d, **_: 50.0 + d,
+            }
+        ),
+        "retirement": cf.ScheduledEvent(
+            when=lambda *, age, **_: jnp.maximum(61.2 - age, 0.0),
+            payments={"healthy": lambda t, d, **_: 10.0 + t, "disabled": lambda t, d, **_: d},
+        ),
+        "anniversary": cf.DurationEvent(
+            at_durations={"disabled": 1.5},
+            payments={"disabled": lambda t, d, **_: 3.0 + 0.1 * t},
+        ),
+    }
+)
+VIEWS = {
+    "raw": cf.Raw(),
+    "one": cf.Raw("claim"),
+    "group": cf.Group(["claim", "benefit"]),
+    "state": cf.ByState(),
+    "kind": cf.ByKind(),
+    "present_value": cf.Total(weight=lambda t, **_: jnp.exp(-0.03 * t), terminal=True),
+    "terminal_state": cf.ByState(terminal=True),
+}
+LIMITS = {
+    "none": {},
+    "probability": {"probability_duration_limit": 2.0},
+    "intensity": {"intensity_duration_limit": 1.5},
+    "payment": {"payment_duration_limit": 2.0},
+    "all": {
+        "probability_duration_limit": 2.0,
+        "intensity_duration_limit": 1.5,
+        "payment_duration_limit": 1.75,
+    },
+    "beyond": {"probability_duration_limit": 10.0, "intensity_duration_limit": 10.0},
+}
+PROBABILITIES = [
+    prob.StateProbability(),
+    prob.DensityProbability(),
+    prob.Density(),
+    prob.PointMass(),
+    prob.MarginalComponents(),
+    prob.Tail(),
+    prob.Full(),
+]
+
+
+def both(model=MODEL, initial="healthy", horizon=4, steps=4, **arguments):
+    arguments.setdefault("age", AGE)
+    actual = smkov.solve(model, initial, horizon, steps, engine="smkov", **arguments)
+    return actual, jact.solve(model, initial, horizon, steps, **arguments)
+
+
+@pytest.mark.parametrize("limits", LIMITS.values(), ids=LIMITS)
+@pytest.mark.parametrize("probability", PROBABILITIES, ids=lambda p: type(p).__name__)
+def test_probabilities_equal_jact(probability, limits, same_result):
+    same_result(*both(probability=probability, initial_duration=DURATION, **limits))
+
+
+@pytest.mark.parametrize("record_every", [1, 4])
+@pytest.mark.parametrize("initial", ["healthy", "disabled"])
+@pytest.mark.parametrize("limits", LIMITS.values(), ids=LIMITS)
+def test_cashflows_equal_jact(initial, limits, record_every, same_result):
+    same_result(
+        *both(
+            initial=initial,
+            initial_duration=DURATION,
+            cashflows=CASHFLOWS,
+            cashflow_views=VIEWS,
+            record_every=record_every,
+            **limits,
+        )
+    )
+
+
+def test_mixed_initial_distribution_equals_jact(same_result):
+    initial = jact.InitialDistribution(
+        {
+            "healthy": {"mass": jnp.asarray([0.25, 1.0, 0.0]), "duration": 0.0},
+            "disabled": {
+                "mass": jnp.asarray([0.75, 0.0, 1.0]),
+                "duration": jnp.asarray([0.5, 0.0, 2.25]),
+            },
+        }
+    )
+    same_result(*both(initial=initial, cashflows=CASHFLOWS, cashflow_views=VIEWS))
+
+
+def test_initial_masses_need_not_sum_to_one(same_result):
+    initial = jact.InitialDistribution(
+        {
+            "healthy": {"mass": jnp.asarray([0.5, 0.0, 3.0]), "duration": 0.25},
+            "disabled": {"mass": jnp.asarray([0.2, 0.0, 1.0]), "duration": 0.0},
+        },
+        normalise=False,
+    )
+    same_result(
+        *both(
+            initial=initial,
+            probability=prob.Full(),
+            cashflows=CASHFLOWS,
+            cashflow_views=VIEWS,
+            **LIMITS["probability"],
+        )
+    )
+
+
+def test_initial_state_per_individual_equals_jact(same_result):
+    initial = jact.InitialDistribution.per_individual(
+        jnp.asarray([1, 0, 1]), DURATION, initial_states=("healthy", "disabled")
+    )
+    same_result(*both(initial=initial, probability=prob.Full()))
+
+
+def test_grouped_exits_derived_fields_and_shared_cores_equal_jact(same_result):
+    def exits(t, d, *, hazard, **_):
+        return jnp.stack([hazard, 0.5 * hazard])
+
+    model = SPACE.build(
+        transitions={("disabled", "healthy"): recovery, ("disabled", "dead"): disabled_death},
+        exits={"healthy": exits},
+        derived={
+            "attained": lambda t, age: age + t,
+            "hazard": lambda attained, d: 0.001 * jnp.exp(0.05 * attained[:, None]) * (1 + d),
+        },
+    )
+    cashflows = SPACE.cashflows(
+        {
+            "benefit": cf.StateRate(
+                {"disabled": cf.Scaled("level", weight=lambda t, *, index, **_: index)}
+            ),
+            "bonus": cf.TransitionLump({("healthy", "dead"): cf.Scaled("level", weight=2.0)}),
+        },
+        cores={"level": lambda t, d, **_: jnp.exp(-d)},
+        derived={"index": lambda t, interest: (1 + interest) ** t},
+    )
+    same_result(
+        *both(
+            model=model,
+            cashflows=cashflows,
+            cashflow_views={"raw": cf.Raw(), "total": cf.Total(terminal=True)},
+            interest=0.02,
+        )
+    )
+
+
+def test_negative_rates_equal_jact(same_result):
+    space = jact.StateSpace(["a", "b", "c"], [("a", "b"), ("a", "c")])
+    model = space.build(
+        transitions={
+            ("a", "b"): lambda t, d, **_: 1.0 - d,
+            ("a", "c"): lambda t, d, **_: -0.5,
+        }
+    )
+    same_result(*both(model=model, initial="a"))
+
+
+def test_one_individual_and_scalar_inputs(same_result):
+    model = SPACE.build(
+        transitions={
+            ("healthy", "disabled"): lambda t, d, *, level, **_: level * jnp.ones_like(d),
+            ("healthy", "dead"): lambda t, d, *, level, **_: level * d,
+            ("disabled", "healthy"): lambda t, d, **_: 0.1,
+            ("disabled", "dead"): lambda t, d, *, level, **_: level,
+        }
+    )
+    actual = smkov.solve(model, "healthy", 3, 4, engine="smkov", level=0.2)
+    same_result(actual, jact.solve(model, "healthy", 3, 4, level=0.2))
+
+
+def test_jit_equals_eager_for_every_call(same_result):
+    @jax.jit
+    def solve(age, duration):
+        return smkov.solve(
+            MODEL,
+            "healthy",
+            4,
+            4,
+            initial_duration=duration,
+            probability=prob.Full(),
+            cashflows=CASHFLOWS,
+            cashflow_views=VIEWS,
+            engine="smkov",
+            probability_duration_limit=2.0,
+            age=age,
+        )
+
+    for shift in (0.0, 3.0):
+        eager = smkov.solve(
+            MODEL,
+            "healthy",
+            4,
+            4,
+            initial_duration=DURATION,
+            probability=prob.Full(),
+            cashflows=CASHFLOWS,
+            cashflow_views=VIEWS,
+            probability_duration_limit=2.0,
+            age=AGE + shift,
+        )
+        same_result(solve(AGE + shift, DURATION), eager, atol=0, rtol=0)
+
+
+def test_gradients_equal_jact():
+    def value(solver, age, duration):
+        views = {"pv": VIEWS["present_value"]}
+        result = solver(MODEL, "disabled", 3, 4, duration, None, CASHFLOWS, views, age=age)
+        return result.cashflows["pv"].sum()
+
+    for argument in (0, 1):
+        gradient = jax.grad(lambda *a: value(smkov.solve, *a), argument)(AGE, DURATION)
+        expected = jax.grad(lambda *a: value(jact.solve, *a), argument)(AGE, DURATION)
+        np.testing.assert_allclose(gradient, expected, rtol=1e-12)
+        assert np.abs(gradient).max() > 0
+
+
+def test_vmap_equals_a_loop():
+    def solve(age):
+        return smkov.solve(MODEL, "healthy", 3, 4, engine="smkov", age=age).probability
+
+    ages = jnp.stack([AGE, AGE + 1])
+    np.testing.assert_array_equal(jax.vmap(solve)(ages), jnp.stack([solve(a) for a in ages]))
+
+
+def test_float32_jax_gets_float64_accuracy():
+    expected = jact.solve(MODEL, "healthy", 4, 4, age=AGE).probability
+    with jax.enable_x64(False):
+        age = jnp.asarray(AGE, jnp.float32)
+        eager = smkov.solve(MODEL, "healthy", 4, 4, engine="smkov", age=age).probability
+        jitted = jax.jit(
+            lambda a: smkov.solve(MODEL, "healthy", 4, 4, engine="smkov", age=a).probability
+        )(age)
+    assert eager.dtype == np.float64
+    assert jitted.dtype == np.float32
+    np.testing.assert_allclose(eager, expected, rtol=1e-12)
+    np.testing.assert_array_equal(jitted, eager.astype(np.float32))
+
+
+def test_fallback_has_the_precision_of_jax():
+    with jax.enable_x64(False):
+        age = jnp.asarray(AGE, jnp.float32)
+        model = jact.StateSpace(["a", "b"], [("a", "b")]).build(
+            transitions={("a", "b"): NOT_POINTWISE["mean"]}
+        )
+        with pytest.warns(smkov.FallbackWarning):
+            probability = smkov.solve(model, "a", 2, 4, age=age).probability
+    assert isinstance(probability, jax.Array)
+    assert probability.dtype == np.float32
+
+
+def test_thread_count_does_not_change_the_numbers():
+    age = jnp.linspace(20.0, 70.0, 37)
+    results = [
+        smkov.solve(MODEL, "healthy", 3, 4, threads=threads, engine="smkov", age=age).probability
+        for threads in (1, 2)
+    ]
+    np.testing.assert_array_equal(*results)
+
+
+# Functions whose value for one individual or duration depends on something else.
+NOT_POINTWISE = {
+    "mean": lambda t, d, *, age, **_: 0.001 * age.mean() * jnp.ones_like(d),
+    "count": lambda t, d, *, age, **_: 0.01 * age.shape[0] * jnp.ones_like(d),
+    "durations": lambda t, d, **_: 0.01 * d.shape[1] * jnp.ones_like(d),
+    "cumulative": lambda t, d, **_: 0.01 * jnp.cumsum(d, axis=1),
+    "reversed": lambda t, d, *, age, **_: 0.001 * age[::-1, None],
+    "first": lambda t, d, *, age, **_: 0.001 * age[:1, None],
+    "position": lambda t, d, *, age, **_: 0.01 * jnp.arange(age.shape[0])[:, None],
+    "last duration": lambda t, d, **_: 0.01 * d[:, -1:],
+    "sorted": lambda t, d, *, age, **_: 0.001 * jnp.sort(age)[:, None],
+    "captured": lambda t, d, **_: 0.01 * jnp.asarray([1.0, 2.0, 3.0])[:, None],
+    "first duration": lambda t, d, **_: 0.01 * (1 + d[:1]),
+}
+
+
+# Branches that take the same side for a few individuals and durations.
+BRANCHES = {
+    "individuals": lambda t, d, *, age, **_: (0.5 if age.shape[0] > 6 else 0.1) * jnp.ones_like(d),
+    "operation": lambda t, d, *, age, **_: jnp.sin(d) if age.shape[0] > 6 else jnp.exp(-d),
+    "captured": lambda t, d, *, age, **_: jnp.asarray(
+        [0.5, 0.2] if age.shape[0] > 6 else [0.1, 0.2]
+    )[(d > 1).astype(int)],
+    "durations": lambda t, d, **_: (0.5 if d.shape[1] > 8 else 0.1) * jnp.ones_like(d),
+    "point mass": lambda t, d, **_: (0.5 if d.shape[1] == 1 else 0.1) * jnp.ones_like(d),
+}
+
+
+@pytest.mark.parametrize("rate", BRANCHES.values(), ids=BRANCHES)
+def test_branches_on_the_shape_run_in_jact(rate, same_result):
+    space = jact.StateSpace(["a", "b"], [("a", "b"), ("b", "a")])
+    model = space.build(transitions=dict.fromkeys((("a", "b"), ("b", "a")), rate))
+    age = jnp.linspace(20.0, 70.0, 10)
+    with pytest.warns(smkov.FallbackWarning, match="number of individuals or durations"):
+        actual = smkov.solve(model, "a", 3, 4, age=age)
+    same_result(actual, jact.solve(model, "a", 3, 4, age=age), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("individuals", [1, 2, 3, 5, 8, 300, 1000, 123456])
+def test_the_number_of_individuals_does_not_cause_a_fallback(individuals, same_result):
+    table = jnp.linspace(0.01, 0.2, 60)
+
+    def rate(t, d, *, age, x, **_):
+        index = jnp.clip((age[:, None] + t).astype(int), 0, len(table) - 1)
+        score = (x @ jnp.asarray([0.1, -0.2, 0.3])).reshape(-1)[:, None]
+        grid = jnp.interp(d, jnp.asarray([0.0, 1.0, 4.0]), jnp.asarray([1.0, 2.0, 0.5]))
+        full = jnp.broadcast_to(grid, (age.shape[0], d.shape[1]))
+        return jax.nn.softplus(table[index] * full.reshape(-1).reshape(full.shape) + score)
+
+    space = jact.StateSpace(["a", "b"], [("a", "b"), ("b", "a")])
+    model = space.build(transitions=dict.fromkeys((("a", "b"), ("b", "a")), rate))
+    inputs = {
+        **{f"unused_{k}": jnp.ones(individuals) for k in range(9)},
+        "age": jnp.linspace(0.0, 70.0, individuals),
+        "x": jnp.ones((individuals, 3)) * jnp.arange(individuals)[:, None] / individuals,
+    }
+    for horizon in (1, 5):
+        actual = smkov.solve(model, "a", horizon, 1, engine="smkov", **inputs)
+        same_result(actual, jact.solve(model, "a", horizon, 1, **inputs))
+
+
+@pytest.mark.parametrize("rate", NOT_POINTWISE.values(), ids=NOT_POINTWISE)
+def test_functions_across_individuals_run_in_jact(rate, same_result):
+    space = jact.StateSpace(["a", "b"], [("a", "b")])
+    model = space.build(transitions={("a", "b"): rate})
+    with pytest.raises(smkov.UnsupportedFunctionError, match="a -> b"):
+        smkov.solve(model, "a", 2, 4, engine="smkov", age=AGE)
+    with pytest.warns(smkov.FallbackWarning, match="a -> b"):
+        actual = smkov.solve(model, "a", 2, 4, age=AGE)
+    same_result(actual, jact.solve(model, "a", 2, 4, age=AGE), atol=0, rtol=0)
+
+
+def test_nested_inputs_equal_jact(same_result):
+    @jax.tree_util.register_dataclass
+    @dataclasses.dataclass
+    class Person:
+        age: jax.Array
+        risks: jax.Array
+
+    weights = jnp.asarray([[0.1, -0.2], [0.3, 0.4], [0.0, 0.5]])
+
+    def network(t, d, *, person, **_):
+        """A small neural network of time, duration and two risk factors."""
+        shape = (person.age.shape[0], d.shape[1])
+        features = jnp.stack(
+            [
+                jnp.broadcast_to(t / 10, shape),
+                jnp.broadcast_to(d, shape),
+                jnp.broadcast_to((person.risks @ jnp.asarray([0.5, 2.0]))[:, None], shape),
+            ],
+            axis=-1,
+        )
+        return 0.1 * jax.nn.softplus(jnp.tanh(features @ weights).sum(-1))
+
+    space = jact.StateSpace(["a", "b"], [("a", "b")])
+    model = space.build(transitions={("a", "b"): network})
+    person = Person(AGE, jnp.asarray([[0.0, 1.0], [0.5, 0.25], [1.0, 0.0]]))
+    actual = smkov.solve(model, "a", 3, 4, engine="smkov", person=person)
+    same_result(actual, jact.solve(model, "a", 3, 4, person=person))
+
+
+def test_table_lookups_equal_jact(same_result):
+    table = jnp.asarray([0.01, 0.02, 0.05, 0.11, 0.2])
+    by_sex = jnp.asarray([[0.01, 0.03, 0.1], [0.02, 0.04, 0.3]])
+
+    def interpolated(t, d, *, age, **_):
+        return jnp.interp(age[:, None] + t + 0 * d, jnp.linspace(20.0, 80.0, 5), table)
+
+    def stepped(t, d, *, age, sex, **_):
+        row = jnp.clip(((age[:, None] + t - 20) // 20).astype(int), 0, 2)
+        return by_sex[sex[:, None], row] * jnp.ones_like(d)
+
+    space = jact.StateSpace(["a", "b", "c"], [("a", "b"), ("a", "c")])
+    model = space.build(transitions={("a", "b"): interpolated, ("a", "c"): stepped})
+    same_result(*both(model=model, initial="a", sex=jnp.asarray([0, 1, 0])))
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("length", [1, 2, 3, 7, 8, 100])
+def test_searches_count_the_same_entries_as_jax(length, side):
+    table = np.cumsum(np.random.default_rng(length).integers(0, 3, length)) / 4
+    around = np.concatenate([table, table - 0.1, table + 0.1, [-1e300, 1e300, -0.0]])
+
+    def position(t, d, *, query, **_):
+        return jnp.searchsorted(jnp.asarray(table), query, side=side)[:, None] + 0.0 * d
+
+    space = jact.StateSpace(["a", "b"], [("a", "b")])
+    model = space.build(transitions={("a", "b"): lambda t, d, **_: 0.0})
+    cashflows = space.cashflows({"position": cf.StateRate({"a": position})})
+    result = smkov.solve(
+        model,
+        "a",
+        1,
+        1,
+        cashflows=cashflows,
+        cashflow_views={"raw": cf.Raw()},
+        engine="smkov",
+        query=jnp.asarray(around),
+    )
+    expected = np.searchsorted(table, around, side=side)
+    np.testing.assert_array_equal(result.cashflows["raw"]["position"][0], expected)
+
+
+def test_loops_equal_jact(same_result):
+    def polynomial(t, d, *, age, **_):
+        start = jnp.zeros(jnp.broadcast_shapes(age[:, None].shape, d.shape))
+        step = lambda total, coefficient: (total * d + coefficient * age[:, None], None)  # noqa: E731
+        return jax.lax.scan(step, start, jnp.asarray([1e-4, 1e-3, 2e-3]))[0]
+
+    space = jact.StateSpace(["a", "b"], [("a", "b")])
+    same_result(*both(model=space.build(transitions={("a", "b"): polynomial}), initial="a"))
+
+
+@pytest.mark.parametrize("when", [0.0, 0.25, 0.26, 1.0 - 1e-10, 1.0 + 1e-6, 4.0, 5.0, jnp.inf])
+def test_event_times_fall_on_the_same_step_as_in_jact(when, same_result):
+    cashflows = SPACE.cashflows(
+        {
+            "time": cf.ScheduledEvent(
+                when=lambda *, at, **_: at, payments={"healthy": lambda t, d, **_: 1 + t}
+            ),
+            "duration": cf.DurationEvent(
+                at_durations={"healthy": lambda *, at, **_: at},
+                payments={"healthy": lambda t, d, **_: 1 + t},
+            ),
+        }
+    )
+    views = {"raw": cf.Raw(), "end": cf.Total(terminal=True)}
+    at = jnp.full(3, when)
+    same_result(*both(cashflows=cashflows, cashflow_views=views, at=at))
+
+
+def test_values_captured_from_an_outer_trace_run_in_jact():
+    space = jact.StateSpace(["a", "b"], [("a", "b")])
+
+    def value(solver, level, at):
+        rate = {("a", "b"): lambda t, d, **_: level}
+        bonus = cf.ScheduledEvent(when=lambda **_: at, payments={"a": lambda t, d, **_: 1.0})
+        result = solver(
+            space.build(transitions=rate),
+            "a",
+            2,
+            4,
+            cashflows=space.cashflows({"bonus": bonus}),
+            cashflow_views={"end": cf.Total(terminal=True)},
+        )
+        return result.cashflows["end"].sum()
+
+    for argument, label in enumerate(["The intensity 'a -> b'", "The event time of 'bonus'"]):
+        expected = jax.grad(lambda *a: value(jact.solve, *a), argument)(0.1, 1.0)
+        with pytest.warns(smkov.FallbackWarning, match=f"{label} captures a value"):
+            gradient = jax.grad(lambda *a: value(smkov.solve, *a), argument)(0.1, 1.0)
+        np.testing.assert_allclose(gradient, expected, rtol=1e-12)
+
+
+def test_random_rates_run_in_jact():
+    space = jact.StateSpace(["a", "b"], [("a", "b")])
+    draw = lambda t, d, **_: jax.random.uniform(jax.random.key(1), d.shape)  # noqa: E731
+    with pytest.warns(smkov.FallbackWarning, match="random"):
+        smkov.solve(space.build(transitions={("a", "b"): draw}), "a", 1, 4)
+
+
+@pytest.mark.parametrize("bad", [jnp.nan, jnp.inf])
+def test_inputs_that_are_not_finite_are_rejected(bad):
+    age = AGE.at[1].set(bad)
+    with pytest.raises(ValueError, match="'age' must be finite"):
+        smkov.solve(MODEL, "healthy", 2, 4, age=age)
+
+
+def test_arguments_are_checked():
+    solve = functools.partial(smkov.solve, MODEL, "healthy", age=AGE)
+    with pytest.raises(ValueError, match="horizon"):
+        solve(0, 4)
+    with pytest.raises(ValueError, match="record_every must divide"):
+        solve(2, 4, record_every=3)
+    with pytest.raises(ValueError, match="engine must be"):
+        solve(2, 4, engine="jax")
+    with pytest.raises(ValueError, match="requires cashflows"):
+        solve(2, 4, cashflow_views=VIEWS)
+    with pytest.raises(TypeError, match="threads="):
+        solve(2, 4, devices=2)
+    with pytest.raises(ValueError, match="threads"):
+        solve(2, 4, threads=0)
+    with pytest.raises(ValueError, match="2 individuals"):
+        solve(2, 4, initial_duration=jnp.zeros(2))
+    with pytest.raises(ValueError, match="no individuals"):
+        smkov.solve(MODEL, "healthy", 2, 4, age=jnp.zeros((0,)))
+
+
+def test_model_functions_run_as_machine_code():
+    layout = InputLayout(((3,),), (np.dtype("float64"),), 3, 12)
+    if platform.machine().lower() not in ("amd64", "x86_64"):
+        pytest.skip("machine code is written for x86-64 only")
+    if "-DSMKOV_NO_DISPATCH" in os.environ.get("CXXFLAGS", ""):
+        pytest.skip("the portable build has no machine code")
+    for rate in (onset, healthy_death, disabled_death):
+        assert _core.is_machine_code(_native(lambda t, d, a, f=rate: f(t, d, age=a), layout))
+
+
+def _native(function, layout):
+    (lowered,) = lower_function(lambda *a: function(*a)[None], layout, uses_duration=True)
+    return lowered.native(lambda position, index: np.ones(3))

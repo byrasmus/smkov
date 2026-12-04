@@ -6,10 +6,10 @@
 state, and expected cashflows in one solve.** Start in R with a formula, a
 fitted model, a rate table, or a function. The declarative interface and
 approach to the semi-Markov forward equations were inspired by [JACT](https://github.com/stojl/jact).
-smkov adds native GLM fitting and a C++17 engine shared by R, C++, and C
-on multicore CPUs and OpenCL GPUs.
+smkov adds native GLM fitting and a C++17 engine shared by R, Python, C++, and C
+on multicore CPUs and OpenCL GPUs. The Python package runs models written with JAX on that engine.
 
-[Quickstart](#quickstart-in-r) · [Documentation](https://byrasmus.github.io/smkov/) · [CPU and GPU](#cpu-and-gpu) · [Benchmarks](#performance-at-a-glance) · [C and C++](examples/README.md)
+[Quickstart](#quickstart-in-r) · [Documentation](https://byrasmus.github.io/smkov/) · [CPU and GPU](#cpu-and-gpu) · [Benchmarks](#performance-at-a-glance) · [Python](frontends/python/README.md) · [C and C++](examples/README.md)
 
 ## From observed transitions to decisions
 
@@ -116,7 +116,7 @@ year_five
 For the member starting at age 55, the fitted model gives a 7.1% probability
 of being disabled at year five.
 
-[Read real-world input requirements](frontends/r/vignettes/from-data.Rmd#prepare-your-own-transition-data) · [Run the same supplied-rate example in R, C, or C++](examples/README.md)
+[Read real-world input requirements](frontends/r/vignettes/from-data.Rmd#prepare-your-own-transition-data) · [Run the same supplied-rate example in R, Python, C, or C++](examples/README.md)
 
 ## CPU and GPU
 
@@ -153,6 +153,7 @@ The live notebook measures the installed release and checks numerical agreement.
 | Export tables, group cashflows, or compare discount curves | [Cashflows and views](frontends/r/vignettes/valuation.Rmd) |
 | Choose a device, batch large runs, or inspect speed | [Performance guide](frontends/r/vignettes/performance.Rmd) |
 | Check accuracy and understand the numerical scheme | [Validation](frontends/r/vignettes/validation.Rmd) · [Method](docs/method.md) |
+| Project JAX models or fit rates from Python | [smkov for Python](frontends/python/README.md) |
 | Use or extend the native engine | [C and C++ quickstart](examples/README.md) · [Architecture](docs/architecture.md) |
 
 [Contributing](CONTRIBUTING.md) · [Changelog](frontends/r/NEWS.md) · [Citation](CITATION.cff) · [Apache 2.0 license](LICENSE) · [Notice](NOTICE)

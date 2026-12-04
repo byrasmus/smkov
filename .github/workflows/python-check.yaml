@@ -1,0 +1,59 @@
+# Builds the Python package and compares it with its reference solver. Pull requests run it on
+# Ubuntu when the package or the native headers changed. Dispatch it for the other
+# platforms, where the compiler and the instruction set differ.
+name: Python package
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - "frontends/python/**"
+      - "core/include/**"
+      - "compiler/include/**"
+      - "runtime/include/**"
+      - ".github/workflows/python-check.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ${{ matrix.os }}
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.14"]') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CXXFLAGS: -Wall -Wextra -pedantic
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Check the style
+        run: |
+          pip install ruff
+          ruff format --check frontends/python
+          ruff check frontends/python
+      # The source archive must contain everything that a build needs.
+      - name: Build a wheel from the source archive
+        run: |
+          pip install build
+          python -m build --outdir dist frontends/python
+      - name: Install the wheel
+        run: pip install dist/*.whl pytest
+      - name: Compare with the reference solver
+        run: pytest frontends/python

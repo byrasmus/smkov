@@ -1,0 +1,333 @@
+"""Lowering of a JACT solve to a program for the native engine."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
+from typing import Any
+
+import jact
+import jax
+import jax.numpy as jnp
+from jact import cashflows as cf
+from jact import probability as prob
+
+from ._interpreter import UnsupportedFunctionError, check_captured
+from ._jact import FieldGraph, FieldRuntime, duration_width, normalise_views
+from ._lowering import InputLayout, LoweredFunction, lower_function
+
+# Values of smkov::plan::Output, smkov::model::Kind and smkov::model::ViewType.
+PROBABILITY_TYPES = {
+    prob.StateProbability: 0,
+    prob.DensityProbability: 1,
+    prob.Density: 2,
+    prob.PointMass: 3,
+    prob.MarginalComponents: 4,
+    prob.Tail: 5,
+    prob.Full: 6,
+}
+COMPONENT_KINDS = {cf.StateRate: 0, cf.TransitionLump: 1, cf.ScheduledEvent: 2, cf.DurationEvent: 3}
+VIEW_RAW_ALL, VIEW_RAW_ONE, VIEW_GROUP, VIEW_TOTAL, VIEW_BY_STATE, VIEW_BY_KIND = range(6)
+
+Amount = float | LoweredFunction
+
+
+@dataclass(frozen=True)
+class Grid:
+    """The time and duration grid of a solve."""
+
+    horizon: int
+    steps_per_unit: int
+    record_every: int
+    probability_limit: float | None
+    intensity_limit: float | None
+    payment_limit: float | None
+
+    @property
+    def intervals(self) -> int:
+        return self.horizon * self.steps_per_unit // self.record_every
+
+    @property
+    def durations(self) -> int:
+        steps = self.horizon * self.steps_per_unit
+        return duration_width(self.probability_limit, self.steps_per_unit, steps)
+
+
+@dataclass(frozen=True)
+class Payment:
+    state: str
+    target: str | None
+    amount: Amount
+    event: int | None  # position in SolveArrays.events
+    core: str | None
+    weight: Amount
+
+
+@dataclass(frozen=True)
+class View:
+    name: str
+    type: int
+    members: tuple[str, ...]
+    terminal: bool
+    weight: Amount
+
+
+@dataclass(frozen=True)
+class Program:
+    """A solve whose functions are expressions; only the arrays are missing."""
+
+    states: tuple[str, ...]
+    reachable: tuple[str, ...]
+    initial_states: tuple[str, ...]
+    transitions: tuple[tuple[str, str, Amount], ...]
+    components: tuple[tuple[str, int, tuple[Payment, ...]], ...]
+    cores: tuple[tuple[str, Amount], ...]
+    views: tuple[View, ...] | None
+    probability: int | None
+    event_sources: tuple[Callable[..., Any] | float, ...]
+    grid: Grid
+    individuals: int
+    input_names: tuple[str, ...]
+    threads: int
+
+
+@dataclass(frozen=True)
+class SolveArrays:
+    """The run-time values of a solve. Any of them may be traced by JAX."""
+
+    inputs: tuple[Any, ...]
+    masses: tuple[Any, ...]
+    durations: tuple[Any, ...]
+    events: tuple[Any, ...]
+
+
+# ---- lowering -------------------------------------------------------------------
+
+
+class _Lowering:
+    """Lowers the callables of one solve. Equal callables are traced once."""
+
+    def __init__(
+        self,
+        inputs: dict[str, Any],
+        layout: InputLayout,
+        fields: FieldGraph,
+        initial_states: tuple[str, ...],
+    ) -> None:
+        self.layout = layout
+        self._initial_states = initial_states
+        self._inputs = inputs
+        self._tree = jax.tree.structure(inputs)
+        self._fields = fields
+        self._done: dict[tuple[int, str, bool], list[LoweredFunction]] = {}
+        self.event_sources: list[Callable[..., Any] | float] = []
+        self._event_ids: dict[Any, int] = {}
+
+    def rate(self, function: Callable[..., Any], states: Iterable[str], label: str) -> Amount:
+        """An intensity or payment that returns one value per individual and duration."""
+
+        def call(t, d, *leaves):
+            return jnp.asarray(function(t, d, **self._fields_at(leaves, t, d)))[None]
+
+        return self._lower(call, function, "rate", states, label)[0]
+
+    def grouped_rate(
+        self, function: Callable[..., Any], index: int, state: str, label: str
+    ) -> Amount:
+        """One transition of an intensity whose leading axis lists transitions."""
+
+        def call(t, d, *leaves):
+            return jnp.asarray(function(t, d, **self._fields_at(leaves, t, d)))
+
+        rates = self._lower(call, function, "grouped", (state,), label)
+        if index >= len(rates):
+            raise ValueError(f"{label} needs output {index + 1}, but got {len(rates)} outputs.")
+        return rates[index]
+
+    def weight(self, value: Any, label: str) -> Amount:
+        """A weight that depends on time and individual only."""
+        if value is None:
+            return 1.0
+        if not callable(value):
+            return float(value)
+
+        def call(t, *leaves):
+            return jnp.asarray(value(t, **self._fields_at(leaves, t)))[None]
+
+        return self._lower(call, value, "weight", (), label)[0]
+
+    def event(self, source: Callable[..., Any] | float, label: str) -> int:
+        key = id(source) if callable(source) else ("number", float(source))
+        if key not in self._event_ids:
+            if callable(source):
+                self._check_event(source, label)
+            self._event_ids[key] = len(self.event_sources)
+            self.event_sources.append(source)
+        return self._event_ids[key]
+
+    def _check_event(self, source: Callable[..., Any], label: str) -> None:
+        """JAX evaluates event times itself, but only of values that solve() received."""
+        traced = jax.make_jaxpr(lambda inputs: source(**self._fields.input_only(inputs)))
+        try:
+            check_captured(traced(self._inputs).consts)
+        except UnsupportedFunctionError as error:
+            raise UnsupportedFunctionError(f"{label} {error}") from None
+
+    def _fields_at(self, leaves: tuple[Any, ...], t: Any, d: Any = None) -> dict[str, Any]:
+        inputs = jax.tree.unflatten(self._tree, leaves)
+        context = ("time", "mid") if d is None else ("grid", "mid", None)
+        return FieldRuntime(self._fields, inputs).resolve(context, t, d)
+
+    def _lower(
+        self,
+        call: Callable[..., Any],
+        function: Callable[..., Any],
+        form: str,
+        states: Iterable[str],
+        label: str,
+    ) -> list[LoweredFunction]:
+        # The mass that starts in a state has a duration per individual.
+        point_mass = any(state in self._initial_states for state in states)
+        key = (id(function), form, point_mass)
+        if key not in self._done:
+            try:
+                self._done[key] = lower_function(
+                    call, self.layout, uses_duration=form != "weight", point_mass=point_mass
+                )
+            except UnsupportedFunctionError as error:
+                raise UnsupportedFunctionError(f"{label} {error}") from error.__cause__
+        return self._done[key]
+
+
+def lower_solve(
+    model: jact.Model,
+    initial_states: tuple[str, ...],
+    inputs: dict[str, Any],
+    individuals: int,
+    fields: FieldGraph,
+    probability: Any,
+    cashflows: cf.CashflowDeclaration | None,
+    cashflow_views: Mapping[str, cf.CashflowView] | None,
+    grid: Grid,
+    threads: int,
+) -> Program:
+    """Lower every function of a solve, or raise UnsupportedFunctionError."""
+    if probability is not None and type(probability) not in PROBABILITY_TYPES:
+        raise UnsupportedFunctionError("The probability callback runs on JACT's solver state")
+    leaves = jax.tree.leaves(inputs)
+    layout = InputLayout(
+        tuple(jnp.shape(leaf) for leaf in leaves),
+        tuple(jnp.result_type(leaf) for leaf in leaves),
+        individuals,
+        grid.durations,
+    )
+    lowering = _Lowering(inputs, layout, fields, initial_states)
+    reachable = model.reduce(initial_states).reachable_states
+    paths = jax.tree_util.tree_flatten_with_path(inputs)[0]
+    program = Program(
+        states=tuple(model.state_space.states),
+        reachable=reachable,
+        initial_states=initial_states,
+        transitions=_lower_transitions(lowering, model, reachable),
+        components=(),
+        cores=(),
+        views=None,
+        probability=None if probability is None else PROBABILITY_TYPES[type(probability)],
+        event_sources=(),
+        grid=grid,
+        individuals=individuals,
+        input_names=tuple(_input_name(path) for path, _ in paths),
+        threads=threads,
+    )
+    if cashflows is None:
+        return program
+    components = tuple(
+        (
+            name,
+            COMPONENT_KINDS[type(component)],
+            _lower_payments(lowering, name, component, program),
+        )
+        for name, component in cashflows.components
+    )
+    used: dict[str | None, set[str]] = {}
+    for _, _, payments in components:
+        for payment in payments:
+            used.setdefault(payment.core, set()).add(payment.state)
+    cores = tuple(
+        (name, lowering.rate(function, used[name], f"The payment core '{name}'"))
+        for name, function in cashflows.cores.items()
+        if name in used
+    )
+    views = tuple(
+        _lower_view(lowering, name, view)
+        for name, view in normalise_views(cashflows, cashflow_views)
+    )
+    return replace(
+        program,
+        components=components,
+        cores=cores,
+        views=views,
+        event_sources=tuple(lowering.event_sources),
+    )
+
+
+def _input_name(path: tuple[Any, ...]) -> str:
+    return f"{path[0].key}{jax.tree_util.keystr(path[1:])}"
+
+
+def _lower_transitions(
+    lowering: _Lowering, model: jact.Model, reachable: tuple[str, ...]
+) -> tuple[tuple[str, str, Amount], ...]:
+    transitions = []
+    for source, target in sorted(model.state_space.transitions):
+        rate: Amount = 0.0
+        if source in reachable:
+            info = model.info(source, target)
+            label = f"The intensity '{source} -> {target}'"
+            if info.index is None:
+                rate = lowering.rate(info.callable, (source,), label)
+            else:
+                rate = lowering.grouped_rate(info.callable, info.index, source, label)
+        transitions.append((source, target, rate))
+    return tuple(transitions)
+
+
+def _lower_payments(
+    lowering: _Lowering, name: str, component: cf.CashflowComponent, program: Program
+) -> tuple[Payment, ...]:
+    payments = []
+    for where, amount in component.payments.items():
+        state, target = where if isinstance(where, tuple) else (where, None)
+        label = f"The payment of '{name}' in '{state}'"
+        event = None
+        if isinstance(component, cf.ScheduledEvent):
+            event = lowering.event(component.when, f"The event time of '{name}'")
+        elif isinstance(component, cf.DurationEvent):
+            event = lowering.event(
+                component.at_durations[state], f"The event duration of '{name}' in '{state}'"
+            )
+        value: Amount = 0.0
+        weight: Amount = 1.0
+        core = None
+        if isinstance(amount, cf.Scaled):
+            core = amount.core
+            weight = lowering.weight(amount.weight, f"{label} has a weight that")
+        elif state in program.reachable:
+            value = lowering.rate(amount, (state,), label)
+        payments.append(Payment(state, target, value, event, core, weight))
+    return tuple(payments)
+
+
+def _lower_view(lowering: _Lowering, name: str, view: cf.CashflowView) -> View:
+    members: tuple[str, ...] = ()
+    if isinstance(view, cf.Raw):
+        view_type = VIEW_RAW_ALL if view.name is None else VIEW_RAW_ONE
+        members = () if view.name is None else (view.name,)
+    elif isinstance(view, cf.Group):
+        view_type = VIEW_GROUP
+        members = tuple(view.members)
+    else:
+        types = {cf.Total: VIEW_TOTAL, cf.ByState: VIEW_BY_STATE, cf.ByKind: VIEW_BY_KIND}
+        view_type = types[type(view)]
+    weight = lowering.weight(view.weight, f"The weight of the view '{name}'")
+    return View(name, view_type, members, view.terminal, weight)

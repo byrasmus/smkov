@@ -1,0 +1,38 @@
+[build-system]
+requires = []
+build-backend = "smkov_build"
+backend-path = ["build_backend"]
+
+[project]
+name = "smkov"
+version = "0.2.0"
+description = "Fast semi-Markov projections and GLM rates for JACT models"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = ["jact==0.1.17", "jax>=0.12", "numpy>=1.26"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Mathematics",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://github.com/byrasmus/smkov"
+Documentation = "https://byrasmus.github.io/smkov/"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "N", "UP", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]

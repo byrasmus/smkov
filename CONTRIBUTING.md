@@ -21,8 +21,8 @@ for review, required checks, and tagging.
 
 ## 2. Repository layout
 
-`smkov` has **one shared C++17 engine**, an R package, and an optional C ABI
-shared library.
+`smkov` has **one shared C++17 engine**, an R package, a Python package, and an
+optional C ABI shared library.
 
 | Path | Role |
 |---|---|
@@ -31,6 +31,7 @@ shared library.
 | `runtime/` | Solve orchestration, caching, loading, execution and device selection. |
 | `abi/` | Optional versioned C ABI library. |
 | `frontends/r/` | Standalone CRAN package with R APIs, thin native adapters and package tests. |
+| `frontends/python/` | Python package that runs JAX multi-state models on the engine, with its extension module and tests. |
 | `tests/`, `examples/` | Native contract tests, integration checks and C/C++ quickstarts. |
 | `benchmarks/` | Runner, scenarios and evidence for the README benchmark. |
 | `docs/` | Public mathematical method ([`docs/method.md`](docs/method.md)) and architecture ([`docs/architecture.md`](docs/architecture.md)). |
@@ -201,7 +202,16 @@ validate_rates <- function(rates) {
 }
 ```
 
-### C++17 (native layers and `frontends/r/src/`)
+### Python (`frontends/python/`)
+
+Python follows PEP 8 with 4 spaces and at most 100 columns, and the public API has type
+annotations. `ruff` formats and checks it with the settings in `pyproject.toml`. Use the
+objects and names of the modelling library for models, and NumPy arrays for results.
+Numerics, planning and caches belong in the native layers, as for R. A function that
+cannot be translated exactly must raise `UnsupportedFunctionError`, never return an
+approximation.
+
+### C++17 (native layers, `frontends/r/src/` and `frontends/python/native/`)
 
 C++ formatting is configured in [`.clang-format`](.clang-format) (Google-based,
 2 spaces, 100 columns, left-aligned pointers). Format with clang-format 18:
@@ -373,7 +383,13 @@ Rscript --vanilla tests/docs/readmes.R --figure .github/assets/smkov-quickstart-
    Rscript -e "testthat::test_local('frontends/r')"
    R CMD build frontends/r && R CMD check --as-cran smkov_*.tar.gz
    ```
-5. **Published timings:** Refresh the [paired benchmark](docs/benchmark.md)
+5. **Python package:**
+   ```sh
+   pip install --editable "frontends/python[test]"
+   pytest frontends/python
+   ruff format --check frontends/python && ruff check frontends/python
+   ```
+6. **Published timings:** Refresh the [paired benchmark](docs/benchmark.md)
    after changes that could affect a workload shown in the README. Run
    `Rscript --vanilla benchmarks/benchmark.R --check` to verify the evidence and table.
 

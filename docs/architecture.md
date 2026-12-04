@@ -42,6 +42,7 @@ flowchart LR
 | [`runtime/`](../runtime/CMakeLists.txt) | Named-model solve pipeline, prepared solves, artifact caching and loading, device selection, hardware calibration, OpenCL execution and CPU fallback. | `smkov::runtime` and the public aliases `smkov::core` and `smkov::gpu` |
 | [`abi/`](../abi/CMakeLists.txt) | Versioned C entry points, status codes, handle lifetimes and borrowed results for the CPU solve pipeline. | Optional `smkov_c` shared library |
 | [`frontends/r/`](../frontends/r/README.md) | R API and tracing, thin native adapters, CRAN build, examples and package tests. | `R CMD build frontends/r` |
+| [`frontends/python/`](../frontends/python/README.md) | Python API, translation of JAX functions to the IR, CPython extension, build backend, example and tests. | `pip wheel frontends/python` |
 | [`tests/`](../tests/CMakeLists.txt) | Native contracts, cross-layer integration and documentation rendering. | CTest and the [render check](../tests/docs/render.R) |
 | [`examples/`](../examples/README.md) | C and C++ quickstarts. CTest also runs them when built. | Standalone executables |
 | [`benchmarks/`](../benchmarks/) | Reproducible README benchmark runner, scenarios and published measurements. | [Benchmark protocol](benchmark.md) |
@@ -217,8 +218,9 @@ domain-specific `detail/` headers. Consumers include the public facades.
 Each arrow points from a dependent layer to a dependency:
 
 ```text
-frontends/r/src/ → runtime → compiler → core
-abi              → runtime
+frontends/r/src/         → runtime → compiler → core
+frontends/python/native/ → runtime
+abi                      → runtime
 ```
 
 CMake exposes each layer's include tree with its transitive dependencies.
@@ -242,7 +244,27 @@ exports only its own include tree to C clients.
   `smkov_plugin.h` (R external-pointer wrapper for `LinkingTo: smkov`
   packages).
 
-## 6. Contracts between engine and bindings
+## 6. Python package (`frontends/python/`)
+
+- **`native/`:** CPython extension `smkov._core` against the stable ABI. It reads
+  tuples and buffers, releases the interpreter lock during a solve or fit, and turns
+  `smkov::error` into `ValueError`. It includes only public `smkov/` headers.
+- **`src/smkov/`:**
+  - `_solve.py` is the entry point: validation, the choice between the engine and
+    the modelling library's own solver, and the callback with derivative rules for use
+    inside `jax.jit`.
+  - `_lowering.py` proves that a function is one formula per individual and duration.
+    It evaluates the function's jaxpr for two shapes with `_interpreter.py` and requires
+    the same expression (`_expression.py`) for every element. A trace for the shape of
+    the solve must be the same program.
+  - `_program.py` lowers all functions of a solve. `_execution.py` runs the result with
+    numbers and shapes it as the modelling library does. One module holds all
+    imports of that library's internal functions.
+  - `_glm.py` and `_design.py` fit and evaluate GLMs.
+- **`build_backend/`:** PEP 517 backend without dependencies. A checkout compiles against
+  the native trees, and a source archive contains a copy of their headers.
+
+## 7. Contracts between engine and bindings
 
 1. **Zero-copy hot path:** `ModelSpec` points directly into binding-owned
    arrays via strides `(individual, step, duration)`. Results are written in
@@ -283,8 +305,12 @@ exports only its own include tree to C clients.
    lifetimes, error translation, interrupt callbacks, and CRAN packaging.
    The native layers own numerics, planning, IR passes, code generation, kernel
    caches, hardware calibration and report classification.
+9. **Python binding boundary:** The JAX modelling library that the package builds
+   on owns the model description, cashflow declarations and derived fields. The
+   Python package owns the translation of JAX functions into `smkov::ir`, factor
+   coding of GLM terms and JAX integration.
 
-## 7. Runtime options (`frontends/r/`)
+## 8. Runtime options (`frontends/r/`)
 
 | Option | Default | Effect |
 |---|---|---|
@@ -306,7 +332,7 @@ exports only its own include tree to C clients.
 | `smkov.eval_block` | package default | Vector block size per R callback when tabulating plain R functions. |
 | `smkov.fast_math`, `smkov.fast_exp` | `TRUE` | Use dispatched SIMD math during R-side tabulation. |
 
-## 8. Where to make a change
+## 9. Where to make a change
 
 For user workflows, see the [R guide](../frontends/r/README.md). The table below maps
 implementation changes to their source files and relevant checks. See the
@@ -328,4 +354,6 @@ implementation changes to their source files and relevant checks. See the
 | Change structured GLM engine or R export | `glm.h` (`glm/detail/glm_*.h`), `gpu/glm_opencl.h` (`gpu/detail/glm_opencl_*.h`), `frontends/r/src/glm.cpp`, `frontends/r/R/glm*.R`; verify `tests/core/glm.cpp` and the `test-glm*.R` files. |
 | Change runtime cache, calibration, or reporting | `runtime/include/smkov/runtime/*.h`, `frontends/r/src/{module_cache,thread_calibration,report}.cpp`, `frontends/r/R/{native_modules,kernel_cache,report*}.R`; verify `tests/integration/planning.cpp`, `test-engine-cache.R`, `test-report-execution.R`. |
 | Change runtime compilation / flags | `frontends/r/src/fastmath.cpp`, `frontends/r/R/native*.R`, `frontends/r/R/precompile*.R`, `frontends/r/src/Makevars*`; verify `test-fastmath.R`, `test-compile-cpp.R`, `test-precompile.R`, and `-DSMKOV_NO_DISPATCH`. |
+| Translate another JAX operation | `frontends/python/src/smkov/_interpreter.py`; add it to `FUNCTIONS` in `frontends/python/tests/test_functions.py`. |
+| Support another version of the Python modelling library | The pin in `frontends/python/pyproject.toml` and the module in `frontends/python/src/smkov/` that imports its internals; verify `frontends/python/tests/test_solve.py`. |
 | Add an exported R function | Roxygen in `frontends/r/R/`, `roxygen2::roxygenise("frontends/r")`, runnable `@examples`, tests, `frontends/r/NEWS.md`, and `frontends/r/inst/agents/smkov/SKILL.md`. |

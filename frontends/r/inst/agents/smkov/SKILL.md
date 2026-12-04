@@ -129,6 +129,7 @@ When working outside the repository, these paths are relative to
 | Question | Read |
 |---|---|
 | Overview, installation, and refreshing the skill | `README.md`, `frontends/r/README.md` |
+| JAX models and GLMs in Python | `frontends/python/README.md` |
 | GLM fitting, predictor mapping, and rate tables | `frontends/r/vignettes/from-data.Rmd` |
 | Initial conditions, state occupancy, and duration filters | `frontends/r/vignettes/smkov.Rmd` |
 | Cashflow views, data frames, and interval filters | `frontends/r/vignettes/valuation.Rmd` |

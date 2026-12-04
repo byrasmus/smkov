@@ -21,6 +21,10 @@ versions <- c(
   citation = read_version(
     "CITATION.cff",
     paste0('^version: "(', version_pattern, ')"$')
+  ),
+  Python = read_version(
+    "frontends/python/pyproject.toml",
+    paste0('^version = "(', version_pattern, ')"$')
   )
 )
 news <- grep(
@@ -34,7 +38,7 @@ if (
     !identical(released[1L], paste("# smkov", version))
 ) {
   stop(
-    "Align the R, CMake, citation, and NEWS release versions.",
+    "Align the R, Python, CMake, citation, and NEWS release versions.",
     call. = FALSE
   )
 }

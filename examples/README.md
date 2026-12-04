@@ -10,7 +10,8 @@ see the [native GLM interface](../core/include/smkov/glm.h) or the
 ## Quickstart
 
 The [C++ portfolio example](portfolio.cpp) uses the same three people,
-transition rates, and cashflows as the [R example](../frontends/r/inst/examples/portfolio.R).
+transition rates, and cashflows as the [R example](../frontends/r/inst/examples/portfolio.R)
+and the [Python example](../frontends/python/examples/portfolio.py).
 It projects healthy, disabled, and dead states over 30 years with monthly
 steps and annual recordings. It requests occupancy, yearly cashflows, and
 present values at a 2% annual discount rate.
