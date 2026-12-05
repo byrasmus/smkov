@@ -20,7 +20,7 @@ from . import _core, _jact
 from ._execution import result_structure, run_program
 from ._interpreter import UnsupportedFunctionError
 from ._program import EventSource, Grid, Program, SolveArrays, event_sources, lower_solve
-from ._program_cache import cached_program, inputs_key
+from ._program_cache import cached_program, inputs_key, is_concrete_array
 
 
 class FallbackWarning(UserWarning):
@@ -117,7 +117,8 @@ def solve(
                 distribution, start = _start_at_number(states, initial, initial_duration, sign)
             else:
                 distribution, start = _start(states, initial, initial_duration)
-            values = {name: _jact.as_field_value(value, name) for name, value in inputs.items()}
+            convert = _jact.as_field_value if traced else _concrete_field_value
+            values = {name: convert(value, name) for name, value in inputs.items()}
         try:
             distribution.validate_for_model(states)
             initial_states = tuple(distribution.active_initial_states(states))
@@ -228,7 +229,7 @@ def _start_at_number(
 
 def _individuals(start: Any, values: dict[str, Any]) -> int:
     from_initial = start.batch_size
-    from_inputs = _jact.input_batch_size(values)
+    from_inputs = _input_individuals(values)
     if 0 in (from_initial, from_inputs):
         raise ValueError("The solve inputs have no individuals. Pass at least one.")
     if None not in (from_initial, from_inputs) and from_initial != from_inputs:
@@ -237,6 +238,27 @@ def _individuals(start: Any, values: dict[str, Any]) -> int:
             f"but the solve inputs have {from_inputs}."
         )
     return from_initial or from_inputs or 1
+
+
+def _concrete_field_value(value: Any, name: str) -> Any:
+    """JACT's value of an input that JAX does not trace, with 64-bit numbers enabled.
+
+    JACT returns a JAX array itself, and its conversion costs more than a small solve.
+    """
+    return value if is_concrete_array(value) else _jact.as_field_value(value, name)
+
+
+def _input_individuals(values: dict[str, Any]) -> int | None:
+    """The individuals of the inputs, as JACT counts them. Its error names a mismatch."""
+    sizes = set()
+    for value in values.values():
+        if not isinstance(value, jax.Array):
+            return _jact.input_batch_size(values)
+        if value.ndim:
+            sizes.add(value.shape[0])
+    if len(sizes) > 1:
+        return _jact.input_batch_size(values)
+    return next(iter(sizes), None)
 
 
 def _arrays(

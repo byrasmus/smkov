@@ -256,6 +256,21 @@ def test_initial_masses_need_not_sum_to_one(same_result):
     )
 
 
+def one_mass(mass):
+    return jact.InitialDistribution({"healthy": {"mass": mass, "duration": 0.25}}, normalise=False)
+
+
+@pytest.mark.parametrize("mass", [2.5, 0.0])
+def test_one_initial_mass_scales_the_results_as_in_jact(mass, same_result):
+    same_result(*both(initial=one_mass(mass), cashflows=CASHFLOWS, cashflow_views=VIEWS))
+
+
+@pytest.mark.parametrize("mass", [np.nan, np.inf])  # JACT rejects a negative mass itself
+def test_one_initial_mass_must_be_finite(mass):
+    with pytest.raises(ValueError, match="Initial masses must be finite and non-negative"):
+        smkov.solve(MODEL, one_mass(mass), 4, 4, engine="smkov", age=AGE)
+
+
 def test_initial_state_per_individual_equals_jact(same_result):
     initial = jact.InitialDistribution.per_individual(
         jnp.asarray([1, 0, 1]), DURATION, initial_states=("healthy", "disabled")

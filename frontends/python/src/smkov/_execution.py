@@ -136,6 +136,13 @@ def _unit_masses(
     The equations are linear in the initial mass, so scaling the results by the total is
     exact. The engine itself accepts probabilities only.
     """
+    if len(masses) == 1 and np.ndim(masses[0]) == 0:
+        # One mass for every individual: the unit mass is 1, as `mass / mass` or 0 -> 1 gives.
+        mass = float(np.asarray(masses[0], dtype=np.float64))
+        if not math.isfinite(mass) or mass < 0:
+            raise ValueError("Initial masses must be finite and non-negative.")
+        ones = np.ones(program.individuals)
+        return [ones], None if mass == 1 else np.full(program.individuals, mass)
     values = np.stack([_per_individual(program, mass) for mass in masses])
     if not np.isfinite(values).all() or (values < 0).any():
         raise ValueError("Initial masses must be finite and non-negative.")
