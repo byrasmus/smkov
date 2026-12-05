@@ -23,7 +23,8 @@ An \code{sm_spec} usable in \code{transitions} in \code{\link[=build_model]{buil
 }
 \description{
 Import a single-output XGBoost \code{gbtree} model with numeric splits from a
-JSON model file. In R, save the model with \code{xgboost::xgb.save()}. The solver
+JSON model file saved by XGBoost in any language. In R, save the model with
+\code{xgboost::xgb.save()} or \code{\link[=sm_export_rate]{sm_export_rate()}}. The solver
 evaluates its trees in C++ on the grid required by their inputs, or within
 the kernel when the inputs span individual, time and duration. Prediction
 uses all saved trees, the model intercept and its objective's response
@@ -44,7 +45,7 @@ so its response is a rate per unit of the solver's time. For Cox, supply a
 baseline hazard estimated on the scale of the model's hazard ratios.
 }
 \examples{
-if (requireNamespace("jsonlite", quietly = TRUE)) {
+local({
   old <- options(smkov.kernel = "generic")  # no compiling (see ?solve_model)
   file <- system.file("examples", "xgboost-cox.json", package = "smkov")
   hazard <- sm_xgboost(file, baseline = 0.02)
@@ -54,7 +55,7 @@ if (requireNamespace("jsonlite", quietly = TRUE)) {
                         data = data.frame(age = c(45, 65)), record_interval = 1)
   result$probability[, , "healthy"]
   options(old)
-}
+})
 }
 \seealso{
 \code{\link[=sm_product]{sm_product()}}, \code{\link[=sm_native]{sm_native()}}

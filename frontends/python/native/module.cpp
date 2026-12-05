@@ -48,6 +48,10 @@ PyMethodDef methods[] = {
      "All processors, or the limit that OMP_NUM_THREADS and OMP_THREAD_LIMIT set."},
     {"ir_function", ir_function, METH_VARARGS,
      "Prepare an IR function, given as nodes and names, for use in many solves."},
+    {"rate_limits", rate_limits, METH_NOARGS, "Return the rate file byte and node limits."},
+    {"encode_rate", encode_rate, METH_VARARGS, "Encode a scalar rate graph."},
+    {"encode_rate_network", encode_rate_network, METH_VARARGS, "Encode a fitted rate network."},
+    {"decode_rate", decode_rate, METH_O, "Decode and validate a scalar rate file."},
     {"is_machine_code", is_machine_code, METH_VARARGS,
      "Whether an IR function runs as machine code on this computer."},
     {"kernel_flags", kernel_flags, METH_VARARGS,
@@ -64,8 +68,8 @@ PyMethodDef methods[] = {
      "The polynomial pieces of a spline's columns."},
     {"expand_interaction", expand_interaction, METH_VARARGS,
      "The design columns of an interaction of any terms."},
-    {"pack_forest", pack_forest, METH_VARARGS,
-     "Check the trees of a saved XGBoost model and list their distinct nodes."},
+    {"read_xgboost", read_xgboost, METH_VARARGS, "Read a portable XGBoost model."},
+    {"xgboost_json_limit", xgboost_json_limit, METH_NOARGS, "Return the XGBoost model size limit."},
     {"parse_link", parse_link, METH_VARARGS, "The (name, power) of a link."},
     {nullptr, nullptr, 0, nullptr}};
 

@@ -10,7 +10,8 @@ description = "Fast semi-Markov projections and GLM rates for JACT models"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
-dependencies = ["jact==0.1.17", "jax>=0.12", "numpy>=1.26", "scipy>=1.13"]
+# JAX 0.12.1 adds NaN recovery to interp that the native translator cannot lower yet.
+dependencies = ["jact==0.1.17", "jax>=0.12,<0.12.1", "numpy>=1.26", "scipy>=1.13"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
@@ -20,11 +21,12 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "xgboost>=2"]
+torch = ["torch"]
 
 [project.urls]
 Homepage = "https://github.com/byrasmus/smkov"
-Documentation = "https://byrasmus.github.io/smkov/"
+Documentation = "https://github.com/byrasmus/smkov/blob/main/frontends/python/README.md"
 
 [tool.ruff]
 line-length = 100

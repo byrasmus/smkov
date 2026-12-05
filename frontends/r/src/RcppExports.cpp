@@ -1869,6 +1869,53 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// sm_rate_file_limit
+int sm_rate_file_limit();
+RcppExport SEXP _smkov_sm_rate_file_limit() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    rcpp_result_gen = Rcpp::wrap(sm_rate_file_limit());
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_encode_rate
+Rcpp::RawVector sm_encode_rate(Rcpp::List graph, int out, Rcpp::NumericVector captures);
+RcppExport SEXP _smkov_sm_encode_rate(SEXP graphSEXP, SEXP outSEXP, SEXP capturesSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< Rcpp::List >::type graph(graphSEXP);
+    Rcpp::traits::input_parameter< int >::type out(outSEXP);
+    Rcpp::traits::input_parameter< Rcpp::NumericVector >::type captures(capturesSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_encode_rate(graph, out, captures));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_encode_rate_network
+Rcpp::RawVector sm_encode_rate_network(const std::vector<std::string>& inputs, const std::vector<int>& offsets, const std::vector<int>& connections, const std::vector<double>& weights, const std::vector<std::string>& activations, int output, bool log_rate);
+RcppExport SEXP _smkov_sm_encode_rate_network(SEXP inputsSEXP, SEXP offsetsSEXP, SEXP connectionsSEXP, SEXP weightsSEXP, SEXP activationsSEXP, SEXP outputSEXP, SEXP log_rateSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< const std::vector<std::string>& >::type inputs(inputsSEXP);
+    Rcpp::traits::input_parameter< const std::vector<int>& >::type offsets(offsetsSEXP);
+    Rcpp::traits::input_parameter< const std::vector<int>& >::type connections(connectionsSEXP);
+    Rcpp::traits::input_parameter< const std::vector<double>& >::type weights(weightsSEXP);
+    Rcpp::traits::input_parameter< const std::vector<std::string>& >::type activations(activationsSEXP);
+    Rcpp::traits::input_parameter< int >::type output(outputSEXP);
+    Rcpp::traits::input_parameter< bool >::type log_rate(log_rateSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_encode_rate_network(inputs, offsets, connections, weights, activations, output, log_rate));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_decode_rate
+Rcpp::List sm_decode_rate(Rcpp::RawVector bytes);
+RcppExport SEXP _smkov_sm_decode_rate(SEXP bytesSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< Rcpp::RawVector >::type bytes(bytesSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_decode_rate(bytes));
+    return rcpp_result_gen;
+END_RCPP
+}
 // sm_report_classify
 Rcpp::List sm_report_classify(bool all_fused, Rcpp::LogicalVector limitations);
 RcppExport SEXP _smkov_sm_report_classify(SEXP all_fusedSEXP, SEXP limitationsSEXP) {
@@ -2172,17 +2219,24 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_xgboost_build
-List sm_xgboost_build(List trees, std::vector<std::string> features, double base, bool log_link, std::string label);
-RcppExport SEXP _smkov_sm_xgboost_build(SEXP treesSEXP, SEXP featuresSEXP, SEXP baseSEXP, SEXP log_linkSEXP, SEXP labelSEXP) {
+// sm_xgboost_json_limit
+int sm_xgboost_json_limit();
+RcppExport SEXP _smkov_sm_xgboost_json_limit() {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< List >::type trees(treesSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_xgboost_json_limit());
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_xgboost_read
+List sm_xgboost_read(RawVector bytes, std::vector<std::string> features, std::string label);
+RcppExport SEXP _smkov_sm_xgboost_read(SEXP bytesSEXP, SEXP featuresSEXP, SEXP labelSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< RawVector >::type bytes(bytesSEXP);
     Rcpp::traits::input_parameter< std::vector<std::string> >::type features(featuresSEXP);
-    Rcpp::traits::input_parameter< double >::type base(baseSEXP);
-    Rcpp::traits::input_parameter< bool >::type log_link(log_linkSEXP);
     Rcpp::traits::input_parameter< std::string >::type label(labelSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_xgboost_build(trees, features, base, log_link, label));
+    rcpp_result_gen = Rcpp::wrap(sm_xgboost_read(bytes, features, label));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -2356,6 +2410,10 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_prob_recordings", (DL_FUNC) &_smkov_sm_prob_recordings, 3},
     {"_smkov_sm_prob_frame", (DL_FUNC) &_smkov_sm_prob_frame, 15},
     {"_smkov_sm_state_frame", (DL_FUNC) &_smkov_sm_state_frame, 13},
+    {"_smkov_sm_rate_file_limit", (DL_FUNC) &_smkov_sm_rate_file_limit, 0},
+    {"_smkov_sm_encode_rate", (DL_FUNC) &_smkov_sm_encode_rate, 3},
+    {"_smkov_sm_encode_rate_network", (DL_FUNC) &_smkov_sm_encode_rate_network, 7},
+    {"_smkov_sm_decode_rate", (DL_FUNC) &_smkov_sm_decode_rate, 1},
     {"_smkov_sm_report_classify", (DL_FUNC) &_smkov_sm_report_classify, 2},
     {"_smkov_sm_r_ast_fits", (DL_FUNC) &_smkov_sm_r_ast_fits, 1},
     {"_smkov_sm_structure_walk", (DL_FUNC) &_smkov_sm_structure_walk, 2},
@@ -2378,7 +2436,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_view_window", (DL_FUNC) &_smkov_sm_view_window, 4},
     {"_smkov_sm_view_frame_slice", (DL_FUNC) &_smkov_sm_view_frame_slice, 10},
     {"_smkov_sm_cashflow_frame", (DL_FUNC) &_smkov_sm_cashflow_frame, 14},
-    {"_smkov_sm_xgboost_build", (DL_FUNC) &_smkov_sm_xgboost_build, 5},
+    {"_smkov_sm_xgboost_json_limit", (DL_FUNC) &_smkov_sm_xgboost_json_limit, 0},
+    {"_smkov_sm_xgboost_read", (DL_FUNC) &_smkov_sm_xgboost_read, 3},
     {"_smkov_sm_xgboost_pointers", (DL_FUNC) &_smkov_sm_xgboost_pointers, 0},
     {"_smkov_sm_xgboost_paths", (DL_FUNC) &_smkov_sm_xgboost_paths, 5},
     {NULL, NULL, 0}

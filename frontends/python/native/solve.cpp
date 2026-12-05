@@ -7,6 +7,8 @@
 #include "kernels.h"
 #include "python_support.h"
 #include "smkov/gpu/model.h"
+#include "smkov/rate_file.h"
+#include "smkov/rate_network.h"
 #include "smkov/row_major.h"
 #include "smkov/runtime/builtin_kernels.h"
 
@@ -48,6 +50,8 @@ model::Function read_function(PyObject* object, int individuals) {
     return model::Function(to_double(object));
   }
   const TupleView parts(object);
+  if (PyCapsule_IsValid(parts[0], kXgboostCapsule))
+    return read_xgboost_binding(object, individuals);
   auto* handle = static_cast<FunctionHandle*>(PyCapsule_GetPointer(parts[0], kFunctionCapsule));
   if (handle == nullptr) {
     throw PythonError{};
@@ -340,6 +344,54 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
 
 PyObject* default_threads(PyObject*, PyObject*) noexcept {
   return PyLong_FromLong(smkov::threading::max_threads());
+}
+
+PyObject* rate_limits(PyObject*, PyObject*) noexcept {
+  return Py_BuildValue("(ii)", smkov::ir::kRateFileMaxBytes, smkov::ir::kRateFileMaxNodes);
+}
+
+PyObject* encode_rate(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    const auto bytes = smkov::ir::encode_rate(read_graph(parts[0]), to_int(parts[1]));
+    return Ref(PyBytes_FromStringAndSize(bytes.data(), static_cast<Py_ssize_t>(bytes.size())));
+  });
+}
+
+PyObject* encode_rate_network(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    const auto bytes = smkov::ir::encode_rate_network(
+        read_names(parts[0]), ArrayView<std::int32_t>(parts[1]).copy(),
+        ArrayView<std::int32_t>(parts[2]).copy(), ArrayView<double>(parts[3]).copy(),
+        read_names(parts[4]), to_int(parts[5]), to_bool(parts[6]));
+    return Ref(PyBytes_FromStringAndSize(bytes.data(), static_cast<Py_ssize_t>(bytes.size())));
+  });
+}
+
+PyObject* decode_rate(PyObject*, PyObject* arg) noexcept {
+  return translate_errors([arg] {
+    char* bytes = nullptr;
+    Py_ssize_t size = 0;
+    if (PyBytes_AsStringAndSize(arg, &bytes, &size) != 0)
+      throw PythonError{};
+    const auto rate = smkov::ir::decode_rate({bytes, static_cast<std::size_t>(size)});
+    const auto& graph = rate.g;
+    Ref nodes(PyTuple_New(graph.size()));
+    for (int id = 0; id < graph.size(); ++id) {
+      const auto& args = graph.args[id];
+      Ref inputs(PyTuple_New(static_cast<Py_ssize_t>(args.size())));
+      for (std::size_t i = 0; i < args.size(); ++i)
+        PyTuple_SetItem(inputs.get(), static_cast<Py_ssize_t>(i),
+                        Ref(PyLong_FromLong(args[i])).release());
+      const auto& op = graph.op[id];
+      Ref value(op == "const" ? PyFloat_FromDouble(graph.val[id]) : Py_NewRef(Py_None));
+      Ref name(graph.named[id] ? PyUnicode_FromString(graph.name[id].c_str()) : Py_NewRef(Py_None));
+      Ref node(Py_BuildValue("(sOOO)", op.c_str(), inputs.get(), value.get(), name.get()));
+      PyTuple_SetItem(nodes.get(), id, node.release());
+    }
+    return Ref(Py_BuildValue("(Oi)", nodes.get(), rate.out.front()));
+  });
 }
 
 // (nodes, output node, data column names, parameter names)

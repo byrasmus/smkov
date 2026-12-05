@@ -16,6 +16,7 @@ from ._interpreter import Captured, UnsupportedFunctionError, check_captured
 from ._jact import FieldGraph, FieldRuntime, duration_width, normalise_views
 from ._lowering import InputLayout, LoweredFunction, lower_function
 from ._probability_callback import callback_output
+from ._xgboost import BoundForest
 
 # Values of smkov::plan::Output, smkov::model::Kind and smkov::model::ViewType.
 PROBABILITY_TYPES = {
@@ -30,7 +31,7 @@ PROBABILITY_TYPES = {
 COMPONENT_KINDS = {cf.StateRate: 0, cf.TransitionLump: 1, cf.ScheduledEvent: 2, cf.DurationEvent: 3}
 VIEW_RAW_ALL, VIEW_RAW_ONE, VIEW_GROUP, VIEW_TOTAL, VIEW_BY_STATE, VIEW_BY_KIND = range(6)
 
-Amount = float | LoweredFunction
+Amount = float | LoweredFunction | BoundForest
 EventSource = Callable[..., Any] | float
 
 
@@ -139,12 +140,14 @@ class _Lowering:
         layout: InputLayout,
         fields: FieldGraph,
         initial_states: tuple[str, ...],
+        threads: int,
     ) -> None:
         self.layout = layout
         self._initial_states = initial_states
         self._inputs = inputs
         self._tree = jax.tree.structure(inputs)
         self._fields = fields
+        self._threads = threads
         self._done: dict[tuple[int, str, bool], list[LoweredFunction]] = {}
         self.events: list[tuple[int, str | None]] = []
         self._event_ids: dict[Any, int] = {}
@@ -152,6 +155,13 @@ class _Lowering:
 
     def rate(self, function: Callable[..., Any], states: Iterable[str], label: str) -> Amount:
         """An intensity or payment that returns one value per individual and duration."""
+        forest = getattr(function, "_smkov_forest", None)
+        if forest is not None:
+            model, baseline = forest
+            try:
+                return model._bind(self._inputs, self.layout.individuals, self._threads, baseline)
+            except UnsupportedFunctionError as error:
+                raise UnsupportedFunctionError(f"{label} {error}") from None
 
         def call(t, d, *leaves):
             return jnp.asarray(function(t, d, **self._fields_at(leaves, t, d)))[None]
@@ -262,7 +272,7 @@ def lower_solve(
         individuals,
         grid.durations,
     )
-    lowering = _Lowering(inputs, layout, fields, initial_states)
+    lowering = _Lowering(inputs, layout, fields, initial_states, threads)
     paths = jax.tree_util.tree_flatten_with_path(inputs)[0]
     program = Program(
         states=tuple(model.state_space.states),

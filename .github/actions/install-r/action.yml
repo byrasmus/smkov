@@ -1,0 +1,31 @@
+name: Install smkov for documentation
+description: Reuse an installed R package for the exact source and toolchain
+runs:
+  using: composite
+  steps:
+    - name: Identify the R installation and compiler
+      id: toolchain
+      shell: bash
+      run: |
+        library="$RUNNER_TEMP/smkov-doc-library"
+        mkdir -p "$library"
+        echo "R_LIBS=$library${R_LIBS:+:$R_LIBS}" >> "$GITHUB_ENV"
+        fingerprint=$(
+          {
+            printf '%s\n' "$ImageOS" "$ImageVersion"
+            Rscript --vanilla -e 'print(R.version); print(utils::packageDescription("Rcpp"))'
+            R CMD config CXX17
+            sha256sum "$(R RHOME)/etc/Makeconf" "$HOME/.R/Makevars" "$(command -v g++)"
+          } | sha256sum
+        )
+        echo "fingerprint=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+    - name: Restore the installed package
+      id: installed
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/smkov-doc-library/smkov
+        key: r-doc-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('frontends/r/DESCRIPTION', 'frontends/r/NAMESPACE', 'frontends/r/NEWS.md', 'frontends/r/README.md', 'frontends/r/.Rinstignore', 'frontends/r/R/**', 'frontends/r/src/**', 'frontends/r/inst/**', 'frontends/r/man/**', 'frontends/r/data/**', 'frontends/r/demo/**', 'frontends/r/exec/**', 'frontends/r/vignettes/**') }}
+    - name: Install smkov
+      if: steps.installed.outputs.cache-hit != 'true'
+      shell: bash
+      run: R CMD INSTALL --no-multiarch -l "$RUNNER_TEMP/smkov-doc-library" frontends/r

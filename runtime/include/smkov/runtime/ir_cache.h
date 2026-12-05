@@ -19,14 +19,15 @@ namespace runtime {
 
 // Bounded LRU cache of compiled in-process IR modules keyed by canonical
 // expression/input/stage key. Evicted modules remain safely callable while any
-// external owner holds its std::shared_ptr<smkov::jit::CompiledIr>.
-class IrJitCache {
+// external owner holds its std::shared_ptr<Module>.
+template <class Module>
+class ModuleLru {
  public:
   static constexpr std::size_t kDefaultCapacity = 256u;
 
-  explicit IrJitCache(std::size_t capacity = kDefaultCapacity) : capacity_(capacity) {}
+  explicit ModuleLru(std::size_t capacity = kDefaultCapacity) : capacity_(capacity) {}
 
-  std::shared_ptr<smkov::jit::CompiledIr> get(const std::string& key) {
+  std::shared_ptr<Module> get(const std::string& key) {
     std::lock_guard<std::mutex> lock(mu_);
     const auto it = map_.find(key);
     if (it == map_.end()) {
@@ -36,7 +37,7 @@ class IrJitCache {
     return it->second->second;
   }
 
-  void put(const std::string& key, std::shared_ptr<smkov::jit::CompiledIr> mod) {
+  void put(const std::string& key, std::shared_ptr<Module> mod) {
     if (!mod || !mod->ok() || capacity_ == 0) {
       return;
     }
@@ -67,24 +68,33 @@ class IrJitCache {
   }
 
  private:
-  using Entry = std::pair<std::string, std::shared_ptr<smkov::jit::CompiledIr>>;
+  using Entry = std::pair<std::string, std::shared_ptr<Module>>;
 
   std::size_t capacity_;
   mutable std::mutex mu_;
   std::list<Entry> lru_;
-  std::unordered_map<std::string, std::list<Entry>::iterator> map_;
+  std::unordered_map<std::string, typename std::list<Entry>::iterator> map_;
 };
+
+using IrJitCache = ModuleLru<smkov::jit::CompiledIr>;
+// Modules with several outputs: the rows that several functions of a solve share.
+using IrMultiJitCache = ModuleLru<smkov::jit::CompiledMultiIr>;
 
 inline IrJitCache& global_ir_jit_cache() {
   static IrJitCache cache;
   return cache;
 }
 
-inline std::string ir_compile_cache_key(const ir::Graph& graph, int out,
+inline IrMultiJitCache& global_ir_multi_jit_cache() {
+  static IrMultiJitCache cache;
+  return cache;
+}
+
+inline std::string ir_compile_cache_key(const ir::Graph& graph, const std::vector<int>& outs,
                                         const std::vector<std::string>& data_names,
                                         const std::vector<std::string>& param_names,
                                         bool allow_jit) {
-  std::string key = ir::key_text(graph, {out});
+  std::string key = ir::key_text(graph, outs);
   for (const auto* names : {&data_names, &param_names}) {
     key += "|";
     for (std::size_t i = 0; i < names->size(); ++i) {
@@ -96,6 +106,13 @@ inline std::string ir_compile_cache_key(const ir::Graph& graph, int out,
   }
   key += allow_jit ? "|1" : "|0";
   return key;
+}
+
+inline std::string ir_compile_cache_key(const ir::Graph& graph, int out,
+                                        const std::vector<std::string>& data_names,
+                                        const std::vector<std::string>& param_names,
+                                        bool allow_jit) {
+  return ir_compile_cache_key(graph, std::vector<int>{out}, data_names, param_names, allow_jit);
 }
 
 // Look up `cache_key` in the process-wide LRU cache (when non-empty), or

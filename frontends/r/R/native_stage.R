@@ -166,52 +166,46 @@ native_factor <- function(leaf, ctx, ev) {
   if (!is.null(leaf$native$stage)) {
     inp <- ir_stage_inputs(leaf, ctx, ev, inp)
   }
-  can_gpu_reg <- !is.null(leaf$native$gpu_ir) &&
-    .sm_gpu_enabled() &&
+  has_ir <- !is.null(leaf$native$gpu_ir) &&
     ((is.null(inp$t) && is.null(inp$d)) || !is.null(inp$stage_ir))
-  if (can_gpu_reg) {
+  row_ir <- NULL
+  if (has_ir) {
     nat <- leaf$native
     reg_nat <- if (!is.null(inp$stage_ir)) {
       inp$stage_ir$row_native
     } else {
       nat
     }
-    n_p <- length(reg_nat$params)
-    layout_code <- native_par_layout(reg_nat)
-    par_meta <- .sm_native_par_gpu_meta(inp$par, layout_code, as.integer(n_p))
-    p_names <- character()
-    p_offs <- integer()
-    if (n_p > 0L) {
-      head_offs <- par_meta$offsets
-      cmap <- reg_nat$gpu_const_map %||% nat$gpu_const_map
-      for (i in seq_len(n_p)) {
-        nm <- reg_nat$params[i]
-        orig <- if (!is.null(cmap) && nm %in% names(cmap)) {
-          unname(cmap[[nm]])
-        } else {
-          nm
-        }
-        p_names <- c(p_names, orig)
-        p_offs <- c(p_offs, head_offs[i])
+    params <- native_ir_params(reg_nat, nat, inp$par)
+    if (.sm_gpu_enabled()) {
+      par_key <- if (isTRUE(reg_nat$ir_interp)) {
+        inp$par
+      } else {
+        NULL
       }
+      .sm_gpu_register_ir(
+        inp$ptr,
+        nat$gpu_ir$graph,
+        nat$gpu_ir$out,
+        reg_nat$data %||% character(),
+        params$names,
+        params$offsets,
+        params$par_len,
+        par_key,
+        inp$stage_ir
+      )
     }
-    par_len <- as.integer(par_meta$par_len)
-    par_key <- if (isTRUE(reg_nat$ir_interp)) {
-      inp$par
-    } else {
-      NULL
+    # The solver evaluates rows that several functions share together, from their graphs.
+    # A counted row counts its own operations, so it stays apart.
+    if (is.null(inp$stage_ir) && is.null(inp$ir_counter)) {
+      row_ir <- list(
+        graph = nat$gpu_ir$graph,
+        out = nat$gpu_ir$out,
+        data = reg_nat$data %||% character(),
+        par_names = params$names,
+        par_offsets = params$offsets
+      )
     }
-    .sm_gpu_register_ir(
-      inp$ptr,
-      nat$gpu_ir$graph,
-      nat$gpu_ir$out,
-      reg_nat$data %||% character(),
-      p_names,
-      p_offs,
-      par_len,
-      par_key,
-      inp$stage_ir
-    )
   }
   recompute <- inp$recompute %||% leaf$native$recompute
   if (!is.null(inp$ir_counter)) {
@@ -263,7 +257,33 @@ native_factor <- function(leaf, ctx, ev) {
       d = inp$d %||% coord_strides(ctx$d, ctx$sizes),
       x = inp$x,
       nx = inp$nx,
-      par = inp$par
+      par = inp$par,
+      ir = row_ir
     )
+  )
+}
+
+# The names of a compiled row's parameters as its IR graph calls them, their offsets in `par`
+# and the length of `par`'s parameters.
+native_ir_params <- function(reg_nat, nat, par) {
+  n_p <- length(reg_nat$params)
+  meta <- .sm_native_par_gpu_meta(par, native_par_layout(reg_nat), as.integer(n_p))
+  cmap <- reg_nat$gpu_const_map %||% nat$gpu_const_map
+  graph_names <- vapply(
+    reg_nat$params,
+    function(name) {
+      if (!is.null(cmap) && name %in% names(cmap)) {
+        unname(cmap[[name]])
+      } else {
+        name
+      }
+    },
+    character(1),
+    USE.NAMES = FALSE
+  )
+  list(
+    names = graph_names,
+    offsets = as.integer(meta$offsets[seq_len(n_p)]),
+    par_len = as.integer(meta$par_len)
   )
 }

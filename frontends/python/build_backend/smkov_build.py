@@ -4,7 +4,9 @@ The extension is a few C++ files over the header-only engine, so a build is one
 compiler call per file and one link. The backend needs only the standard library,
 builds a stable-ABI extension, and also works with GCC and Clang on Windows.
 
-Environment: CXX (compiler), CXXFLAGS and LDFLAGS (extra options).
+Environment: CXX (compiler), CXXFLAGS and LDFLAGS (extra options),
+SMKOV_BUILD_JOBS (maximum parallel compiler invocations), and
+SMKOV_BUILD_LAUNCHER (optional compiler launcher executable).
 """
 
 from __future__ import annotations
@@ -30,6 +32,8 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parents[1]
 # A checkout builds against the repository's headers, a source archive against its copy.
 REPOSITORY = PROJECT.parents[1]
+PACKAGE = PROJECT / "src" / "smkov"
+SKILL = Path("agents/smkov-python/SKILL.md")
 HEADER_LAYERS = ("core", "compiler", "runtime")
 SOURCES = ("module.cpp", "solve.cpp", "kernels.cpp", "glm.cpp", "xgboost.cpp")
 INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', re.MULTILINE)
@@ -53,8 +57,15 @@ def _include_directories() -> list[Path]:
 
 
 def _compiler() -> list[str]:
-    if os.environ.get("CXX"):
-        return shlex.split(os.environ["CXX"], posix=sys.platform != "win32")
+    configured = os.environ.get("CXX")
+    if configured:
+        if Path(configured).is_file():
+            return [str(Path(configured).resolve())]
+        command = shlex.split(configured, posix=sys.platform != "win32")
+        if sys.platform == "win32":
+            command = [part.strip('"') for part in command]
+        if command:
+            return command
     for name in ("g++", "clang++", "c++"):
         if shutil.which(name):
             return [name]
@@ -75,12 +86,13 @@ def _build_compiler_define(compiler: list[str]) -> str:
 def _kernel_headers() -> dict[str, Path]:
     """The headers that a kernel is compiled from, by their path below the include directory."""
     found: dict[str, Path] = {}
+    roots = _include_directories()
     pending = ["smkov/fused.h"]
     while pending:
         name = posixpath.normpath(pending.pop())
         if name in found:
             continue
-        paths = [root / name for root in _include_directories() if (root / name).is_file()]
+        paths = [root / name for root in roots if (root / name).is_file()]
         if not paths:
             continue
         found[name] = paths[0]
@@ -113,12 +125,29 @@ def _platform_flags(compiler: list[str]) -> tuple[list[str], list[str]]:
 
 def compile_extension(directory: Path) -> Path:
     """Compile the extension module into `directory` and return its path."""
+    try:
+        jobs = int(os.environ.get("SMKOV_BUILD_JOBS", "2"))
+        if jobs < 1:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError("Set SMKOV_BUILD_JOBS to a positive integer.") from exc
     compiler = _compiler()
+    launcher = os.environ.get("SMKOV_BUILD_LAUNCHER")
     compile_flags, link_flags = _platform_flags(compiler)
+    compiler_path = shutil.which(compiler[0]) or compiler[0]
+    # A configured Windows compiler can be outside PATH along with its assembler and linker.
+    environment = os.environ.copy()
+    if launcher:
+        environment.setdefault("CCACHE_BASEDIR", str(PROJECT))
+    if sys.platform == "win32" and Path(compiler_path).is_file():
+        environment["PATH"] = os.pathsep.join(
+            (str(Path(compiler_path).parent), environment.get("PATH", os.defpath))
+        )
     includes = [
         f"-I{path}" for path in (*_include_directories(), Path(sysconfig.get_path("include")))
     ]
     command = [
+        *([launcher] if launcher else []),
         *compiler,
         "-std=c++17",
         "-O2",
@@ -129,18 +158,25 @@ def compile_extension(directory: Path) -> Path:
         *shlex.split(os.environ.get("CXXFLAGS", "")),
     ]
     output = directory / EXTENSION
-    with tempfile.TemporaryDirectory() as objects:
+    with tempfile.TemporaryDirectory(dir=directory) as work:
+        staging = Path(work)
 
         def compile_source(name: str) -> str:
-            target = str(Path(objects, name).with_suffix(".o"))
+            target = str((staging / name).with_suffix(".o"))
             source = str(PROJECT / "native" / name)
-            subprocess.run([*command, "-c", source, "-o", target], check=True)
+            subprocess.run([*command, "-c", source, "-o", target], check=True, env=environment)
             return target
 
-        with ThreadPoolExecutor(len(SOURCES)) as pool:
+        with ThreadPoolExecutor(min(jobs, len(SOURCES))) as pool:
             compiled = list(pool.map(compile_source, SOURCES))
         extra = shlex.split(os.environ.get("LDFLAGS", ""))
-        subprocess.run([*compiler, *compiled, "-o", str(output), *link_flags, *extra], check=True)
+        linked = staging / EXTENSION
+        subprocess.run(
+            [*compiler, *compiled, "-o", str(linked), *link_flags, *extra],
+            check=True,
+            env=environment,
+        )
+        linked.replace(output)
     return output
 
 
@@ -178,39 +214,68 @@ def _license_file(name: str) -> Path:
     return bundled if bundled.is_file() else REPOSITORY / name
 
 
+def _examples() -> list[Path]:
+    return [
+        path for path in sorted((PROJECT / "examples").iterdir()) if path.suffix in {".py", ".json"}
+    ]
+
+
+def _distribution_files(project: dict, tag: str) -> dict[str, bytes]:
+    return {
+        "METADATA": _core_metadata(project).encode(),
+        "WHEEL": (
+            f"Wheel-Version: 1.0\nGenerator: smkov_build\nRoot-Is-Purelib: false\nTag: {tag}\n"
+        ).encode(),
+        "licenses/LICENSE": _license_file("LICENSE").read_bytes(),
+        "licenses/NOTICE": _license_file("NOTICE").read_bytes(),
+    }
+
+
+def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None) -> str:
+    """Resolve dependencies without compiling the native extension."""
+    project = _metadata()
+    info = f"{project['name']}-{project['version']}.dist-info"
+    for path, content in _distribution_files(project, _wheel_tag()).items():
+        target = Path(metadata_directory, info, path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    return info
+
+
+prepare_metadata_for_build_editable = prepare_metadata_for_build_wheel
+
+
 def _write_wheel(directory: str, files: dict[str, bytes]) -> str:
     project = _metadata()
     tag = _wheel_tag()
     stem = f"{project['name']}-{project['version']}"
     info = f"{stem}.dist-info"
-    files = {
-        **files,
-        f"{info}/METADATA": _core_metadata(project).encode(),
-        f"{info}/WHEEL": (
-            f"Wheel-Version: 1.0\nGenerator: smkov_build\nRoot-Is-Purelib: false\nTag: {tag}\n"
-        ).encode(),
-        f"{info}/licenses/LICENSE": _license_file("LICENSE").read_bytes(),
-        f"{info}/licenses/NOTICE": _license_file("NOTICE").read_bytes(),
-    }
+    files.update(
+        {f"{info}/{path}": data for path, data in _distribution_files(project, tag).items()}
+    )
     record = []
     name = f"{stem}-{tag}.whl"
-    with zipfile.ZipFile(Path(directory, name), "w", zipfile.ZIP_DEFLATED) as wheel:
-        for path, content in files.items():
-            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=")
-            record.append(f"{path},sha256={digest.decode()},{len(content)}")
-            wheel.writestr(path, content)
-        record.append(f"{info}/RECORD,,")
-        wheel.writestr(f"{info}/RECORD", "\n".join(record) + "\n")
+    with tempfile.TemporaryDirectory(dir=directory) as work:
+        staged = Path(work, name)
+        with zipfile.ZipFile(staged, "w", zipfile.ZIP_DEFLATED) as wheel:
+            for path, content in files.items():
+                digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=")
+                record.append(f"{path},sha256={digest.decode()},{len(content)}")
+                wheel.writestr(path, content)
+            record.append(f"{info}/RECORD,,")
+            wheel.writestr(f"{info}/RECORD", "\n".join(record) + "\n")
+        staged.replace(Path(directory, name))
     return name
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None) -> str:
-    package = PROJECT / "src" / "smkov"
     files = {
         f"smkov/{path.name}": path.read_bytes()
-        for path in sorted(package.iterdir())
+        for path in sorted(PACKAGE.iterdir())
         if path.suffix in {".py", ".pyi", ".typed"}
     }
+    files[f"smkov/{SKILL.as_posix()}"] = (PACKAGE / SKILL).read_bytes()
+    files.update({f"smkov/examples/{path.name}": path.read_bytes() for path in _examples()})
     for name, path in sorted(_kernel_headers().items()):
         files[f"smkov/include/{name}"] = path.read_bytes()
     with tempfile.TemporaryDirectory() as directory:
@@ -219,7 +284,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None) 
 
 
 def build_editable(wheel_directory, config_settings=None, metadata_directory=None) -> str:
-    compile_extension(PROJECT / "src" / "smkov")
+    compile_extension(PACKAGE)
     return _write_wheel(wheel_directory, {"smkov.pth": str(PROJECT / "src").encode()})
 
 
@@ -228,12 +293,13 @@ def build_sdist(sdist_directory, config_settings=None) -> str:
     stem = f"{project['name']}-{project['version']}"
     entries = {name: PROJECT / name for name in ("pyproject.toml", "README.md")}
     entries |= {name: _license_file(name) for name in ("LICENSE", "NOTICE")}
+    entries[f"src/smkov/{SKILL.as_posix()}"] = PACKAGE / SKILL
+    entries.update({f"examples/{path.name}": path for path in _examples()})
     for folder, suffixes in (
         ("src/smkov", {".py", ".pyi", ".typed"}),
         ("native", {".cpp", ".h"}),
         ("build_backend", {".py"}),
         ("tests", {".py"}),
-        ("examples", {".py", ".json"}),
     ):
         for path in sorted((PROJECT / folder).iterdir()):
             if path.suffix in suffixes:
@@ -242,15 +308,17 @@ def build_sdist(sdist_directory, config_settings=None) -> str:
         for path in sorted(root.rglob("*.h")):
             entries[f"include/{path.relative_to(root).as_posix()}"] = path
     name = f"{stem}.tar.gz"
-    with tarfile.open(Path(sdist_directory, name), "w:gz", format=tarfile.PAX_FORMAT) as archive:
-        with tempfile.TemporaryDirectory() as directory:
-            information = Path(directory, "PKG-INFO")
+    with tempfile.TemporaryDirectory(dir=sdist_directory) as work:
+        staged = Path(work, name)
+        with tarfile.open(staged, "w:gz", format=tarfile.PAX_FORMAT) as archive:
+            information = Path(work, "PKG-INFO")
             information.write_text(_core_metadata(project), encoding="utf-8", newline="\n")
             archive.add(information, f"{stem}/PKG-INFO")
-        for target, path in entries.items():
-            archive.add(path, f"{stem}/{target}")
+            for target, path in entries.items():
+                archive.add(path, f"{stem}/{target}")
+        staged.replace(Path(sdist_directory, name))
     return name
 
 
 if __name__ == "__main__":
-    print(compile_extension(PROJECT / "src" / "smkov"))
+    print(compile_extension(PACKAGE))

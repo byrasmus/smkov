@@ -33,6 +33,7 @@ reference:
       - predict.sm_glm
       - as_sm_glm
       - glm_to_r
+      - sm_export_rate
       - sm_tweedie
       - sm_negbin
       - intensity_from_model

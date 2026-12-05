@@ -9,11 +9,21 @@ before pushing a batch or marking a draft ready. Push review fixes together
 after verifying them on the current base.
 
 For a ready pull request, GitHub runs the native tests, R package check and
-benchmark evidence check in one Ubuntu job. When documentation inputs change,
-the documentation check runs the README and skill examples and renders the
-notebooks and vignettes. The release review check validates version bumps.
+benchmark evidence check in one Ubuntu job. The Python check builds from a
+source archive and tests the installed wheel when Python or its native
+dependencies change. The documentation check executes the R quickstarts and
+skill and renders the notebooks and vignettes when their inputs change.
+The release review check validates version bumps.
 The latest revision must pass the required checks. Drafts and merges to
 `main` use no automatic build jobs.
+
+Routine and extended R checks run independent test files in separate workers.
+Python wheel builds reuse compiled objects across source archive builds on each
+runner. Kernel compilation tests and the rest of the Python suite run in
+parallel with separate temporary directories and caches. Documentation and
+pkgdown reuse the installed package when the package
+inputs, R installation and compiler match. Documentation checks still run on
+every selected change.
 
 Run the extended checks on the final locally verified revision. Use
 `gh workflow run R-CMD-check.yaml --ref BRANCH -f which=compiled` to test
@@ -23,8 +33,11 @@ toolchain changes. Choose `compiled-linux`, `compiled-macos` or
 changes to the solvers or planning. It runs the tests that need no R with
 AddressSanitizer and UndefinedBehaviorSanitizer.
 The `platforms` and `sanitize` runs remain available for release and changes
-that need their coverage. Select a single sanitizer test with
-`-f which=sanitize -f sanitizer_file=FILE` for diagnosis. On the same commit,
+that need their coverage. In `platforms`, the standalone portable C and C++
+suite runs once per operating system and compiler. Every R version in the
+matrix still runs its own source package check. The R sanitizer jobs share one
+instrumented package build and run each test file in its own job. Select one
+file with `-f which=sanitize -f sanitizer_file=FILE` for diagnosis. On the same commit,
 use `gh run rerun RUN_ID --failed` to retry failed jobs. Run the pkgdown
 workflow on the feature branch when changing the site setup.
 
@@ -54,7 +67,8 @@ When a coherent set of user-facing changes is ready for distribution, use a
 3. Check version alignment with
    `Rscript --vanilla tests/release/check-version.R vX.Y.Z`. Run the native
    tests and C/C++ examples, build a clean R tarball, and run
-   `R CMD check --as-cran` on it. Run the documentation workflow and the
+   `R CMD check --as-cran` on it. Build and verify the
+   [Python distribution](#python-distribution). Run the documentation workflow and the
    platform matrix, and run the compiled tests on Ubuntu and macOS. Build
    the pkgdown site locally with
    `pkgdown::build_site("frontends/r", install = FALSE)` and run
@@ -73,3 +87,38 @@ When a coherent set of user-facing changes is ready for distribution, use a
    release using the matching NEWS section. Verify the tag, release notes,
    source download, and documentation in the public repository. Keep
    published tags fixed.
+
+## Python distribution
+
+Run the following from the repository root with CPython 3.12 or later and
+a C++17 compiler available. Use a fresh virtual environment for package tests.
+
+```sh
+python -m pip install build twine
+python -m build --outdir frontends/python/dist frontends/python
+python -m twine check --strict frontends/python/dist/*
+```
+
+The default build creates a self-contained source archive and builds the
+wheel from the unpacked archive. Dependency resolution can read the package
+metadata before compilation. Set `CXX` if GCC or Clang is outside `PATH`.
+Set `SMKOV_BUILD_JOBS` to adjust the parallel compiler limit, which defaults
+to two. Install the resulting wheel with its `[test]` extra and run
+`python -m pip check`. Set `SMKOV_TEST_WHEEL=1` and run
+`python -m pytest /path/to/checkout/frontends/python -rs` from outside the
+checkout. The suite compares native results against independent references
+and runs a bundled example from the installed wheel.
+For bidirectional model exchange tests, set `SMKOV_TEST_RSCRIPT` to an
+`Rscript` executable with smkov and XGBoost installed in its R library.
+The Ubuntu job also runs the [cross-language suite](../tests/integration/cross_language/README.md)
+with actual GLM and neural network training. Its consumers include R, Python,
+JACT, C++, and C. Run it with `--gpu` on a machine with compatible OpenCL hardware
+when changing fitted-model execution on that backend.
+
+Dispatch the [Python package workflow](../.github/workflows/python-check.yaml)
+on the reviewed revision to download checked source archives and wheels for
+the runner platforms. Wheel tags describe the operating system, architecture,
+and CPython stable ABI. For a public package index, use an appropriate
+portable Linux wheel build for the supported distributions and verify the
+wheel on a clean compatible runner. The source archive can be built with
+GCC or Clang on the target system.

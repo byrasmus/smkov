@@ -60,6 +60,10 @@ class Solver {
   int n_cache = 0;
   int n_row_slots = 0;              // compiled-row slots in the structure
   std::vector<int> row_slot_cache;  // slot -> cache slot (sm_kernel_io::slot_cache)
+  std::vector<RowGroup> groups;
+  std::vector<std::size_t> group_offset;  // first cell of each group in Scratch::gcache
+  std::size_t group_cells = 0;
+  int group_width = 0;  // the most outputs of a group
 
   explicit Solver(const ModelSpec& spec) {
     B = spec.B;
@@ -103,6 +107,13 @@ class Solver {
     for (int v : row_slot_cache)
       if (v < 0 || v >= n_cache)
         fail("internal: slot map out of range");
+    for (const RowGroupSpec& group : spec.groups) {
+      g.group_outputs.push_back(group.outputs);
+      groups.push_back(make_group(group, g));
+      group_offset.push_back(group_cells);
+      group_cells += static_cast<std::size_t>(group.outputs) * Wt;
+      group_width = std::max(group_width, group.outputs);
+    }
     const bool need_density = spec.need_density;
 
     st.resize(S);
@@ -400,6 +411,38 @@ class Solver {
     return eval(e, b, n, 0, 0, false);
   }
 
+  // The rows of group `index` for individual b at step n, `Wt` cells apart: every
+  // output is evaluated in the call that the first of them needs.
+  SM_INLINE const double* group_rows(int index, long b, long n, int A, Scratch& sc) const {
+    double* rows = &sc.gcache[group_offset[static_cast<std::size_t>(index)]];
+    const bool same = sc.gcache_b[index] == b && sc.gcache_n[index] == n;
+    int& widest = sc.gcache_widest[index];
+    if (same && sc.gcache_A[index] >= A) {
+      widest = std::max(widest, A);
+      return rows;
+    }
+    // The members of a group ask with the active width of their own state, which grows by at
+    // most one cell a step: one call as wide as the widest member of the last step, plus one,
+    // serves them all; a wider request evaluates again.
+    const int reach = static_cast<int>(std::min(n + 1, static_cast<long>(Kr)));
+    const int width = std::max(A, std::min(reach, same ? A : widest + 1));
+    widest = same ? std::max(widest, A) : A;
+    const RowGroup& g = groups[static_cast<std::size_t>(index)];
+    const double* x = g.x + b * g.nx;
+    const double* dp = g.d.p + b * g.d.sb + n * g.d.sn;
+    const double tv = g.t.at(b, n, 0);
+    const auto row = [&](const double* at, int count, double* out, int stride) {
+      g.fn(tv, at, count, x, g.par, out, stride);
+    };
+    smkov::scheme::native_duration_rows(row, dp, width, std::min(width, g.d_distinct),
+                                        has_tail ? Wt - 1 : -1, g.outputs, Wt, rows, sc.dbuf.data(),
+                                        sc.gpacked.data());
+    sc.gcache_b[index] = static_cast<int>(b);
+    sc.gcache_n[index] = static_cast<int>(n);
+    sc.gcache_A[index] = width;
+    return rows;
+  }
+
   // Values of a compiled factor for individual b at step n: buf[k] for the
   // active regular cells k < A and, with a tail, buf[Wt - 1]. The regular
   // cells and the tail are evaluated in one call (one SIMD row), cells that
@@ -408,6 +451,14 @@ class Solver {
   SM_INLINE void native_row(const Factor& f, long b, long n, int A, double* buf,
                             Scratch& sc) const {
     const int tl = Wt - 1;
+    if (f.group >= 0) {
+      const double* row =
+          group_rows(f.group, b, n, A, sc) + static_cast<std::size_t>(f.output) * Wt;
+      std::memcpy(buf, row, sizeof(double) * A);
+      if (has_tail)
+        buf[tl] = row[tl];
+      return;
+    }
     double* slot = f.cache >= 0 ? &sc.ncache[static_cast<size_t>(f.cache) * Wt] : nullptr;
     if (slot != nullptr && sc.ncache_b[f.cache] == b && sc.ncache_n[f.cache] == n &&
         sc.ncache_A[f.cache] >= A) {
@@ -583,6 +634,12 @@ class Solver {
     sc.ncache_b.assign(n_cache, -1);
     sc.ncache_n.assign(n_cache, -1);
     sc.ncache_A.assign(n_cache, 0);
+    sc.gcache.assign(group_cells, 0.0);
+    sc.gcache_b.assign(groups.size(), -1);
+    sc.gcache_n.assign(groups.size(), -1);
+    sc.gcache_A.assign(groups.size(), 0);
+    sc.gcache_widest.assign(groups.size(), 0);
+    sc.gpacked.assign(static_cast<std::size_t>(group_width) * (Wt + 1), 0.0);
     sc.stream_buf.assign(n_stream, 0.0);
     sc.term_buf.assign(n_terminal, 0.0);
   }

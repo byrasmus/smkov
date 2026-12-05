@@ -48,24 +48,24 @@ jobs:
       - uses: r-lib/actions/setup-r@v2
         with:
           use-public-rspm: true
-      - name: Install R dependencies
-        run: Rscript tests/release/install-r-deps.R
       - name: Check benchmark evidence
         run: Rscript --vanilla benchmarks/benchmark.R --check
       - name: Check release metadata
         run: Rscript --vanilla tests/release/check-version.R
       - name: the R package carries the current native headers
         run: Rscript frontends/r/tools/sync-core.R --check
+      - name: Install R dependencies
+        run: Rscript tests/release/install-r-deps.R
       - name: standalone C++17 tests and C ABI examples
         run: |
           cmake -S . -B build-cpp -DSMKOV_BUILD_C_API=ON
           cmake --build build-cpp --parallel
-          ctest --test-dir build-cpp --output-on-failure
+          ctest --test-dir build-cpp --output-on-failure --parallel 2
       - name: Check the R source package
         env:
           # test files run in separate processes that share compiled modules
           TESTTHAT_PARALLEL: "TRUE"
-          TESTTHAT_CPUS: "4"
+          TESTTHAT_CPUS: "2"
           SM_TEST_CACHE: ${{ runner.temp }}/smkov-test-cache
         run: |
           version=$(Rscript --vanilla -e 'cat(read.dcf("frontends/r/DESCRIPTION", fields = "Version"))')
@@ -96,6 +96,9 @@ jobs:
       UBSAN_OPTIONS: print_stacktrace=1
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cache
+        with:
+          job: native-sanitizers
       - name: Build
         run: |
           cmake -S . -B build-sanitize -DSMKOV_BUILD_C_API=ON -DCMAKE_BUILD_TYPE=None \
@@ -160,13 +163,8 @@ jobs:
       - name: Run every test
         env:
           SM_TEST_CACHE: ${{ runner.temp }}/smkov-test-cache
-        # Rscript -e reads only the first line of an expression on Windows.
-        shell: Rscript {0}
-        run: |
-          testthat::test_dir(
-            "frontends/r/tests/testthat", package = "smkov",
-            load_package = "installed", reporter = "check", stop_on_failure = TRUE
-          )
+        working-directory: frontends/r/tests
+        run: Rscript --vanilla testthat.R
 
   platforms:
     if: github.event_name == 'workflow_dispatch' && (inputs.which == 'both' || inputs.which == 'platforms')
@@ -186,6 +184,9 @@ jobs:
     env:
       GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
       R_KEEP_PKG_SOURCE: yes
+      MAKEFLAGS: -j2
+      TESTTHAT_PARALLEL: "TRUE"
+      TESTTHAT_CPUS: "2"
     steps:
       - uses: actions/checkout@v4
       - uses: r-lib/actions/setup-pandoc@v2
@@ -211,6 +212,8 @@ jobs:
           printf 'CC = clang\nCXX = clang++\nCXX11 = clang++\nCXX14 = clang++\nCXX17 = clang++\n' > ~/.R/Makevars
           clang++ --version
       - name: standalone portable C++17 tests and C ABI examples
+        # The standalone build is independent of the installed R version.
+        if: matrix.config.r == 'release'
         shell: bash
         run: |
           if [[ "${{ matrix.config.clang }}" == true ]]; then
@@ -222,7 +225,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON -DCMAKE_CXX_FLAGS=-DSMKOV_NO_DISPATCH
           cmake --build build-portable --config Debug --parallel 2
-          ctest --test-dir build-portable --build-config Debug --output-on-failure
+          ctest --test-dir build-portable --build-config Debug --output-on-failure --parallel 2
       # one configuration builds the PDF manual, as CRAN does
       - uses: r-lib/actions/setup-tinytex@v2
         if: matrix.config.manual
@@ -230,19 +233,49 @@ jobs:
         if: matrix.config.manual
         run: tlmgr install inconsolata
       - uses: r-lib/actions/check-r-package@v2
+        env:
+          SM_TEST_CACHE: ${{ runner.temp }}/smkov-test-cache
         with:
           working-directory: frontends/r
           build_args: 'c("--no-manual", "--compact-vignettes=gs+qpdf")'
           args: ${{ matrix.config.manual && 'c("--as-cran")' || 'c("--no-manual", "--as-cran")' }}
 
-  # The tests of the compiled code under AddressSanitizer and
-  # UndefinedBehaviorSanitizer, on the generic kernel and on kernels compiled
-  # for each model. R in this container is built with both, and R CMD SHLIB
-  # uses its flags, so the modules the package compiles at run time are
-  # checked too. Only by hand, and one job for each file: under the sanitizers a
-  # kernel takes minutes to compile.
-  sanitize:
+  # Build once with the instrumented R. Each test job still compiles and
+  # checks the runtime kernels it exercises under both sanitizers.
+  sanitize-build:
     if: github.event_name == 'workflow_dispatch' && (inputs.which == 'both' || inputs.which == 'sanitize')
+    name: Build R package under ASan and UBSan (gcc)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    container: ghcr.io/r-hub/containers/gcc-asan:latest
+    env:
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:allow_user_segv_handler=0
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      MAKEFLAGS: -j2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the instrumented package and test dependencies
+        run: |
+          # fs, which testthat needs, builds against libuv
+          if command -v dnf > /dev/null; then dnf install -y libuv-devel; else apt-get update && apt-get install -y libuv1-dev; fi
+          mkdir "$RUNNER_TEMP/asan-library"
+          export R_LIBS="$RUNNER_TEMP/asan-library" R_LIBS_USER="$RUNNER_TEMP/asan-library"
+          Rscript --vanilla -e 'install.packages(c("Rcpp", "testthat", "withr", "jsonlite"), repos = "https://cloud.r-project.org", Ncpus = 2L)'
+          bash tests/release/sanitizer-toolchain.sh > "$RUNNER_TEMP/asan-toolchain"
+          R CMD INSTALL --preclean -l "$R_LIBS_USER" frontends/r
+          Rscript --vanilla -e 'for (p in c("smkov", "Rcpp", "testthat", "withr", "jsonlite")) loadNamespace(p)'
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/asan-library.tar.gz" asan-library asan-toolchain
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r-asan-library
+          path: ${{ runner.temp }}/asan-library.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  sanitize:
+    needs: sanitize-build
     name: ${{ matrix.file }} under ASan and UBSan (gcc)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -252,42 +285,32 @@ jobs:
         file: ${{ fromJSON(inputs.sanitizer_file && inputs.sanitizer_file != 'all' && format('["{0}"]', inputs.sanitizer_file) || '["fused", "fused-groups", "fused-rows", "fused-simd", "native-safety"]') }}
     container: ghcr.io/r-hub/containers/gcc-asan:latest
     env:
-      # R itself leaks by design; every other finding stops the run. R installs
-      # a signal handler, which would hide the C++ stack of an invalid access.
+      # R itself leaks by design. Keep the stack for invalid memory accesses.
       ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:allow_user_segv_handler=0
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
       SM_TEST_THREADS: "2"
-      # every test, including those skipped on CRAN (setup-r sets this in the
-      # other jobs; this container has no setup-r)
       NOT_CRAN: "true"
     steps:
       - uses: actions/checkout@v4
-      - name: R and dependencies
-        run: |
-          R --version | head -1
-          # fs, which testthat needs, builds against libuv
-          if command -v dnf > /dev/null; then dnf install -y libuv-devel; else apt-get update && apt-get install -y libuv1-dev; fi
-          Rscript -e 'install.packages(c("Rcpp", "testthat", "withr", "jsonlite"), repos = "https://cloud.r-project.org", Ncpus = 4)'
-          Rscript -e 'for (p in c("Rcpp", "testthat", "withr", "jsonlite")) if (!requireNamespace(p, quietly = TRUE)) stop("not installed: ", p)'
-      # This R also builds with link-time optimisation and full debug information,
-      # which take most of the time. The sanitizer flags are part of CXX and stay.
-      - name: compiler flags
-        run: |
-          mkdir -p ~/.R
-          echo 'CXX17FLAGS = -O1 -g1 -fno-omit-frame-pointer' > ~/.R/Makevars
-          echo 'LTO_OPT =' >> ~/.R/Makevars
-          R CMD config CXX17 | grep -- -fsanitize=address,undefined
-          echo "CXX17FLAGS: $(R CMD config CXX17FLAGS)"
-      - name: install
-        run: R CMD INSTALL --preclean frontends/r
-      # a kernel compiles about three times faster without optimisation
-      - name: compiler flags of the kernels
-        run: sed -i 's/-O1/-O0/' ~/.R/Makevars
-      - name: tests of the compiled code
+      - uses: actions/download-artifact@v4
+        with:
+          name: r-asan-library
+          path: ${{ runner.temp }}
+      - name: Verify the instrumented library and run the compiled tests
         env:
           SM_TEST_KERNEL: fused
           SM_SANITIZER_FILE: ${{ matrix.file }}
         run: |
+          if command -v dnf > /dev/null; then dnf install -y libuv; else apt-get update && apt-get install -y libuv1; fi
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/asan-library.tar.gz"
+          bash tests/release/sanitizer-toolchain.sh > "$RUNNER_TEMP/current-toolchain"
+          if ! cmp -s "$RUNNER_TEMP/asan-toolchain" "$RUNNER_TEMP/current-toolchain"; then
+            echo "The sanitizer container changed since the R library was built. Rerun all jobs."
+            exit 1
+          fi
+          # Runtime kernels compile much faster at -O0 with the same sanitizers.
+          sed -i 's/-O1/-O0/' ~/.R/Makevars
+          export R_LIBS="$RUNNER_TEMP/asan-library" R_LIBS_USER="$RUNNER_TEMP/asan-library"
           Rscript -e 'testthat::test_file(
             commandArgs(TRUE)[1], package = "smkov", load_package = "installed",
             reporter = "summary", stop_on_failure = TRUE

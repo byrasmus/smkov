@@ -16,6 +16,10 @@
 
 #include "smkov/error.h"
 
+namespace smkov::model {
+struct Function;
+}
+
 namespace smkov_python {
 
 // Thrown when a CPython call failed and the Python error indicator is set.
@@ -252,6 +256,10 @@ PyObject* translate_errors(Body&& body) noexcept {
 PyObject* solve(PyObject* module, PyObject* args) noexcept;
 PyObject* default_threads(PyObject* module, PyObject* args) noexcept;
 PyObject* ir_function(PyObject* module, PyObject* args) noexcept;
+PyObject* rate_limits(PyObject* module, PyObject* args) noexcept;
+PyObject* encode_rate(PyObject* module, PyObject* args) noexcept;
+PyObject* encode_rate_network(PyObject* module, PyObject* args) noexcept;
+PyObject* decode_rate(PyObject* module, PyObject* arg) noexcept;
 PyObject* is_machine_code(PyObject* module, PyObject* args) noexcept;
 PyObject* fit_glm(PyObject* module, PyObject* args) noexcept;
 PyObject* predict_glm(PyObject* module, PyObject* args) noexcept;
@@ -259,7 +267,10 @@ PyObject* predict_glm_terms(PyObject* module, PyObject* args) noexcept;
 PyObject* spline_basis(PyObject* module, PyObject* args) noexcept;
 PyObject* spline_polynomial(PyObject* module, PyObject* args) noexcept;
 PyObject* expand_interaction(PyObject* module, PyObject* args) noexcept;
-PyObject* pack_forest(PyObject* module, PyObject* args) noexcept;
+inline constexpr const char* kXgboostCapsule = "smkov.XGBoost";
+PyObject* read_xgboost(PyObject* module, PyObject* args) noexcept;
+PyObject* xgboost_json_limit(PyObject* module, PyObject* args) noexcept;
+smkov::model::Function read_xgboost_binding(PyObject* object, int individuals);
 PyObject* kernel_flags(PyObject* module, PyObject* args) noexcept;
 PyObject* load_kernel(PyObject* module, PyObject* args) noexcept;
 PyObject* forget_kernels(PyObject* module, PyObject* args) noexcept;

@@ -26,6 +26,7 @@ typedef struct smkov_v1_result smkov_v1_result;
 typedef struct smkov_v1_ir smkov_v1_ir;
 typedef struct smkov_v1_compiled_fn smkov_v1_compiled_fn;
 typedef struct smkov_v1_bound_fn smkov_v1_bound_fn;
+typedef struct smkov_v1_xgboost smkov_v1_xgboost;
 
 /* Native row-function signatures matching smkov/plugin.h (`sm_row_fn`, `sm_points_fn`). */
 typedef void (*smkov_v1_row_fn)(double time, const double* duration, int32_t count,
@@ -197,6 +198,10 @@ SMKOV_C_API const char* smkov_v1_axis(const smkov_v1_result* result, size_t outp
 /* Language-agnostic IR v2 graph construction and in-process JIT compilation.
  * Node builders return a zero-based node id on success, or -1 on error. */
 SMKOV_C_API int32_t smkov_v1_ir_create(smkov_v1_ir** out, char* message, size_t message_size);
+/* Decode a portable fitted rate. Pass its zero-based output node and feature
+ * names to smkov_v1_ir_compile() or smkov_v1_bind_ir(). Free it with smkov_v1_ir_free(). */
+SMKOV_C_API int32_t smkov_v1_ir_decode_rate(const char* bytes, size_t byte_count, smkov_v1_ir** out,
+                                            int32_t* out_node, char* message, size_t message_size);
 SMKOV_C_API void smkov_v1_ir_free(smkov_v1_ir* ir);
 SMKOV_C_API int32_t smkov_v1_ir_const(smkov_v1_ir* ir, double value);
 SMKOV_C_API int32_t smkov_v1_ir_leaf(smkov_v1_ir* ir, const char* name);
@@ -236,6 +241,23 @@ SMKOV_C_API int32_t smkov_v1_bind_native(smkov_v1_row_fn row_fn, smkov_v1_points
                                          size_t message_size);
 SMKOV_C_API void smkov_v1_bound_fn_free(smkov_v1_bound_fn* fn);
 SMKOV_C_API smkov_v1_function smkov_v1_bound_function(const smkov_v1_bound_fn* fn);
+
+/* Read an XGBoost JSON model. Optional feature names replace those in the file
+ * in training column order. The returned covariate names exclude t and d and
+ * remain valid until free. Binding copies the covariates' prepared paths. */
+SMKOV_C_API int32_t smkov_v1_xgboost_read(const char* bytes, size_t byte_count,
+                                          const char* const* features, size_t feature_count,
+                                          smkov_v1_xgboost** out, char* message,
+                                          size_t message_size);
+SMKOV_C_API void smkov_v1_xgboost_free(smkov_v1_xgboost* model);
+SMKOV_C_API size_t smkov_v1_xgboost_columns(const smkov_v1_xgboost* model);
+SMKOV_C_API const char* smkov_v1_xgboost_column(const smkov_v1_xgboost* model, size_t index);
+/* Each column has individuals entries. Use baseline 1 for an unscaled prediction. */
+SMKOV_C_API int32_t smkov_v1_bind_xgboost(const smkov_v1_xgboost* model,
+                                          const double* const* columns, size_t column_count,
+                                          int32_t individuals, double baseline, int32_t threads,
+                                          smkov_v1_bound_fn** out, char* message,
+                                          size_t message_size);
 
 /* Runtime capability strings (NUL-terminated UTF-8, valid for process lifetime). */
 SMKOV_C_API const char* smkov_v1_jit_arch(void);

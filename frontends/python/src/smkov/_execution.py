@@ -99,15 +99,15 @@ def run_program(
 
 
 def _native_functions(program: Program, inputs: tuple[Any, ...]) -> Callable[[Amount], Any]:
-    columns: dict[tuple[int, tuple[int, ...]], np.ndarray] = {}
+    columns: dict[tuple[int, tuple[int, ...], bool], np.ndarray] = {}
 
-    def column(position: int, index: tuple[int, ...]) -> np.ndarray:
-        key = (position, index)
+    def column(position: int, index: tuple[int, ...], allow_missing: bool = False) -> np.ndarray:
+        key = (position, index, allow_missing)
         if key not in columns:
             values = np.asarray(inputs[position])
             values = values[(slice(None), *index)] if values.ndim else values.reshape(1)
             columns[key] = np.ascontiguousarray(values, dtype=np.float64)
-            if not np.isfinite(columns[key]).all():
+            if not allow_missing and not np.isfinite(columns[key]).all():
                 raise ValueError(
                     f"The solve input '{program.input_names[position]}' must be finite. "
                     "Remove or replace NaN and infinite values."

@@ -61,7 +61,9 @@ struct ArraySpec {
 //     durations d, with the individual's data x[b * nx .. b * nx + nx) and the
 //     parameters par. Rows with the same `cache` slot (0 .. n_cache - 1) are
 //     evaluated once per individual and step; `slot` is the same row's index
-//     in a compiled kernel's structure (-1 for neither).
+//     in a compiled kernel's structure (-1 for neither). A row may also be
+//     output `output` of row group `group`, which evaluates all its rows in
+//     one call; a kernel that does not read groups calls `fn` instead.
 struct FactorSpec {
   const double* v = nullptr;
   std::size_t len = 0;
@@ -79,6 +81,23 @@ struct FactorSpec {
   std::size_t par_len = 0;
   int cache = -1;
   int slot = -1;
+  int group = -1;
+  int output = 0;
+};
+
+// Rows that one compiled module evaluates together, with the time and duration
+// grids and the data and parameters of that module: output o of the call at
+// time t goes to out[o * stride + k].
+struct RowGroupSpec {
+  sm_kernel_multi_row_fn fn = nullptr;
+  ArraySpec t;
+  ArraySpec d;
+  const double* x = nullptr;
+  std::size_t x_len = 0;
+  long nx = 0;
+  const double* par = nullptr;
+  std::size_t par_len = 0;
+  int outputs = 0;
 };
 
 // A sum of products of factors; no terms means "absent".
@@ -147,7 +166,8 @@ struct ModelSpec {
   int n_cache = 0;
   int n_slots = 0;              // compiled-row slots in the structure
   std::vector<int> slot_cache;  // slot -> cache slot, n_slots values
-  bool need_density = false;    // keep every density cell (no scalar states)
+  std::vector<RowGroupSpec> groups;
+  bool need_density = false;  // keep every density cell (no scalar states)
   std::vector<StateSpec> states;
   std::vector<TaskSpec> tasks;
   std::vector<AttachmentSpec> atts;
@@ -204,9 +224,22 @@ struct Factor {
   const double* par = nullptr;
   int cache = -1;  // shared evaluation slot for identical native rows
   int slot = -1;   // the same row's slot in a compiled kernel's structure (mapped to `cache`)
+  int group = -1;  // the row group that evaluates this row with others, or -1
+  int output = 0;  // this row's output in its group
   // Number of leading regular cells with distinct durations: with a duration
   // limit every cell from index d_distinct - 1 on shares one duration, so the
   // function is evaluated for d_distinct cells and the last value is repeated.
+  int d_distinct = 1 << 30;
+};
+
+struct RowGroup {
+  sm_kernel_multi_row_fn fn = nullptr;
+  Coord t;
+  Coord d;
+  const double* x = nullptr;
+  long nx = 0;
+  const double* par = nullptr;
+  int outputs = 0;
   int d_distinct = 1 << 30;
 };
 
@@ -301,6 +334,7 @@ struct Bounds {
   int regular_cells = 1;
   int n_cache = 0;
   int n_slots = 0;
+  std::vector<int> group_outputs;  // outputs of each row group
 };
 
 inline bool strided_buffer_fits(std::size_t length,
@@ -342,6 +376,38 @@ inline Coord make_coord(const ArraySpec& c, const Bounds& g) {
   return out;
 }
 
+// The leading regular cells with distinct durations, on a duration grid shared by
+// every individual and step; all cells otherwise.
+inline int distinct_durations(const Coord& t, const Coord& d, const Bounds& g) {
+  if (d.sk != 1 || d.sb != 0 || d.sn != 0 || t.sk != 0)
+    return 1 << 30;
+  int u = g.regular_cells - 1;
+  while (u > 0 && smkov::scheme::same_duration(d.p[u - 1], d.p[g.regular_cells - 1]))
+    --u;
+  return u + 1;
+}
+
+inline RowGroup make_group(const RowGroupSpec& f, const Bounds& g) {
+  RowGroup out;
+  out.fn = f.fn;
+  out.t = make_coord(f.t, g);
+  out.d = make_coord(f.d, g);
+  out.x = f.x;
+  out.nx = f.nx;
+  out.par = f.par;
+  out.outputs = f.outputs;
+  if (f.fn == nullptr || f.outputs < 1)
+    fail("internal: empty row group");
+  if (out.d.sk != 1 || out.t.sk != 0)
+    fail("internal: a row group needs one duration per cell and one time per step");
+  if (f.x == nullptr || !strided_buffer_fits(f.x_len, {{g.B, out.nx}, {std::max(1L, out.nx), 1}}))
+    fail("internal: row group covariate block too short");
+  if (f.par == nullptr || f.par_len < 1)
+    fail("internal: row group parameter block empty");
+  out.d_distinct = distinct_durations(out.t, out.d, g);
+  return out;
+}
+
 inline Factor make_factor(const FactorSpec& f, const Bounds& g) {
   Factor out;
   out.sb = f.sb;
@@ -368,12 +434,12 @@ inline Factor make_factor(const FactorSpec& f, const Bounds& g) {
     out.slot = f.slot;
     if (out.slot >= g.n_slots || (out.slot < 0) != (out.cache < 0))
       fail("internal: native slot out of range");
-    if (out.d.sk == 1 && out.d.sb == 0 && out.d.sn == 0 && out.t.sk == 0) {
-      int u = g.regular_cells - 1;
-      while (u > 0 && smkov::scheme::same_duration(out.d.p[u - 1], out.d.p[g.regular_cells - 1]))
-        --u;
-      out.d_distinct = u + 1;
-    }
+    out.group = f.group;
+    out.output = f.output;
+    if (out.group >= static_cast<int>(g.group_outputs.size()) ||
+        (out.group >= 0 && (out.output < 0 || out.output >= g.group_outputs[out.group])))
+      fail("internal: row group out of range");
+    out.d_distinct = distinct_durations(out.t, out.d, g);
     return out;
   }
   if (out.dyn < 0) {
@@ -460,6 +526,13 @@ struct Scratch {
   ivec ncache_b;
   ivec ncache_n;
   ivec ncache_A;
+  // row group cache: rows of group i for cells [0, A), valid for (b, n, A)
+  dvec gcache;
+  ivec gcache_b;
+  ivec gcache_n;
+  ivec gcache_A;
+  ivec gcache_widest;  // widest A asked of each group at its last (b, n)
+  dvec gpacked;
   // where the cashflows of the individual being solved are accumulated
   dvec stream_buf;
   dvec term_buf;

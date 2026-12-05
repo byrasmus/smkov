@@ -3,7 +3,7 @@
 With your own booster, save it as JSON and read it without the xgboost package:
 
     booster = xgboost.train({"objective": "survival:cox", "max_depth": 3}, data, 100)
-    booster.save_model("mortality.json")
+    smkov.export_rate(booster, "mortality.json")
 """
 
 from pathlib import Path
@@ -14,10 +14,10 @@ from jact import cashflows as cf
 
 import smkov
 
-booster = smkov.read_xgboost(Path(__file__).with_name("xgboost-cox.json"))
+booster = smkov.read_rate(Path(__file__).with_name("xgboost-cox.json"))
 
 # A Cox model predicts hazard ratios, so it needs the baseline hazard.
-mortality = booster.intensity(lambda t, d, *, age: {"age": age[:, None]}, baseline=0.02)
+mortality = booster.intensity(baseline=0.02)
 
 space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
 model = space.build(transitions={("alive", "dead"): mortality})

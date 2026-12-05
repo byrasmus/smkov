@@ -14,14 +14,16 @@ healthy_rates = 0.0003 + 0.000025 * np.exp(0.096 * AGES)
 # Disabled lives have higher mortality shortly after onset.
 select_rates = healthy_rates[:, None] * (1.8 + 2.2 * np.exp(-YEARS))
 
-# Linear interpolation. `fill_value=None` continues the outer lines beyond the table.
+# Linear interpolation. Cap attained age for the healthy rate and duration for the select rate.
+healthy_table = RegularGridInterpolator((AGES,), healthy_rates, bounds_error=False, fill_value=None)
 select_table = RegularGridInterpolator(
     (AGES, YEARS), select_rates, bounds_error=False, fill_value=None
 )
 
 
 def healthy_death(t, d, *, age):
-    return jnp.interp(age[:, None] + t, AGES, healthy_rates)
+    attained_age = jnp.clip(age[:, None] + t, AGES[0], AGES[-1])
+    return healthy_table(attained_age[..., None])
 
 
 def disabled_death(t, d, *, age):

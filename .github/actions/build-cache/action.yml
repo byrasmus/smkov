@@ -5,7 +5,7 @@
 # Call it before setup-r, which installs about 200 system packages. The Ubuntu
 # mirror of the runners has needed 30 seconds to 6 minutes for them.
 name: Build cache
-description: Cache system packages and compile through ccache on every core
+description: Cache compiler output and Ubuntu system packages
 inputs:
   job:
     description: Name of the calling job, which keeps a cache of its own
@@ -19,12 +19,15 @@ runs:
         path: |
           ${{ runner.temp }}/ccache
           ${{ runner.temp }}/apt/*.deb
-        key: build-${{ runner.os }}-${{ inputs.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.job }}-${{ github.run_id }}-${{ github.run_attempt }}
         # a pull request reads its own earlier runs and the caches of main
         restore-keys: |
-          build-${{ runner.os }}-${{ inputs.job }}-
-          build-${{ runner.os }}-main-
+          build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.job }}-
+          build-${{ runner.os }}-${{ runner.arch }}-main-
+          ${{ runner.os == 'Linux' && runner.arch == 'X64' && format('build-Linux-{0}-', inputs.job) || '' }}
+          ${{ runner.os == 'Linux' && runner.arch == 'X64' && 'build-Linux-main-' || '' }}
     - name: Use the stored system packages
+      if: runner.os == 'Linux'
       shell: bash
       run: |
         mkdir -p "$RUNNER_TEMP/apt/partial"
@@ -33,10 +36,42 @@ runs:
         sudo apt-get update -qq
         # drop stored packages that a newer version has replaced
         sudo apt-get autoclean -y -qq
+    - name: Install ccache on Linux or macOS
+      if: runner.os != 'Windows'
+      continue-on-error: ${{ runner.os == 'macOS' }}
+      shell: bash
+      run: |
+        if command -v ccache > /dev/null; then
+          exit 0
+        fi
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          sudo apt-get install -y --no-install-recommends ccache
+        else
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install ccache
+        fi
+    - name: Install ccache on Windows
+      if: runner.os == 'Windows'
+      continue-on-error: true
+      shell: pwsh
+      run: |
+        if (Get-Command ccache -ErrorAction SilentlyContinue) { exit 0 }
+        $version = '4.14.4'
+        $name = "ccache-$version-windows-x86_64"
+        $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+        $sha256 = 'e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e'
+        Invoke-WebRequest "https://github.com/ccache/ccache/releases/download/v$version/$name.zip" -OutFile $archive
+        if ((Get-FileHash -LiteralPath $archive).Hash -ne $sha256) {
+          throw "Unexpected ccache checksum for $archive"
+        }
+        Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+        (Join-Path $env:RUNNER_TEMP $name) >> $env:GITHUB_PATH
     - name: Compile through ccache
       shell: bash
       run: |
-        sudo apt-get install -y --no-install-recommends ccache
+        if ! command -v ccache > /dev/null; then
+          echo "ccache is unavailable. Compiling without the cache."
+          exit 0
+        fi
         {
           echo "CCACHE_DIR=$RUNNER_TEMP/ccache"
           echo "CCACHE_MAXSIZE=300M"
@@ -45,8 +80,12 @@ runs:
           echo "CCACHE_NOHASHDIR=true"
           echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
           echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
-          echo "MAKEFLAGS=-j$(nproc)"
         } >> "$GITHUB_ENV"
+    - name: Configure the Linux R compiler
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        echo "MAKEFLAGS=-j$(nproc)" >> "$GITHUB_ENV"
         # Not ccache's compiler links on PATH: smkov resolves the compiler to
         # its real path, which would be ccache itself. No -g: nothing reads the
         # debug information.

@@ -136,6 +136,28 @@ def test_a_model_of_time_and_duration_runs_in_the_engine(tmp_path, same_result, 
     same_result(result, solve(by_hand, jact.solve))
     same_result(result, solve(rate, jact.solve))
 
+    direct = forest.intensity(baseline=0.25)
+    exact = solve(direct, engine="smkov", device="cpu", kernel="generic")
+    same_result(exact, solve(direct, jact.solve))
+    try:
+        gpu = solve(direct, engine="smkov", device="gpu", kernel="generic")
+    except ValueError as error:
+        if "GPU execution unavailable" not in str(error):
+            raise
+    else:
+        same_result(gpu, exact)
+
+
+def test_named_forest_bypasses_jax_lowering_and_reads_missing_values(same_result):
+    forest = smkov.read_rate(COX)
+    rate = forest.intensity(baseline=0.02)
+    space = jact.StateSpace(["healthy", "dead"], [("healthy", "dead")])
+    model = space.build(transitions={("healthy", "dead"): rate})
+    options = dict(initial="healthy", horizon=2, steps_per_unit=4, age=[45.0, 60.0, np.nan])
+    native = smkov.solve(model, engine="smkov", device="cpu", **options)
+    assert "_batches" not in vars(forest)
+    same_result(native, jact.solve(model, **options))
+
 
 def random_tree(random, depth, features):
     """A tree whose branches end at different depths, with splits at single-precision numbers."""
@@ -204,10 +226,10 @@ def test_the_names_of_the_features_can_be_given(tmp_path):
     [
         (("gradient_booster", "name"), "dart", "must be 'gbtree'"),
         (("objective", "name"), "binary:logistic", "'binary:logistic' is not supported"),
-        (("objective",), None, "expected a model saved"),
+        (("objective",), None, "expected a saved model"),
         (("learner_model_param", "num_class"), "3", "one output"),
         (("learner_model_param", "num_target"), "2", "one output"),
-        (("learner_model_param", "base_score"), "[1E-1,2E-1]", "could not convert"),
+        (("learner_model_param", "base_score"), "[1E-1,2E-1]", "base_score"),
         (("learner_model_param", "base_score"), "nan", "base_score"),
         (("gradient_booster", "model", "tree_info"), [0, 1, 0], "one output"),
         (("gradient_booster", "model", "gbtree_model_param", "num_trees"), "4", "num_trees"),
@@ -231,9 +253,9 @@ def test_unsupported_models_are_rejected(tmp_path, path, value, message):
         ("left_children", 0, 9, "tree 1: invalid child"),
         ("right_children", 0, 1.5, "tree 1: invalid child"),
         ("split_indices", 0, 5, "tree 1: invalid child or feature"),
-        ("split_conditions", 2, float("nan"), "tree 1: the numbers"),
+        ("split_conditions", 2, float("nan"), "could not read JSON"),
         ("split_conditions", 2, 1e39, "tree 1: the numbers"),
-        ("left_children", 0, float("inf"), "tree 1: the numbers"),
+        ("left_children", 0, float("inf"), "could not read JSON"),
     ],
 )
 def test_invalid_trees_are_rejected(tmp_path, name, node, value, message):
@@ -244,7 +266,7 @@ def test_invalid_trees_are_rejected(tmp_path, name, node, value, message):
 
 
 def test_files_that_are_not_models_are_rejected(tmp_path):
-    with pytest.raises(ValueError, match="expected a model saved"):
+    with pytest.raises(ValueError, match="expected a saved model"):
         read(tmp_path, [{"nodeid": 0, "leaf": 0.1}])
     file = tmp_path / "model.json"
     file.write_text("not JSON", encoding="utf-8")

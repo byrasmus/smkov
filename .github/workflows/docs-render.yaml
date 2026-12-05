@@ -37,7 +37,7 @@ jobs:
           # HEAD is the PR test merge. Its first parent is the tested base.
           changed=$(git diff --name-only HEAD^1 HEAD -- \
             ':(glob)**/README.md' ':(icase,glob)**/*.Rmd' ':(icase,glob)**/*.qmd' \
-            docs benchmarks examples tests/docs .github/assets .github/actions/build-cache \
+            docs benchmarks examples tests/docs .github/assets .github/actions \
             .github/workflows/docs-render.yaml frontends/r/DESCRIPTION frontends/r/NAMESPACE \
             frontends/r/man frontends/r/inst/agents frontends/r/inst/examples)
           if [[ -n "$changed" ]]; then
@@ -60,9 +60,8 @@ jobs:
       - name: Install documentation dependencies
         if: steps.docs.outputs.render == 'true'
         run: Rscript -e 'install.packages(c("knitr", "rmarkdown", "processx", "Rcpp", "jsonlite"))'
-      - name: Install smkov
+      - uses: ./.github/actions/install-r
         if: steps.docs.outputs.render == 'true'
-        run: R CMD INSTALL --no-multiarch frontends/r
       - name: Show cache use
         if: steps.docs.outputs.render == 'true'
         run: ccache --show-stats

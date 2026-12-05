@@ -32,6 +32,18 @@ jobs:
           cmake -S . -B build-cpp -DSMKOV_BUILD_C_API=ON
           cmake --build build-cpp --parallel
       - name: Compile the R package
-        run: R CMD INSTALL --no-multiarch frontends/r
+        uses: ./.github/actions/install-r
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: frontends/python/pyproject.toml
+      - name: Compile the Python wheel from a source archive
+        env:
+          SMKOV_BUILD_LAUNCHER: ccache
+          CXXFLAGS: -Wall -Wextra -pedantic
+        run: |
+          python -m pip install build
+          python -m build --outdir "$RUNNER_TEMP/smkov-dist" frontends/python
       - name: Show cache use
         run: ccache --show-stats

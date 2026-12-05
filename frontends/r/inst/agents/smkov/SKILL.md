@@ -11,6 +11,11 @@ See [Answering questions](#answering-questions) for the corresponding guides.
 
 ## Fit or supply transition rates
 
+- Use `sm_export_rate(fit, file)` to share a fitted numeric GLM or a
+  single-output `nnet` fit with Python, JACT, or the native engine. Set
+  `log_rate = TRUE` for networks trained on the log-rate. `sm_read_rate(file)`
+  reads portable rates as R transition functions. See `?sm_export_rate`.
+
 - For event counts and time at risk, fit a Poisson model with
   `sm_glm(events ~ predictors + offset(log(exposure)), family = poisson(), data = observations)`.
   Each fit uses exposure in the origin state for its transition. Keep exposure
@@ -29,7 +34,8 @@ See [Answering questions](#answering-questions) for the corresponding guides.
   `intensity_from_model()` accepts a compatible predictor and a feature
   function. For an expensive predictor, consider `sm_table_from_model()`
   with `sm_table_check()`, or `sm_predict()` for batched predictions. Use
-  `sm_xgboost()` for compatible saved boosters.
+  `sm_xgboost()` or `sm_read_rate()` for compatible boosters saved as
+  standard XGBoost JSON in any language.
 - Rate arguments declare inputs. `t` is elapsed projection time, `d` resets
   when entering a state, and `initial_duration` is the starting duration
   where it is unambiguous. Other arguments name columns of `data`, entries of
@@ -130,6 +136,9 @@ When working outside the repository, these paths are relative to
 |---|---|
 | Overview, installation, and refreshing the skill | `README.md`, `frontends/r/README.md` |
 | JAX models and GLMs in Python | `frontends/python/README.md` |
+| Fitted models across frontends | `docs/fitted-models.md` |
+| Run cross-language fitted model checks | `tests/integration/cross_language/README.md` |
+| Build frontend packages, check a routine change, or select an extended CI check | `docs/releasing.md` |
 | GLM fitting, predictor mapping, and rate tables | `frontends/r/vignettes/from-data.Rmd` |
 | Initial conditions, state occupancy, and duration filters | `frontends/r/vignettes/smkov.Rmd` |
 | Cashflow views, data frames, and interval filters | `frontends/r/vignettes/valuation.Rmd` |

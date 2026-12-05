@@ -59,6 +59,7 @@ struct Function {
     std::vector<double> x_owned;
     std::vector<double> par_owned;
     std::shared_ptr<const void> owner;
+    double scale = 1.0;
   };
 
   // An expression with the values of its data columns and parameters.

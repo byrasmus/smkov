@@ -36,17 +36,7 @@ inline void use_device(model::Execution& execution, SolveOptions options, SolveR
     }
     // Addresses are used again by later solves, so each solve has its own registry.
     IrRegistry functions;
-    for (const model::RowFunction& row : rows) {
-      GpuIrBinding binding;
-      binding.graph = *row.graph;
-      binding.out = row.out;
-      for (std::size_t i = 0; i < row.data_names.size(); ++i) {
-        binding.data_col[row.data_names[i]] = static_cast<int>(i);
-      }
-      binding.par_off = row.par_offsets;
-      binding.par_len = row.par_len;
-      functions.register_fn(row.fn, std::move(binding), row.par);
-    }
+    model::detail::register_rows(rows, functions);
     if (!program_directory.empty()) {
       global_runner().set_binary_cache_dir(program_directory);
     }

@@ -2,25 +2,22 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from os import PathLike, fspath
-from typing import Any
+from typing import IO, Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from . import _core
+from ._interpreter import UnsupportedFunctionError
 
-# Whether each supported objective has a log link.
-OBJECTIVES = {"count:poisson": True, "reg:squarederror": False, "survival:cox": True}
-NODE_ARRAYS = ("left_children", "right_children", "split_indices", "default_left")
 # The scores of this many nodes are held at once. More makes tracing faster and, when JAX runs
 # the function, uses more memory.
 BATCH_NODES = 512
-FLOAT_LIMIT = float(np.finfo(np.float32).max)
 
 
 @dataclass(frozen=True)
@@ -42,7 +39,7 @@ class _Trees:
     levels: tuple[_Level, ...]
     roots: np.ndarray  # positions among all scores, one per tree
 
-    def score(self, features: jax.Array) -> Any:
+    def tree_scores(self, features: jax.Array) -> Any:
         scores: Any = self.leaves
         for level in self.levels:
             value = features[..., level.feature]
@@ -53,7 +50,25 @@ class _Trees:
             new = jnp.where(goes_left, scores[..., level.left], scores[..., level.right])
             earlier = jnp.broadcast_to(scores, (*new.shape[:-1], scores.shape[-1]))
             scores = jnp.concatenate([earlier, new], axis=-1)
-        return scores[..., self.roots].sum(axis=-1)
+        return scores[..., self.roots]
+
+
+@dataclass(frozen=True)
+class BoundForest:
+    """A native fitted forest with positions of its solve covariates."""
+
+    handle: Any
+    columns: tuple[int, ...]
+    individuals: int
+    baseline: float
+    threads: int
+
+    def native(self, column: Callable[..., np.ndarray]) -> tuple[Any, ...]:
+        data = tuple(
+            np.ascontiguousarray(np.broadcast_to(column(position, (), True), (self.individuals,)))
+            for position in self.columns
+        )
+        return self.handle, data, (self.baseline, self.threads)
 
 
 @dataclass(frozen=True)
@@ -65,44 +80,101 @@ class XGBoostModel:
 
     objective: str
     features: tuple[str, ...]
-    _initial: float = field(repr=False)
-    _batches: tuple[_Trees, ...] = field(repr=False)
+    _handle: Any = field(repr=False)
+    _columns: tuple[str, ...] = field(repr=False)
+    _log_link: bool = field(repr=False)
+    _needs_baseline: bool = field(repr=False)
+    _nodes: tuple[Any, ...] = field(repr=False)
+
+    @cached_property
+    def _batches(self) -> tuple[_Trees, ...]:
+        _, roots, *nodes = self._nodes
+        feature, left, right = (np.frombuffer(part).astype(int) for part in nodes[:3])
+        default_left = np.frombuffer(nodes[3]) != 0
+        return _Forest(feature, left, right, default_left, np.frombuffer(nodes[4])).batches(
+            np.frombuffer(roots)
+        )
 
     def intensity(
         self,
-        features: Callable[..., Mapping[str, Any]],
+        features: Callable[..., Mapping[str, Any]] | None = None,
         baseline: float | Callable[..., Any] | None = None,
     ) -> Callable[..., jax.Array]:
         """The predictions as an intensity or payment of a JACT model.
 
-        ``features(t, d, **inputs)`` returns the value of each feature, shaped like any
-        other intensity. A missing value (NaN) follows the default branch of each split.
+        With no feature callback, names bind to time ``t``, duration ``d`` and named
+        individual covariates. smkov uses its native forest evaluator on CPU or OpenCL.
+        A callback can provide transformed features as in other JACT intensities.
+        A missing value (NaN) follows the default branch of each split.
 
         A ``survival:cox`` model predicts hazard ratios. It needs the ``baseline`` hazard, as a
         number or as a function like an intensity, on the scale of those ratios. Another model
         is multiplied by the baseline if there is one.
         """
-        if baseline is None and self.objective == "survival:cox":
+        if baseline is None and self._needs_baseline:
             raise ValueError(
                 "A survival:cox model predicts hazard ratios. Give the baseline hazard."
             )
 
+        direct = features is None
+
         def intensity(t: Any, d: Any, **inputs: Any) -> jax.Array:
-            values = features(t, d, **inputs)
-            missing = [name for name in self.features if name not in values]
+            values = (
+                {
+                    **{name: jnp.asarray(value)[..., None] for name, value in inputs.items()},
+                    "t": t,
+                    "d": d,
+                }
+                if features is None
+                else features(t, d, **inputs)
+            )
+            required = self._columns if direct else self.features
+            missing = [name for name in required if name not in values]
             if missing:
                 raise ValueError(f"The model needs a value for the feature '{missing[0]}'.")
-            columns = [jnp.asarray(values[name]) for name in self.features]
+            columns = [jnp.asarray(values.get(name, 0.0)) for name in self.features]
             stacked = jnp.stack(jnp.broadcast_arrays(*columns), axis=-1)
-            score = jnp.full(stacked.shape[:-1], self._initial)
+            dtype = jnp.float32 if direct else float
+            score = jnp.full(stacked.shape[:-1], self._nodes[0], dtype=dtype)
             for trees in self._batches:
-                score = score + trees.score(stacked)
-            rate = jnp.exp(score) if OBJECTIVES[self.objective] else score
+                contributions = trees.tree_scores(stacked)
+                if direct:
+                    score, _ = jax.lax.scan(
+                        lambda total, leaf: (total + leaf, None),
+                        score,
+                        jnp.moveaxis(contributions.astype(jnp.float32), -1, 0),
+                    )
+                else:
+                    score = score + contributions.sum(axis=-1)
+            score = score.astype(float)
+            rate = jnp.exp(score) if self._log_link else score
             if baseline is None:
                 return rate
             return rate * (baseline(t, d, **inputs) if callable(baseline) else baseline)
 
+        if direct and not callable(baseline):
+            scale = 1.0 if baseline is None else float(baseline)
+            if not np.isfinite(scale) or scale < 0:
+                raise ValueError("The baseline must be finite and non-negative.")
+            intensity._smkov_forest = (self, scale)
         return intensity
+
+    def _bind(
+        self, inputs: Mapping[str, Any], individuals: int, threads: int, scale: float
+    ) -> BoundForest:
+        names = {
+            path[0].key: i
+            for i, (path, _) in enumerate(jax.tree_util.tree_flatten_with_path(inputs)[0])
+            if len(path) == 1
+        }
+        columns = []
+        for name in self._columns:
+            if name not in names or np.shape(inputs[name]) not in ((), (individuals,)):
+                raise UnsupportedFunctionError(
+                    f"needs '{name}' as a numeric scalar or one value per individual"
+                )
+            columns.append(names[name])
+        return BoundForest(self._handle, tuple(columns), individuals, scale, threads)
 
 
 def read_xgboost(file: str | PathLike[str], features: Sequence[str] | None = None) -> XGBoostModel:
@@ -112,78 +184,25 @@ def read_xgboost(file: str | PathLike[str], features: Sequence[str] | None = Non
     output, numeric splits and the objective ``count:poisson``, ``reg:squarederror`` or
     ``survival:cox``. Train it so that its response is a rate per unit of the solver's time.
 
-    Splits decide as in XGBoost, which compares in single precision. The scores of the trees are
-    added in double precision. XGBoost adds them in single precision, so its own predictions can
-    differ in about the seventh digit.
+    The native evaluator and the direct JACT intensity use float32 splits and
+    add the trees in saved order. A custom feature callback uses the general JAX expression path.
 
     ``features`` names the inputs in model order. It is needed only if the file has no names.
     """
     label = f"XGBoost model '{fspath(file)}'"
-    with open(file, encoding="utf-8") as stream:
-        try:
-            document = json.load(stream)
-        except ValueError as error:
-            raise ValueError(f"{label}: could not read JSON. {error}") from None
-    try:
-        return _read(document, features, label)
-    except (KeyError, TypeError, AttributeError, OverflowError) as error:
-        raise ValueError(
-            f"{label}: expected a model saved by Booster.save_model() as JSON "
-            f"({type(error).__name__}: {error})."
-        ) from error
+    with open(file, "rb") as stream:
+        return _read_xgboost_stream(stream, features, label)
 
 
-def _read(document: Any, names: Sequence[str] | None, label: str) -> XGBoostModel:
-    learner = document["learner"]
-    booster = learner["gradient_booster"]
-    if booster["name"] != "gbtree":
-        raise ValueError(f"{label}: the booster must be 'gbtree', not {booster['name']!r}.")
-    objective = learner["objective"]["name"]
-    if objective not in OBJECTIVES:
-        raise ValueError(
-            f"{label}: the objective {objective!r} is not supported. Use one of "
-            f"{', '.join(OBJECTIVES)}."
-        )
-    parameters = learner["learner_model_param"]
-    if int(parameters["num_class"]) != 0 or int(parameters.get("num_target", 1)) != 1:
-        raise ValueError(f"{label}: only models with one output are supported.")
-    count = int(parameters["num_feature"])
-    features = tuple(learner.get("feature_names") or ()) if names is None else tuple(names)
-    if len(features) != count or not all(isinstance(name, str) and name for name in features):
-        raise ValueError(f"{label}: give the names of its {count} features in model order.")
-    # XGBoost 3.1 writes the intercept as a vector.
-    base = float(str(parameters["base_score"]).strip("[]"))
-    model = booster["model"]
-    if len(model["trees"]) != int(model["gbtree_model_param"]["num_trees"]):
-        raise ValueError(f"{label}: the number of trees differs from num_trees.")
-    if any(model["tree_info"]):
-        raise ValueError(f"{label}: only models with one output are supported.")
-    trees = tuple(
-        _node_arrays(tree, f"{label}: tree {index}") for index, tree in enumerate(model["trees"])
+def _read_xgboost_stream(
+    stream: IO[bytes], features: Sequence[str] | None, label: str
+) -> XGBoostModel:
+    if isinstance(features, str) or (features is not None and not len(features)):
+        raise ValueError("Give fitted feature names in model column order.")
+    names = () if features is None else tuple(features)
+    return XGBoostModel(
+        *_core.read_xgboost(stream.read(_core.xgboost_json_limit() + 1), names, label)
     )
-    initial, roots, *nodes = _core.pack_forest(trees, count, base, OBJECTIVES[objective], label)
-    feature, left, right = (np.frombuffer(part).astype(int) for part in nodes[:3])
-    default_left = np.frombuffer(nodes[3]) != 0
-    forest = _Forest(feature, left, right, default_left, np.frombuffer(nodes[4]))
-    return XGBoostModel(objective, features, initial, forest.batches(np.frombuffer(roots)))
-
-
-def _node_arrays(tree: Mapping[str, Any], label: str) -> tuple[Any, ...]:
-    """The arguments of ``pack_forest`` for a tree."""
-    parameters = tree["tree_param"]
-    size = int(parameters["num_nodes"])
-    if int(parameters.get("size_leaf_vector", 1)) > 1:
-        raise ValueError(f"{label}: only leaves with one score are supported.")
-    if tree.get("categories") or any(tree.get("split_type") or ()):
-        raise ValueError(f"{label}: categorical splits are not supported.")
-    arrays = [
-        np.asarray(tree[name], dtype=np.float64) for name in (*NODE_ARRAYS, "split_conditions")
-    ]
-    if any(array.shape != (size,) for array in arrays):
-        raise ValueError(f"{label}: each array must have {size} nodes.")
-    if not (np.isfinite(arrays[:4]).all() and (np.abs(arrays[4]) < FLOAT_LIMIT).all()):
-        raise ValueError(f"{label}: the numbers of the nodes must be finite.")
-    return (*arrays, int(parameters["num_deleted"]))
 
 
 @dataclass(frozen=True)

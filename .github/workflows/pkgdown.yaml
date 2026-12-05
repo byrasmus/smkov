@@ -30,8 +30,7 @@ jobs:
           working-directory: frontends/r
           extra-packages: any::pkgdown
           needs: website
-      - name: Install smkov
-        run: R CMD INSTALL --no-multiarch frontends/r
+      - uses: ./.github/actions/install-r
       - name: Build pkgdown site
         working-directory: frontends/r
         run: Rscript -e "pkgdown::build_site_github_pages(new_process = FALSE, install = FALSE)"

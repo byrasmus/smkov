@@ -21,7 +21,8 @@ results as you build the table. The [cashflow guide](https://byrasmus.github.io/
 covers formula views, interval filters, and weighted portfolio totals.
 
 If you already have rates, run the three-person portfolio included with the
-package. The same model and outputs are available in [C and C++](https://github.com/byrasmus/smkov/blob/main/examples/README.md).
+package. The same model and outputs are available in
+[Python, C++, and C](https://github.com/byrasmus/smkov#choose-your-interface).
 
 ```r
 library(smkov)
@@ -31,6 +32,13 @@ head(as.data.frame(res, what = "cashflows", portfolio = TRUE))
 ```
 
 ## Guides
+
+Use `sm_export_rate()` to send a fitted numeric GLM or single-output
+`nnet` model to Python, JACT, or the native engine. XGBoost boosters travel
+as standard JSON. `sm_read_rate()` accepts these files and scalar rate
+files fitted in R or Python. See
+[the R reference](https://byrasmus.github.io/smkov/reference/sm_export_rate.html)
+and [cross-language model exchange guide](https://github.com/byrasmus/smkov/blob/main/docs/fitted-models.md).
 
 | Task | Guide |
 |---|---|
@@ -56,10 +64,11 @@ Examples are available through `system.file("examples", package = "smkov")`.
 
 | Script | Shows |
 |---|---|
-| [`portfolio.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/portfolio.R) | The three-person portfolio shared with C and C++ |
+| [`portfolio.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/portfolio.R) | The three-person portfolio shared with Python, C++, and C |
 | [`glm.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/glm.R) | Fit rates with `sm_glm()` and `stats::glm()` and project with both |
 | [`gpu.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/gpu.R) | Inspect devices, require a GPU, and check agreement with the CPU |
 | [`neural-net.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/neural-net.R) | Use or tabulate predictions from a fitted network |
+| [`portable-rate.R`](https://github.com/byrasmus/smkov/blob/main/docs/fitted-models.md#project-one-fit-in-every-frontend) | Train a Poisson GLM or `nnet` in R and project the same fitted rate across frontends |
 | [`xgboost.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/xgboost.R) | Use a saved XGBoost ensemble |
 | [`disabilityhazards/`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/disabilityhazards/README.md) | Ship precompiled intensities in an R package |
 

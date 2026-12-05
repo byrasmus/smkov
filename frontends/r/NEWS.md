@@ -1,5 +1,16 @@
 # smkov (development version)
 
+- Intensities and payments compiled with `sm_r()` that compute the same expression
+  of time, duration and data evaluate it once per person and step in the generic
+  kernel, as in the other frontends. Two transitions and two payments that share
+  one field took 30 % less time with `options(smkov.kernel = "generic")`.
+
+- `sm_export_rate()` and `sm_read_rate()` exchange fitted numeric rates with
+  Python, JACT, and the native C and C++ interfaces. Export supports numeric
+  GLMs and single-output `nnet` fits, including networks with skip connections.
+  Supported XGBoost boosters exchange their standard JSON model files with
+  R, Python, C++ and C through a shared native reader.
+
 - New Python package in `frontends/python/` of the repository. It runs
   multi-state models written with JAX on the same engine as this package and fits
   GLMs for their intensities.

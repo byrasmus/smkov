@@ -581,6 +581,22 @@
     .Call(`_smkov_sm_state_frame`, times, individuals, states, ids, with_id, values, points, weights, portfolio, recordings, individuals_sel, states_sel, id_first)
 }
 
+.sm_rate_file_limit <- function() {
+    .Call(`_smkov_sm_rate_file_limit`)
+}
+
+.sm_encode_rate <- function(graph, out, captures) {
+    .Call(`_smkov_sm_encode_rate`, graph, out, captures)
+}
+
+.sm_encode_rate_network <- function(inputs, offsets, connections, weights, activations, output, log_rate) {
+    .Call(`_smkov_sm_encode_rate_network`, inputs, offsets, connections, weights, activations, output, log_rate)
+}
+
+.sm_decode_rate <- function(bytes) {
+    .Call(`_smkov_sm_decode_rate`, bytes)
+}
+
 .sm_report_classify <- function(all_fused, limitations) {
     .Call(`_smkov_sm_report_classify`, all_fused, limitations)
 }
@@ -669,8 +685,12 @@
     .Call(`_smkov_sm_cashflow_frame`, times, horizons, individuals, ids, leaves, leaf_views, leaf_components, leaf_streamed, weights, portfolio, from, to, individuals_sel, steps_per_unit)
 }
 
-.sm_xgboost_build <- function(trees, features, base, log_link, label) {
-    .Call(`_smkov_sm_xgboost_build`, trees, features, base, log_link, label)
+.sm_xgboost_json_limit <- function() {
+    .Call(`_smkov_sm_xgboost_json_limit`)
+}
+
+.sm_xgboost_read <- function(bytes, features, label) {
+    .Call(`_smkov_sm_xgboost_read`, bytes, features, label)
 }
 
 .sm_xgboost_pointers <- function() {

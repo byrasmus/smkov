@@ -125,6 +125,20 @@ class Evaluator {
     return lo <= v && (v < hi || hi == kInf);
   }
 
+  template <class Active, class Node>
+  static inline void remember_tree(Active* rows, std::size_t& count, float& prefix,
+                                   const Node* root, bool fixed, float value) {
+    // Float32 addition is order-sensitive. Only a fixed prefix can be folded
+    // before visiting duration-dependent trees.
+    if (fixed && count == 0) {
+      prefix += value;
+      return;
+    }
+    auto& tree = rows[count++];
+    tree.root = fixed ? nullptr : root;
+    tree.val = value;
+  }
+
  public:
   explicit Evaluator(const double* par)
       : trees_(static_cast<std::size_t>(par[0])),
@@ -167,8 +181,8 @@ class Evaluator {
     return log_link_ ? smkov::math::exp(static_cast<double>(margin)) : static_cast<double>(margin);
   }
 
-  // Row evaluation: hoist all covariate and time splits once per row, fold
-  // duration-free trees into base_margin, and maintain per-tree duration
+  // Row evaluation: hoist covariate and time splits once per row, fold the
+  // fixed prefix in tree order, and maintain per-tree duration
   // intervals using compact 16B nodes so only crossed trees re-traverse.
   void predict_row(double t, const double* d, int n, const double* x, double* out) const {
     if (n <= 0)
@@ -219,11 +233,7 @@ class Evaluator {
     for (std::size_t tree = 0; tree < n_trees; ++tree) {
       const detail::CompactNode* node =
           detail::compact_advance_xt(cnodes, croots[tree], tf, t_nan, x);
-      if (node->code == kLeaf) {
-        base_margin += node->val;
-      } else {
-        active[n_active++].root = node;
-      }
+      remember_tree(active, n_active, base_margin, node, node->code == kLeaf, node->val);
     }
 
     if (n_active == 0) {
@@ -242,6 +252,10 @@ class Evaluator {
     float margin = base_margin;
     for (std::size_t i = 0; i < n_active; ++i) {
       ActiveD& a = active[i];
+      if (a.root == nullptr) {
+        margin += a.val;
+        continue;
+      }
       a.val = detail::compact_leaf_d(cnodes, a.root, tf, df, x, a.lo, a.hi);
       a.is_nan = d_nan;
       if (!d_nan) {
@@ -269,6 +283,10 @@ class Evaluator {
       margin = base_margin;
       for (std::size_t i = 0; i < n_active; ++i) {
         ActiveD& a = active[i];
+        if (a.root == nullptr) {
+          margin += a.val;
+          continue;
+        }
         if (!interval_contains(df, d_nan, a.lo, a.hi, a.is_nan)) {
           a.val = detail::compact_leaf_d(cnodes, a.root, tf, df, x, a.lo, a.hi);
           a.is_nan = d_nan;
@@ -288,7 +306,7 @@ class Evaluator {
   }
 
   // Point-list evaluation (along initial point masses): hoist covariate jumps
-  // once, fold covariate-only trees into base_margin, and maintain per-tree
+  // once, fold the fixed prefix in tree order, and maintain per-tree
   // (t, d) validity boxes.
   void predict_points(const double* t, const double* d, int n, const double* x, double* out) const {
     if (n <= 0)
@@ -316,11 +334,8 @@ class Evaluator {
     std::size_t n_active = 0;
     for (std::size_t tree = 0; tree < trees_; ++tree) {
       const double* node = advance_x(node_at(roots_[tree]), x);
-      if (static_cast<int>(node[0]) == kLeaf) {
-        base_margin += static_cast<float>(node[4]);
-      } else {
-        active[n_active++].root = node;
-      }
+      remember_tree(active, n_active, base_margin, node, static_cast<int>(node[0]) == kLeaf,
+                    static_cast<float>(node[4]));
     }
 
     if (n_active == 0) {
@@ -344,6 +359,10 @@ class Evaluator {
     float margin = base_margin;
     for (std::size_t i = 0; i < n_active; ++i) {
       ActiveTD& a = active[i];
+      if (a.root == nullptr) {
+        margin += a.val;
+        continue;
+      }
       a.val = leaf_td(a.root, tf, df, x, a.t_lo, a.t_hi, a.d_lo, a.d_hi);
       a.t_nan = t_nan;
       a.d_nan = d_nan;
@@ -382,6 +401,10 @@ class Evaluator {
       margin = base_margin;
       for (std::size_t i = 0; i < n_active; ++i) {
         ActiveTD& a = active[i];
+        if (a.root == nullptr) {
+          margin += a.val;
+          continue;
+        }
         if (!interval_contains(tf, t_nan, a.t_lo, a.t_hi, a.t_nan) ||
             !interval_contains(df, d_nan, a.d_lo, a.d_hi, a.d_nan)) {
           a.val = leaf_td(a.root, tf, df, x, a.t_lo, a.t_hi, a.d_lo, a.d_hi);

@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "smkov/xgboost.h"
+#include "smkov/xgboost_json.h"
 
 namespace {
 
@@ -44,9 +45,21 @@ void check_near(float threshold) {
   }
 }
 
+void check_rejected_json() {
+  for (const char* json : {"[\"short\\u0\"]", "{\"learner\":{},\"learner\":{}}", "{\"a\":[1,]}"}) {
+    try {
+      smkov::xgboost::read_saved_json(json);
+    } catch (const smkov::error&) {
+      continue;
+    }
+    throw std::runtime_error("accepted a malformed XGBoost JSON document");
+  }
+}
+
 }  // namespace
 
 int main() {
+  check_rejected_json();
   using limits = std::numeric_limits<float>;
   for (float threshold : {0.0F, -0.0F, 1.0F, -1.0F, 65.0F, 0.1F, limits::min(), -limits::min(),
                           limits::denorm_min(), -limits::denorm_min()}) {

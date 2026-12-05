@@ -11,11 +11,14 @@
 
 #include "smkov/ir.h"
 #include "smkov/jit.h"
+#include "smkov/rate_file.h"
 #include "smkov/runtime/builtin_kernels.h"
 #include "smkov/runtime/compiler_diagnostics.h"
 #include "smkov/runtime/ir_cache.h"
 #include "smkov/runtime/native_block.h"
+#include "smkov/runtime/xgboost_model.h"
 #include "smkov/solve.h"
+#include "smkov/xgboost_json.h"
 
 SMKOV_DEFINE_BUILTIN_KERNELS()
 
@@ -43,6 +46,9 @@ struct smkov_v1_bound_fn {
   explicit smkov_v1_bound_fn(model::Function fn) : value(std::move(fn)) {}
 
   model::Function value;
+};
+struct smkov_v1_xgboost {
+  std::shared_ptr<const smkov::xgboost::BuiltForest> forest;
 };
 
 namespace {
@@ -322,6 +328,21 @@ int32_t smkov_v1_ir_create(smkov_v1_ir** out, char* message, size_t message_size
   return invoke(out, message, message_size, [] { return std::make_unique<smkov_v1_ir>(); });
 }
 
+int32_t smkov_v1_ir_decode_rate(const char* bytes, size_t byte_count, smkov_v1_ir** out,
+                                int32_t* out_node, char* message, size_t message_size) {
+  if (out_node)
+    *out_node = -1;
+  return invoke(out, message, message_size, [&] {
+    if (!bytes || byte_count == 0 || !out_node)
+      smkov::fail("A rate file byte buffer and an output node destination are required.");
+    auto rate = smkov::ir::decode_rate({bytes, byte_count});
+    auto handle = std::make_unique<smkov_v1_ir>();
+    handle->graph = std::move(rate.g);
+    *out_node = rate.out.front();
+    return handle;
+  });
+}
+
 void smkov_v1_ir_free(smkov_v1_ir* ir) {
   std::unique_ptr<smkov_v1_ir> owner(ir);
 }
@@ -516,6 +537,49 @@ smkov_v1_function smkov_v1_bound_function(const smkov_v1_bound_fn* fn) {
     return {0.0, 0u, nullptr, nullptr};
   }
   return {0.0, fn->value.axes, &bound_eval_sentinel, const_cast<smkov_v1_bound_fn*>(fn)};
+}
+
+int32_t smkov_v1_xgboost_read(const char* bytes, size_t byte_count, const char* const* features,
+                              size_t feature_count, smkov_v1_xgboost** out, char* message,
+                              size_t message_size) {
+  return invoke(out, message, message_size, [&] {
+    if (!bytes || byte_count == 0)
+      smkov::fail("A saved XGBoost JSON model is required.");
+    const auto saved = smkov::xgboost::read_saved_json({bytes, byte_count},
+                                                       names(features, feature_count, "feature"));
+    auto handle = std::make_unique<smkov_v1_xgboost>();
+    handle->forest = std::make_shared<smkov::xgboost::BuiltForest>(smkov::xgboost::build_forest(
+        saved.packed, saved.features, saved.base_score, saved.log_link, false));
+    return handle;
+  });
+}
+
+void smkov_v1_xgboost_free(smkov_v1_xgboost* model) {
+  std::unique_ptr<smkov_v1_xgboost> owner(model);
+}
+
+size_t smkov_v1_xgboost_columns(const smkov_v1_xgboost* model) {
+  return model ? model->forest->data_names.size() : 0;
+}
+
+const char* smkov_v1_xgboost_column(const smkov_v1_xgboost* model, size_t index) {
+  return index < smkov_v1_xgboost_columns(model) ? model->forest->data_names[index].c_str()
+                                                 : nullptr;
+}
+
+int32_t smkov_v1_bind_xgboost(const smkov_v1_xgboost* model, const double* const* columns,
+                              size_t column_count, int32_t individuals, double baseline,
+                              int32_t threads, smkov_v1_bound_fn** out, char* message,
+                              size_t message_size) {
+  return invoke(out, message, message_size, [&] {
+    if (!model)
+      smkov::fail("A fitted XGBoost model handle is required.");
+    check_array(columns, column_count, "XGBoost covariates");
+    const auto data = column_count ? std::vector<const double*>(columns, columns + column_count)
+                                   : std::vector<const double*>{};
+    return std::make_unique<smkov_v1_bound_fn>(
+        model::bind_xgboost(model->forest, data, individuals, baseline, threads));
+  });
 }
 
 const char* smkov_v1_jit_arch(void) {

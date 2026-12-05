@@ -8,7 +8,7 @@ the repository layout, user-experience principles, language code standards
 
 - **Questions and bug reports:** Use [GitHub Issues](https://github.com/byrasmus/smkov/issues).
   For a bug, include a minimal reproducible example (reprex),
-  your `sessionInfo()` or compiler version, and the expected vs. actual result.
+  your Python, R, or compiler version, and the expected vs. actual result.
 - **Documentation & examples:** Clarifications, vignettes, and worked
   multi-state examples (biostatistics, health economics, insurance,
   reliability, credit/LTV) are always welcome.
@@ -41,6 +41,12 @@ user-facing errors. It evaluates R functions and traces them into
 `smkov::ir`, adapts buffer views, manages R object lifetimes and interrupts,
 and handles CRAN packaging and `sm_precompile()`. Put reusable code in the
 native layer that owns its contract. See the [dependency rules](docs/architecture.md#4-dependency-direction).
+
+The Python package owns the JACT adapter, JAX expression translation,
+Python data conversion and wheel assembly. Validate the package from its
+source archive and test the installed wheel against reference results.
+The [release guide](docs/releasing.md#python-distribution) gives the commands.
+Each interface has an [agent skill and shared example](README.md#choose-your-interface).
 
 The R package ships a byte-identical merge of the native headers under
 `frontends/r/inst/include/smkov/` for CRAN source builds. Edit each header
@@ -239,9 +245,9 @@ the fused kernel.
   - In GPU code, prefix memory spaces to prevent host/device confusion:
     `d_` (device), `h_` (pinned host), `s_` (shared/local), `*_kernel` (kernels).
 - **Modularity & zero-overhead header splitting:**
-  - Keep public headers under ~500 lines. Split large implementations into
-    private inline sub-headers under `detail/` (still header-only and inlined in
-    the same translation unit → 0 ns overhead).
+  - Aim for public headers of about 500 lines or fewer. Longer headers are
+    acceptable when they keep related public declarations together. Split
+    large private implementations into inline headers under `detail/`.
   - Never split a hot SIMD/GPU inner loop across separate `.cpp` translation
     units if it breaks `SM_INLINE` or introduces call overhead.
 - **Hot-path performance & safety:**
@@ -290,7 +296,9 @@ it exists — if it cannot defend its value, delete or merge it.**
   that lock internal call patterns without a user contract.
 - **Test at the smallest layer that catches the bug:**
   - Shared contracts → the owning layer in `tests/`. Cross-layer checks go in `tests/integration/`.
-  - Documented user behavior → exported R / C++ / C API.
+  - File exchange between frontends → [cross-language integration tests](tests/integration/cross_language/README.md).
+    Drive the public examples with trained model artifacts and compare with an independent oracle.
+  - Documented user behavior → public API of the relevant frontend.
   - Internal tests → *only* for invariants invisible in the final result (ABI
     safety, IR layout, cache reuse, work counters).
   - Expensive package-building / toolchain integration → guarded slow test tier.
@@ -333,8 +341,8 @@ Pandoc available. Then run:
 Rscript --vanilla tests/docs/render.R
 ```
 
-Run this check before pushing. It executes the GitHub and R package
-quickstarts and the bundled agent skill's example. It renders every tracked
+Run this check before pushing. It executes the R quickstarts and the
+installed R skill's example. It renders every tracked
 or unignored `.qmd` and `.Rmd` in temporary directories and checks for
 visible results. Vignettes assert
 model properties such as mass conservation, fitted rates, or totals.
@@ -348,15 +356,14 @@ Use `--workers=1` for serial diagnosis, `--kind=quarto` or
 runtime C++ examples. Set `SMKOV_QUARTO` if Quarto is outside `PATH`.
 R CMD check also runs the vignette assertions when it builds them.
 
-Update the [bundled agent skill](frontends/r/inst/agents/smkov/SKILL.md)
-when the public workflow, options, or document locations change. Keep API
-details in the help and guides. The documentation check verifies the
-installed skill against its source and checks that its references resolve
-and cover every package vignette and notebook in `docs/`. Package tests verify
-its exported API references and the install and refresh commands.
+Update the [relevant frontend skill](README.md#choose-your-interface) when
+public workflows, options, or documentation paths change. The R documentation
+check verifies the installed skill, its guide routes, and its example. The
+Python distribution check verifies the installed skill and runs a bundled
+example against the installed extension.
 
-Keep the README examples runnable from a fresh R session. When changing
-the fit-and-project example, regenerate its figure from the actual output.
+Keep the README examples runnable in the documented environment. When
+changing the R fit-and-project example, regenerate its figure from the actual output.
 
 ```sh
 Rscript --vanilla tests/docs/readmes.R --figure .github/assets/smkov-quickstart-output.png
@@ -389,6 +396,7 @@ Rscript --vanilla tests/docs/readmes.R --figure .github/assets/smkov-quickstart-
    pytest frontends/python
    ruff format --check frontends/python && ruff check frontends/python
    ```
+   For packaging changes, also run the [installed wheel checks](docs/releasing.md#python-distribution).
 6. **Published timings:** Refresh the [paired benchmark](docs/benchmark.md)
    after changes that could affect a workload shown in the README. Run
    `Rscript --vanilla benchmarks/benchmark.R --check` to verify the evidence and table.

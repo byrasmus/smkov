@@ -27,7 +27,7 @@ Depends: R (>= 4.3.0)
 Imports: Rcpp, graphics, stats
 LinkingTo: Rcpp
 SystemRequirements: C++17
-Suggests: testthat (>= 3.0.0), jsonlite, knitr, MASS, nnet, processx, rmarkdown, withr
+Suggests: testthat (>= 3.0.0), jsonlite, knitr, MASS, nnet, processx, rmarkdown, withr, xgboost
 Config/testthat/edition: 3
 VignetteBuilder: knitr
 Roxygen: list(markdown = TRUE)

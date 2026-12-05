@@ -81,6 +81,14 @@ def test_neural_net_example_learns_the_rate():
     assert np.mean(np.abs(np.log(rate / scope["true_rate"]))) < 0.1
 
 
+def test_rate_table_example_clamps_and_interpolates_healthy_mortality():
+    scope = run("rate_tables.py")
+    age = np.array([18.0, 20.0, 22.5, 65.0, 100.0, 105.0])
+    expected = np.interp(age, scope["AGES"], scope["healthy_rates"])
+    actual = scope["healthy_death"](0.0, 0.0, age=jnp.asarray(age))
+    np.testing.assert_allclose(actual[:, 0], expected, rtol=1e-14)
+
+
 def test_xgboost_example_gives_the_numbers_of_r():
     result = run("xgboost_cox.py")["result"]
     # From inst/examples/xgboost.R, which adds the scores in single precision.

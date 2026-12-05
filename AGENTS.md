@@ -13,12 +13,12 @@ defines the Git workflow for people and agents.
 - Never merge a pull request from another contributor, or enable auto-merge on
   it, before the maintainer (`byrasmus`) has approved the merge.
 - Add a regression test for bug fixes. Use the smallest relevant native or
-  R contract test while developing. Run the required checks before requesting
+  frontend contract test while developing. Run the required checks before requesting
   review. Attach exact commands, results, and any unverified platforms.
 - Keep shared algorithms in their owning native layer. Sync the R header
   mirror with `Rscript frontends/r/tools/sync-core.R`. For hot-path changes,
   measure against the base on identical inputs and check numerical parity.
-- Update executable examples, help pages, and the bundled agent guide with
+- Update executable examples, help pages, and the relevant frontend skill with
   public behavior changes. Add user-visible changes under
   `# smkov (development version)` in R NEWS.
 - Use a separate reviewer agent for release pull requests. Give it the diff
@@ -38,6 +38,20 @@ messages, examples, documentation and tests.
   names and types of its language. If one frontend has to wait, add the gap and the reason to
   the [coverage table](docs/architecture.md#frontend-coverage) in the same change. Close a
   gap before you add a feature that makes it wider.
+- **One skill per frontend.** Maintain a distinct `SKILL.md` for R, Python,
+  C++ and C with that frontend's APIs, executable examples and diagnostics.
+  Link all four from the project README. Ship the R and Python skills in
+  their packages and verify their runnable examples against installed artifacts.
+- **Portable fitted models.** Train a supported model once and load it in every frontend with
+  the same input schema and numeric behavior. Share the format, native reader and evaluator.
+  Reuse a stable standard format when it preserves the fit, as XGBoost model JSON does. Test
+  exchange in both directions for frontends that train models and measure imported models on
+  every supported backend.
+- **Cross-language integration.** Keep producer-to-consumer contracts in
+  `tests/integration/cross_language/`. Exercise the public examples with files produced by
+  real training runs. Compare imported predictions with the training library and projections
+  with an independent oracle. Extend this check when adding an exchange format or a supported
+  model family, and test that an incompatible file is rejected by every reader.
 - **One way to run a function.** A frontend translates the functions of its language to a
   `smkov::ir::Graph` and hands it to the runtime with its data and parameters.
   `compiler/` and `runtime/` own the passes, the machine code, the bytecode, the OpenCL source
@@ -46,6 +60,11 @@ messages, examples, documentation and tests.
 - **Same numbers.** The same model and inputs give the same results in every frontend.
   Shared workflows have an example per language with the same model, inputs and
   expected values, and a change updates all of them.
+- **Same speed on every supported platform.** Give every frontend equal priority on
+  Windows, Linux and macOS with both CPU and OpenCL GPU. Compare end-to-end timings
+  on the same hardware, operating system and backend with identical model, inputs,
+  precision, threads and execution settings. Measure startup and warm calls separately.
+  Treat reproducible frontend slowdowns outside measurement noise as regressions.
 - **Same evidence.** Test the shared behavior once in the native layer, and test in each
   frontend that its own path reaches it: the graph ran as machine code where the
   platform has it, and the kernel or GPU was used when it was requested.

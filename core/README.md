@@ -8,13 +8,14 @@ generation and `runtime/` for solve orchestration and OpenCL execution.
 See [docs/method.md](../docs/method.md) for the mathematical scheme and
 [docs/architecture.md](../docs/architecture.md) for the header layout and
 dependency graph. The [C and C++ guide](../examples/README.md) shows how to
-link the native targets and run the examples.
+link the native targets and run the examples. The native agent skills cover
+[C++](agents/smkov-cpp/SKILL.md) and [C](../abi/agents/smkov-c/SKILL.md).
 
 The [native GLM interface](include/smkov/glm.h) fits structured designs on
 the threaded CPU. The [OpenCL GLM runtime](../runtime/include/smkov/gpu/glm_opencl.h)
-adds device dispatch. In R,
-[the fit-to-projection guide](../frontends/r/vignettes/from-data.Rmd) shows
-how `sm_glm()` and `glm_to_r()` connect fitted rates to the solver.
+adds device dispatch. The [Python quickstart](../frontends/python/README.md#from-data-to-a-projection)
+and [R fit-to-projection guide](../frontends/r/vignettes/from-data.Rmd) show
+how each frontend connects fitted rates to the solver.
 
 ## Interfaces
 
@@ -87,6 +88,20 @@ when a float64 OpenCL GPU is present, checks elementwise CPU/GPU agreement
 to `1e-12` and rejects non-finite results.
 
 ## Versioned C ABI
+
+For fitted rate files produced in R or Python, C++ clients can call
+`smkov::ir::decode_rate()` from `smkov/rate_file.h`, then pass the returned
+graph and output to `smkov::model::IrFunction`. C clients can call
+`smkov_v1_ir_decode_rate()` and pass the returned handle and node ID to
+`smkov_v1_bind_ir()` or `smkov_v1_ir_compile()`. Bind the file's numeric
+covariates by name. The projection supplies `t` and `d` when used.
+The compiler's `smkov::ir::encode_rate_network()` can also export a fitted
+feed-forward network from C++ using named inputs and ordered connections.
+
+For standard XGBoost JSON, use `smkov::xgboost::read_saved_json()` followed
+by `build_forest()` and `smkov::model::bind_xgboost()` in C++. In C, open the JSON
+bytes with `smkov_v1_xgboost_read()`, bind the ordered covariate columns with
+`smkov_v1_bind_xgboost()`, and pass the result to `smkov_v1_bound_function()`.
 
 [`abi/include/smkov/c_api.h`](../abi/include/smkov/c_api.h) defines the stable v1
 pointer/count descriptors, status codes, cancellation hooks, and handle

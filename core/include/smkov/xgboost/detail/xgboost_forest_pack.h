@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <functional>
 #include <limits>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -167,6 +168,16 @@ inline Packed pack(const std::vector<Tree>& trees, const int* features, int n_fe
                                         seen, p.nodes));
   }
   return p;
+}
+
+inline Packed pack(const std::vector<Tree>& trees, const std::vector<std::string>& features,
+                   const char* label) {
+  std::vector<int> first;
+  first.reserve(features.size());
+  std::unordered_map<std::string, int> names;
+  for (const auto& name : features)
+    first.push_back(names.emplace(name, static_cast<int>(first.size())).first->second);
+  return pack(trees, first.data(), static_cast<int>(first.size()), label);
 }
 
 // The parameter block of a forest: tree count, intercept, log-link flag, jump

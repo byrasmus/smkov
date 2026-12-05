@@ -9,6 +9,21 @@ class Buffer:
 BUILD_COMPILER: str
 
 def default_threads() -> int: ...
+def rate_limits() -> tuple[int, int]: ...
+def encode_rate(nodes: tuple[Any, ...], output: int, /) -> bytes: ...
+def encode_rate_network(
+    inputs: tuple[str, ...],
+    offsets: Any,
+    connections: Any,
+    weights: Any,
+    activations: tuple[str, ...],
+    output: int,
+    log_rate: bool,
+    /,
+) -> bytes: ...
+def decode_rate(
+    data: bytes, /
+) -> tuple[tuple[tuple[str, tuple[int, ...], float | None, str | None], ...], int]: ...
 def fit_glm(
     design: tuple[Any, ...],
     response: Any,

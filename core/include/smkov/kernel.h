@@ -36,6 +36,9 @@ extern "C" {
 // durations d[0..n), covariates x and parameters par, written to out[0..n).
 typedef void (*sm_kernel_row_fn)(double t, const double* d, int n, const double* x,
                                  const double* par, double* out);
+// Several rows of one compiled module: row o goes to out[o * out_stride + k].
+typedef void (*sm_kernel_multi_row_fn)(double t, const double* d, int n, const double* x,
+                                       const double* par, double* out, int out_stride);
 
 // value(b, n, k) = p[b * sb + n * sn + k * sk]
 typedef struct {
@@ -209,31 +212,50 @@ SM_INLINE bool same_duration(double a, double b) {
   return a == b && (a != 0.0 || std::signbit(a) == std::signbit(b));
 }
 
-// Call a native row on the distinct regular durations and, when different,
-// the tail. On the solver grids any tail equal to an active regular duration
+// Call native rows on the distinct regular durations and, when different, the
+// tail. On the solver grids any tail equal to an active regular duration
 // equals the last distinct one. `tail` is -1 when there is no tail cell.
+// `row(d, n, out, stride)` writes `outputs` rows of n values, row o at
+// out + o * stride; here `out` holds them `stride` cells apart. The packed
+// buffers hold one more cell than the regular ones, times `outputs`.
 // Return the number of input points sent to the native function.
-SM_INLINE int native_duration_row(sm_kernel_row_fn fn, double t, const double* d, const double* x,
-                                  const double* par, int active, int distinct, int tail,
-                                  double* out, double* packed_d, double* packed_out) {
+template <class Row>
+SM_INLINE int native_duration_rows(const Row& row, const double* d, int active, int distinct,
+                                   int tail, int outputs, int stride, double* out, double* packed_d,
+                                   double* packed_out) {
   const bool share_tail = tail >= 0 && same_duration(d[tail], d[distinct - 1]);
   const bool need_tail = tail >= 0 && !share_tail;
   const int points = distinct + need_tail;
   if (!need_tail || distinct == tail) {
-    fn(t, d, points, x, par, out);
+    row(d, points, out, stride);
   } else {
     std::memcpy(packed_d, d, sizeof(double) * distinct);
     packed_d[distinct] = d[tail];
-    fn(t, packed_d, points, x, par, packed_out);
-    std::memcpy(out, packed_out, sizeof(double) * distinct);
-    out[tail] = packed_out[distinct];
+    row(packed_d, points, packed_out, points);
+    for (int o = 0; o < outputs; ++o) {
+      std::memcpy(out + o * stride, packed_out + o * points, sizeof(double) * distinct);
+      out[o * stride + tail] = packed_out[o * points + distinct];
+    }
   }
-  const double last = out[distinct - 1];
-  if (share_tail)
-    out[tail] = last;
-  for (int k = distinct; k < active; ++k)
-    out[k] = last;
+  for (int o = 0; o < outputs; ++o) {
+    double* values = out + o * stride;
+    const double last = values[distinct - 1];
+    if (share_tail)
+      values[tail] = last;
+    for (int k = distinct; k < active; ++k)
+      values[k] = last;
+  }
   return points;
+}
+
+// One native row: native_duration_rows() with a single output.
+SM_INLINE int native_duration_row(sm_kernel_row_fn fn, double t, const double* d, const double* x,
+                                  const double* par, int active, int distinct, int tail,
+                                  double* out, double* packed_d, double* packed_out) {
+  const auto row = [&](const double* at, int n, double* values, int) {
+    fn(t, at, n, x, par, values);
+  };
+  return native_duration_rows(row, d, active, distinct, tail, 1, 0, out, packed_d, packed_out);
 }
 
 // Small-argument threshold for the polynomial expm1. For 0 <= x < 0.125 the

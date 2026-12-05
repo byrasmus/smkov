@@ -3,6 +3,7 @@
 #ifndef SMKOV_DETAIL_MODEL_SOLVE_ENGINE_H
 #define SMKOV_DETAIL_MODEL_SOLVE_ENGINE_H
 
+#include "../row_groups.h"
 #include "../thread_calibration.h"
 #include "model_solve_native.h"
 #include "model_solve_types.h"
@@ -33,8 +34,24 @@ using EventValues = std::function<std::vector<double>(int component, int payment
 struct Solution {
   Planned plan;
   std::unique_ptr<batch::Batch> batch;
+  runtime::RowGroupStore row_groups;  // before the solver, which reads it
   std::unique_ptr<Solver> solver;
 };
+
+// The IR graph behind each compiled row, by its function and parameter pointers.
+inline void register_rows(const std::vector<RowFunction>& rows, gpu::IrRegistry& functions) {
+  for (const RowFunction& row : rows) {
+    gpu::GpuIrBinding binding;
+    binding.graph = *row.graph;
+    binding.out = row.out;
+    for (std::size_t i = 0; i < row.data_names.size(); ++i) {
+      binding.data_col[row.data_names[i]] = static_cast<int>(i);
+    }
+    binding.par_off = row.par_offsets;
+    binding.par_len = row.par_len;
+    functions.register_fn(row.fn, std::move(binding), row.par);
+  }
+}
 
 // Solve `d` for B individuals. `mass` and `d0` give each initial state's
 // point mass and its duration (one value or one per individual); `output`
@@ -132,6 +149,11 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
     o.need_density = plan::needs_density(output);
   }
   ModelSpec spec = b.assemble(state_answers, task_answers, o);
+  if (!rows.empty()) {
+    gpu::IrRegistry functions;
+    register_rows(rows, functions);
+    runtime::group_rows(spec, functions, s.row_groups);
+  }
   spec.stop_step = stop_steps;
   s.solver = std::make_unique<Solver>(spec);
   const auto run_cpu = [&](int threads) {
@@ -178,7 +200,10 @@ inline ExprSpec tabulate(const Function& fn, const batch::Context& ctx, SolveSto
     storage.owners.push_back(fn.native_binding);
     const NativeCall call{nb.row_fn, nb.points_fn, nullptr, nb.x,
                           nb.x_len,  nb.nx,        nb.par,  nb.par_len};
-    return {{{bind_native_factor(call, fn.axes, 1.0, nb.owner, ctx, threads, storage)}}};
+    auto forest = bind_native_factor(call, fn.axes, 1.0, nb.owner, ctx, threads, storage);
+    if (nb.scale != 1.0)
+      return {{{constant_factor(nb.scale, storage), forest}}};
+    return {{{forest}}};
   }
   FactorSpec factor;
   if (!fn.evaluate) {
