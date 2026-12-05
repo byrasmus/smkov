@@ -114,7 +114,7 @@ def _native_functions(program: Program, inputs: tuple[Any, ...]) -> Callable[[Am
                 )
         return columns[key]
 
-    return lambda amount: amount if isinstance(amount, float) else amount.native(column)
+    return lambda amount: amount if isinstance(amount, int | float) else amount.native(column)
 
 
 def _native_payment(payment: Payment, native: Callable[[Amount], Any], events: list[Any]) -> Any:
@@ -294,6 +294,7 @@ def result_structure(program: Program, dtype: Any) -> jact.ModelResult[Any]:
         if program.callback is None:
             probability = _probability(program, arrays)
         else:
+            callback = program.callback
             # The records of the engine output, as a callback receives them.
             cells = program.probability == PROBABILITY_TYPES[prob.Full]
             kept = {"point_mass", "density" if cells else "density_marginal"}
@@ -303,7 +304,7 @@ def result_structure(program: Program, dtype: Any) -> jact.ModelResult[Any]:
             with jax.enable_x64(True):
                 probability = jax.eval_shape(
                     lambda values: run_callback(
-                        program.callback, program.reachable, program.initial_states, values
+                        callback, program.reachable, program.initial_states, values
                     ),
                     records,
                 )

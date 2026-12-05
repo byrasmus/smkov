@@ -20,7 +20,7 @@ from ._terms import Number, SplineTerm
 from ._xgboost import XGBoostModel, _read_xgboost_stream
 
 if TYPE_CHECKING:
-    from torch import nn
+    from torch import nn  # pyright: ignore[reportMissingImports]  # the optional `torch` extra
     from xgboost import Booster, XGBModel
 
 # These are bindings of scalar IR operations to JAX primitives. The native
@@ -72,6 +72,7 @@ class FittedRate:
         values = []
         for op, args, value, name in self._nodes:
             if op == "leaf":
+                assert name is not None
                 found = features[name]
             elif op == "const":
                 found = value
@@ -155,8 +156,8 @@ def export_rate(
     interpreter = Interpreter()
     leaves = [object_array([interpreter.graph.leaf(name)], ()) for name in names]
     with jax.enable_x64(True):
-        inputs = [jax.ShapeDtypeStruct((), np.float64) for _ in names]
-        traced = jax.make_jaxpr(prediction)(*inputs)
+        shapes = [jax.ShapeDtypeStruct((), np.float64) for _ in names]
+        traced = jax.make_jaxpr(prediction)(*shapes)
         try:
             (output,) = interpreter.run(traced.jaxpr, traced.consts, leaves)
         except UnsupportedFunctionError as error:
@@ -173,6 +174,7 @@ def _freeze_rate(interpreter: Interpreter, output: int) -> tuple[Graph, int]:
     for index in source.reachable(output):
         op, args, value, leaf = source.nodes[index]
         if op == "const":
+            assert value is not None
             remap[index] = frozen.constant(value)
         elif op == "leaf" and isinstance(leaf, tuple):
             _, vector, position = leaf

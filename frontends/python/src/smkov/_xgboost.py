@@ -156,7 +156,7 @@ class XGBoostModel:
             scale = 1.0 if baseline is None else float(baseline)
             if not np.isfinite(scale) or scale < 0:
                 raise ValueError("The baseline must be finite and non-negative.")
-            intensity._smkov_forest = (self, scale)
+            intensity._smkov_forest = (self, scale)  # pyright: ignore[reportFunctionMemberAccess]
         return intensity
 
     def _bind(

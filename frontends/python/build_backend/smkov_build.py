@@ -75,10 +75,15 @@ def _compiler() -> list[str]:
     )
 
 
-def _build_compiler_define(compiler: list[str]) -> str:
-    """Tells the package which compiler can make its kernels."""
+def _build_compiler_define(compiler: list[str], record: bool) -> str:
+    """Tells the package which compiler can make its kernels.
+
+    A wheel for other machines records no compiler: the path of the build machine's compiler
+    means nothing elsewhere, and the package then looks for one on PATH.
+    """
     program = Path(shutil.which(compiler[0]) or compiler[0]).as_posix()
-    command = " ".join(f'"{part}"' if " " in part else part for part in (program, *compiler[1:]))
+    parts = (program, *compiler[1:]) if record else ()
+    command = " ".join(f'"{part}"' if " " in part else part for part in parts)
     quoted = command.replace("\\", "\\\\").replace('"', '\\"')
     return f'-DSMKOV_BUILD_COMPILER="{quoted}"'
 
@@ -123,7 +128,15 @@ def _platform_flags(compiler: list[str]) -> tuple[list[str], list[str]]:
     return compile_flags, ["-shared", "-pthread", "-ldl"]
 
 
-def compile_extension(directory: Path) -> Path:
+def _records_compiler(config_settings: dict | None) -> bool:
+    """False for `--config-settings=record-compiler=false`, used to build wheels to publish."""
+    value = (config_settings or {}).get("record-compiler", "true")
+    if value not in ("true", "false"):
+        raise ValueError("Set the config setting record-compiler to true or false.")
+    return value == "true"
+
+
+def compile_extension(directory: Path, record_compiler: bool = True) -> Path:
     """Compile the extension module into `directory` and return its path."""
     try:
         jobs = int(os.environ.get("SMKOV_BUILD_JOBS", "2"))
@@ -152,7 +165,7 @@ def compile_extension(directory: Path) -> Path:
         "-std=c++17",
         "-O2",
         f"-DPy_LIMITED_API={LIMITED_API}",
-        _build_compiler_define(compiler),
+        _build_compiler_define(compiler, record_compiler),
         *compile_flags,
         *includes,
         *shlex.split(os.environ.get("CXXFLAGS", "")),
@@ -198,6 +211,8 @@ def _core_metadata(project: dict) -> str:
         "License-File: LICENSE",
         "License-File: NOTICE",
         f"Requires-Python: {project['requires-python']}",
+        *(f"Author-email: {person['name']} <{person['email']}>" for person in project["authors"]),
+        f"Keywords: {','.join(project['keywords'])}",
         *(f"Project-URL: {name}, {url}" for name, url in project["urls"].items()),
         *(f"Classifier: {name}" for name in project["classifiers"]),
         *(f"Requires-Dist: {requirement}" for requirement in project["dependencies"]),
@@ -279,12 +294,13 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None) 
     for name, path in sorted(_kernel_headers().items()):
         files[f"smkov/include/{name}"] = path.read_bytes()
     with tempfile.TemporaryDirectory() as directory:
-        files[f"smkov/{EXTENSION}"] = compile_extension(Path(directory)).read_bytes()
+        extension = compile_extension(Path(directory), _records_compiler(config_settings))
+        files[f"smkov/{EXTENSION}"] = extension.read_bytes()
     return _write_wheel(wheel_directory, files)
 
 
 def build_editable(wheel_directory, config_settings=None, metadata_directory=None) -> str:
-    compile_extension(PACKAGE)
+    compile_extension(PACKAGE, _records_compiler(config_settings))
     return _write_wheel(wheel_directory, {"smkov.pth": str(PROJECT / "src").encode()})
 
 

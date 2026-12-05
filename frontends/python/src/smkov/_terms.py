@@ -138,7 +138,8 @@ class Columns(Term):
 
 @dataclass(frozen=True)
 class SplineTerm(Term):
-    shape: tuple[Any, ...] = field(repr=False)  # the arguments of the native spline functions
+    # The knots, bounds, degree and naturalness that the native spline functions take.
+    shape: tuple[Any, float, float, int, bool] = field(repr=False)
     breaks: np.ndarray = field(repr=False)
     pivots: np.ndarray = field(repr=False)
 

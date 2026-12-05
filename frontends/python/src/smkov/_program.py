@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 import jact
 import jax
@@ -122,10 +122,17 @@ def event_sources(
     if cashflows is None:
         return ()
     components = [component for _, component in cashflows.components]
-    return tuple(
-        components[position].when if state is None else components[position].at_durations[state]
-        for position, state in program.events
-    )
+    return tuple(_event_source(components[position], state) for position, state in program.events)
+
+
+def _event_source(component: Any, state: str | None) -> EventSource:
+    """The event time of a scheduled event, or the event duration of one in `state`."""
+    # JACT types a number as any array-like value. An event time or duration is a real scalar.
+    if state is None:
+        assert isinstance(component, cf.ScheduledEvent)
+        return cast(EventSource, component.when)
+    assert isinstance(component, cf.DurationEvent)
+    return cast(EventSource, component.at_durations[state])
 
 
 # ---- lowering -------------------------------------------------------------------
@@ -371,10 +378,11 @@ def _lower_payments(
         label = f"The payment of '{name}' in '{state}'"
         event = None
         if isinstance(component, cf.ScheduledEvent):
-            event = lowering.event(component.when, (position, None), f"The event time of '{name}'")
+            source = _event_source(component, None)
+            event = lowering.event(source, (position, None), f"The event time of '{name}'")
         elif isinstance(component, cf.DurationEvent):
             event = lowering.event(
-                component.at_durations[state],
+                _event_source(component, state),
                 (position, state),
                 f"The event duration of '{name}' in '{state}'",
             )

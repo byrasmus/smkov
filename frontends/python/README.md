@@ -15,9 +15,10 @@ A source install needs CPython 3.12 or later and GCC or Clang on `PATH`
 pip install "git+https://github.com/byrasmus/smkov#subdirectory=frontends/python"
 ```
 
-A wheel built for your platform installs with `python -m pip install path/to/wheel.whl`.
-It includes the native CPU extension and the headers used for optional runtime
-kernel compilation. See [building and verifying Python artifacts](https://github.com/byrasmus/smkov/blob/main/docs/releasing.md#python-distribution).
+The released wheels for Linux (x86-64 and ARM64), macOS 11 and later, and Windows x86-64
+need no compiler and install with `python -m pip install path/to/wheel.whl`. They include
+the native CPU extension and the headers used for optional runtime kernel compilation. See
+[building and verifying Python artifacts](https://github.com/byrasmus/smkov/blob/main/docs/releasing.md#python-distribution).
 The supported JAX versions are in the 0.12.0 series. JAX 0.12.1 changed
 `jax.numpy.interp()` in a way that requires a native translation update.
 
@@ -268,6 +269,7 @@ Large solves run on an OpenCL GPU with float64 when that is expected to be faste
 pip install --editable "frontends/python[test]"
 pytest frontends/python
 ruff format --check frontends/python && ruff check frontends/python
+pyright --project frontends/python
 ```
 
 `native/` is the extension module, written against CPython's stable ABI, so one build works

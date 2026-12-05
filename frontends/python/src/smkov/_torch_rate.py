@@ -12,7 +12,7 @@ from . import _core
 from ._rate_file import _write_rate
 
 if TYPE_CHECKING:
-    from torch import nn
+    from torch import nn  # pyright: ignore[reportMissingImports]  # the optional `torch` extra
 
 
 def export_torch_rate(
@@ -24,8 +24,8 @@ def export_torch_rate(
     must be in evaluation mode and end with one value per input row. Use
     `log_rate=True` to exponentiate a fitted log-rate in every consumer.
     """
-    import torch
-    from torch import nn
+    import torch  # pyright: ignore[reportMissingImports]
+    from torch import nn  # pyright: ignore[reportMissingImports]
 
     if type(model) is not nn.Sequential or not len(model):
         raise ValueError("Export requires a nonempty torch.nn.Sequential.")

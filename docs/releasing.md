@@ -116,10 +116,18 @@ with actual GLM and neural network training. Its consumers include R, Python,
 JACT, C++, and C. Run it with `--gpu` on a machine with compatible OpenCL hardware
 when changing fitted-model execution on that backend.
 
-Dispatch the [Python package workflow](../.github/workflows/python-check.yaml)
-on the reviewed revision to download checked source archives and wheels for
-the runner platforms. Wheel tags describe the operating system, architecture,
-and CPython stable ABI. For a public package index, use an appropriate
-portable Linux wheel build for the supported distributions and verify the
-wheel on a clean compatible runner. The source archive can be built with
-GCC or Clang on the target system.
+Dispatch the [Python wheels workflow](../.github/workflows/python-wheels.yaml)
+on the reviewed revision. It builds one stable-ABI wheel per platform with
+cibuildwheel: manylinux for x86-64 and ARM64, macOS 11 and later for Intel and
+Apple silicon, and Windows x86-64. Each wheel is repaired for portability,
+audited for the stable ABI and tested after installation, also on the newest
+CPython. These wheels need no compiler. Without one, solves use the generic
+kernel, and a compiler on `PATH` or in `SMKOV_CXX` enables compiled kernels.
+Published wheels are built with `--config-settings=record-compiler=false`, so
+they contain no path of the build machine.
+
+Uploading to PyPI is a maintainer decision. It needs a PyPI trusted publisher
+for this repository and workflow, and a `pypi` environment with required
+reviewers in the repository settings. Then dispatch the workflow with
+`publish` on the merged, verified release commit. The source archive builds
+with GCC or Clang on the target system.

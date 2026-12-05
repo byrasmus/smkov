@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from functools import lru_cache
 from typing import Any
 
 import jact
 import jax
+import jax.core
 import jax.numpy as jnp
 import numpy as np
 from jact.cashflows import CashflowDeclaration, CashflowView
@@ -119,6 +120,7 @@ def solve(
                 distribution, start = _start(states, initial, initial_duration)
             convert = _jact.as_field_value if traced else _concrete_field_value
             values = {name: convert(value, name) for name, value in inputs.items()}
+        reason = ""  # why the model runs in JACT
         try:
             distribution.validate_for_model(states)
             initial_states = tuple(distribution.active_initial_states(states))
@@ -355,7 +357,7 @@ def _in_jact(
     return solve_in_jact, captured
 
 
-def _position(value: Any, hoisted: tuple[Any, ...]) -> int:
+def _position(value: Any, hoisted: Sequence[Any]) -> int:
     """Where JACT's solve receives a value that the engine reads."""
     for position, known in enumerate(hoisted):
         if known is value:

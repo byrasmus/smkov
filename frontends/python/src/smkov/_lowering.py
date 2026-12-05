@@ -16,6 +16,7 @@ from functools import cached_property
 from typing import Any
 
 import jax
+import jax.core
 import numpy as np
 
 from . import _core
@@ -146,7 +147,7 @@ def lower_function(
             run(sizes(TRACE_SHAPES[1][0], 1), by_individual=True)
         # An axis of length one broadcasts, which is another program.
         actual = _trace(function, layout, sizes(layout.individuals, max(layout.durations, 2)))
-    if not _same_program(*small, actual):
+    if not _same_program(small[0], small[1], actual):
         raise UnsupportedFunctionError("depends on the number of individuals or durations")
     assert outputs is not None
     return [_extract(scalars, output, interpreter.vectors) for output in outputs]
@@ -239,7 +240,7 @@ def _common_expression(source: Graph, target: Graph, result: Any, shape: tuple[i
             f"returns shape {np.shape(result)} for {shape[0]} individuals"
             + (f" and {shape[1]} durations" if len(shape) == 2 else "")
         ) from None
-    found = {_drop_indices(source, target, elements[i], i) for i in np.ndindex(shape)}
+    found = {_drop_indices(source, target, int(elements[i]), i) for i in np.ndindex(shape)}
     if len(found) != 1:
         raise UnsupportedFunctionError("treats individuals or durations differently by position")
     return found.pop()
@@ -253,6 +254,7 @@ def _drop_indices(source: Graph, target: Graph, output: int, index: tuple[int, .
         if node.op == "isnan":
             raise UnsupportedFunctionError("tests for NaN")
         if node.op == "const":
+            assert node.value is not None
             copies[position] = target.constant(node.value)
         elif node.op == "leaf":
             copies[position] = target.leaf(_drop_leaf_index(node.leaf, index))
