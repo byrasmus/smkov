@@ -9,7 +9,7 @@ defines the Git workflow for people and agents.
   `main` or change protection rules to get a pull request merged.
 - Agents may merge the maintainer's own pull requests when they judge that the
   change adds value and breaks nothing. Every check must be green on the commit
-  that is merged. Use a merge commit.
+  that is merged. Use squash merge, so a pull request adds one commit to `main`.
 - Never merge a pull request from another contributor, or enable auto-merge on
   it, before the maintainer (`byrasmus`) has approved the merge.
 - Add a regression test for bug fixes. Use the smallest relevant native or

@@ -30,9 +30,8 @@ times, first solves, warm solves, and elementwise agreement.
 Rscript --vanilla benchmarks/benchmark.R BASELINE CANDIDATE "CPU model" 4
 ```
 
-Use the initial release or the previous measured public revision as the
-baseline. Use the revision you want to publish as the candidate. Land it with
-a merge commit so the measured revision stays reachable from the release.
+Use the latest release or another commit on `main` as the baseline, and the
+committed revision you want to publish as the candidate.
 The runner builds both with the same R, dependencies, and toolchain. It
 alternates their order, requires at most 15%
 system CPU load before each pass, and forces the float64 CPU solver. Each
@@ -49,5 +48,7 @@ Rscript --vanilla benchmarks/benchmark.R --check
 ```
 
 This check verifies the recorded sources and scenarios and checks that the
-README table agrees with the log. The [documentation check](../CONTRIBUTING.md#documentation-checks)
-executes the live notebook before a push.
+README table agrees with the log. It compares file contents, so the evidence
+stays valid when a squash merge replaces the measured commit.
+The [documentation check](../CONTRIBUTING.md#documentation-checks) executes the
+live notebook before a push.

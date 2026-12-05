@@ -24,8 +24,8 @@ runs:
         restore-keys: |
           build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.job }}-
           build-${{ runner.os }}-${{ runner.arch }}-main-
-          ${{ runner.os == 'Linux' && runner.arch == 'X64' && format('build-Linux-{0}-', inputs.job) || '' }}
-          ${{ runner.os == 'Linux' && runner.arch == 'X64' && 'build-Linux-main-' || '' }}
+          ${{ runner.arch == 'X64' && format('build-{0}-{1}-', runner.os, inputs.job) || '' }}
+          ${{ runner.arch == 'X64' && format('build-{0}-main-', runner.os) || '' }}
     - name: Use the stored system packages
       if: runner.os == 'Linux'
       shell: bash

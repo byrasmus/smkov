@@ -47,8 +47,10 @@ maintainer can merge their own pull request once these conditions are met.
 Agents may merge the maintainer's pull requests under the same conditions.
 The maintainer approves the merge of every pull request from another
 contributor. See [AGENTS.md](../AGENTS.md).
-Use a merge commit to land the pull request. This preserves the reviewed commits
-and lets the benchmark check trace evidence to the exact measured revision.
+Land every pull request with squash merge, so it adds exactly one commit to
+`main`. The repository allows no other merge method. The pull request title and
+description become the commit message. Start the next change from the updated
+`origin/main`.
 
 ## Prepare a release
 
