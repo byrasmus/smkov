@@ -5,6 +5,11 @@
   and the generic kernel. Two transitions and two payments that share one field
   took 30 % less time with `options(smkov.kernel = "generic")` and 17 % less with
   the default fused kernel.
+- The fused kernel evaluates intensities and payments only at durations that
+  can hold probability, as the generic kernel does. It evaluated them at every
+  duration up to the current time, so an expensive intensity of a state that
+  people enter late could take several times longer than with
+  `options(smkov.kernel = "generic")`.
 
 - `sm_export_rate()` and `sm_read_rate()` exchange fitted numeric rates with
   Python, JACT, and the native C and C++ interfaces. Export supports numeric

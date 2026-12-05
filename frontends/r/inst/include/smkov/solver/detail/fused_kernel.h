@@ -1154,8 +1154,16 @@ struct kernel {
                   c.ptf[s] = transfer_factor(c.ptotal[s]);
                 (void)A_;
               } else if constexpr (co_step_member<s>) {
-                if constexpr (!co_step_follower<s>)
-                  co_step_row_pass<s, G>(c, A_);
+                if constexpr (!co_step_follower<s>) {
+                  // Cells beyond every member's support hold no mass: the rows are
+                  // evaluated where some member has density (cell 0 at least, for
+                  // the entry hazards), and the tail only once mass can reach it.
+                  int A_class = A_;
+                  bool tail_class = kHasTail;
+                  if constexpr (track_support<s>)
+                    class_support(class_states<s>{}, c, A_class, tail_class);
+                  co_step_row_pass<s, G>(c, A_class, tail_class);
+                }
               } else {
                 // One pass over the row: clip and sum the exit
                 // hazards, the survival terms, every exit's mass, and the survivors
@@ -1956,11 +1964,12 @@ struct kernel {
   template <int s>
   static constexpr bool leads_share = leads<s> && !co_step_class<s>;
   // Whether a state's density cells are tracked: act_hi is the number of cells
-  // that can be nonzero and act_tail whether the tail cell can.
+  // that can be nonzero and act_tail whether the tail cell can. A co-stepped
+  // class evaluates its rows over the widest support of its members.
 #ifndef SMKOV_COUNTERS
   template <int s>
-  static constexpr bool track_support =
-      row_pass<s> && !co_step_member<s> && !leads_share<s> && !follows<s> && !by_entry<state_at<s>>;
+  static constexpr bool track_support = row_pass<s> && !by_entry<state_at<s>> &&
+                                        (co_step_member<s> || (!leads_share<s> && !follows<s>));
 #else
   template <int s>
   static constexpr bool track_support = false;
@@ -1983,8 +1992,18 @@ struct kernel {
   // and survival terms once in registers, update every member state's exits and
   // survivors, and accumulate fused duration-varying rate and lump payments
   // without round-tripping through intermediate hazard, mid-step or payment rows.
+  template <class... MS>
+  static SM_INLINE void class_support(list<MS...>, const ctx& c, int& A_, bool& tail) {
+    int hi = 1;
+    bool any_tail = false;
+    ((hi = std::max(hi, c.act_hi[MS::index]), any_tail = any_tail || c.act_tail[MS::index] != 0),
+     ...);
+    A_ = hi;
+    tail = kHasTail && any_tail;
+  }
+
   template <int L, bool G>
-  static SM_INLINE void co_step_row_pass(ctx& c, int A_) {
+  static SM_INLINE void co_step_row_pass(ctx& c, int A_, bool run_tail) {
     using LeaderSD = state_at<L>;
     using Exits = typename LeaderSD::exits;
     using Members = class_states<L>;
@@ -2307,7 +2326,7 @@ struct kernel {
 
     for (; k < A_; ++k)
       scalar_cell(k, false);
-    if (kHasTail)
+    if (kHasTail && run_tail)
       scalar_cell(tl, true);
 
     each(

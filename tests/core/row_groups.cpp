@@ -33,8 +33,12 @@ double benefit(double t, double d, double x) {
   return 100.0 * (1.5 + shared(t, d, x));
 }
 
+// Duration cells evaluated by the rows one by one.
+std::atomic<long> row_points{0};
+
 template <double (*f)(double, double, double)>
 void row(double t, const double* d, int n, const double* x, const double*, double* out) {
+  row_points += n;
   for (int k = 0; k < n; ++k) {
     out[k] = f(t, d[k], x[0]);
   }
@@ -251,6 +255,35 @@ int check_fused(bool track_active, int threads) {
   return failures;
 }
 
+// Both kernels evaluate rows only over cells that can hold density: while no mass has left
+// the point mass, the fused kernel must not evaluate a whole row per step (it did, and so ran
+// slower than the generic kernel on expensive rows).
+[[maybe_unused]] int check_support(double point_rate) {
+  long points[2] = {0, 0};
+  const smkov::KernelEntry entry = fused_entry();
+  for (const bool fused : {false, true}) {
+    Model model(false, true, 1);
+    model.point_rate = point_rate;
+    smkov::Solver solver(model.spec);
+    row_points = 0;
+    fused_solves = 0;
+    smkov::solve_whole(solver, 1, fused ? &entry : nullptr, [] {});
+    if (fused && fused_solves == 0) {
+      std::printf("FAIL: the fused kernel did not run (point rate %g)\n", point_rate);
+      return 1;
+    }
+    points[fused] = row_points;
+  }
+  if (points[1] > points[0]) {
+    std::printf(
+        "FAIL: the fused kernel evaluated %ld row cells, the generic kernel %ld "
+        "(point rate %g)\n",
+        points[1], points[0], point_rate);
+    return 1;
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -261,6 +294,12 @@ int main() {
       failures += check_fused(track_active, threads);
     }
   }
+#ifndef SMKOV_COUNTERS
+  // A counting build visits every cell on purpose, so it does not track the support.
+  for (const double point_rate : {0.0, 0.05}) {
+    failures += check_support(point_rate);
+  }
+#endif
   if (failures == 0) {
     std::printf("row_groups: ok\n");
   }
