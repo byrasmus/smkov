@@ -3,7 +3,9 @@
 #ifndef SMKOV_DETAIL_FUSED_KERNEL_H
 #define SMKOV_DETAIL_FUSED_KERNEL_H
 
+#include <algorithm>
 #include <limits>
+#include <new>
 
 #include "fused_model.h"
 
@@ -142,6 +144,26 @@ struct kernel {
             ... + std::size_t{0});
   }
 
+  // Doubles that hold one RowGroupCache in the workspace.
+  static constexpr std::size_t kGroupGuardDoubles =
+      (sizeof(scheme::RowGroupCache) + sizeof(double) - 1) / sizeof(double);
+  static_assert(alignof(scheme::RowGroupCache) <= alignof(double),
+                "a row group guard must fit the alignment of the workspace");
+
+  // The rows of every row group (outputs * Wt each), one packed buffer for the
+  // widest group and the groups' guards.
+  static std::size_t group_doubles(const sm_kernel_io* io) {
+    const std::size_t w = static_cast<std::size_t>(io->Wt);
+    std::size_t rows = 0;
+    std::size_t widest = 0;
+    for (int i = 0; i < io->n_groups; ++i) {
+      const auto outputs = static_cast<std::size_t>(io->groups[i].outputs);
+      rows += outputs * w;
+      widest = std::max(widest, outputs);
+    }
+    return rows + widest * (w + 1) + static_cast<std::size_t>(io->n_groups) * kGroupGuardDoubles;
+  }
+
   // Per-thread workspace, in doubles. Each age-ordered density buffer has one
   // guard slot beyond Wt so row passes can store survivors at k + 1 without
   // boundary branches inside the inner duration loop.
@@ -152,7 +174,7 @@ struct kernel {
     const std::size_t one_at_a_time =
         (3 * S - kEntryRows + E + NC + 2 * kDurationRows + kShareRows + 3) * w +
         2 * (S - kEntryRows) + 2 * (w + 1) + kScheduleRows * schedule_words(io->N) + M::n_stream +
-        M::n_terminal + dur_group_extra + base_stream_doubles(io) + 8;
+        M::n_terminal + dur_group_extra + base_stream_doubles(io) + group_doubles(io) + 8;
 #if SM_HAVE_SIMD
     if constexpr (kUseRowLanes) {
       // a row-lane kernel also solves individuals one at a time (solve())
@@ -306,6 +328,9 @@ struct kernel {
     double* dbuf;
     double* vbuf;
     double* ncache;
+    // The rows of each row group, with their guards, and the packed buffer of the widest group.
+    scheme::RowGroupCache* gguard;
+    double* gpacked;
     double* acc_stream;
     double* acc_term;
     std::array<double, S> PV;
@@ -475,12 +500,27 @@ struct kernel {
     }
     const double* x = f.x + b * f.nx;
     if constexpr (F::row) {
-      const double* dp = f.d.p + b * f.d.sb + n * f.d.sn;
-      const double tv = f.t.p[b * f.t.sb + n * f.t.sn];
-      const int Ae = A_ < f.d_distinct ? A_ : f.d_distinct;
-      const int points = native_duration_row(f.fn, tv, dp, x, f.par, A_, Ae, kHasTail ? tl : -1,
-                                             dst, c.dbuf, c.vbuf);
-      count_native(c.io, c.counts, F::index, 1, points);
+      if (f.group >= 0) {
+        // A row that other rates or payments share: its group evaluates every output in one
+        // call per individual and step.
+        int points = 0;
+        const double* row =
+            scheme::group_rows(c.io->groups[f.group], b, n, A_, c.Kr, kHasTail ? tl : -1, Wt,
+                               c.gguard[f.group], c.dbuf, c.gpacked, points) +
+            static_cast<std::size_t>(f.output) * Wt;
+        std::copy_n(row, A_, dst);
+        if (kHasTail)
+          dst[tl] = row[tl];
+        if (points > 0)
+          count_native(c.io, c.counts, F::index, 1, points);
+      } else {
+        const double* dp = f.d.p + b * f.d.sb + n * f.d.sn;
+        const double tv = f.t.p[b * f.t.sb + n * f.t.sn];
+        const int Ae = A_ < f.d_distinct ? A_ : f.d_distinct;
+        const int points = native_duration_row(f.fn, tv, dp, x, f.par, A_, Ae, kHasTail ? tl : -1,
+                                               dst, c.dbuf, c.vbuf);
+        count_native(c.io, c.counts, F::index, 1, points);
+      }
     } else {
       if constexpr (!F::kvar) {
         const double v = native_at(f, b, n, 0);
@@ -4555,6 +4595,22 @@ struct kernel {
     c.dbuf = take(w + 1);
     c.vbuf = take(w + 1);
     c.ncache = take(NC * w);
+    c.gguard = nullptr;
+    c.gpacked = nullptr;
+    if (io->n_groups > 0) {
+      // Fresh guards for each solve: no group row is valid yet.
+      c.gguard = reinterpret_cast<scheme::RowGroupCache*>(
+          take(static_cast<std::size_t>(io->n_groups) * kGroupGuardDoubles));
+      std::size_t widest = 0;
+      for (int i = 0; i < io->n_groups; ++i) {
+        const auto outputs = static_cast<std::size_t>(io->groups[i].outputs);
+        new (static_cast<void*>(c.gguard + i)) scheme::RowGroupCache{};
+        widest = std::max(widest, outputs);
+      }
+      for (int i = 0; i < io->n_groups; ++i)
+        c.gguard[i].rows = take(static_cast<std::size_t>(io->groups[i].outputs) * w);
+      c.gpacked = take(widest * (w + 1));
+    }
     each(typename M::states{}, [&](auto sd, auto) {
       using SD = decltype(sd);
       if constexpr (leads_share<SD::index>)

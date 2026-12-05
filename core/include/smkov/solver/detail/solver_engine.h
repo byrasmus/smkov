@@ -60,7 +60,7 @@ class Solver {
   int n_cache = 0;
   int n_row_slots = 0;              // compiled-row slots in the structure
   std::vector<int> row_slot_cache;  // slot -> cache slot (sm_kernel_io::slot_cache)
-  std::vector<RowGroup> groups;
+  std::vector<sm_kernel_group> groups;
   std::vector<std::size_t> group_offset;  // first cell of each group in Scratch::gcache
   std::size_t group_cells = 0;
   int group_width = 0;  // the most outputs of a group
@@ -414,33 +414,12 @@ class Solver {
   // The rows of group `index` for individual b at step n, `Wt` cells apart: every
   // output is evaluated in the call that the first of them needs.
   SM_INLINE const double* group_rows(int index, long b, long n, int A, Scratch& sc) const {
-    double* rows = &sc.gcache[group_offset[static_cast<std::size_t>(index)]];
-    const bool same = sc.gcache_b[index] == b && sc.gcache_n[index] == n;
-    int& widest = sc.gcache_widest[index];
-    if (same && sc.gcache_A[index] >= A) {
-      widest = std::max(widest, A);
-      return rows;
-    }
-    // The members of a group ask with the active width of their own state, which grows by at
-    // most one cell a step: one call as wide as the widest member of the last step, plus one,
-    // serves them all; a wider request evaluates again.
-    const int reach = static_cast<int>(std::min(n + 1, static_cast<long>(Kr)));
-    const int width = std::max(A, std::min(reach, same ? A : widest + 1));
-    widest = same ? std::max(widest, A) : A;
-    const RowGroup& g = groups[static_cast<std::size_t>(index)];
-    const double* x = g.x + b * g.nx;
-    const double* dp = g.d.p + b * g.d.sb + n * g.d.sn;
-    const double tv = g.t.at(b, n, 0);
-    const auto row = [&](const double* at, int count, double* out, int stride) {
-      g.fn(tv, at, count, x, g.par, out, stride);
-    };
-    smkov::scheme::native_duration_rows(row, dp, width, std::min(width, g.d_distinct),
-                                        has_tail ? Wt - 1 : -1, g.outputs, Wt, rows, sc.dbuf.data(),
-                                        sc.gpacked.data());
-    sc.gcache_b[index] = static_cast<int>(b);
-    sc.gcache_n[index] = static_cast<int>(n);
-    sc.gcache_A[index] = width;
-    return rows;
+    const auto i = static_cast<std::size_t>(index);
+    // Set here rather than once, so that a Scratch moved by a resize stays right.
+    sc.gguard[i].rows = sc.gcache.data() + group_offset[i];
+    int points = 0;
+    return smkov::scheme::group_rows(groups[i], b, n, A, Kr, has_tail ? Wt - 1 : -1, Wt,
+                                     sc.gguard[i], sc.dbuf.data(), sc.gpacked.data(), points);
   }
 
   // Values of a compiled factor for individual b at step n: buf[k] for the
@@ -635,10 +614,7 @@ class Solver {
     sc.ncache_n.assign(n_cache, -1);
     sc.ncache_A.assign(n_cache, 0);
     sc.gcache.assign(group_cells, 0.0);
-    sc.gcache_b.assign(groups.size(), -1);
-    sc.gcache_n.assign(groups.size(), -1);
-    sc.gcache_A.assign(groups.size(), 0);
-    sc.gcache_widest.assign(groups.size(), 0);
+    sc.gguard.assign(groups.size(), scheme::RowGroupCache{});
     sc.gpacked.assign(static_cast<std::size_t>(group_width) * (Wt + 1), 0.0);
     sc.stream_buf.assign(n_stream, 0.0);
     sc.term_buf.assign(n_terminal, 0.0);
@@ -1420,6 +1396,8 @@ class Solver {
     k.nx = f.nx;
     k.par = f.par;
     k.d_distinct = f.d_distinct;
+    k.group = f.group;
+    k.output = f.output;
     plan_factors.push_back(k);
   }
 
@@ -1530,6 +1508,8 @@ class Solver {
     io.model = this;
     io.stop_step = has_stop_step ? stop_step.data() : nullptr;
     io.view_coeff = view_coeffs.empty() ? nullptr : view_coeffs.data();
+    io.n_groups = static_cast<int>(groups.size());
+    io.groups = groups.empty() ? nullptr : groups.data();
     find_shared_states();
     if (has_stop_step || (N % rec_every) != 0)
       shared_states = false;

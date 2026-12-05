@@ -1,6 +1,7 @@
 // Rows that several functions share: a row group gives the numbers of its rows evaluated one by
-// one, and is evaluated once per individual and step.
+// one, and is evaluated once per individual and step, in the generic and the fused kernel.
 
+#include <smkov/fused.h>
 #include <smkov/solver.h>
 
 #include <atomic>
@@ -140,6 +141,35 @@ struct Model {
   }
 };
 
+// The fused kernel of Model: the same structure with and without the group, which the kernel
+// reads at run time.
+using namespace smkov::fused;
+struct FusedModel
+    : model<1, 1, 1, 1, 0,
+            list<state<0, 1, 1, 0,
+                       list<exit_<0, 1, expr<term<nat<0, -1, 1, 1>>>, expr<term<tab<1, 0>>>>>>,
+                 state<1, 0, 1, 0, list<exit_<1, 0, expr<term<nat<2, -1, 1, 1>>>, expr<>>>>>,
+            list<task<0, 1, -1, expr<term<nat<3, -1, 1, 1>>>, expr<>, expr<term<tab<4, 0>>>, expr<>,
+                      expr<>>>,
+            list<att<0, 0, expr<>>>,
+            list<view<0, 0, expr<>, expr<>, src<0>>, view<1, 0, expr<>, expr<>, src<0>>>> {};
+using FusedKernel = kernel<FusedModel>;
+
+std::atomic<long> fused_solves{0};
+
+smkov::KernelEntry fused_entry() {
+  smkov::KernelEntry result;
+  result.lanes = [] { return FusedKernel::kLanes; };
+  result.work = [](const sm_kernel_io* io) { return sizeof(double) * FusedKernel::workspace(io); };
+  result.check = [](const sm_kernel_io* io) { return io->abi == SM_KERNEL_ABI ? 0 : 1; };
+  result.solve = [](const sm_kernel_io* io, const int* members, int count, int, void* workspace) {
+    ++fused_solves;
+    FusedKernel::solve(io, members, count, static_cast<double*>(workspace));
+    return 0;
+  };
+  return result;
+}
+
 bool same_bits(const std::vector<double>& a, const std::vector<double>& b) {
   return a.size() == b.size() &&
          (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
@@ -169,6 +199,58 @@ int check(bool track_active, int threads) {
   return failures;
 }
 
+bool close(const std::vector<double>& a, const std::vector<double>& b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (!(std::fabs(a[i] - b[i]) <= 1e-12 * (1.0 + std::fabs(b[i])))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The fused kernel reads the group too: the same numbers as its rows one by one (bit for bit)
+// and as the generic kernel (to rounding), with one group call per individual and step.
+int check_fused(bool track_active, int threads) {
+  Model apart(false, track_active, threads);
+  Model together(true, track_active, threads);
+  smkov::Solver generic(apart.spec);
+  smkov::Solver one_by_one(apart.spec);
+  smkov::Solver grouped(together.spec);
+  const smkov::KernelEntry entry = fused_entry();
+  smkov::solve_whole(generic, threads, nullptr, [] {});
+  smkov::solve_whole(one_by_one, threads, &entry, [] {});
+  group_calls = 0;
+  fused_solves = 0;
+  smkov::solve_whole(grouped, threads, &entry, [] {});
+  int failures = 0;
+  if (fused_solves == 0) {
+    std::printf("FAIL: the fused kernel did not run (track_active %d, threads %d)\n", track_active,
+                threads);
+    ++failures;
+  }
+  if (!same_bits(one_by_one.rec[0], grouped.rec[0]) ||
+      !same_bits(one_by_one.stream_rec, grouped.stream_rec)) {
+    std::printf("FAIL: fused grouped rows differ (track_active %d, threads %d)\n", track_active,
+                threads);
+    ++failures;
+  }
+  if (!close(grouped.rec[0], generic.rec[0]) || !close(grouped.stream_rec, generic.stream_rec)) {
+    std::printf("FAIL: fused and generic kernels differ (track_active %d, threads %d)\n",
+                track_active, threads);
+    ++failures;
+  }
+  const long expected = static_cast<long>(kIndividuals) * kSteps;
+  if (group_calls != expected) {
+    std::printf("FAIL: the fused group ran %ld times, not once per individual and step (%ld)\n",
+                group_calls.load(), expected);
+    ++failures;
+  }
+  return failures;
+}
+
 }  // namespace
 
 int main() {
@@ -176,6 +258,7 @@ int main() {
   for (const bool track_active : {true, false}) {
     for (const int threads : {1, 2}) {
       failures += check(track_active, threads);
+      failures += check_fused(track_active, threads);
     }
   }
   if (failures == 0) {

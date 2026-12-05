@@ -1,9 +1,10 @@
 # smkov (development version)
 
 - Intensities and payments compiled with `sm_r()` that compute the same expression
-  of time, duration and data evaluate it once per person and step in the generic
-  kernel. Two transitions and two payments that share
-  one field took 30 % less time with `options(smkov.kernel = "generic")`.
+  of time, duration and data evaluate it once per person and step, in the fused
+  and the generic kernel. Two transitions and two payments that share one field
+  took 30 % less time with `options(smkov.kernel = "generic")` and 17 % less with
+  the default fused kernel.
 
 - `sm_export_rate()` and `sm_read_rate()` exchange fitted numeric rates with
   Python, JACT, and the native C and C++ interfaces. Export supports numeric

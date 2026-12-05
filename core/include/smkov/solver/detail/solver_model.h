@@ -232,17 +232,6 @@ struct Factor {
   int d_distinct = 1 << 30;
 };
 
-struct RowGroup {
-  sm_kernel_multi_row_fn fn = nullptr;
-  Coord t;
-  Coord d;
-  const double* x = nullptr;
-  long nx = 0;
-  const double* par = nullptr;
-  int outputs = 0;
-  int d_distinct = 1 << 30;
-};
-
 // A table factor that does not vary over duration cells.
 inline bool flat_factor(const Factor& f) {
   return smkov::detail::is_table_factor(f) && f.sk == 0;
@@ -387,24 +376,27 @@ inline int distinct_durations(const Coord& t, const Coord& d, const Bounds& g) {
   return u + 1;
 }
 
-inline RowGroup make_group(const RowGroupSpec& f, const Bounds& g) {
-  RowGroup out;
+// A row group as kernels read it (sm_kernel_group), from its checked specification.
+inline sm_kernel_group make_group(const RowGroupSpec& f, const Bounds& g) {
+  const Coord t = make_coord(f.t, g);
+  const Coord d = make_coord(f.d, g);
+  if (f.fn == nullptr || f.outputs < 1)
+    fail("internal: empty row group");
+  if (d.sk != 1 || t.sk != 0)
+    fail("internal: a row group needs one duration per cell and one time per step");
+  if (f.x == nullptr || !strided_buffer_fits(f.x_len, {{g.B, f.nx}, {std::max(1L, f.nx), 1}}))
+    fail("internal: row group covariate block too short");
+  if (f.par == nullptr || f.par_len < 1)
+    fail("internal: row group parameter block empty");
+  sm_kernel_group out{};
   out.fn = f.fn;
-  out.t = make_coord(f.t, g);
-  out.d = make_coord(f.d, g);
+  out.t = {t.p, t.sb, t.sn, t.sk};
+  out.d = {d.p, d.sb, d.sn, d.sk};
   out.x = f.x;
   out.nx = f.nx;
   out.par = f.par;
   out.outputs = f.outputs;
-  if (f.fn == nullptr || f.outputs < 1)
-    fail("internal: empty row group");
-  if (out.d.sk != 1 || out.t.sk != 0)
-    fail("internal: a row group needs one duration per cell and one time per step");
-  if (f.x == nullptr || !strided_buffer_fits(f.x_len, {{g.B, out.nx}, {std::max(1L, out.nx), 1}}))
-    fail("internal: row group covariate block too short");
-  if (f.par == nullptr || f.par_len < 1)
-    fail("internal: row group parameter block empty");
-  out.d_distinct = distinct_durations(out.t, out.d, g);
+  out.d_distinct = distinct_durations(t, d, g);
   return out;
 }
 
@@ -526,12 +518,9 @@ struct Scratch {
   ivec ncache_b;
   ivec ncache_n;
   ivec ncache_A;
-  // row group cache: rows of group i for cells [0, A), valid for (b, n, A)
+  // row group cache: the rows of group i at gguard[i].rows, valid for its (b, n, A)
   dvec gcache;
-  ivec gcache_b;
-  ivec gcache_n;
-  ivec gcache_A;
-  ivec gcache_widest;  // widest A asked of each group at its last (b, n)
+  std::vector<scheme::RowGroupCache> gguard;
   dvec gpacked;
   // where the cashflows of the individual being solved are accumulated
   dvec stream_buf;

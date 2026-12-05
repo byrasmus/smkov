@@ -10,7 +10,7 @@ First release of the Python package.
   fallback. `kernel=` chooses between the generic solver and a kernel compiled for
   the model with GCC or Clang. `smkov.kernels()` reports the compilations.
 - Rates and payments that compute the same expression of time, duration and person
-  evaluate it once per person and step.
+  evaluate it once per person and step, in the compiled and the generic kernel.
 - `smkov.glm()` fits generalised linear models for intensities, with `Factor`, `Bins`
   and `Spline` terms, weights and offsets.
 - `smkov.export_rate()` and `smkov.read_rate()` exchange fitted GLMs and single-output

@@ -28,7 +28,7 @@
 // ---- the kernel interface (plain C layout) ----------------------------------
 
 // Version of the layout below; part of the cache key of every generated kernel.
-#define SM_KERNEL_ABI 6
+#define SM_KERNEL_ABI 7
 
 extern "C" {
 
@@ -62,7 +62,24 @@ typedef struct {
   long nx;
   const double* par;  // parameter block
   int d_distinct;     // leading regular cells with distinct durations (duration limits)
+  // A compiled leaf that a row group evaluates with others: the group's index in
+  // sm_kernel_io::groups and this leaf's output in it, or group -1.
+  int group;
+  int output;
 } sm_kernel_factor;
+
+// Compiled leaves on one grid that one module evaluates in one call: output o
+// of the call goes to out[o * out_stride + k]. Run-time data, like the factors.
+typedef struct {
+  sm_kernel_multi_row_fn fn;
+  sm_kernel_coord t;
+  sm_kernel_coord d;
+  const double* x;  // covariates, nx per individual, individual-major
+  long nx;
+  const double* par;  // parameter block
+  int outputs;
+  int d_distinct;  // as for a factor
+} sm_kernel_group;
 
 // Everything a kernel reads and writes for one batch of B individuals.
 //
@@ -125,6 +142,9 @@ typedef struct {
   const int* stop_step;
   // Optional flat array of per-source scalar coefficients for weighted views (null when all 1.0).
   const double* view_coeff;
+  // The row groups that factors name in sm_kernel_factor::group.
+  int n_groups;
+  const sm_kernel_group* groups;
 } sm_kernel_io;
 
 // Solve the `count` individuals members[0..count) over the whole horizon.
@@ -256,6 +276,52 @@ SM_INLINE int native_duration_row(sm_kernel_row_fn fn, double t, const double* d
     fn(t, at, n, x, par, values);
   };
   return native_duration_rows(row, d, active, distinct, tail, 1, 0, out, packed_d, packed_out);
+}
+
+// One thread's rows of a row group: `rows` holds the outputs `stride` cells
+// apart, valid for cells [0, A) and the tail of individual b at step n.
+struct RowGroupCache {
+  double* rows = nullptr;
+  long b = -1;
+  long n = -1;
+  int A = 0;
+  int widest = 0;  // the widest A asked at the last (b, n)
+};
+
+// The rows of group g for individual b at step n, with at least the active
+// cells [0, A). Every output is evaluated in the call that the first of them
+// needs. `points` receives the number of input points evaluated (0 when the
+// cached rows serve). `Kr` is the number of regular cells, `tail` the tail
+// cell or -1, and the packed buffers hold `stride + 1` cells, times the outputs.
+SM_INLINE const double* group_rows(const sm_kernel_group& g, long b, long n, int A, int Kr,
+                                   int tail, int stride, RowGroupCache& cache, double* packed_d,
+                                   double* packed_out, int& points) {
+  const bool same = cache.b == b && cache.n == n;
+  if (same && cache.A >= A) {
+    cache.widest = cache.widest > A ? cache.widest : A;
+    points = 0;
+    return cache.rows;
+  }
+  // The members of a group ask with the active width of their own state, which grows by at
+  // most one cell a step: one call as wide as the widest member of the last step, plus one,
+  // serves them all; a wider request evaluates again.
+  const int reach = n + 1 < Kr ? static_cast<int>(n + 1) : Kr;
+  const int wanted = same ? A : cache.widest + 1;
+  const int capped = wanted < reach ? wanted : reach;
+  const int width = A > capped ? A : capped;
+  cache.widest = same ? (cache.widest > A ? cache.widest : A) : A;
+  const double* x = g.x + b * g.nx;
+  const double* d = g.d.p + b * g.d.sb + n * g.d.sn;
+  const double t = g.t.p[b * g.t.sb + n * g.t.sn];
+  const auto row = [&](const double* at, int count, double* out, int out_stride) {
+    g.fn(t, at, count, x, g.par, out, out_stride);
+  };
+  points = native_duration_rows(row, d, width, width < g.d_distinct ? width : g.d_distinct, tail,
+                                g.outputs, stride, cache.rows, packed_d, packed_out);
+  cache.b = b;
+  cache.n = n;
+  cache.A = width;
+  return cache.rows;
 }
 
 // Small-argument threshold for the polynomial expm1. For 0 <= x < 0.125 the
