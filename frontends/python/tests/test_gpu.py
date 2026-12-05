@@ -89,6 +89,15 @@ def test_gpu_gives_the_numbers_of_the_cpu(gpu, same_result, options):
     same_result(solve("gpu", model, **options), solve("cpu", model, **options))
 
 
+def test_a_field_of_rates_and_payments_gives_the_numbers_of_the_cpu(
+    gpu, shared_field, field_payment, same_result
+):
+    same_result(
+        shared_field(smkov.solve, field_payment, device="gpu"),
+        shared_field(smkov.solve, field_payment, device="cpu"),
+    )
+
+
 def test_gpu_solves_under_jit(gpu, same_result):
     model = make_model()
     run = jax.jit(lambda age: solve("gpu", model, age))

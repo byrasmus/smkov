@@ -98,6 +98,17 @@ def test_compiled_kernel_gives_the_numbers_of_the_generic_solver(
     assert {kernel.state for kernel in smkov.kernels()} == {"ready"}
 
 
+# A kernel takes seconds to compile: one payment with constants, one with a part of fewer axes
+# and one whose constants are not multiplied out.
+@pytest.mark.parametrize("field_payment", ["nested", "fewer_axes", "large_constants"])
+def test_a_field_of_rates_and_payments_runs_in_the_compiled_kernel(
+    fresh, without_kernel, shared_field, field_payment, same_result
+):
+    compiled = shared_field(smkov.solve, field_payment, kernel="compiled")
+    assert without_kernel == []
+    same_result(compiled, shared_field(smkov.solve, field_payment, kernel="generic"))
+
+
 def test_people_are_solved_with_those_who_reach_the_same_states(fresh, same_result):
     space = jact.StateSpace(
         ["active", "ill", "gone"], [("active", "ill"), ("active", "gone"), ("ill", "gone")]

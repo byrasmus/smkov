@@ -310,6 +310,24 @@ def test_grouped_exits_derived_fields_and_shared_cores_equal_jact(same_result):
     )
 
 
+@pytest.mark.parametrize(
+    "limit",
+    [{}, {"probability_duration_limit": 1.0}, {"intensity_duration_limit": 1.0}],
+    ids=["none", "probability", "intensity"],
+)
+def test_a_field_of_rates_and_payments_equals_jact(shared_field, limit, same_result):
+    actual = shared_field(smkov.solve, engine="smkov", **limit)
+    with jax.enable_x64(True):
+        same_result(actual, shared_field(jact.solve, **limit))
+
+
+def test_payments_around_a_field_equal_jact(shared_field, field_payment, same_result):
+    actual = shared_field(smkov.solve, field_payment, engine="smkov")
+    with jax.enable_x64(True):
+        # Relative only: some payments are near 1e-200.
+        same_result(actual, shared_field(jact.solve, field_payment), atol=0.0)
+
+
 def test_fitted_networks_bound_by_jact_equal_jact(same_result):
     parameters = {
         "hidden": jnp.asarray([[0.3, -0.2], [0.1, 0.4], [-0.5, 0.2]]),
