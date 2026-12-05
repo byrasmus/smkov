@@ -98,6 +98,50 @@ def test_compiled_kernel_gives_the_numbers_of_the_generic_solver(
     assert {kernel.state for kernel in smkov.kernels()} == {"ready"}
 
 
+def test_people_are_solved_with_those_who_reach_the_same_states(fresh, same_result):
+    space = jact.StateSpace(
+        ["active", "ill", "gone"], [("active", "ill"), ("active", "gone"), ("ill", "gone")]
+    )
+    model = space.build(
+        transitions={
+            ("active", "ill"): lambda t, d, *, age: 0.002 * age[:, None] * jnp.exp(-d),
+            ("active", "gone"): lambda t, d, *, age: 0.01 + 0.001 * t,
+            ("ill", "gone"): lambda t, d, *, age: 0.001 * age[:, None] * (1 + jnp.exp(-2 * d)),
+        }
+    )
+    options = dict(
+        horizon=3,
+        steps_per_unit=12,
+        record_every=6,
+        probability=prob.Full(),
+        cashflows=space.cashflows(
+            {
+                "benefit": cf.StateRate({"ill": lambda t, d, **_: 1.0 + d}),
+                "claim": cf.TransitionLump({("ill", "gone"): lambda t, d, **_: 10.0 + t}),
+            }
+        ),
+        cashflow_views={"raw": cf.Raw(), "total": cf.Total(terminal=True)},
+    )
+    start = jnp.asarray([0, 1, 2, 1, 0, 0, 1])
+    duration = jnp.linspace(0.0, 1.5, 7)
+    age = jnp.linspace(30.0, 60.0, 7)
+    everybody = jact.InitialDistribution.per_individual(start, duration, space.states)
+    result = smkov.solve(model, everybody, kernel="compiled", age=age, **options)
+    same_result(result, jact.solve(model, everybody, age=age, **options))
+    # One structure per group, so nobody pays for states that they cannot reach.
+    assert len(smkov.kernels()) >= 2
+    for person in range(7):
+        alone = jact.InitialDistribution.per_individual(
+            start[person : person + 1], duration[person : person + 1], space.states
+        )
+        single = smkov.solve(
+            model, alone, kernel="generic", age=age[person : person + 1], **options
+        )
+        np.testing.assert_allclose(
+            result.cashflows["total"][person], single.cashflows["total"][0], rtol=1e-13
+        )
+
+
 def test_generic_solves_ask_for_no_kernel(fresh, without_kernel):
     solve("generic")
     assert without_kernel == []

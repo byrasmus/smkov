@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -156,6 +157,27 @@ inline std::string thread_calibration_key(std::string_view structure, double ind
   out.push_back('|');
   out.append(std::to_string(threads));
   return out;
+}
+
+// Runs `solve(threads)`, which returns its seconds, with at most `budget` threads. The first
+// runs of a key try several numbers, and later runs use the fastest. The choices belong to
+// the process and are safe to use from several threads.
+template <class Solve>
+double run_calibrated(const std::string& key, int budget, Solve&& solve) {
+  static std::mutex mutex;
+  static GroupThreadCalibrations calibrations;
+  int threads = budget;
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    const GroupThreadCalibration* known = calibrations.find(key);
+    threads = (known ? *known : calibrations.start(key, budget, 0)).choice();
+  }
+  const double seconds = solve(threads);
+  const std::lock_guard<std::mutex> lock(mutex);
+  if (GroupThreadCalibration* known = calibrations.find(key)) {
+    known->record(threads, seconds);
+  }
+  return seconds;
 }
 
 }  // namespace threading

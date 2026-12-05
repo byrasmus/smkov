@@ -30,6 +30,7 @@ COMPONENT_KINDS = {cf.StateRate: 0, cf.TransitionLump: 1, cf.ScheduledEvent: 2, 
 VIEW_RAW_ALL, VIEW_RAW_ONE, VIEW_GROUP, VIEW_TOTAL, VIEW_BY_STATE, VIEW_BY_KIND = range(6)
 
 Amount = float | LoweredFunction
+EventSource = Callable[..., Any] | float
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,7 @@ class Program:
     cores: tuple[tuple[str, Amount], ...]
     views: tuple[View, ...] | None
     probability: int | None
-    event_sources: tuple[Callable[..., Any] | float, ...]
+    events: tuple[tuple[int, str | None], ...]  # component and state, see event_sources()
     grid: Grid
     individuals: int
     input_names: tuple[str, ...]
@@ -101,6 +102,23 @@ class SolveArrays:
     masses: tuple[Any, ...]
     durations: tuple[Any, ...]
     events: tuple[Any, ...]
+
+
+def event_sources(
+    program: Program, cashflows: cf.CashflowDeclaration | None
+) -> tuple[EventSource, ...]:
+    """The event times and durations of a solve, in the order of SolveArrays.events.
+
+    They come from the solve's own cashflows, because JAX calls them at every solve and a
+    program can come from an earlier one.
+    """
+    if cashflows is None:
+        return ()
+    components = [component for _, component in cashflows.components]
+    return tuple(
+        components[position].when if state is None else components[position].at_durations[state]
+        for position, state in program.events
+    )
 
 
 # ---- lowering -------------------------------------------------------------------
@@ -122,7 +140,7 @@ class _Lowering:
         self._tree = jax.tree.structure(inputs)
         self._fields = fields
         self._done: dict[tuple[int, str, bool], list[LoweredFunction]] = {}
-        self.event_sources: list[Callable[..., Any] | float] = []
+        self.events: list[tuple[int, str | None]] = []
         self._event_ids: dict[Any, int] = {}
 
     def rate(self, function: Callable[..., Any], states: Iterable[str], label: str) -> Amount:
@@ -158,13 +176,13 @@ class _Lowering:
 
         return self._lower(call, value, "weight", (), label)[0]
 
-    def event(self, source: Callable[..., Any] | float, label: str) -> int:
+    def event(self, source: EventSource, where: tuple[int, str | None], label: str) -> int:
         key = id(source) if callable(source) else ("number", float(source))
         if key not in self._event_ids:
             if callable(source):
                 self._check_event(source, label)
-            self._event_ids[key] = len(self.event_sources)
-            self.event_sources.append(source)
+            self._event_ids[key] = len(self.events)
+            self.events.append(where)
         return self._event_ids[key]
 
     def _check_event(self, source: Callable[..., Any], label: str) -> None:
@@ -237,7 +255,7 @@ def lower_solve(
         cores=(),
         views=None,
         probability=None if probability is None else PROBABILITY_TYPES[type(probability)],
-        event_sources=(),
+        events=(),
         grid=grid,
         individuals=individuals,
         input_names=tuple(_input_name(path) for path, _ in paths),
@@ -251,9 +269,9 @@ def lower_solve(
         (
             name,
             COMPONENT_KINDS[type(component)],
-            _lower_payments(lowering, name, component, program),
+            _lower_payments(lowering, position, name, component, program),
         )
-        for name, component in cashflows.components
+        for position, (name, component) in enumerate(cashflows.components)
     )
     used: dict[str | None, set[str]] = {}
     for _, _, payments in components:
@@ -273,7 +291,7 @@ def lower_solve(
         components=components,
         cores=cores,
         views=views,
-        event_sources=tuple(lowering.event_sources),
+        events=tuple(lowering.events),
     )
 
 
@@ -299,7 +317,11 @@ def _lower_transitions(
 
 
 def _lower_payments(
-    lowering: _Lowering, name: str, component: cf.CashflowComponent, program: Program
+    lowering: _Lowering,
+    position: int,
+    name: str,
+    component: cf.CashflowComponent,
+    program: Program,
 ) -> tuple[Payment, ...]:
     payments = []
     for where, amount in component.payments.items():
@@ -307,10 +329,12 @@ def _lower_payments(
         label = f"The payment of '{name}' in '{state}'"
         event = None
         if isinstance(component, cf.ScheduledEvent):
-            event = lowering.event(component.when, f"The event time of '{name}'")
+            event = lowering.event(component.when, (position, None), f"The event time of '{name}'")
         elif isinstance(component, cf.DurationEvent):
             event = lowering.event(
-                component.at_durations[state], f"The event duration of '{name}' in '{state}'"
+                component.at_durations[state],
+                (position, state),
+                f"The event duration of '{name}' in '{state}'",
             )
         value: Amount = 0.0
         weight: Amount = 1.0

@@ -197,6 +197,17 @@ void check_group_thread_calibration() {
   }
   check(entries.find("0") == nullptr && entries.find("1") != nullptr,
         "the bounded calibration registry evicts the oldest workload");
+
+  std::vector<int> used;
+  for (int run = 0; run < 13; ++run) {
+    const double seconds = smkov::threading::run_calibrated("calibrated run", 12, [&](int threads) {
+      used.push_back(threads);
+      return threads == 3 ? 0.001 : 0.01;
+    });
+    check(seconds == (used.back() == 3 ? 0.001 : 0.01), "a calibrated run returns its time");
+  }
+  check(used.front() == 12 && used[11] == 1 && used.back() == 3,
+        "calibrated runs start with every thread and settle on the fastest number");
 }
 
 void check_compiled_module_eviction() {

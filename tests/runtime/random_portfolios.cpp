@@ -11,6 +11,9 @@
 // and is the reference here. The reference must also keep a total probability of
 // one.
 //
+// In half of the models, people also have their own starting states and horizons.
+// They are then solved in buckets, and the reference still has one person.
+//
 //   smkov_random_portfolios [models] [first seed]
 //
 // A failure prints the seed; run `1 <seed>` to repeat it.
@@ -66,6 +69,8 @@ struct RandomModel {
   int records = 1;
   smkov::plan::Output probability = smkov::plan::OUTPUT_STATE;
   std::vector<double> covariate;  // one for each person
+  std::vector<int> begins;        // the starting state of each person, or -1 for all in equal parts
+  std::vector<int> stops;         // the last step of each person, or empty for the whole horizon
 };
 
 class Random {
@@ -144,6 +149,21 @@ RandomModel make_model(unsigned seed) {
   const int people = random.pick(kPortfolioSizes);
   for (int person = 0; person < people; ++person)
     m.covariate.push_back(random.uniform());
+
+  Random own(seed + 1000003u);
+  const int variation = own.below(4);  // none, starting states, horizons or both
+  m.begins.assign(static_cast<std::size_t>(people), -1);
+  if (variation % 2 == 1) {
+    m.start.clear();
+    for (int s = 0; s < states; ++s)
+      m.start.push_back(s);
+    for (int& begin : m.begins)
+      begin = own.below(states + 1) - 1;
+  }
+  if (variation >= 2) {
+    for (int person = 0; person < people; ++person)
+      m.stops.push_back(own.below(4) == 0 ? m.steps : 1 + own.below(m.steps));
+  }
   return m;
 }
 
@@ -196,11 +216,22 @@ model::Result project(const RandomModel& m, smkov::plan::Output probability, int
   for (const int s : m.start) {
     model::InitialState state;
     state.state = m.states[static_cast<std::size_t>(s)];
-    state.mass = {1.0 / static_cast<double>(m.start.size())};
+    state.mass.clear();
+    for (int i = first; i < first + count; ++i) {
+      const int begin = m.begins[static_cast<std::size_t>(i)];
+      state.mass.push_back(begin < 0 ? 1.0 / static_cast<double>(m.start.size()) : begin == s);
+    }
     request.initial.push_back(state);
   }
   request.grid.horizon = m.horizon;
   request.grid.steps_per_unit = m.steps / m.horizon;
+  if (!m.stops.empty() && count == 1) {
+    request.grid.steps = m.stops[static_cast<std::size_t>(first)];
+    request.grid.allow_partial_record = true;
+  } else if (!m.stops.empty()) {
+    for (const int stop : m.stops)
+      request.horizons.push_back(static_cast<double>(stop) / request.grid.steps_per_unit);
+  }
   request.grid.record_every = m.steps / m.records;
   request.individuals = count;
   request.outputs = {
@@ -244,6 +275,23 @@ std::vector<double> payments(const model::Result& result, int person) {
   return values;
 }
 
+// The numbers of a person from a longer projection: the same as alone up to the
+// horizon, and then NaN for probabilities and zero for payments. The first
+// `recorded` of `times` values in each column are up to the horizon. Empty if the
+// rest is not as it should be.
+std::vector<double> until_horizon(const std::vector<double>& values, std::size_t first,
+                                  std::size_t times, std::size_t recorded, bool probability) {
+  std::vector<double> kept(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(first));
+  for (std::size_t k = first; k < values.size(); ++k) {
+    if ((k - first) % times < recorded) {
+      kept.push_back(values[k]);
+    } else if (probability ? !std::isnan(values[k]) : values[k] != 0) {
+      return {};
+    }
+  }
+  return kept;
+}
+
 // The largest difference, relative for values above one. Infinite for NaN and
 // for another number of values.
 double largest_gap(const std::vector<double>& got, const std::vector<double>& want) {
@@ -275,14 +323,22 @@ bool check_model(unsigned seed) {
       ok = false;
     };
     const std::size_t times = reference.times.size();
-    std::vector<double> total(times, 0.0);
-    for (std::size_t k = 0; k < probability.size(); ++k)
-      total[k % times] += probability[k];
-    check("total probability", largest_gap(total, std::vector<double>(times, 1.0)));
+    const int stop = m.stops.empty() ? m.steps : m.stops[static_cast<std::size_t>(person)];
+    // A probability is recorded at the end of each whole interval.
+    const std::size_t recorded = static_cast<std::size_t>(stop / (m.steps / m.records)) + 1;
+    const std::vector<double> alone = until_horizon(probability, 0, times, recorded, true);
+    std::vector<double> total(recorded, 0.0);
+    for (std::size_t k = 0; k < alone.size(); ++k)
+      total[k % recorded] += alone[k];
+    check("total probability", largest_gap(total, std::vector<double>(recorded, 1.0)));
 
     const auto compare = [&](const char* what, const model::Result& result, int index) {
-      check(what, std::fmax(largest_gap(occupancy(result, index), probability),
-                            largest_gap(payments(result, index), paid)));
+      const std::size_t all = result.times.size();
+      check(what,
+            std::fmax(
+                largest_gap(until_horizon(occupancy(result, index), 0, all, recorded, true), alone),
+                largest_gap(until_horizon(payments(result, index), 1, all - 1, times - 1, false),
+                            paid)));
     };
     compare("together on 1 thread", together, person);
     compare("together on 3 threads", threaded, person);

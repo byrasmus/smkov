@@ -2,6 +2,8 @@
 
 #include "smkov/solve.h"
 
+#include <optional>
+
 #include "kernels.h"
 #include "python_support.h"
 #include "smkov/gpu/model.h"
@@ -201,10 +203,10 @@ std::vector<model::Output> read_outputs(PyObject* object, int individuals) {
   return out;
 }
 
-// The values in NumPy's order.
-Ref values_to_python(model::ResultArray& array, int threads) {
+// The values, with the first axis fastest as in the engine, or the last one if `row_major`.
+Ref values_to_python(model::ResultArray& array, int threads, bool row_major) {
   const std::size_t size = array.values.size();
-  if (array.dimensions.size() < 2) {
+  if (!row_major || array.dimensions.size() < 2) {
     return to_python(std::move(array.values));
   }
   // Left uninitialised, so that the copying threads are the first to touch the memory.
@@ -213,29 +215,31 @@ Ref values_to_python(model::ResultArray& array, int threads) {
   return to_python(std::move(values), size);
 }
 
-Ref array_to_python(model::ResultArray& array, int threads) {
+Ref array_to_python(model::ResultArray& array, int threads, bool row_major) {
   Ref out(PyTuple_New(3));
   set_item(out.get(), 0, to_python(array.name));
   set_item(out.get(), 1, make_tuple(array.dimensions.size(), [&](std::size_t axis) {
              return Ref(PyLong_FromLong(array.dimensions[axis]));
            }));
-  set_item(out.get(), 2, values_to_python(array, threads));
+  set_item(out.get(), 2, values_to_python(array, threads, row_major));
   return out;
 }
 
-// (states, ((array name, dimensions, values), ...) for each output, missing kernel,
+// (states, ((array name, dimensions, values), ...) for each output, missing kernels,
 // why a GPU that started the solve did not finish it)
-Ref result_to_python(model::Result result, int threads, Ref missing_kernel, Ref gpu_failure) {
+Ref result_to_python(model::Result result, int threads, bool row_major, Ref missing_kernels,
+                     Ref gpu_failure) {
   Ref out(PyTuple_New(4));
-  set_item(out.get(), 2, std::move(missing_kernel));
+  set_item(out.get(), 2, std::move(missing_kernels));
   set_item(out.get(), 3, std::move(gpu_failure));
   set_item(out.get(), 0, make_tuple(result.states.size(), [&](std::size_t state) {
              return to_python(result.states[state]);
            }));
   set_item(out.get(), 1, make_tuple(result.outputs.size(), [&](std::size_t output) {
              auto& arrays = result.outputs[output].arrays;
-             return make_tuple(arrays.size(),
-                               [&](std::size_t i) { return array_to_python(arrays[i], threads); });
+             return make_tuple(arrays.size(), [&](std::size_t i) {
+               return array_to_python(arrays[i], threads, row_major);
+             });
            }));
   return out;
 }
@@ -266,18 +270,31 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
     const model::Cashflows cashflows = read_cashflows(parts[4], individuals);
 
     model::Execution execution(to_int(parts[6]));
-    // The structure of the model, if no kernel is compiled for it.
-    std::string missing;
+    // The structures that have no compiled kernel, and the seconds that each took. A portfolio
+    // is solved in buckets, and each bucket has its own structure.
+    std::vector<std::pair<std::string, double>> missing;
+    double bucket_start = 0;
+    bool timed = false;
+    const auto end_bucket = [&] {
+      const double now = smkov::detail::wall_time();
+      if (timed) {
+        missing.back().second = now - bucket_start;
+      }
+      bucket_start = now;
+      timed = false;
+    };
     std::shared_ptr<const smkov::runtime::LoadedFusedKernel> compiled;
     smkov::KernelEntry entry;
     if (to_bool(parts[7])) {
       execution.kernel_provider = [&](const char* structure) -> const smkov::KernelEntry* {
+        end_bucket();
         if (const auto* builtin = smkov::runtime::builtin_kernel_provider(structure)) {
           return builtin;
         }
         compiled = find_compiled_kernel(structure);
         if (compiled == nullptr) {
-          missing = structure;
+          missing.emplace_back(structure, 0.0);
+          timed = true;
           return nullptr;
         }
         entry = {compiled->solve, compiled->work, compiled->check, nullptr, compiled->lanes, true};
@@ -288,29 +305,36 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
     const smkov::gpu::SolveOptions device = read_device(parts[8]);
     const std::string program_directory = to_string(parts[9]);
     smkov::gpu::SolveReport report;
+    Ref failure(Py_NewRef(Py_None));
+    std::optional<std::string> gpu_failure;
     model::Result result;
-    const double start = smkov::detail::wall_time();
     {
       AllowThreads unlocked;
       execution.interrupt = [&unlocked] { unlocked.check_signals(); };
       if (device.preference != smkov::gpu::DevicePreference::Cpu) {
         smkov::gpu::use_device(execution, device, report, program_directory);
+        execution.device = [&, on_device = execution.device](auto& solver, const auto& rows,
+                                                             const auto& run_cpu) {
+          on_device(solver, rows, run_cpu);
+          if (report.fell_back_to_cpu) {
+            gpu_failure = report.fallback_reason;
+          }
+        };
       }
       result = model::solve(prepared, request, cashflows, execution);
     }
-    Ref missing_kernel(Py_NewRef(Py_None));
-    if (!missing.empty()) {
-      const double seconds = smkov::detail::wall_time() - start;
-      missing_kernel = make_tuple(2, [&](std::size_t i) {
-        return i == 0 ? to_python(missing) : Ref(PyFloat_FromDouble(seconds));
+    end_bucket();
+    Ref missing_kernels = make_tuple(missing.size(), [&](std::size_t bucket) {
+      return make_tuple(2, [&](std::size_t i) {
+        return i == 0 ? to_python(missing[bucket].first)
+                      : Ref(PyFloat_FromDouble(missing[bucket].second));
       });
+    });
+    if (gpu_failure) {
+      failure = to_python(*gpu_failure);
     }
-    Ref failure(Py_NewRef(Py_None));
-    if (report.fell_back_to_cpu) {
-      failure = to_python(report.fallback_reason);
-    }
-    return result_to_python(std::move(result), execution.threads, std::move(missing_kernel),
-                            std::move(failure));
+    return result_to_python(std::move(result), execution.threads, to_bool(parts[10]),
+                            std::move(missing_kernels), std::move(failure));
   });
 }
 

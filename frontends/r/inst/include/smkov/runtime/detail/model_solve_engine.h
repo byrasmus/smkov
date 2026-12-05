@@ -3,6 +3,7 @@
 #ifndef SMKOV_DETAIL_MODEL_SOLVE_ENGINE_H
 #define SMKOV_DETAIL_MODEL_SOLVE_ENGINE_H
 
+#include "../thread_calibration.h"
 #include "model_solve_native.h"
 #include "model_solve_types.h"
 
@@ -40,11 +41,13 @@ struct Solution {
 // is a smkov::plan::Output (or -1 for no probabilities). `interrupt`, if
 // given, runs on the calling thread between blocks of individuals and may
 // throw to stop a long solve (smkov::solve_whole()). `rows` are the functions
-// of the answers that the solver calls, for `execution.device`.
+// of the answers that the solver calls, for `execution.device`. `stop_steps` are the last
+// steps of the individuals, if they differ.
 inline Solution run(const Description& d, const plan::Grid& grid, int B,
                     const std::vector<InitialState>& initial, const Answer& answer, int output,
                     const EventValues& events, const Execution& execution,
-                    const std::vector<RowFunction>& rows = {}) {
+                    const std::vector<RowFunction>& rows = {},
+                    const std::vector<int>& stop_steps = {}) {
   Solution s;
   s.plan = plan_model(d);
   const Planned& p = s.plan;
@@ -128,7 +131,9 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
     o.rec_mask = plan::record_mask(output, grid.probability.set);
     o.need_density = plan::needs_density(output);
   }
-  s.solver = std::make_unique<Solver>(b.assemble(state_answers, task_answers, o));
+  ModelSpec spec = b.assemble(state_answers, task_answers, o);
+  spec.stop_step = stop_steps;
+  s.solver = std::make_unique<Solver>(spec);
   const auto run_cpu = [&](int threads) {
     const KernelEntry* resolved = execution.kernel;
     KernelEntry provided{};
@@ -139,11 +144,20 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
         resolved = &provided;
       }
     }
-    const double seconds = solve_whole(*s.solver, threads, resolved, [&execution] {
-      if (execution.interrupt)
-        execution.interrupt();
-    });
-    return 1e3 * seconds;
+    const auto solve = [&](int used) {
+      return solve_whole(*s.solver, used, resolved, [&execution] {
+        if (execution.interrupt)
+          execution.interrupt();
+      });
+    };
+    // A group solves its states once, which is often too little work for every thread.
+    if (threads > 1 && resolved != nullptr && resolved->group && s.solver->shared_states &&
+        s.solver->io.structure != nullptr) {
+      const std::string key =
+          threading::thread_calibration_key(s.solver->io.structure, s.solver->B, threads);
+      return 1e3 * threading::run_calibrated(key, threads, solve);
+    }
+    return 1e3 * solve(threads);
   };
   if (execution.device) {
     execution.device(*s.solver, rows, run_cpu);
@@ -191,10 +205,11 @@ inline ExprSpec tabulate(const Function& fn, const batch::Context& ctx, SolveSto
       const auto* time_row = time.v + b * time.sb + n * time.sn;
       const auto* duration_row = duration.v + b * duration.sb + n * duration.sn;
       for (int k = 0; k < rows[2]; ++k) {
-        const double value =
-            fn.evaluate(time_row[k * time.sk], duration_row[k * duration.sk], individual);
+        const double t = time_row[k * time.sk];
+        const double d = duration_row[k * duration.sk];
+        const double value = fn.evaluate(t, d, individual);
         if (!std::isfinite(value))
-          fail("Model function returned a non-finite value at individual %d.", b);
+          fail_non_finite(storage, b, t, d);
         values.push_back(value);
       }
     }
@@ -283,7 +298,9 @@ inline Result collect(Solution& solved, const Description& d, const SolveRequest
                       const plan::Grid& grid, int threads) {
   Solver& s = *solved.solver;
   Result result;
-  const int intervals = grid.N / grid.record_every;
+  const int intervals = plan::recording_intervals(grid.N, grid.record_every);
+  // Probabilities after a horizon are NaN, and so are those of an unfinished interval.
+  const bool complete = !s.has_stop_step && grid.N % grid.record_every == 0;
   for (int index : solved.plan.states)
     result.states.push_back(d.ss.states[index]);
   for (int i = 0; i <= intervals; ++i)
@@ -342,6 +359,8 @@ inline Result collect(Solution& solved, const Description& d, const SolveRequest
   stream_all(s, streams.data(), threads);
   for (const auto& output : result.outputs) {
     for (const auto& array : output.arrays) {
+      if (!complete && array.axes[0] == "time")
+        continue;
       if (!all_finite(array.values.data(), array.values.size(), threads)) {
         fail("Output '%s' contains a non-finite value.", output.name.c_str());
       }

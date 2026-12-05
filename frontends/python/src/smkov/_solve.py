@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Mapping
 from contextlib import nullcontext
+from functools import lru_cache
 from typing import Any
 
 import jact
@@ -17,7 +19,7 @@ from jact.probability import StateProbability
 from . import _core, _jact
 from ._execution import result_structure, run_program
 from ._interpreter import UnsupportedFunctionError
-from ._program import Grid, Program, SolveArrays, lower_solve
+from ._program import EventSource, Grid, Program, SolveArrays, event_sources, lower_solve
 from ._program_cache import cached_program, inputs_key
 
 
@@ -49,11 +51,11 @@ def solve(
     """Solve a JACT model on the native smkov engine.
 
     The arguments and the result are those of ``jact.solve()``. The engine evaluates in
-    float64 and returns NumPy arrays. Inside ``jax.jit`` the result has JAX's default
-    float type. Derivatives come from ``jact.solve()``.
+    float64 and returns its own arrays as NumPy arrays, in Fortran order. Inside ``jax.jit``
+    the result has JAX's default float type. Derivatives come from ``jact.solve()``.
 
-    The functions of the model are translated once, and later calls with the same function
-    objects and input shapes use the translation, as in ``jax.jit``. Define a function again
+    The functions of a solve are translated once, and later calls with the same model object,
+    functions and input shapes use the translation, as in ``jax.jit``. Define a function again
     after a change to the numbers that it captures, or pass them as solve inputs.
 
     Parameters
@@ -101,12 +103,23 @@ def solve(
     )
     traced = _is_traced((inputs, initial, initial_duration))
     # Numbers keep their own precision. Traced values follow the precision of their trace.
+    # Numbers are computed at once, also inside an outer trace that the solve does not read.
+    # Otherwise JAX would stage them into that trace, and the engine and the cache of
+    # `_start_at_number()` would get values of the trace.
+    now = nullcontext if traced else jax.ensure_compile_time_eval
     with nullcontext() if traced else jax.enable_x64(True):
-        distribution = _jact.initial_distribution(initial, initial_duration)
-        values = {name: _jact.as_field_value(value, name) for name, value in inputs.items()}
+        states = tuple(model.state_space.states)
+        with now():
+            if not traced and type(initial) is str and type(initial_duration) in (int, float):
+                sign = math.copysign(1.0, initial_duration)
+                distribution, start = _start_at_number(states, initial, initial_duration, sign)
+            else:
+                distribution, start = _start(states, initial, initial_duration)
+            values = {name: _jact.as_field_value(value, name) for name, value in inputs.items()}
         try:
-            initial_states = _initial_states(model, distribution)
-            individuals = _individuals(model, distribution, values)
+            distribution.validate_for_model(states)
+            initial_states = tuple(distribution.active_initial_states(states))
+            individuals = _individuals(start, values)
             static = (probability, cashflows, cashflow_views, grid, threads, kernel, device)
 
             def lower() -> Program:
@@ -115,7 +128,9 @@ def solve(
             if not traced:
                 known = (initial_states, individuals, fields.nodes, *static)
                 program = cached_program(model, inputs_key(values), known, lower)
-                return run_program(program, _arrays(program, model, distribution, values, fields))
+                events = event_sources(program, cashflows)
+                with now():
+                    return run_program(program, _arrays(start, values, fields, events))
             program = lower()
         except UnsupportedFunctionError as error:
             if engine == "smkov" or device == "gpu":
@@ -147,7 +162,8 @@ def solve(
             stacklevel=2,
         )
         return reference(inputs, _jact.initial_distribution(initial, initial_duration))
-    return _solve_traced(program, model, distribution, values, fields, reference)
+    events = event_sources(program, cashflows)
+    return _solve_traced(program, model, distribution, values, fields, events, reference)
 
 
 def _make_grid(horizon: int, steps_per_unit: int, record_every: int, *limits: float | None) -> Grid:
@@ -179,16 +195,25 @@ def _is_traced(tree: Any) -> bool:
     return any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree.leaves(tree))
 
 
-def _initial_states(model: jact.Model, distribution: jact.InitialDistribution) -> tuple[str, ...]:
-    states = tuple(model.state_space.states)
-    distribution.validate_for_model(states)
-    return tuple(distribution.active_initial_states(states))
+def _start(
+    states: tuple[str, ...], initial: Any, duration: Any
+) -> tuple[jact.InitialDistribution, Any]:
+    """The initial distribution, and its masses and durations per initial state."""
+    distribution = _jact.initial_distribution(initial, duration)
+    return distribution, distribution.canonicalize(states)
 
 
-def _individuals(
-    model: jact.Model, distribution: jact.InitialDistribution, values: dict[str, Any]
-) -> int:
-    from_initial = distribution.canonicalize(model.state_space.states).batch_size
+@lru_cache(maxsize=64, typed=True)
+def _start_at_number(
+    states: tuple[str, ...], initial: str, duration: float, sign: float
+) -> tuple[jact.InitialDistribution, Any]:
+    """`_start()` for one state and one number. JACT checks them in JAX, which takes longer
+    than a small solve. `sign` separates -0.0 from 0.0."""
+    return _start(states, initial, duration)
+
+
+def _individuals(start: Any, values: dict[str, Any]) -> int:
+    from_initial = start.batch_size
     from_inputs = _jact.input_batch_size(values)
     if 0 in (from_initial, from_inputs):
         raise ValueError("The solve inputs have no individuals. Pass at least one.")
@@ -201,23 +226,21 @@ def _individuals(
 
 
 def _arrays(
-    program: Program,
-    model: jact.Model,
-    distribution: jact.InitialDistribution,
+    start: Any,
     values: dict[str, Any],
     fields: _jact.FieldGraph,
+    sources: tuple[EventSource, ...],
 ) -> SolveArrays:
     """The arrays that a solve needs at run time, computed by JAX."""
-    canonical = distribution.canonicalize(model.state_space.states)
-    event_fields = fields.input_only(values) if program.event_sources else {}
+    event_fields = fields.input_only(values) if sources else {}
     events = tuple(
         jnp.asarray(source(**event_fields)) if callable(source) else np.float64(source)
-        for source in program.event_sources
+        for source in sources
     )
     return SolveArrays(
         tuple(jax.tree.leaves(values)),
-        tuple(map(jnp.asarray, canonical.masses)),
-        tuple(map(jnp.asarray, canonical.durations)),
+        start.masses,
+        start.durations,
         events,
     )
 
@@ -228,6 +251,7 @@ def _solve_traced(
     distribution: jact.InitialDistribution,
     values: dict[str, Any],
     fields: _jact.FieldGraph,
+    sources: tuple[EventSource, ...],
     reference: Any,
 ) -> jact.ModelResult[Any]:
     """A call of the engine inside a JAX computation."""
@@ -235,12 +259,13 @@ def _solve_traced(
     structure = result_structure(program, dtype)
 
     def host(arrays: tuple[Any, ...]) -> Any:
-        result = run_program(program, SolveArrays(*arrays))
+        result = run_program(program, SolveArrays(*arrays), row_major=True)
         return jax.tree.map(lambda array: np.asarray(array, dtype=dtype, order="C"), result)
 
     @jax.custom_jvp
     def run(values: dict[str, Any], distribution: jact.InitialDistribution) -> Any:
-        arrays = _arrays(program, model, distribution, values, fields)
+        start = distribution.canonicalize(model.state_space.states)
+        arrays = _arrays(start, values, fields, sources)
         parts = (arrays.inputs, arrays.masses, arrays.durations, arrays.events)
         return jax.pure_callback(host, structure, parts, vmap_method="sequential")
 

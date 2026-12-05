@@ -358,6 +358,55 @@ int main() {
       }
     }
 
+    // (a3) One value per individual of a function of time, duration and data. Each of the
+    // three is shared by the individuals or has its own value.
+    {
+      ir::Graph g;
+      const int time = g.add("leaf", {}, none, "t");
+      const int duration = g.add("leaf", {}, none, "d");
+      const int age = g.add("leaf", {}, none, "a");
+      const int sum = g.add("+", {g.add("*", {age, time}), g.add("sin", {duration})});
+      const int with_data = g.add("exp", {g.add("*", {sum, g.add("leaf", {}, none, "w[1]")})});
+      const int without_data = g.add("tanh", {g.add("-", {time, duration})});
+      const int individuals = 73;
+      std::vector<double> ages, times, durations;
+      for (int b = 0; b < individuals; ++b) {
+        ages.push_back(-1.5 + 0.05 * b);
+        times.push_back(0.1 * b);
+        durations.push_back(3.0 - 0.07 * b);
+      }
+      const auto block = make_par({{0.3}}, nullptr);
+      for (const int out : {with_data, without_data}) {
+        const int columns = out == with_data ? 1 : 0;
+        const std::vector<std::string> names(static_cast<std::size_t>(columns), "a");
+        const auto module = smkov::jit::compile(g, out, names, {"w"}, true);
+        check(module->ok(), "IR of one value per individual compiles");
+        if (!module->is_jit())
+          continue;
+        check(module->x_batch_fn() != nullptr, "time and duration run over individuals");
+        for (const double time_stride : {0.0, 1.0}) {
+          for (const double duration_stride : {0.0, 1.0}) {
+            const smkov::table::TableCoord t{times.data(), times.size(), time_stride, 0, 0};
+            const smkov::table::TableCoord d{durations.data(), durations.size(), duration_stride, 0,
+                                             0};
+            std::vector<double> values(ages.size());
+            smkov::table::tabulate_rows(module->row_fn(), module->points_fn(), t, d, ages.data(),
+                                        ages.size(), columns, block.data(), block.size(),
+                                        individuals, 1, 1, 2, values.data(), nullptr, 0,
+                                        module->x_batch_fn());
+            for (int b = 0; b < individuals; ++b) {
+              const double at_t = times[time_stride > 0 ? b : 0];
+              const double at_d = durations[duration_stride > 0 ? b : 0];
+              const double expected = out == with_data
+                                          ? std::exp((ages[b] * at_t + std::sin(at_d)) * 0.3)
+                                          : std::tanh(at_t - at_d);
+              check(nearly_equal(values[b], expected), "one value per individual matches");
+            }
+          }
+        }
+      }
+    }
+
     // (b) Scalar-only prologue ops (pmax, >, &, |, not, ifelse)
     ir::Graph sg;
     const int sage = sg.add("leaf", {}, none, "age");

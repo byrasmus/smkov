@@ -275,6 +275,9 @@ struct SolveRequest {
   std::vector<InitialState> initial;
   plan::GridInput grid;
   int individuals = 1;
+  // Horizons of the individuals in units of time, whole numbers of steps, in place of
+  // `grid.horizon`. Probabilities after a horizon are NaN and payments are zero.
+  std::vector<double> horizons{};
   std::vector<Output> outputs{ProbabilityOutput{}};
 };
 

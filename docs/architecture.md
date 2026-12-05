@@ -1,7 +1,7 @@
 # smkov Architecture
 
-`smkov` has one header-only C++17 implementation shared by the R package,
-the native C++ API, and the optional C ABI library. Core supplies numerics,
+`smkov` has one header-only C++17 implementation shared by R, Python, the
+native C++ API, and the optional C ABI library. Core supplies numerics,
 the compiler lowers expressions, and runtime assembles and executes solves.
 
 ## 1. Execution pipeline

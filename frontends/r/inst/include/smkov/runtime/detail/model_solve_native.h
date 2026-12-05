@@ -72,9 +72,16 @@ struct SolveStorage {
   std::deque<std::vector<double>> par_blocks;
   std::vector<std::shared_ptr<const void>> owners;
   std::vector<RowFunction> row_functions;
+  // Where the solved people are in the request, or null for everybody.
+  const std::vector<int>* people = nullptr;
   double zero = 0.0;
   double dummy_x = 0.0;
 };
+
+[[noreturn]] inline void fail_non_finite(const SolveStorage& storage, int row, double t, double d) {
+  fail("Model function returned a non-finite value at individual %d (t=%g, d=%g).",
+       storage.people == nullptr ? row : (*storage.people)[static_cast<std::size_t>(row)], t, d);
+}
 
 // Subsets of the batch axes retain the individual, step, duration order.
 struct FactorLayout {
@@ -172,7 +179,8 @@ inline void coord_bounds(const batch::Coordinate& c, double& first, double& lo, 
   }
 }
 
-inline void probe_native(const NativeCall& call, int individuals, const batch::Context& ctx) {
+inline void probe_native(const NativeCall& call, int individuals, const batch::Context& ctx,
+                         const SolveStorage& storage) {
   double t_first = 0.0;
   double t_min = 0.0;
   double t_max = 0.0;
@@ -185,8 +193,7 @@ inline void probe_native(const NativeCall& call, int individuals, const batch::C
                                                            t_max, d_first, d_min, d_max, false,
                                                            call.x, call.nx, call.par);
   if (!probe.ok) {
-    fail("Native model function returned a non-finite value at individual %d (t=%g, d=%g).",
-         probe.row, probe.t, probe.d);
+    fail_non_finite(storage, probe.row, probe.t, probe.d);
   }
 }
 
@@ -216,16 +223,25 @@ inline const std::vector<double>& tabulate_native(const NativeCall& call, unsign
       return *other.values;
     }
   }
-  probe_native(call, rows[0], ctx);
   FactorSpec strides;
   const long count = set_table_strides(strides, rows);
   auto& values = storage.tables.emplace_back(static_cast<std::size_t>(count));
-  smkov::table::tabulate_rows(call.row_fn, call.points_fn, table_coord_from(table.t, used),
-                              table_coord_from(table.d, used), call.x, call.x_len, call.nx,
-                              call.par, call.par_len, rows[0], rows[1], rows[2],
+  const auto time = table_coord_from(table.t, used);
+  const auto duration = table_coord_from(table.d, used);
+  smkov::table::tabulate_rows(call.row_fn, call.points_fn, time, duration, call.x, call.x_len,
+                              call.nx, call.par, call.par_len, rows[0], rows[1], rows[2],
                               std::max(1, threads), values.data(), nullptr, 0, call.x_batch_fn);
   if (!smkov::all_finite(values.data(), values.size(), std::max(1, threads))) {
-    fail("Native model function produced a non-finite tabulated value.");
+    const auto bad = std::find_if(values.begin(), values.end(),
+                                  [](double value) { return !std::isfinite(value); });
+    const auto cell = static_cast<long>(bad - values.begin());
+    const long k = cell % rows[2];
+    const long n = cell / rows[2] % rows[1];
+    const long b = cell / rows[2] / rows[1];
+    const auto at = [&](const smkov::table::TableCoord& c) {
+      return c.p[static_cast<std::size_t>(b * c.sb + n * c.sn + k * c.sk)];
+    };
+    fail_non_finite(storage, static_cast<int>(b), at(time), at(duration));
   }
   table.values = &values;
   storage.shared.push_back(table);
@@ -262,7 +278,7 @@ inline FactorSpec bind_native_factor(NativeCall call, unsigned axes, double scal
     if (scale != 1.0) {
       fail("internal: a scaled function of three axes");
     }
-    probe_native(call, rows[0], ctx);
+    probe_native(call, rows[0], ctx, storage);
     factor.fn = call.row_fn;
     factor.t = context_array(ctx.t, layout.sizes, storage.zero);
     factor.d = context_array(ctx.d, layout.sizes, storage.zero);
@@ -282,7 +298,7 @@ inline FactorSpec bind_native_factor(NativeCall call, unsigned axes, double scal
     std::transform(values->begin(), values->end(), scaled.begin(),
                    [scale](double value) { return scale * value; });
     if (!smkov::all_finite(scaled.data(), scaled.size(), 1)) {
-      fail("Native model function produced a non-finite tabulated value.");
+      fail("A model function times its factor %g is not finite.", scale);
     }
     values = &scaled;
   }

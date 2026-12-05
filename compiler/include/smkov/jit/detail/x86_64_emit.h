@@ -131,7 +131,7 @@ inline bool emit_function(Asm& a, const IrProgram& prog, bool multi_output = fal
   // Cap stack frame to 128 KB so Windows stack probing (__chkstk) is never needed.
   if (frame_size > 128 * 1024)
     return false;
-  if (prog.x_batch_mode && prog.n_data > 4096)
+  if (prog.x_batch_mode && prog.n_data + 2 > 4096)
     return false;
   SubCallSites sub_calls;
 

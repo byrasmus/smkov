@@ -7,12 +7,16 @@ JACT and JAX are dependencies. smkov contains no copy of them.
 
 ## Install
 
-The package is built from source and needs Python 3.12 or later and GCC or Clang
+A source install needs CPython 3.12 or later and GCC or Clang on `PATH`
 (on Windows from [Rtools](https://cran.r-project.org/bin/windows/Rtools/) or MSYS2).
 
 ```sh
 pip install "git+https://github.com/byrasmus/smkov#subdirectory=frontends/python"
 ```
+
+A wheel built for your platform installs with `python -m pip install path/to/wheel.whl`.
+It includes the native CPU extension and the headers used for optional runtime
+kernel compilation. See [building and verifying Python artifacts](https://github.com/byrasmus/smkov/blob/main/docs/releasing.md#python-distribution).
 
 ## From data to a projection
 
@@ -78,7 +82,8 @@ print(result.probability[-1])  # one row per person, one column per state
 print(result.cashflows["present_value"])
 ```
 
-More examples, each with a printed result:
+More examples, each with a printed result. From an installed wheel, run the
+shared portfolio with `python -m smkov.examples.portfolio`.
 
 | Example | Shows |
 |---|---|
@@ -98,12 +103,16 @@ More examples, each with a printed result:
 - **float64 everywhere.** The engine computes in float64, also when JAX is set to float32.
   `smkov.solve()` returns NumPy arrays, or JAX arrays in the precision of JAX under `jit`
   and when the model runs in JACT.
+- **Results are not copied.** The NumPy arrays are the engine's own, in Fortran order. For
+  large results that go on into JAX, call `smkov.solve()` in the same `jax.jit` function.
 - **`jax.jit`, `jax.grad` and `jax.vmap` work.** Derivatives are computed by `jact.solve()`
   and take the time that JACT takes. A batch from `vmap` is solved one member at a time, so
   put people along the first axis of the inputs instead.
 - **A function is read once.** Its formula and the numbers that it captured are kept for
   later calls with the same function object, as in `jax.jit` and JACT. Define the function
-  again after you change such a number, or pass the number as a solve input.
+  again after you change such a number, or pass the number as a solve input. Build the model
+  once and reuse it. Cashflows, views and `derived` functions may be defined in the function
+  that calls `smkov.solve()`: they are recognised by their code and the numbers they read.
 - **No silent approximation.** smkov evaluates one formula per person and duration. It
   traces each of your functions for two small numbers of people and durations, and
   accepts the function only if every element is the same formula and the sizes of your

@@ -6,7 +6,7 @@ import math
 import os
 import warnings
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import jact
 import jax
@@ -30,8 +30,13 @@ KIND_NAMES = ("state_rate", "transition_lump", "scheduled_event", "duration_even
 EVENT_TOLERANCE = {4: math.sqrt(np.finfo(np.float32).eps), 8: math.sqrt(np.finfo(np.float64).eps)}
 
 
-def run_program(program: Program, arrays: SolveArrays) -> jact.ModelResult[Any]:
-    """Solve with numbers. The result holds float64 NumPy arrays."""
+def run_program(
+    program: Program, arrays: SolveArrays, *, row_major: bool = False
+) -> jact.ModelResult[Any]:
+    """Solve with numbers. The result holds float64 NumPy arrays.
+
+    They are the engine's own arrays in Fortran order, or copies in C order if `row_major`.
+    """
     masses, totals = _unit_masses(program, arrays.masses)
     durations = [_snap_duration(program, duration) for duration in arrays.durations]
     events = [_snap_event(program, event) for event in arrays.events]
@@ -67,6 +72,7 @@ def run_program(program: Program, arrays: SolveArrays) -> jact.ModelResult[Any]:
         program.kernel != "generic",
         "cpu" if program.kernel == "compiled" else program.device,
         _kernels.program_directory(os.environ.get("SMKOV_CACHE_DIR")),
+        row_major,
     )
     states, outputs, missing, gpu_failure = _core.solve(*arguments)
     if gpu_failure is not None:
@@ -75,16 +81,15 @@ def run_program(program: Program, arrays: SolveArrays) -> jact.ModelResult[Any]:
             RuntimeWarning,
             stacklevel=2,
         )
-    if missing is not None:
-        structure, seconds = missing
-        if program.kernel == "compiled":
+    if missing and program.kernel == "compiled":
+        for structure in dict(missing):
             _kernels.compile_kernel(structure)
-            states, outputs, missing, _ = _core.solve(*arguments)
-            if missing is not None:
-                raise _kernels.KernelError("internal: the engine did not use the compiled kernel.")
-        else:
-            _kernels.note_solve(structure, seconds)
-    return _collect(program, states, outputs, totals)
+        states, outputs, missing, _ = _core.solve(*arguments)
+        if missing:
+            raise _kernels.KernelError("internal: the engine did not use the compiled kernel.")
+    for structure, seconds in missing:
+        _kernels.note_solve(structure, seconds)
+    return _collect(program, states, outputs, totals, "C" if row_major else "F")
 
 
 # ---- inputs ---------------------------------------------------------------------
@@ -171,12 +176,17 @@ def _snap_event(program: Program, event: Any) -> np.ndarray:
 
 
 def _collect(
-    program: Program, states: tuple[str, ...], outputs: Any, totals: np.ndarray | None
+    program: Program,
+    states: tuple[str, ...],
+    outputs: Any,
+    totals: np.ndarray | None,
+    order_in_memory: Literal["C", "F"],
 ) -> jact.ModelResult[Any]:
     order = [states.index(state) for state in program.reachable]
 
     def read(dimensions: tuple[int, ...], buffer: Any) -> np.ndarray:
-        values = np.frombuffer(buffer, dtype=np.float64).reshape(dimensions)
+        values = np.frombuffer(buffer, dtype=np.float64)
+        values = values.reshape(dimensions, order=order_in_memory)
         if totals is not None:
             # The individual is the first axis of terminal values and the second elsewhere.
             axis = 0 if values.ndim == 1 else 1

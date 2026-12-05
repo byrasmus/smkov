@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from jact import cashflows as cf
 from jact import probability as prob
+from jact import wrappers
 
 import smkov
 from smkov._lowering import InputLayout, lower_function
@@ -197,6 +198,44 @@ def test_grouped_exits_derived_fields_and_shared_cores_equal_jact(same_result):
     )
 
 
+def test_fitted_networks_bound_by_jact_equal_jact(same_result):
+    parameters = {
+        "hidden": jnp.asarray([[0.3, -0.2], [0.1, 0.4], [-0.5, 0.2]]),
+        "exits": jnp.asarray([[0.5, -0.4], [0.2, 0.7]]),
+    }
+
+    def features(t, d, *, age, **_):
+        shape = jnp.broadcast_shapes(age[:, None].shape, d.shape)
+        parts = ((age[:, None] + t - 45) / 10, d / 5, t / 5)
+        return jnp.stack([jnp.broadcast_to(part, shape) for part in parts], axis=-1)
+
+    def network(parameters, x, scale):
+        return scale * jax.nn.softplus(jnp.tanh(x @ parameters["hidden"]) @ parameters["exits"])
+
+    options = {"apply_kwargs": {"scale": 0.05}}
+    exits = wrappers.bind_exit_intensity(network, parameters, features, output_count=2, **options)
+    death = wrappers.bind_intensity(
+        lambda *arguments, **scale: network(*arguments, **scale)[..., 0],
+        parameters,
+        features,
+        **options,
+    )
+    space = jact.StateSpace(
+        ["healthy", "disabled", "dead"],
+        [("healthy", "disabled"), ("healthy", "dead"), ("disabled", "dead")],
+    )
+    model = space.build(exits={"healthy": exits}, transitions={("disabled", "dead"): death})
+    same_result(*both(model=model, probability=prob.Full(), initial_duration=DURATION))
+
+
+@pytest.mark.parametrize("duration", [0, 0.0, -0.0, 0.5, 2, np.float32(0.5), DURATION])
+def test_initial_durations_equal_jact(duration, same_result):
+    for _ in range(2):  # the second solve reuses the checked number
+        same_result(*both(initial_duration=duration))
+    with pytest.raises(ValueError, match="non-negative"):
+        both(initial_duration=-1.0)
+
+
 def test_negative_rates_equal_jact(same_result):
     space = jact.StateSpace(["a", "b", "c"], [("a", "b"), ("a", "c")])
     model = space.build(
@@ -265,6 +304,19 @@ def test_gradients_equal_jact():
         expected = jax.grad(lambda *a: value(jact.solve, *a), argument)(AGE, DURATION)
         np.testing.assert_allclose(gradient, expected, rtol=1e-12)
         assert np.abs(gradient).max() > 0
+
+
+def test_large_results_are_the_arrays_of_the_engine():
+    """NumPy sees them in Fortran order, and JAX gets the same numbers in its own order."""
+
+    def solve(age):
+        return smkov.solve(MODEL, "healthy", 4, 4, probability=prob.Density(), age=age).probability
+
+    eager = jax.tree.leaves(solve(AGE))
+    assert all(array.flags.f_contiguous and array.dtype == np.float64 for array in eager)
+    with jax.enable_x64(True):
+        for a, b in zip(eager, jax.tree.leaves(jax.jit(solve)(AGE)), strict=True):
+            np.testing.assert_array_equal(a, b)
 
 
 def test_vmap_equals_a_loop():
@@ -502,6 +554,27 @@ def test_values_captured_from_an_outer_trace_run_in_jact():
         with pytest.warns(smkov.FallbackWarning, match=f"{label} captures a value"):
             gradient = jax.grad(lambda *a: value(smkov.solve, *a), argument)(0.1, 1.0)
         np.testing.assert_allclose(gradient, expected, rtol=1e-12)
+
+
+def test_solves_of_numbers_inside_an_outer_trace_equal_jact():
+    """The work on the numbers runs at once, so no value of the trace reaches the engine or a
+    cache that a later solve reads."""
+    space = jact.StateSpace(["a", "b"], [("a", "b")])
+    bonus = cf.ScheduledEvent(when=lambda age, **_: age / 40, payments={"a": lambda t, d, **_: 1.0})
+    model = space.build(transitions={("a", "b"): lambda t, d, *, age: 0.001 * age[:, None] + d})
+    arguments = {
+        "cashflows": space.cashflows({"bonus": bonus}),
+        "cashflow_views": {"end": cf.Total(terminal=True)},
+        "initial_duration": 0.375,  # a start that no other test caches
+        "age": AGE,
+    }
+    expected = jact.solve(model, "a", 2, 4, **arguments)
+    traced = jax.jit(lambda: smkov.solve(model, "a", 2, 4, engine="smkov", **arguments))
+    for actual in (traced(), smkov.solve(model, "a", 2, 4, engine="smkov", **arguments)):
+        np.testing.assert_allclose(actual.probability, expected.probability, rtol=1e-12)
+        np.testing.assert_allclose(
+            actual.cashflows["end"], expected.cashflows["end"], rtol=1e-12, atol=1e-12
+        )
 
 
 def test_random_rates_run_in_jact():

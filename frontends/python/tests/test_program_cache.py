@@ -166,3 +166,121 @@ def test_a_trace_of_jax_does_not_use_the_cache(translated):
     model = make_model()
     jax.jit(lambda age: smkov.solve(model, "alive", 3, 4, age=age))(AGE)
     assert translated() == 1 and not _program_cache._programs
+
+
+SCALE = 1.0
+
+
+def double(x):
+    return 2 * x
+
+
+def solve_with_discount(model, rate, **arguments):
+    """A solve whose functions are new objects with the same code in every call."""
+    flows = SPACE.cashflows(
+        {
+            "annuity": cf.StateRate({"alive": lambda t, d, **_: SCALE * double(1.0) + 0 * d}),
+            "bonus": cf.ScheduledEvent(
+                when=lambda age, **_: 41.0 + rate - age, payments={"alive": lambda t, d, **_: 1 + d}
+            ),
+        }
+    )
+    views = {"pv": cf.Total(weight=lambda t, **_: jnp.exp(-rate * t), terminal=True)}
+    check(model, cashflows=flows, cashflow_views=views, **arguments)
+
+
+def test_a_function_with_the_same_code_and_numbers_is_translated_once(translated):
+    model = make_model()
+    for rate in (0.5, 0.25, 0.5, 0.25):
+        solve_with_discount(model, rate)
+    assert translated() == 2
+
+
+def test_a_changed_global_is_seen(translated, monkeypatch):
+    model = make_model()
+    solve_with_discount(model, 0.5)
+    monkeypatch.setattr(f"{__name__}.SCALE", 3.0)
+    solve_with_discount(model, 0.5)
+    monkeypatch.setattr(f"{__name__}.double", lambda x: 4 * x)
+    solve_with_discount(model, 0.5)
+    assert translated() == 3
+
+
+def test_an_event_time_comes_from_the_cashflows_of_the_solve(translated):
+    """JAX calls it at every solve, and the variable of an earlier one can have changed."""
+    model = make_model()
+
+    def solve(whens):
+        for when in whens:
+            bonus = cf.ScheduledEvent(lambda **_: when, {"alive": lambda t, d, **_: 1 + d})  # noqa: B023
+            check(
+                model,
+                cashflows=SPACE.cashflows({"bonus": bonus}),
+                cashflow_views={"pv": cf.Total(terminal=True)},
+            )
+
+    solve([0.5, 1.5])
+    solve([0.5])
+    assert translated() == 2
+
+
+def mutable_sources():
+    """Functions of a number that can change although the function stays equal."""
+    array = np.array([0.1])
+    table = {"rate": 0.1}
+
+    class Config:
+        rate = 0.1
+
+    def from_array(change=None):
+        array[0] = change or array[0]
+        return lambda t, *, age: array[0] * age[:, None] + 0 * t
+
+    def from_table(change=None):
+        table["rate"] = change or table["rate"]
+        return lambda t, *, age: table["rate"] * age[:, None] + 0 * t
+
+    def from_class(change=None):
+        Config.rate = change or Config.rate
+        return lambda t, *, age: Config.rate * age[:, None] + 0 * t
+
+    def from_import(change=None):
+        _program_cache.RATE_OF_TEST = change or 0.1
+
+        def rate(t, *, age):
+            from smkov._program_cache import RATE_OF_TEST
+
+            return RATE_OF_TEST * age[:, None] + 0 * t
+
+        return rate
+
+    return {"array": from_array, "table": from_table, "class": from_class, "import": from_import}
+
+
+@pytest.mark.parametrize("name", ["array", "table", "class", "import"])
+def test_a_function_that_reads_something_mutable_is_read_again(translated, monkeypatch, name):
+    monkeypatch.setattr(_program_cache, "RATE_OF_TEST", 0.0, raising=False)
+    make = mutable_sources()[name]
+    model = SPACE.build(transitions={("alive", "dead"): lambda t, d, *, risk, **_: risk + 0 * d})
+    check(model, derived={"risk": make()})
+    check(model, derived={"risk": make(0.2)})
+    assert translated() == 2
+
+
+def test_the_key_of_a_function_separates_what_it_reads():
+    array = jnp.arange(2.0)
+
+    def make(value, default=1):
+        def function(t, scale=default, *, shift=value):
+            return t * scale + shift + value
+
+        return function
+
+    values = [0.0, -0.0, 0, False, np.float32(0), np.float64(0), None, (0,), (0.0,), "0", array]
+    keys = [_program_cache._key(make(value)) for value in values]
+    assert len(set(keys)) == len(values)
+    assert keys == [_program_cache._key(make(value)) for value in values]
+    assert _program_cache._key(make(0.0, 2)) not in keys
+    assert _program_cache._key(make(double)) == _program_cache._key(make(double))
+    for value in (np.arange(2.0), [0.0], {"a": 0.0}, object(), np.vectorize(double)):
+        assert _program_cache._key(make(value)) != _program_cache._key(make(value))

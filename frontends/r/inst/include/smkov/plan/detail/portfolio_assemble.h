@@ -136,10 +136,11 @@ inline std::size_t cashflow_assembly_size(int n, int rows,
 // Views must name disjoint individuals and unique states per bucket. Callers
 // supply buffers spanning the dimensions in each view and an output of the
 // checked size above. Invalid metadata is rejected before the first write.
-// Returns true if all in-horizon values are finite; false otherwise.
+// Returns true if all in-horizon values are finite; false otherwise. Uses at most
+// `threads` threads, or all for zero.
 inline bool assemble_probability_cm(const std::vector<ProbabilityBucketView>& buckets,
                                     const int* n_steps, int n, int rec_every, int t_max, int s_all,
-                                    int kr_max, double na_sentinel, double* out) {
+                                    int kr_max, double na_sentinel, double* out, int threads = 0) {
   const auto total = probability_assembly_size(n, t_max, s_all, kr_max);
   if (rec_every < 1 || (total != 0 && out == nullptr)) {
     fail("internal: invalid portfolio probability recording interval or output buffer");
@@ -186,7 +187,7 @@ inline bool assemble_probability_cm(const std::vector<ProbabilityBucketView>& bu
     }
   }
 
-  const int max_t = threading::max_threads();
+  const int max_t = threads > 0 ? threads : threading::max_threads();
   detail::fill_output(out, total, na_sentinel, max_t);
   std::atomic<bool> all_ok{true};
   auto process_bucket = [&](const ProbabilityBucketView& bk) {
@@ -279,9 +280,9 @@ inline bool assemble_probability_cm(const std::vector<ProbabilityBucketView>& bu
 
 // Assemble bucket streamed cashflow matrices [r_bk, count] into zero-initialized
 // column-major `out` of shape [r_max, n]. Returns true if all copied values are
-// finite. Buckets with data must name disjoint individuals.
+// finite. Buckets with data must name disjoint individuals. `threads` is as above.
 inline bool assemble_cashflow_2d_cm(const std::vector<CashflowBucketView>& buckets, int r_max,
-                                    int n, double* out) {
+                                    int n, double* out, int threads = 0) {
   const auto total = cashflow_assembly_size(n, r_max);
   if (total != 0 && out == nullptr) {
     fail("internal: missing portfolio cashflow output buffer");
@@ -291,7 +292,7 @@ inline bool assemble_cashflow_2d_cm(const std::vector<CashflowBucketView>& bucke
   if (total == 0) {
     return true;
   }
-  const int max_t = threading::max_threads();
+  const int max_t = threads > 0 ? threads : threading::max_threads();
   detail::fill_output(out, total, 0.0, max_t);
   std::atomic<bool> all_ok{true};
   auto process_bk = [&](const CashflowBucketView& bk) {
