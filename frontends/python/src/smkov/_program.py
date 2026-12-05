@@ -12,7 +12,7 @@ import jax.numpy as jnp
 from jact import cashflows as cf
 from jact import probability as prob
 
-from ._interpreter import UnsupportedFunctionError, check_captured
+from ._interpreter import Captured, UnsupportedFunctionError, check_captured
 from ._jact import FieldGraph, FieldRuntime, duration_width, normalise_views
 from ._lowering import InputLayout, LoweredFunction, lower_function
 
@@ -89,6 +89,7 @@ class Program:
     grid: Grid
     individuals: int
     input_names: tuple[str, ...]
+    captured: int  # values of an outer trace, the last solve inputs
     threads: int
     kernel: str
     device: str
@@ -96,7 +97,10 @@ class Program:
 
 @dataclass(frozen=True)
 class SolveArrays:
-    """The run-time values of a solve. Any of them may be traced by JAX."""
+    """The run-time values of a solve. Any of them may be traced by JAX.
+
+    `inputs` are the leaves of the solve inputs, then the captured values, flattened.
+    """
 
     inputs: tuple[Any, ...]
     masses: tuple[Any, ...]
@@ -142,6 +146,7 @@ class _Lowering:
         self._done: dict[tuple[int, str, bool], list[LoweredFunction]] = {}
         self.events: list[tuple[int, str | None]] = []
         self._event_ids: dict[Any, int] = {}
+        self.captured = Captured(len(layout.shapes))
 
     def rate(self, function: Callable[..., Any], states: Iterable[str], label: str) -> Amount:
         """An intensity or payment that returns one value per individual and duration."""
@@ -212,7 +217,11 @@ class _Lowering:
         if key not in self._done:
             try:
                 self._done[key] = lower_function(
-                    call, self.layout, uses_duration=form != "weight", point_mass=point_mass
+                    call,
+                    self.layout,
+                    uses_duration=form != "weight",
+                    point_mass=point_mass,
+                    captured=self.captured,
                 )
             except UnsupportedFunctionError as error:
                 raise UnsupportedFunctionError(f"{label} {error}") from error.__cause__
@@ -232,8 +241,12 @@ def lower_solve(
     threads: int,
     kernel: str,
     device: str,
-) -> Program:
-    """Lower every function of a solve, or raise UnsupportedFunctionError."""
+) -> tuple[Program, tuple[Any, ...]]:
+    """Lower every function of a solve, or raise UnsupportedFunctionError.
+
+    Also returns the floats of an outer trace that the functions closed over. A solve
+    passes them after its inputs, flattened.
+    """
     if probability is not None and type(probability) not in PROBABILITY_TYPES:
         raise UnsupportedFunctionError("The probability callback runs on JACT's solver state")
     leaves = jax.tree.leaves(inputs)
@@ -259,12 +272,25 @@ def lower_solve(
         grid=grid,
         individuals=individuals,
         input_names=tuple(_input_name(path) for path, _ in paths),
+        captured=0,
         threads=threads,
         kernel=kernel,
         device=device,
     )
-    if cashflows is None:
-        return program
+    if cashflows is not None:
+        program = _lower_cashflows(lowering, program, cashflows, cashflow_views)
+    captured = tuple(lowering.captured.values)
+    names = (f"captured value {index}" for index in range(1, len(captured) + 1))
+    program = replace(program, input_names=(*program.input_names, *names), captured=len(captured))
+    return program, captured
+
+
+def _lower_cashflows(
+    lowering: _Lowering,
+    program: Program,
+    cashflows: cf.CashflowDeclaration,
+    cashflow_views: Mapping[str, cf.CashflowView] | None,
+) -> Program:
     components = tuple(
         (
             name,

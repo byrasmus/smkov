@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from functools import lru_cache
 from typing import Any
@@ -101,7 +101,9 @@ def solve(
     fields = _jact.FieldGraph.build(
         model.derived, None if cashflows is None else cashflows.derived, derived, inputs
     )
+
     traced = _is_traced((inputs, initial, initial_duration))
+    captured: tuple[Any, ...] = ()
     # Numbers keep their own precision. Traced values follow the precision of their trace.
     # Numbers are computed at once, also inside an outer trace that the solve does not read.
     # Otherwise JAX would stage them into that trace, and the engine and the cache of
@@ -123,15 +125,20 @@ def solve(
             static = (probability, cashflows, cashflow_views, grid, threads, kernel, device)
 
             def lower() -> Program:
-                return lower_solve(model, initial_states, values, individuals, fields, *static)
+                nonlocal captured
+                lowered = lower_solve(model, initial_states, values, individuals, fields, *static)
+                program, captured = lowered
+                return program
 
             if not traced:
                 known = (initial_states, individuals, fields.nodes, *static)
                 program = cached_program(model, inputs_key(values), known, lower)
-                events = event_sources(program, cashflows)
-                with now():
-                    return run_program(program, _arrays(start, values, fields, events))
-            program = lower()
+                if not captured:
+                    events = event_sources(program, cashflows)
+                    with now():
+                        return run_program(program, _arrays(start, values, fields, events))
+            else:
+                program = lower()
         except UnsupportedFunctionError as error:
             if engine == "smkov" or device == "gpu":
                 raise
@@ -155,15 +162,22 @@ def solve(
             **values,
         )
 
-    if program is None:
-        warnings.warn(
-            f"{reason} The model runs in JACT. Use engine='smkov' to get an error instead.",
-            FallbackWarning,
-            stacklevel=2,
-        )
-        return reference(inputs, _jact.initial_distribution(initial, initial_duration))
-    events = event_sources(program, cashflows)
-    return _solve_traced(program, model, distribution, values, fields, events, reference)
+    if program is not None:
+        try:
+            in_jact = _in_jact(reference, captured, values, distribution)
+        except UnsupportedFunctionError as error:
+            if engine == "smkov" or device == "gpu":
+                raise
+            reason = f"{error}."
+        else:
+            events = event_sources(program, cashflows)
+            return _solve_traced(program, model, distribution, values, fields, events, in_jact)
+    warnings.warn(
+        f"{reason} The model runs in JACT. Use engine='smkov' to get an error instead.",
+        FallbackWarning,
+        stacklevel=2,
+    )
+    return reference(inputs, _jact.initial_distribution(initial, initial_duration))
 
 
 def _make_grid(horizon: int, steps_per_unit: int, record_every: int, *limits: float | None) -> Grid:
@@ -252,9 +266,14 @@ def _solve_traced(
     values: dict[str, Any],
     fields: _jact.FieldGraph,
     sources: tuple[EventSource, ...],
-    reference: Any,
+    in_jact: tuple[Callable[..., Any], tuple[Any, ...]],
 ) -> jact.ModelResult[Any]:
-    """A call of the engine inside a JAX computation."""
+    """A call of the engine inside a JAX computation.
+
+    Derivatives come from JACT. The values of an outer trace that the model closed over are
+    arguments too, so that JAX passes their tangents. See `_in_jact()`.
+    """
+    solve_in_jact, captured = in_jact
     dtype = jnp.result_type(float)
     structure = result_structure(program, dtype)
 
@@ -263,17 +282,60 @@ def _solve_traced(
         return jax.tree.map(lambda array: np.asarray(array, dtype=dtype, order="C"), result)
 
     @jax.custom_jvp
-    def run(values: dict[str, Any], distribution: jact.InitialDistribution) -> Any:
+    def run(
+        values: dict[str, Any], distribution: jact.InitialDistribution, numbers: list[Any]
+    ) -> Any:
         start = distribution.canonicalize(model.state_space.states)
         arrays = _arrays(start, values, fields, sources)
-        parts = (arrays.inputs, arrays.masses, arrays.durations, arrays.events)
+        inputs = (*arrays.inputs, *map(jnp.ravel, numbers))
+        parts = (inputs, arrays.masses, arrays.durations, arrays.events)
         return jax.pure_callback(host, structure, parts, vmap_method="sequential")
 
     @run.defjvp
     def differentiate(primals: Any, tangents: Any) -> Any:
-        def solve_in_jact(values: dict[str, Any], distribution: jact.InitialDistribution) -> Any:
-            return jax.tree.map(lambda x: x.astype(dtype), reference(values, distribution))
+        def in_dtype(*arguments: Any) -> Any:
+            return jax.tree.map(lambda x: x.astype(dtype), solve_in_jact(*arguments))
 
-        return jax.jvp(solve_in_jact, primals, tangents)
+        return jax.jvp(in_dtype, primals, tangents)
 
-    return run(values, distribution)
+    return run(values, distribution, list(captured))
+
+
+def _in_jact(
+    reference: Callable[..., Any],
+    captured: tuple[Any, ...],
+    values: dict[str, Any],
+    distribution: jact.InitialDistribution,
+) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+    """JACT's solve as a function of the inputs and of the values that the model closed over.
+
+    Also returns those values in the order of the engine. `jax.closure_convert` finds them in
+    a trace of JACT's solve, which therefore runs only when the model closed over a value.
+    """
+    if not captured:
+        return lambda values, distribution, numbers: reference(values, distribution), ()
+    converted, hoisted = jax.closure_convert(reference, values, distribution)
+    order = [_position(value, hoisted) for value in captured]
+    if len(order) != len(hoisted):
+        raise UnsupportedFunctionError(
+            "closes over a traced value in a function that smkov does not run"
+        )
+
+    # The rule of the derivative lives as long as a jitted function, so it keeps no tracer.
+    count = len(hoisted)
+
+    def solve_in_jact(values: dict[str, Any], distribution: Any, numbers: list[Any]) -> Any:
+        arguments = [None] * count
+        for number, position in zip(numbers, order, strict=True):
+            arguments[position] = number
+        return converted(values, distribution, *arguments)
+
+    return solve_in_jact, captured
+
+
+def _position(value: Any, hoisted: tuple[Any, ...]) -> int:
+    """Where JACT's solve receives a value that the engine reads."""
+    for position, known in enumerate(hoisted):
+        if known is value:
+            return position
+    raise UnsupportedFunctionError("captures a traced value that JACT does not read")

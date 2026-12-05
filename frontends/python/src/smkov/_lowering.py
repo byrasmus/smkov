@@ -20,7 +20,7 @@ import numpy as np
 
 from . import _core
 from ._expression import Graph, Node
-from ._interpreter import Interpreter, UnsupportedFunctionError, object_array
+from ._interpreter import Captured, Interpreter, UnsupportedFunctionError, object_array
 
 # (individuals, durations) of the two traces. A function that mixes individuals or
 # durations, or uses their number, gives different expressions in them. Their products differ, so
@@ -94,7 +94,7 @@ def _leaf_name(
         return f"p{leaf[1]}[{leaf[2] + 1}]"
     if kind == "scalar":
         scalars[f"s{leaf[1]}"] = leaf[1]
-        return f"s{leaf[1]}[1]"
+        return f"s{leaf[1]}[{leaf[2] + 1}]"
     if kind == "column":
         name = "_".join(map(str, (f"x{leaf[1]}", *leaf[2])))
         data[name] = (leaf[1], leaf[2])
@@ -108,14 +108,16 @@ def lower_function(
     *,
     uses_duration: bool,
     point_mass: bool = False,
+    captured: Captured | None = None,
 ) -> list[LoweredFunction]:
     """Lower function(t, d, *inputs), or function(t, *inputs) without a duration.
 
     The leading axis of its value lists results, which broadcast to (individual,
     duration), or to (individual,) without a duration. JACT passes one row of durations,
-    and with `point_mass` also one column with the duration of each individual.
+    and with `point_mass` also one column with the duration of each individual. Floats of an
+    outer trace that the function closed over are added to `captured`.
     """
-    interpreter = Interpreter()
+    interpreter = Interpreter(captured)
     scalars = Graph()
     outputs: list[int] | None = None
 
@@ -157,6 +159,10 @@ def _same_program(first: Any, second: Any, actual: Any) -> bool:
     the result, because the two gave the same expression. All else must be equal.
     """
     for constants in zip(first.consts, second.consts, actual.consts, strict=False):
+        if any(isinstance(constant, jax.core.Tracer) for constant in constants):
+            if not constants[0] is constants[1] is constants[2]:
+                return False
+            continue
         if not np.array_equal(constants[0], constants[1], equal_nan=True):
             continue
         if not np.array_equal(constants[0], constants[2], equal_nan=True):
@@ -213,7 +219,7 @@ def _symbolic_inputs(
         arrays.append(object_array(durations, (len(rows), shape[1])))
     for position, input_shape in enumerate(layout.shapes):
         if not input_shape:
-            arrays.append(object_array([graph.leaf(("scalar", position))], ()))
+            arrays.append(object_array([graph.leaf(("scalar", position, 0))], ()))
             continue
         traced_shape = (shape[0], *input_shape[1:])
         leaves = [

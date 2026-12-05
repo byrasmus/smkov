@@ -107,7 +107,9 @@ shared portfolio with `python -m smkov.examples.portfolio`.
   large results that go on into JAX, call `smkov.solve()` in the same `jax.jit` function.
 - **`jax.jit`, `jax.grad` and `jax.vmap` work.** Derivatives are computed by `jact.solve()`
   and take the time that JACT takes. A batch from `vmap` is solved one member at a time, so
-  put people along the first axis of the inputs instead.
+  put people along the first axis of the inputs instead. A model may close over a traced
+  number, such as a parameter that `jax.grad` differentiates: the engine reads its value at
+  every solve.
 - **A function is read once.** Its formula and the numbers that it captured are kept for
   later calls with the same function object, as in `jax.jit` and JACT. Define the function
   again after you change such a number, or pass the number as a solve input. Build the model

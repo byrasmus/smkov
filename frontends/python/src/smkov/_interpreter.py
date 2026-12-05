@@ -79,13 +79,37 @@ def object_array(items: Sequence[int], shape: tuple[int, ...]) -> np.ndarray:
     return array.reshape(shape)
 
 
-class Interpreter:
-    """Builds one expression graph from the jaxprs it evaluates."""
+class Captured:
+    """Values of an outer JAX trace that the functions of one solve closed over.
 
-    def __init__(self) -> None:
+    The engine reads them as solve inputs after the `first` ones that solve() received.
+    The list holds the tracers, so their identities stay unique while it lives.
+    """
+
+    def __init__(self, first: int) -> None:
+        self.first = first
+        self.values: list[Any] = []
+
+    def position(self, value: Any) -> int:
+        """The solve input that holds a captured value."""
+        for index, known in enumerate(self.values):
+            if known is value:
+                return self.first + index
+        self.values.append(value)
+        return self.first + len(self.values) - 1
+
+
+class Interpreter:
+    """Builds one expression graph from the jaxprs it evaluates.
+
+    Without `captured`, a function that closed over a value of an outer trace is rejected.
+    """
+
+    def __init__(self, captured: Captured | None = None) -> None:
         self.graph = Graph()
         self.vectors: list[np.ndarray] = []
         self._vector_ids: dict[bytes, int] = {}
+        self._captured = captured
 
     # ---- nodes ----------------------------------------------------------------
 
@@ -153,12 +177,21 @@ class Interpreter:
                 return np.asarray(variable.val)
             return values[variable]
 
-        values.update(zip(jaxpr.constvars, map(_concrete, constants), strict=True))
+        values.update(zip(jaxpr.constvars, map(self._constant, constants), strict=True))
         values.update(zip(jaxpr.invars, inputs, strict=True))
         for equation in jaxpr.eqns:
             outputs = self._evaluate(equation, [read(variable) for variable in equation.invars])
             values.update(zip(equation.outvars, outputs, strict=True))
         return [read(variable) for variable in jaxpr.outvars]
+
+    def _constant(self, value: Any) -> np.ndarray:
+        """A constant of a jaxpr. A float that JAX traces becomes a solve input."""
+        floating = isinstance(value, jax.core.Tracer) and jnp.issubdtype(value.dtype, jnp.floating)
+        if not floating or self._captured is None:
+            return _concrete(value)
+        position = self._captured.position(value)
+        leaves = [self.graph.leaf(("scalar", position, i)) for i in range(math.prod(value.shape))]
+        return object_array(leaves, value.shape)
 
     def _evaluate(self, equation: Any, inputs: list[np.ndarray]) -> list[np.ndarray]:
         name = equation.primitive.name

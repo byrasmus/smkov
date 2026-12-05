@@ -533,11 +533,63 @@ def test_event_times_fall_on_the_same_step_as_in_jact(when, same_result):
     same_result(*both(cashflows=cashflows, cashflow_views=views, at=at))
 
 
-def test_values_captured_from_an_outer_trace_run_in_jact():
+def captured_value(solver, level, age=AGE, **arguments):
+    """A solve whose intensity and payment close over `level`."""
+    space = jact.StateSpace(["a", "b"], [("a", "b")])
+    rate = {("a", "b"): lambda t, d, *, age: level * jnp.exp(age[:, None] / 50) + 0.01 * d}
+    pension = cf.StateRate(payments={"a": lambda t, d, **_: level + t})
+    result = solver(
+        space.build(transitions=rate),
+        "a",
+        2,
+        4,
+        cashflows=space.cashflows({"pension": pension}),
+        cashflow_views={"end": cf.Total(terminal=True)},
+        age=age,
+        **arguments,
+    )
+    return result.cashflows["end"].sum()
+
+
+def test_values_captured_from_an_outer_trace_are_solve_inputs():
+    engine = jax.jit(lambda level: captured_value(smkov.solve, level, engine="smkov"))
+    programs = len(smkov._program_cache._programs)
+    for level in (0.01, 0.03):
+        np.testing.assert_allclose(engine(level), captured_value(jact.solve, level), rtol=1e-12)
+    assert len(smkov._program_cache._programs) == programs
+
+
+def test_captured_values_need_no_outer_trace_of_the_inputs():
+    def solve(level):
+        # The inputs of the solve are numbers. Only the captured value is traced.
+        return captured_value(functools.partial(smkov.solve, engine="smkov"), level)
+
+    expected = jax.grad(lambda level: captured_value(jact.solve, level))(0.02)
+    np.testing.assert_allclose(jax.jit(solve)(0.02), captured_value(jact.solve, 0.02))
+    np.testing.assert_allclose(jax.grad(solve)(0.02), expected, rtol=1e-12)
+
+
+def test_derivatives_by_captured_values_equal_jact():
+    def solver(level, age):
+        return captured_value(functools.partial(smkov.solve, engine="smkov"), level, age)
+
+    def reference(level, age):
+        return captured_value(jact.solve, level, age)
+
+    expected = jax.grad(reference, (0, 1))(0.02, AGE)
+    gradients = [jax.grad(solver, (0, 1)), jax.jit(jax.grad(solver, (0, 1)))]
+    for gradient in [*gradients, jax.grad(jax.jit(solver), (0, 1))]:
+        for actual, wanted in zip(gradient(0.02, AGE), expected, strict=True):
+            np.testing.assert_allclose(actual, wanted, rtol=1e-12)
+    tangent = jax.jvp(lambda level: solver(level, AGE), (0.02,), (1.0,))[1]
+    np.testing.assert_allclose(tangent, expected[0], rtol=1e-12)
+
+
+def test_captured_values_that_the_engine_cannot_read_run_in_jact():
     space = jact.StateSpace(["a", "b"], [("a", "b")])
 
     def value(solver, level, at):
-        rate = {("a", "b"): lambda t, d, **_: level}
+        rate = {("a", "b"): lambda t, d, **_: 0.1 * level}
         bonus = cf.ScheduledEvent(when=lambda **_: at, payments={"a": lambda t, d, **_: 1.0})
         result = solver(
             space.build(transitions=rate),
@@ -549,11 +601,29 @@ def test_values_captured_from_an_outer_trace_run_in_jact():
         )
         return result.cashflows["end"].sum()
 
-    for argument, label in enumerate(["The intensity 'a -> b'", "The event time of 'bonus'"]):
-        expected = jax.grad(lambda *a: value(jact.solve, *a), argument)(0.1, 1.0)
-        with pytest.warns(smkov.FallbackWarning, match=f"{label} captures a value"):
-            gradient = jax.grad(lambda *a: value(smkov.solve, *a), argument)(0.1, 1.0)
-        np.testing.assert_allclose(gradient, expected, rtol=1e-12)
+    cases = {
+        "The event time of 'bonus' captures a value": (1, 0.1, 1.0),
+        "The intensity 'a -> b' captures a value": (0, 1, 1.0),  # an integer
+    }
+    for label, (argument, level, at) in cases.items():
+        expected = jax.jit(lambda *a: value(jact.solve, *a))(level, at)
+        with pytest.warns(smkov.FallbackWarning, match=label):
+            actual = jax.jit(lambda *a: value(smkov.solve, *a))(level, at)
+        np.testing.assert_allclose(actual, expected, rtol=1e-12)
+        if argument == 1:
+            expected = jax.grad(lambda *a: value(jact.solve, *a), argument)(level, at)
+            with pytest.warns(smkov.FallbackWarning, match=label):
+                gradient = jax.grad(lambda *a: value(smkov.solve, *a), argument)(level, at)
+            np.testing.assert_allclose(gradient, expected, rtol=1e-12)
+
+
+def test_captured_values_by_individual_run_in_jact():
+    by_individual = jnp.asarray([0.01, 0.02, 0.03])
+    solve = jax.jit(lambda level: captured_value(smkov.solve, level[:, None]))
+    with pytest.warns(smkov.FallbackWarning, match="individuals"):
+        actual = solve(by_individual)
+    expected = captured_value(jact.solve, by_individual[:, None])
+    np.testing.assert_allclose(actual, expected, rtol=1e-12)
 
 
 def test_solves_of_numbers_inside_an_outer_trace_equal_jact():

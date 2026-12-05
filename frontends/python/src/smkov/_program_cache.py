@@ -158,7 +158,10 @@ def inputs_key(inputs: dict[str, Any]) -> Any:
 def cached_program(
     model: Any, inputs: Any, static: tuple[Any, ...], lower: Callable[[], Program]
 ) -> Program:
-    """`lower()`, or its earlier value for the same model, inputs_key() and static arguments."""
+    """`lower()`, or its earlier value for the same model, inputs_key() and static arguments.
+
+    A program that reads values of an outer trace is not kept, as the trace ends.
+    """
     try:
         key = (_Same(model), inputs, _key(static))
     except TypeError:
@@ -168,6 +171,8 @@ def cached_program(
             _programs.move_to_end(key)
             return _programs[key]
     program = lower()
+    if program.captured:
+        return program
     with _lock:
         _programs[key] = program
         while len(_programs) > MAX_PROGRAMS:
