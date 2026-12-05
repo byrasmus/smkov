@@ -179,4 +179,4 @@ The live notebook measures the installed release and checks numerical agreement.
 | Check accuracy and understand the numerical scheme | [Validation](frontends/r/vignettes/validation.Rmd) · [Method](docs/method.md) |
 | Build and verify package artifacts | [Changes and releases](docs/releasing.md) |
 
-[Contributing](CONTRIBUTING.md) · [Changelog](frontends/r/NEWS.md) · [Citation](CITATION.cff) · [Apache 2.0 license](LICENSE) · [Notice](NOTICE)
+[Contributing](CONTRIBUTING.md) · Changes: [R](frontends/r/NEWS.md), [Python](frontends/python/NEWS.md) · [Citation](CITATION.cff) · [Apache 2.0 license](LICENSE) · [Notice](NOTICE)

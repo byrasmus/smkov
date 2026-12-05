@@ -383,7 +383,7 @@ Rscript --vanilla tests/docs/readmes.R --figure .github/assets/smkov-quickstart-
    ```
 3. **Formatting & docs:** Run `air format frontends/r/` and `clang-format` on touched files;
    run `roxygen2::roxygenise("frontends/r")` and `Rcpp::compileAttributes("frontends/r")` when
-   relevant; update `frontends/r/NEWS.md` for user-visible changes.
+   relevant; update `frontends/r/NEWS.md` for user-visible changes in R.
 4. **R package tests & CRAN check:**
    ```sh
    R CMD INSTALL frontends/r

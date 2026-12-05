@@ -27,6 +27,7 @@ torch = ["torch"]
 [project.urls]
 Homepage = "https://github.com/byrasmus/smkov"
 Documentation = "https://github.com/byrasmus/smkov/blob/main/frontends/python/README.md"
+Changelog = "https://github.com/byrasmus/smkov/blob/main/frontends/python/NEWS.md"
 
 [tool.ruff]
 line-length = 100

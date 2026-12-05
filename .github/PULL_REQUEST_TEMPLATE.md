@@ -11,7 +11,7 @@ changes include the baseline, numeric tolerance, and paired timings. -->
 - [ ] Code follows [`CONTRIBUTING.md`](../CONTRIBUTING.md) formatting and style (`.clang-format`, `frontends/r/air.toml`, `frontends/r/.lintr`).
 - [ ] Cross-platform portability (Windows/Linux/macOS, x86-64/ARM64, `-DSMKOV_NO_DISPATCH`) and both CPU and GPU impact have been evaluated.
 - [ ] Tests justify their existence and pass (`testthat`, `ctest`, and numerical parity checks).
-- [ ] User-facing docs, roxygen (`frontends/r/man/`, `frontends/r/NAMESPACE`), and `frontends/r/NEWS.md` are updated where relevant.
+- [ ] User-facing docs, roxygen (`frontends/r/man/`, `frontends/r/NAMESPACE`), and the NEWS of each affected frontend (`frontends/r/NEWS.md`, `frontends/python/NEWS.md`) are updated where relevant.
 
 ## Release pull requests
 

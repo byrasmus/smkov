@@ -1,0 +1,18 @@
+# smkov (development version)
+
+First release of the Python package.
+
+- `smkov.solve()` projects JACT models on the native C++ engine of smkov. It takes the
+  arguments of `jact.solve()` and returns the same results within 1e-12. A function
+  that the engine cannot run exactly runs in JACT, with a `smkov.FallbackWarning`
+  that names the function and the reason.
+- `threads=` and `device=` select CPU threads and a supported OpenCL GPU, with CPU
+  fallback. `kernel=` chooses between the generic solver and a kernel compiled for
+  the model with GCC or Clang. `smkov.kernels()` reports the compilations.
+- Rates and payments that compute the same expression of time, duration and person
+  evaluate it once per person and step.
+- `smkov.glm()` fits generalised linear models for intensities, with `Factor`, `Bins`
+  and `Spline` terms, weights and offsets.
+- `smkov.export_rate()` and `smkov.read_rate()` exchange fitted GLMs and single-output
+  networks with R, C++ and C. `smkov.export_torch_rate()` writes a PyTorch network.
+  `smkov.read_xgboost()` reads the JSON model file of an XGBoost booster.

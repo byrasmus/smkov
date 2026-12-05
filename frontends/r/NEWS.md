@@ -2,7 +2,7 @@
 
 - Intensities and payments compiled with `sm_r()` that compute the same expression
   of time, duration and data evaluate it once per person and step in the generic
-  kernel, as in the other frontends. Two transitions and two payments that share
+  kernel. Two transitions and two payments that share
   one field took 30 % less time with `options(smkov.kernel = "generic")`.
 
 - `sm_export_rate()` and `sm_read_rate()` exchange fitted numeric rates with
@@ -11,9 +11,6 @@
   Supported XGBoost boosters exchange their standard JSON model files with
   R, Python, C++ and C through a shared native reader.
 
-- New Python package in `frontends/python/` of the repository. It runs
-  multi-state models written with JAX on the same engine as this package and fits
-  GLMs for their intensities.
 - `as_sm_glm()` converts a fit from `stats::glm()` or `MASS::glm.nb()` without
   fitting again. `predict()` then runs in the C++ engine without the model matrix
   of `newdata`, and the object is smaller to store.

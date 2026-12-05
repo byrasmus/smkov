@@ -61,8 +61,9 @@ When a coherent set of user-facing changes is ready for distribution, use a
    `DESCRIPTION`, and the versions of any other shipping frontends together.
    The versioned C interface has a separate ABI contract. The teaching
    package `disabilityhazards` has its own example version.
-2. Rename the development section of `frontends/r/NEWS.md` to the new version
-   and describe user-visible changes and migration steps. Review the
+2. Rename the development sections of `frontends/r/NEWS.md` and
+   `frontends/python/NEWS.md` to the new version and describe user-visible
+   changes and migration steps. Review the
    install path, executable examples, documentation links, and screenshots.
 3. Check version alignment with
    `Rscript --vanilla tests/release/check-version.R vX.Y.Z`. Run the native
@@ -84,7 +85,7 @@ When a coherent set of user-facing changes is ready for distribution, use a
    resolves findings, and requests a fresh review after changes.
 5. Verify the resulting commit on `main` and deploy pkgdown from that branch.
    Create the annotated `vX.Y.Z` tag on that commit and publish a GitHub
-   release using the matching NEWS section. Verify the tag, release notes,
+   release using the matching sections of the R and Python NEWS. Verify the tag, release notes,
    source download, and documentation in the public repository. Keep
    published tags fixed.
 

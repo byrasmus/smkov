@@ -20,7 +20,11 @@ defines the Git workflow for people and agents.
   measure against the base on identical inputs and check numerical parity.
 - Update executable examples, help pages, and the relevant frontend skill with
   public behavior changes. Add user-visible changes under
-  `# smkov (development version)` in R NEWS.
+  `# smkov (development version)` in the NEWS of each frontend whose users
+  notice them: `frontends/r/NEWS.md` for R and `frontends/python/NEWS.md` for
+  Python. A frontend's NEWS describes only that frontend and the shared engine,
+  with its own API names. A change to the engine goes in every frontend's NEWS
+  that it reaches.
 - Use a separate reviewer agent for release pull requests. Give it the diff
   and evidence, ask for findings against the release checklist, and record
   its verdict in the pull request. Do not review your own work or post

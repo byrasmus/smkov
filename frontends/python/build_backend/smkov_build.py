@@ -291,7 +291,7 @@ def build_editable(wheel_directory, config_settings=None, metadata_directory=Non
 def build_sdist(sdist_directory, config_settings=None) -> str:
     project = _metadata()
     stem = f"{project['name']}-{project['version']}"
-    entries = {name: PROJECT / name for name in ("pyproject.toml", "README.md")}
+    entries = {name: PROJECT / name for name in ("pyproject.toml", "README.md", "NEWS.md")}
     entries |= {name: _license_file(name) for name in ("LICENSE", "NOTICE")}
     entries[f"src/smkov/{SKILL.as_posix()}"] = PACKAGE / SKILL
     entries.update({f"examples/{path.name}": path for path in _examples()})
