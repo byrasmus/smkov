@@ -69,6 +69,13 @@ messages, examples, documentation and tests.
   on the same hardware, operating system and backend with identical model, inputs,
   precision, threads and execution settings. Measure startup and warm calls separately.
   Treat reproducible frontend slowdowns outside measurement noise as regressions.
+- **The compiled kernel is never slower.** The default switches from the generic kernel to
+  the kernel compiled for the model as soon as that is ready. It never times the two against
+  each other while it runs. So the compiled kernel must be at least as fast as the generic one
+  for every model, size, thread count, platform and backend. Its results may differ from the
+  generic kernel's in the last digits (about 1e-16). A model where it is slower is a
+  regression: fix the kernel, not the choice, and add the model to the paired timings. The
+  rule lives in `runtime/` and is the same in every frontend.
 - **Same evidence.** Test the shared behavior once in the native layer, and test in each
   frontend that its own path reaches it: the graph ran as machine code where the
   platform has it, and the kernel or GPU was used when it was requested.
@@ -137,5 +144,7 @@ and scalar, compiled and generic kernels, batches and single people, CPU and GPU
       second one before adding yours.
 - [ ] Hot-path changes have paired timings with a second copy of the base build,
       which shows the noise.
+- [ ] Paired timings show the compiled kernel at least as fast as the generic one on
+      the models that the change touches.
 - [ ] Checks that run on one platform only are named in the pull request, with
       the platforms still unverified.
