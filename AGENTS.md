@@ -76,6 +76,11 @@ messages, examples, documentation and tests.
   generic kernel's in the last digits (about 1e-16). A model where it is slower is a
   regression: fix the kernel, not the choice, and add the model to the paired timings. The
   rule lives in `runtime/` and is the same in every frontend.
+- **Same modes.** The kernel choice (`auto`, `compiled`, `generic`), the device choice and
+  every other mode have the same values, default and meaning in R, Python, C++ and C,
+  expressed the usual way of the language (an argument, an option or an enum). A new mode or
+  a changed default reaches every frontend in the same change, or the coverage table names
+  the gap.
 - **Same evidence.** Test the shared behavior once in the native layer, and test in each
   frontend that its own path reaches it: the graph ran as machine code where the
   platform has it, and the kernel or GPU was used when it was requested.

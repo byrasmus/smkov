@@ -362,6 +362,7 @@ frontend's entry points and remaining gaps.
 | Projections on an OpenCL GPU | `device =` | `device=` | `gpu::use_device()` | missing |
 | List of devices | `sm_devices()` | missing | `gpu::Runner::devices()` | missing |
 | Kernels compiled for a model | automatic | automatic | with a kernel provider | built-in kernels only |
+| Kernel modes `auto`, `compiled`, `generic` | `options(smkov.kernel = )` has `"fused"` (compiles at the first solve) and `"generic"` | `solve(kernel=)` | missing | missing |
 | One horizon per person | `solve_model(horizon = )` | missing | planning only, `smkov/portfolio_plan.h` | missing |
 | Totals over the portfolio | `solve_model(aggregate = )` | missing | `smkov/aggregate.h` | missing |
 | Results as tables with keys | `as.data.frame()`, `view_table()` | missing | `smkov/prob_frame.h`, `smkov/view_frame.h` | missing |
