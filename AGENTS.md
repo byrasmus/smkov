@@ -72,8 +72,11 @@ messages, examples, documentation and tests.
 - **The compiled kernel is never slower.** The default switches from the generic kernel to
   the kernel compiled for the model as soon as that is ready. It never times the two against
   each other while it runs. So the compiled kernel must be at least as fast as the generic one
-  for every model, size, thread count, platform and backend. Its results may differ from the
-  generic kernel's in the last digits (about 1e-16). A model where it is slower is a
+  for every state space and every input (rates, payments, grids, duration limits and data),
+  size, thread count, platform and backend, so that the default is always the fastest choice.
+  Check it with paired timings over generated models that vary all of these, not only over
+  the benchmark scenarios. Its results may differ from the generic kernel's in the last
+  digits (about 1e-16). A model where it is slower is a
   regression: fix the kernel, not the choice, and add the model to the paired timings. The
   rule lives in `runtime/` and is the same in every frontend.
 - **One kernel choice.** Users never pick a kernel to get speed. The kernel choice has two
