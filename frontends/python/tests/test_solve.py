@@ -14,6 +14,7 @@ from jact import wrappers
 
 import smkov
 from smkov._lowering import InputLayout, lower_function
+from smkov._probability_callback import callback_output
 
 SPACE = jact.StateSpace(
     ["healthy", "disabled", "dead"],
@@ -109,6 +110,102 @@ def both(model=MODEL, initial="healthy", horizon=4, steps=4, **arguments):
 @pytest.mark.parametrize("probability", PROBABILITIES, ids=lambda p: type(p).__name__)
 def test_probabilities_equal_jact(probability, limits, same_result):
     same_result(*both(probability=probability, initial_duration=DURATION, **limits))
+
+
+def state_and_tail(state):
+    """A probability callback: the probability of each state and the mass in its tail."""
+    occupancy = []
+    for carry in state:
+        mass = carry.density.sum(axis=-1)
+        mass += 0.0 if carry.tail is None else carry.tail.mass
+        mass += 0.0 if carry.point_mass is None else carry.point_mass.value
+        occupancy.append(mass)
+    tail = [jnp.zeros_like(mass) if carry.tail is None else carry.tail.mass for carry in state]
+    return {"state": jnp.stack(occupancy, -1), "tail": jnp.stack(tail, -1)}
+
+
+def first_cells(state):
+    """A callback that reads density cells."""
+    return jnp.stack([carry.density[:, :2].sum(-1) * carry.density[:, -1] for carry in state], -1)
+
+
+def point_masses(state):
+    return sum(carry.point_mass.value for carry in state if carry.point_mass is not None)
+
+
+def mean_cells(state):
+    """A callback that depends on the number of cells, not only on their sum."""
+    return jnp.stack([carry.density.mean(-1) for carry in state], -1)
+
+
+def several_cells(state):
+    """A callback that sums the cells, but only when there are several."""
+    return jnp.stack([carry.density.sum(-1) * (carry.density.shape[-1] > 1) for carry in state], -1)
+
+
+# JACT's own reducer is a jitted function, which the classification must look into.
+jitted_states = prob._state_probability_callback
+
+
+@pytest.mark.parametrize("limits", [LIMITS["none"], LIMITS["all"]], ids=["none", "all"])
+@pytest.mark.parametrize(
+    "callback",
+    [state_and_tail, first_cells, point_masses, mean_cells, several_cells, jitted_states],
+)
+def test_probability_callbacks_equal_jact(callback, limits, same_result):
+    arguments = {"probability": callback, "initial_duration": DURATION, "record_every": 2}
+    same_result(*both(**arguments, **limits))
+    reference = jact.solve(MODEL, "healthy", 4, 4, **arguments, **limits, age=AGE)
+    jitted = jax.jit(
+        lambda age: smkov.solve(
+            MODEL, "healthy", 4, 4, **arguments, **limits, engine="smkov", age=age
+        )
+    )
+    jax.tree.map(
+        lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12),
+        jitted(AGE).probability,
+        reference.probability,
+    )
+
+
+def test_probability_callbacks_get_cells_only_when_they_read_them():
+    reachable, initial = ("healthy", "disabled", "dead"), ("healthy",)
+    outputs = {
+        state_and_tail: prob.MarginalComponents,
+        jitted_states: prob.MarginalComponents,
+        first_cells: prob.Full,
+        mean_cells: prob.Full,
+        several_cells: prob.Full,
+    }
+    for durations in (5, 1009):
+        for callback, output in outputs.items():
+            actual = callback_output(callback, reachable, initial, False, durations)
+            assert type(actual) is output
+    # With a duration limit, the sum of the cells is not recorded on its own.
+    assert type(callback_output(state_and_tail, reachable, initial, True, 5)) is prob.Full
+
+
+def test_probability_callbacks_on_jact_internals_run_in_jact():
+    def durations(state):
+        return state[0].point_mass.d_0
+
+    with pytest.warns(smkov.FallbackWarning, match="solver state that smkov does not record"):
+        actual = smkov.solve(MODEL, "healthy", 2, 4, probability=durations, age=AGE)
+    expected = jact.solve(MODEL, "healthy", 2, 4, probability=durations, age=AGE)
+    np.testing.assert_array_equal(actual.probability, expected.probability)
+
+
+def test_probability_callbacks_that_close_over_a_traced_value_run_in_jact():
+    def scaled(solver, scale):
+        def callback(state):
+            return scale * state[0].density.sum(-1)
+
+        return solver(MODEL, "healthy", 2, 4, probability=callback, age=AGE).probability
+
+    expected = jax.jit(lambda scale: scaled(jact.solve, scale))(2.0)
+    with pytest.warns(smkov.FallbackWarning, match="The probability callback captures"):
+        actual = jax.jit(lambda scale: scaled(smkov.solve, scale))(2.0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12)
 
 
 @pytest.mark.parametrize("record_every", [1, 4])
@@ -583,6 +680,33 @@ def test_derivatives_by_captured_values_equal_jact():
             np.testing.assert_allclose(actual, wanted, rtol=1e-12)
     tangent = jax.jvp(lambda level: solver(level, AGE), (0.02,), (1.0,))[1]
     np.testing.assert_allclose(tangent, expected[0], rtol=1e-12)
+
+
+def test_captured_values_and_callbacks_follow_float32_traces():
+    age = AGE.astype(jnp.float32)
+
+    def solver(level):
+        return captured_value(functools.partial(smkov.solve, engine="smkov"), level, age)
+
+    def reference(level):
+        return captured_value(jact.solve, level, age)
+
+    with jax.enable_x64(False):
+        # JACT itself computes in float32 here.
+        transforms = [
+            jax.jit,
+            jax.grad,
+            lambda f: jax.jit(jax.grad(f)),
+            lambda f: jax.grad(jax.jit(f)),
+        ]
+        for transform in transforms:
+            actual = transform(solver)(0.02)
+            assert actual.dtype == jnp.float32
+            np.testing.assert_allclose(actual, transform(reference)(0.02), rtol=1e-5)
+        arguments = {"probability": jitted_states, "age": age}
+        actual = jax.jit(lambda: smkov.solve(MODEL, "healthy", 2, 4, engine="smkov", **arguments))
+        expected = jact.solve(MODEL, "healthy", 2, 4, **arguments)
+        np.testing.assert_allclose(actual().probability, expected.probability, atol=1e-6)
 
 
 def test_captured_values_that_the_engine_cannot_read_run_in_jact():

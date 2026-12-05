@@ -11,9 +11,12 @@ from typing import Any, Literal
 import jact
 import jax
 import numpy as np
+from jact import probability as prob
 
 from . import _core, _kernels
+from ._probability_callback import run_callback
 from ._program import (
+    PROBABILITY_TYPES,
     VIEW_BY_KIND,
     VIEW_BY_STATE,
     VIEW_RAW_ALL,
@@ -240,6 +243,12 @@ def _probability(program: Program, arrays: dict[str, Any]) -> Any:
         tail,
         full,
     )
+    if program.callback is not None:
+        with jax.enable_x64(True):
+            result = run_callback(
+                program.callback, program.reachable, program.initial_states, arrays
+            )
+        return jax.tree.map(np.asarray, result)
     assert program.probability is not None
     return readers[program.probability]()
 
@@ -275,7 +284,22 @@ def result_structure(program: Program, dtype: Any) -> jact.ModelResult[Any]:
         names = ("occupancy", "density_marginal", "point_mass", "tail_mass", "tail_duration")
         arrays = {name: blank(*marginal) for name in names}
         arrays["density"] = blank(*marginal, grid.durations)
-        probability = _probability(program, arrays)
+        if program.callback is None:
+            probability = _probability(program, arrays)
+        else:
+            # The records of the engine output, as a callback receives them.
+            cells = program.probability == PROBABILITY_TYPES[prob.Full]
+            kept = {"point_mass", "density" if cells else "density_marginal"}
+            if grid.probability_limit is not None:
+                kept |= {"tail_mass", "tail_duration"}
+            records = {name: arrays[name] for name in kept}
+            with jax.enable_x64(True):
+                probability = jax.eval_shape(
+                    lambda values: run_callback(
+                        program.callback, program.reachable, program.initial_states, values
+                    ),
+                    records,
+                )
     cashflows = None
     if program.views is not None:
         cashflows = {}

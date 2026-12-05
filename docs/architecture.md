@@ -333,6 +333,7 @@ They are work to do, not design decisions.
 | Totals over the portfolio | `solve_model(aggregate = )` | missing | `smkov/aggregate.h` | missing |
 | Results as tables with keys | `as.data.frame()`, `view_table()` | missing | `smkov/prob_frame.h`, `smkov/view_frame.h` | missing |
 | Report on how a solve ran | `sm_report()` | `smkov.kernels()` only | `gpu::SolveReport` only | missing |
+| Custom probability functions | `solve_model(probability = )` | `solve(probability=)` | missing | missing |
 | Derivatives | missing | `jax.grad` | missing | missing |
 
 ## 8. Runtime options (`frontends/r/`)

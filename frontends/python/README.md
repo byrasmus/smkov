@@ -131,7 +131,9 @@ Differences from `jact.solve()`:
 
 - `threads=` and `device=` replace `devices=`.
 - An input or a rate that is NaN or infinite gives an error instead of NaN results.
-- A custom probability callback works on JACT's solver state, so it runs in JACT.
+- A custom probability callback runs in JAX on the engine's probabilities, at all recorded
+  times at once. One that reads JACT's integration state of a point mass (`d_0`,
+  `initial_value` or `log_survival`), or closes over a value that JAX traces, runs in JACT.
 
 smkov uses some of JACT's internal functions to validate input in the same way, and
 therefore requires one exact version of JACT.

@@ -15,6 +15,7 @@ from jact import probability as prob
 from ._interpreter import Captured, UnsupportedFunctionError, check_captured
 from ._jact import FieldGraph, FieldRuntime, duration_width, normalise_views
 from ._lowering import InputLayout, LoweredFunction, lower_function
+from ._probability_callback import callback_output
 
 # Values of smkov::plan::Output, smkov::model::Kind and smkov::model::ViewType.
 PROBABILITY_TYPES = {
@@ -85,6 +86,7 @@ class Program:
     cores: tuple[tuple[str, Amount], ...]
     views: tuple[View, ...] | None
     probability: int | None
+    callback: Callable[..., Any] | None  # a probability callback, run on `probability`
     events: tuple[tuple[int, str | None], ...]  # component and state, see event_sources()
     grid: Grid
     individuals: int
@@ -247,8 +249,12 @@ def lower_solve(
     Also returns the floats of an outer trace that the functions closed over. A solve
     passes them after its inputs, flattened.
     """
+    reachable = model.reduce(initial_states).reachable_states
+    callback = None
     if probability is not None and type(probability) not in PROBABILITY_TYPES:
-        raise UnsupportedFunctionError("The probability callback runs on JACT's solver state")
+        callback = probability
+        limited = grid.probability_limit is not None
+        probability = callback_output(callback, reachable, initial_states, limited, grid.durations)
     leaves = jax.tree.leaves(inputs)
     layout = InputLayout(
         tuple(jnp.shape(leaf) for leaf in leaves),
@@ -257,7 +263,6 @@ def lower_solve(
         grid.durations,
     )
     lowering = _Lowering(inputs, layout, fields, initial_states)
-    reachable = model.reduce(initial_states).reachable_states
     paths = jax.tree_util.tree_flatten_with_path(inputs)[0]
     program = Program(
         states=tuple(model.state_space.states),
@@ -268,6 +273,7 @@ def lower_solve(
         cores=(),
         views=None,
         probability=None if probability is None else PROBABILITY_TYPES[type(probability)],
+        callback=callback,
         events=(),
         grid=grid,
         individuals=individuals,
