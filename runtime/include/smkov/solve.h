@@ -19,8 +19,12 @@ namespace model {
 
 inline Result solve(const Model& model, const SolveRequest& request,
                     const Cashflows& cashflows = {}, const Execution& execution = {}) {
-  if (request.individuals < 1 || execution.threads < 1)
-    fail("Individuals and threads must be positive.");
+  if (request.individuals < 1) {
+    fail("`individuals` must be at least 1 (got %d).", request.individuals);
+  }
+  if (execution.threads < 1) {
+    fail("`threads` must be at least 1 (got %d).", execution.threads);
+  }
   if (request.outputs.empty())
     fail("Request at least one output.");
   detail::check_initial(request.initial, request.individuals);

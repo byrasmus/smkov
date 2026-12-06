@@ -141,7 +141,7 @@ typedef struct {
   int32_t steps_per_unit;
   int32_t record_every; /* in solver steps */
   int32_t individuals;
-  int32_t threads;
+  int32_t threads; /* 0 uses all available threads */
   smkov_v1_limit probability_limit;
   smkov_v1_limit intensity_limit;
   smkov_v1_limit payment_limit;

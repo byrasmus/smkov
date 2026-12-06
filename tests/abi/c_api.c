@@ -266,8 +266,8 @@ static int check_saved_xgboost(void) {
   projection = NULL;
   result = NULL;
   ok = ok &&
-       smkov_v1_xgboost_read(json2, sizeof(json2) - 1, NULL, 0, &model, message,
-                             sizeof(message)) == SMKOV_V1_OK &&
+       smkov_v1_xgboost_read(json2, sizeof(json2) - 1, NULL, 0, &model, message, sizeof(message)) ==
+           SMKOV_V1_OK &&
        smkov_v1_bind_xgboost(model, columns, 1, 3, 0.5, 1, &rate, message, sizeof(message)) ==
            SMKOV_V1_OK;
   smkov_v1_xgboost_free(model);
@@ -345,6 +345,32 @@ int main(void) {
     request.initial = NULL;
     ok = smkov_v1_solve(model, &request, &result, message, sizeof(message)) == SMKOV_V1_ERROR &&
          result == NULL && strstr(message, "initial states") != NULL;
+  }
+  if (ok) {
+    /* threads == 0 defaults to all available threads and matches threads == 1. */
+    request.initial = &initial;
+    request.threads = 0;
+    ok = smkov_v1_solve(model, &request, &result, message, sizeof(message)) == SMKOV_V1_OK;
+    if (ok) {
+      smkov_v1_array pv;
+      smkov_v1_array occupancy;
+      ok = smkov_v1_get_array(result, 0, 0, &pv) && within(pv.data.values[0], 63.21205588285577) &&
+           smkov_v1_get_array(result, 1, 0, &occupancy) &&
+           within(occupancy.data.values[10], 0.36787944117144233);
+    }
+    smkov_v1_free_result(result);
+    result = NULL;
+  }
+  if (ok) {
+    request.threads = -1;
+    ok = smkov_v1_solve(model, &request, &result, message, sizeof(message)) == SMKOV_V1_ERROR &&
+         result == NULL && strstr(message, "threads") != NULL;
+  }
+  if (ok) {
+    request.threads = 1;
+    request.individuals = 0;
+    ok = smkov_v1_solve(model, &request, &result, message, sizeof(message)) == SMKOV_V1_ERROR &&
+         result == NULL && strstr(message, "individuals") != NULL;
   }
   smkov_v1_free_result(result);
   smkov_v1_free_model(model);
