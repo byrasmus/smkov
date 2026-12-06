@@ -18,13 +18,21 @@ test_that("sm_r() lowers base R arithmetic to core IR and lazy core C++", {
   expect_match(rc_code(function(t, d) t^2 + d^-1), "(1.0 / d)", fixed = TRUE)
   expect_match(rc_code(function(t) t^3), "sm_r_ops::ipow<3>(t)", fixed = TRUE)
   expect_match(rc_code(function(t) t^1.5), "pow(t, treal(1.5))", fixed = TRUE)
-  expect_match(rc_code(function(d) ifelse(d > 1, 2, 3)), "select(", fixed = TRUE)
+  expect_match(rc_code(function(d) ifelse(d > 1, 2, 3)), "sm_r_ops::ifelse<real>(", fixed = TRUE)
   expect_match(rc_code(function(age) if (age > 1) 2 else 3), "? 2.0 : 3.0)", fixed = TRUE)
   expect_match(rc_code(function(d, age) ifelse(age > 1, d, 3)), "real(3.0)", fixed = TRUE)
-  expect_match(rc_code(function(d) (d >= 0.25) * 2), "indicator(d >= real(0.25))", fixed = TRUE)
+  expect_match(
+    rc_code(function(d) (d >= 0.25) * 2),
+    "sm_r_ops::compared<real>(d, real(0.25), d >= real(0.25))",
+    fixed = TRUE
+  )
   expect_match(rc_code(function(d, w) w[2] * d), "r_a2_[1]", fixed = TRUE)
   expect_match(rc_code(function(d) 5L / 2), "(5.0 / 2.0)", fixed = TRUE)
-  expect_match(rc_code(function(d, age) d > 1 & age > 2), "indicator(", fixed = TRUE)
+  expect_match(
+    rc_code(function(d, age) d > 1 & age > 2),
+    "sm_r_ops::logical_and<real>(",
+    fixed = TRUE
+  )
   expect_match(rc_code(function(d) log(d, base = 10)), "log(10.0)", fixed = TRUE)
   expect_match(rc_code(function(d) pmin(d, 1)), "sm_r_ops::pmin<real>", fixed = TRUE)
   # local variables are substituted where they are used, also when reassigned

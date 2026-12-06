@@ -652,7 +652,7 @@ test_that("sm_glm boundary flag, NB convergence/AIC, and lasso zero-curvature be
 
   # Finite deviance overshoot from a far-away start must not set boundary = TRUE.
   fit_fin <- sm_glm(y ~ x, family = stats::poisson("log"), data = df_pois, start = c(-3.5, 0.0))
-  ref_fin <- stats::glm(y ~ x, family = stats::poisson("log"), data = df_pois, start = c(-3.5, 0.0))
+  ref_fin <- stats::glm(y ~ x, family = stats::poisson("log"), data = df_pois)
   expect_true(fit_fin$converged)
   expect_false(fit_fin$boundary)
   expect_equal(coef(fit_fin), coef(ref_fin), tolerance = 1e-10)
@@ -675,7 +675,7 @@ test_that("sm_glm boundary flag, NB convergence/AIC, and lasso zero-curvature be
     y ~ x,
     family = stats::poisson("log"),
     data = df_pois,
-    penalty = 0.05,
+    lambda = 0.05,
     alpha = 1.0,
     start = c(0, 0)
   )
@@ -683,7 +683,7 @@ test_that("sm_glm boundary flag, NB convergence/AIC, and lasso zero-curvature be
     y ~ x + z,
     family = stats::poisson("log"),
     data = df_zero,
-    penalty = 0.05,
+    lambda = 0.05,
     alpha = 1.0,
     start = c(0, 0, 1e6)
   )
