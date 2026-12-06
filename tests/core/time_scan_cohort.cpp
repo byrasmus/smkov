@@ -19,8 +19,8 @@ void check_true(bool cond, const char* label) {
   }
 }
 
-void check_parity_with_nan(const std::vector<double>& ref, const std::vector<double>& got,
-                           double tol, const char* label) {
+template <class V>
+void check_parity_with_nan(const V& ref, const V& got, double tol, const char* label) {
   if (ref.size() != got.size()) {
     std::fprintf(stderr, "FAIL %s: size mismatch ref=%zu got=%zu\n", label, ref.size(), got.size());
     ++failures;

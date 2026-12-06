@@ -9,6 +9,7 @@
 //   cmake --build build && ctest --test-dir build
 
 #include <smkov/aggregate.h>
+#include <smkov/answer.h>
 #include <smkov/batch.h>
 #include <smkov/gpu/planner.h>
 #include <smkov/gpu/runner.h>
@@ -1086,7 +1087,7 @@ void simd_and_math() {
     for (int b = 0; b < B; ++b)
       s_ref.solve_one(b, 0);
     bool fft_ok = true;
-    auto chk_vec = [&](const std::vector<double>& a, const std::vector<double>& ref) {
+    auto chk_vec = [&](const auto& a, const auto& ref) {
       if (a.size() != ref.size()) {
         fft_ok = false;
         return;
@@ -1198,7 +1199,7 @@ void simd_and_math() {
       for (int b = 0; b < B; ++b)
         s_ref.solve_one(b, 0);
       bool ok = true;
-      auto cmp = [&](const std::vector<double>& a, const std::vector<double>& ref) {
+      auto cmp = [&](const auto& a, const auto& ref) {
         if (a.size() != ref.size()) {
           ok = false;
           return;
@@ -1905,7 +1906,136 @@ void check_module_runtime() {
   }
 }
 
+void check_answers_batch_ownership_and_leaf_lru() {
+  // (a) LeafTableCache LRU retains a hot entry across kMaxEntries + 10 cold inserts.
+  {
+    smkov::answer::detail::LeafTableCache cache;
+    const double hot_val = 42.0;
+    const std::vector<smkov::table::IrInput> hot_in = {{&hot_val, 1u, smkov::table::IR_UNIFORM}};
+    smkov::answer::detail::LeafCacheKey hot_key;
+    check(smkov::answer::detail::LeafTableCache::make_key(0, 0, 1, 1, hot_in, hot_key),
+          "LeafTableCache::make_key succeeds for hot scalar");
+    std::shared_ptr<double[]> hot_buf(new double[1]{3.14});
+    cache.put(hot_key, hot_buf, 1u);
+
+    for (std::size_t i = 0; i < smkov::answer::detail::LeafTableCache::kMaxEntries + 10u; ++i) {
+      const double cold_val = static_cast<double>(i + 100);
+      const std::vector<smkov::table::IrInput> cold_in = {
+          {&cold_val, 1u, smkov::table::IR_UNIFORM}};
+      smkov::answer::detail::LeafCacheKey cold_key;
+      smkov::answer::detail::LeafTableCache::make_key(1, 0, 1, 1, cold_in, cold_key);
+      std::shared_ptr<double[]> cold_buf(new double[1]{cold_val});
+      cache.put(cold_key, cold_buf, 1u);
+      // Periodically touch the hot entry so LRU keeps it resident.
+      if (i % 16u == 0u) {
+        std::shared_ptr<double[]> got;
+        std::size_t got_len = 0;
+        check(cache.find(hot_key, got, got_len) && got_len == 1u && got[0] == 3.14,
+              "LeafTableCache hot entry remains resident on touch");
+      }
+    }
+    std::shared_ptr<double[]> final_hot;
+    std::size_t final_len = 0;
+    check(cache.find(hot_key, final_hot, final_len) && final_len == 1u && final_hot[0] == 3.14,
+          "LeafTableCache LRU preserves hot invariant leaf after >kMaxEntries churn");
+  }
+
+  // (b) Answers splits solve-scoped (global == true) vs batch-scoped ownership so
+  //     repeated begin_batch() frees previous batch tables without invalidating global tables.
+  {
+    smkov::answer::Graph g;
+    smkov::answer::Leaf l_global;
+    l_global.kind = smkov::answer::Leaf::TABLE;
+    l_global.uid = 1.0;
+    l_global.t = true;
+    l_global.b = false;
+    l_global.exp = true;
+    smkov::answer::Leaf l_batch;
+    l_batch.kind = smkov::answer::Leaf::TABLE;
+    l_batch.uid = 2.0;
+    l_batch.t = false;
+    l_batch.b = true;
+    l_batch.exp = true;
+    g.leaves = {l_global, l_batch};
+    g.roots = {{{0}}, {{1}}};
+
+    smkov::plan::GridInput gin;
+    gin.horizon = 2;
+    gin.steps_per_unit = 4;
+    const smkov::plan::Grid grid = smkov::plan::make_grid(gin);
+    smkov::batch::Model bmodel;
+    bmodel.states.resize(2);
+    bmodel.states[0].has_point = true;
+    bmodel.states[0].exit_target = {1};
+    bmodel.states[0].mass = {1.0};
+    bmodel.states[0].d0 = {0.0};
+    bmodel.states[1].incoming = true;
+
+    struct CountingHost : smkov::answer::Host {
+      std::vector<std::vector<double>> solve_storage;
+      std::vector<std::vector<double>> batch_storage;
+      int global_calls = 0;
+      int batch_calls = 0;
+      double cur_val = 0.0;
+      bool table(int leaf, int, const std::vector<std::string>&, const double*& v, std::size_t& len,
+                 bool global) override {
+        if (global) {
+          ++global_calls;
+          solve_storage.push_back({0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8});
+          v = solve_storage.back().data();
+          len = solve_storage.back().size();
+        } else {
+          ++batch_calls;
+          batch_storage.push_back({cur_val, cur_val + 0.1, cur_val + 0.2, cur_val + 0.3});
+          v = batch_storage.back().data();
+          len = batch_storage.back().size();
+        }
+        (void)leaf;
+        return true;
+      }
+      smkov::FactorSpec factor(int, int, int) override {
+        return {};
+      }
+      bool ready(int) override {
+        return false;
+      }
+      bool check(int, const std::vector<smkov::table::IrInput>&, const double*, std::size_t, int,
+                 int, int) override {
+        return false;
+      }
+      void reject(int, int) override {}
+    };
+
+    smkov::answer::Answers ans(g);
+    CountingHost host;
+    const double* first_global_ptr = nullptr;
+    for (int batch_i = 0; batch_i < 25; ++batch_i) {
+      smkov::batch::Batch b(grid, bmodel, 4, true);
+      b.place_events({});
+      host.batch_storage.clear();
+      host.cur_val = 0.05 * static_cast<double>(batch_i);
+      ans.begin_batch(b, true, nullptr);
+      const smkov::ExprSpec eg = ans.answer(0, 0, -1, host);
+      const smkov::ExprSpec eb = ans.answer(1, 0, -1, host);
+      const double* gptr = eg.terms.at(0).at(0).v;
+      const double* bptr = eb.terms.at(0).at(0).v;
+      if (batch_i == 0) {
+        first_global_ptr = gptr;
+      }
+      check(gptr == first_global_ptr && close(gptr[0], std::exp(0.1)),
+            "global solve-scoped table survives across batches without re-evaluation or UAF");
+      check(close(bptr[0], std::exp(host.cur_val)),
+            "batch-scoped exp table matches current batch value");
+      check(ans.solve_owned_count() == 1u && ans.batch_owned_count() == 1u,
+            "Answers keeps O(1) batch_owned_ and solve_owned_ across 25 batches");
+    }
+    check(host.global_calls == 1 && host.batch_calls == 25,
+          "global table evaluated once while batch tables evaluate per batch");
+  }
+}
+
 int main() {
+  check_answers_batch_ownership_and_leaf_lru();
   check_module_runtime();
   check_extracted_core_services();
   check_boundary_arithmetic();

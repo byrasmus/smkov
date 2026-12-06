@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <memory>
 #include <new>
 #include <utility>
 #include <vector>
@@ -475,6 +476,73 @@ inline std::vector<double> make_zeros(std::size_t n, int threads) {
   values.resize(n);
   return values;
 }
+
+// Contiguous zero-initialized double buffer that faults and zeroes pages in a
+// single parallel pass (no serial resize() memset and no ASan container-overflow).
+class ZeroedBuffer {
+ public:
+  ZeroedBuffer() = default;
+  ZeroedBuffer(std::size_t n, int threads) {
+    reset_zero(n, threads);
+  }
+  ZeroedBuffer(ZeroedBuffer&&) noexcept = default;
+  ZeroedBuffer& operator=(ZeroedBuffer&&) noexcept = default;
+  ZeroedBuffer(const ZeroedBuffer&) = delete;
+  ZeroedBuffer& operator=(const ZeroedBuffer&) = delete;
+
+  void reset_zero(std::size_t n, int threads) {
+    size_ = n;
+    if (n == 0) {
+      data_.reset();
+      return;
+    }
+    data_.reset(new double[n]);
+    double* const ptr = data_.get();
+    const int team = memory_team(threads, n);
+    if (team > 1) {
+      for_static(team, n, [ptr](int, std::size_t beg, std::size_t end) {
+        std::fill_n(ptr + beg, end - beg, 0.0);
+      });
+    } else {
+      std::fill_n(ptr, n, 0.0);
+    }
+  }
+
+  double* data() noexcept {
+    return data_.get();
+  }
+  const double* data() const noexcept {
+    return data_.get();
+  }
+  std::size_t size() const noexcept {
+    return size_;
+  }
+  bool empty() const noexcept {
+    return size_ == 0;
+  }
+  double* begin() noexcept {
+    return data_.get();
+  }
+  double* end() noexcept {
+    return data_.get() + size_;
+  }
+  const double* begin() const noexcept {
+    return data_.get();
+  }
+  const double* end() const noexcept {
+    return data_.get() + size_;
+  }
+  double& operator[](std::size_t i) noexcept {
+    return data_[i];
+  }
+  const double& operator[](std::size_t i) const noexcept {
+    return data_[i];
+  }
+
+ private:
+  std::unique_ptr<double[]> data_;
+  std::size_t size_ = 0;
+};
 
 // Dynamic chunked scheduling of [0, count): calls fn(tid, g) for each g.
 template <class F>

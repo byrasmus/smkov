@@ -12,7 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <deque>
+#include <iterator>
+#include <list>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -47,6 +48,7 @@ struct LeafCacheKeyHash {
 struct LeafCacheEntry {
   std::shared_ptr<double[]> data;
   std::size_t len = 0;
+  std::list<LeafCacheKey>::iterator lru_it;
 };
 
 class LeafTableCache {
@@ -87,11 +89,11 @@ class LeafTableCache {
     return true;
   }
 
-  bool find(const LeafCacheKey& key, std::shared_ptr<double[]>& out_data,
-            std::size_t& out_len) const {
+  bool find(const LeafCacheKey& key, std::shared_ptr<double[]>& out_data, std::size_t& out_len) {
     auto it = map_.find(key);
     if (it == map_.end())
       return false;
+    lru_.splice(lru_.end(), lru_, it->second.lru_it);
     out_data = it->second.data;
     out_len = it->second.len;
     return true;
@@ -101,26 +103,28 @@ class LeafTableCache {
     const std::size_t bytes = len * sizeof(double);
     if (bytes > kMaxOutputBytes)
       return;
-    if (map_.find(key) != map_.end())
+    auto existing = map_.find(key);
+    if (existing != map_.end()) {
+      lru_.splice(lru_.end(), lru_, existing->second.lru_it);
       return;
-    while (!fifo_.empty() &&
-           (map_.size() >= kMaxEntries || total_bytes_ + bytes > kMaxTotalBytes)) {
-      const LeafCacheKey& old = fifo_.front();
+    }
+    while (!lru_.empty() && (map_.size() >= kMaxEntries || total_bytes_ + bytes > kMaxTotalBytes)) {
+      const LeafCacheKey& old = lru_.front();
       auto it = map_.find(old);
       if (it != map_.end()) {
         total_bytes_ -= it->second.len * sizeof(double);
         map_.erase(it);
       }
-      fifo_.pop_front();
+      lru_.pop_front();
     }
-    map_.emplace(key, LeafCacheEntry{data, len});
-    fifo_.push_back(key);
+    lru_.push_back(key);
+    map_.emplace(key, LeafCacheEntry{data, len, std::prev(lru_.end())});
     total_bytes_ += bytes;
   }
 
  private:
   std::unordered_map<LeafCacheKey, LeafCacheEntry, LeafCacheKeyHash> map_;
-  std::deque<LeafCacheKey> fifo_;
+  std::list<LeafCacheKey> lru_;
   std::size_t total_bytes_ = 0;
 };
 

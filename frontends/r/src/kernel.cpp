@@ -838,7 +838,8 @@ namespace {
 struct RAnswers {
   RObject graph_ptr;
   std::unique_ptr<smkov::answer::Answers> answers;
-  std::vector<RObject> kept;  // every R vector an answer points into, for the solve
+  std::vector<RObject> solve_kept;  // solve-wide (global == true) R vectors valid across batches
+  std::vector<RObject> batch_kept;  // batch-scoped R vectors cleared on each new batch
   std::vector<smkov::ExprSpec> state;
   std::vector<smkov::ExprSpec> task;
   Keep keep;
@@ -927,13 +928,13 @@ struct RHost : smkov::answer::Host {
   }
 
   bool table(int leaf, int context, const std::vector<std::string>& axes, const double*& v,
-             std::size_t& len) override {
+             std::size_t& len, bool global) override {
     SEXP out = table_fn(leaf, context + 1, wrap(axes), request);
     if (Rf_isNull(out))
       return false;
     if (TYPEOF(out) != REALSXP)
       stop("internal: a leaf's table must be double");
-    a.kept.emplace_back(out);
+    (global ? a.solve_kept : a.batch_kept).emplace_back(out);
     v = REAL(out);
     len = static_cast<std::size_t>(Rf_xlength(out));
     return true;
@@ -941,7 +942,7 @@ struct RHost : smkov::answer::Host {
 
   smkov::FactorSpec factor(int leaf, int context, int dynamic) override {
     SEXP out = factor_fn(leaf, context + 1, dynamic, request);
-    a.kept.emplace_back(out);
+    a.batch_kept.emplace_back(out);
     return factor_spec(out, a.keep);
   }
 };
@@ -1054,6 +1055,7 @@ void sm_answer(SEXP ptr, SEXP answers, std::string which, List roots, Function t
   const bool state = which == "state";
   if (state) {
     a.answers->begin_batch(b, reuse, &a.inputs.engine);
+    a.batch_kept.clear();
     a.reference.clear();
     a.state.clear();
     a.task.clear();
@@ -1077,11 +1079,15 @@ void sm_answer(SEXP ptr, SEXP answers, std::string which, List roots, Function t
 SEXP sm_create_batch_answered(SEXP ptr, SEXP answers, List options) {
   smkov::batch::Batch& b = batch_of(ptr);
   RAnswers& a = answers_of(answers);
-  const R_xlen_t n = static_cast<R_xlen_t>(a.kept.size());
-  // every R vector the answers point into
+  const R_xlen_t n_solve = static_cast<R_xlen_t>(a.solve_kept.size());
+  const R_xlen_t n_batch = static_cast<R_xlen_t>(a.batch_kept.size());
+  const R_xlen_t n = n_solve + n_batch;
+  // every R vector the current batch's answers point into (solve-wide + batch-scoped)
   List keep(n + 3);
-  for (R_xlen_t i = 0; i < n; ++i)
-    keep[i] = a.kept[static_cast<std::size_t>(i)];
+  for (R_xlen_t i = 0; i < n_solve; ++i)
+    keep[i] = a.solve_kept[static_cast<std::size_t>(i)];
+  for (R_xlen_t i = 0; i < n_batch; ++i)
+    keep[n_solve + i] = a.batch_kept[static_cast<std::size_t>(i)];
   keep[n] = ptr;
   keep[n + 1] = answers;  // the numbers and exp() tables of the solve
   keep[n + 2] = a.keep.converted;

@@ -27,7 +27,8 @@
 
 namespace {
 
-double max_rel_diff(const std::vector<double>& a, const std::vector<double>& b) {
+template <class V>
+double max_rel_diff(const V& a, const V& b) {
   if (a.size() != b.size())
     return 1.0;
   double worst = 0.0;
@@ -42,7 +43,8 @@ double max_rel_diff(const std::vector<double>& a, const std::vector<double>& b) 
   return worst;
 }
 
-double max_scale_diff(const std::vector<double>& a, const std::vector<double>& b) {
+template <class V>
+double max_scale_diff(const V& a, const V& b) {
   if (a.size() != b.size())
     return 1.0;
   double scale = 1.0;
