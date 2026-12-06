@@ -344,6 +344,9 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
 
     const smkov::gpu::SolveOptions device = read_device(parts[8]);
     const std::string program_directory = to_string(parts[9]);
+    if (!program_directory.empty()) {
+      smkov::threading::set_thread_calibration_file(program_directory + "/threads.tsv");
+    }
     const bool row_major = to_bool(parts[10]);
     smkov::gpu::SolveReport report;
     Ref failure(Py_NewRef(Py_None));

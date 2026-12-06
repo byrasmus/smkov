@@ -175,20 +175,67 @@ void check_device_calibration_revision() {
 void check_group_thread_calibration() {
   using smkov::threading::GroupThreadCalibration;
   using smkov::threading::GroupThreadCalibrations;
-  GroupThreadCalibration calibration(12);
-  const int expected[] = {12, 6, 4, 3, 2, 1};
-  check(!calibration.record(12, std::numeric_limits<double>::infinity()),
-        "thread calibration ignores non-finite observations");
-  for (int round = 0; round < 2; ++round) {
-    for (int threads : expected) {
-      check(calibration.choice() == threads, "thread calibration tries every candidate twice");
-      const double time = (threads == 4 ? 0.004 : 0.01) + round * 0.02;
-      const bool ready = calibration.record(threads, time);
-      check(ready == (round == 1 && threads == 1), "thread calibration is saved once, when ready");
+
+  // Flat timings within the 1.5x pruning threshold explore every candidate twice.
+  {
+    GroupThreadCalibration calibration(12);
+    const int expected[] = {12, 6, 4, 3, 2, 1};
+    check(!calibration.record(12, std::numeric_limits<double>::infinity()),
+          "thread calibration ignores non-finite observations");
+    for (int round = 0; round < 2; ++round) {
+      for (int threads : expected) {
+        check(calibration.choice() == threads,
+              "thread calibration tries every close candidate twice");
+        const double time = (threads == 4 ? 0.008 : 0.01) + round * 0.02;
+        const bool ready = calibration.record(threads, time);
+        check(ready == (round == 1 && threads == 1),
+              "thread calibration is saved once, when ready");
+      }
     }
+    check(calibration.choice() == 4 && !calibration.record(6, 0.0),
+          "thread calibration keeps the candidate with the best minimum time");
   }
-  check(calibration.choice() == 4 && !calibration.record(6, 0.0),
-        "thread calibration keeps the candidate with the best minimum time");
+
+  // Linear scaling (12 threads fastest): 6 threads is >1.5x slower and stops
+  // descending exploration immediately, finishing after 3 calls {12, 6, 12}.
+  {
+    GroupThreadCalibration linear(12);
+    std::vector<int> seq;
+    bool ready = false;
+    for (int i = 0; i < 12 && !ready; ++i) {
+      const int c = linear.choice();
+      seq.push_back(c);
+      ready = linear.record(c, 0.012 / static_cast<double>(c));
+    }
+    check(ready && seq == std::vector<int>({12, 6, 12}) && linear.choice() == 12,
+          "linear-scaling calibration prunes smaller thread counts early");
+  }
+
+  // Overhead-dominated (1 thread fastest): descends to 1 and prunes slow high
+  // thread counts from their second sample.
+  {
+    GroupThreadCalibration small(12);
+    int calls = 0;
+    bool ready = false;
+    while (!ready && calls < 12) {
+      const int c = small.choice();
+      ready = small.record(c, 0.001 + 0.001 * static_cast<double>(c));
+      ++calls;
+    }
+    check(ready && calls < 12 && small.choice() == 1,
+          "overhead-dominated calibration still selects 1 thread with fewer trials");
+  }
+
+  // High-core-count budget keeps candidates in strictly descending order.
+  {
+    GroupThreadCalibration wide(24);
+    bool descending = wide.size() >= 7;
+    for (std::size_t i = 1; i < wide.size(); ++i) {
+      descending = descending && (wide.trial(i - 1).threads > wide.trial(i).threads);
+    }
+    check(descending, "high-budget thread candidates are sorted strictly descending");
+  }
+
   check(GroupThreadCalibration(12, 6).choice() == 6 && GroupThreadCalibration(12, 5).choice() == 12,
         "a saved thread count is used only when it is a candidate for that budget");
 
@@ -207,8 +254,51 @@ void check_group_thread_calibration() {
     });
     check(seconds == (used.back() == 3 ? 0.001 : 0.01), "a calibrated run returns its time");
   }
-  check(used.front() == 12 && used[11] == 1 && used.back() == 3,
+  check(used.front() == 12 && used.back() == 3,
         "calibrated runs start with every thread and settle on the fastest number");
+
+  // Persistent threads.tsv round-trip across two independent session registries
+  // (simulating two fresh processes) plus unwritable path safety.
+  {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("smkov_tcal_persist_" + std::to_string(smkov::runtime::detail::cs_pid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const std::string tpath = (dir / "threads.tsv").string();
+
+    GroupThreadCalibrations proc1;
+    std::mutex m1;
+    for (int i = 0; i < 12; ++i) {
+      smkov::threading::run_calibrated_in(proc1, m1, "persist_key", 12, tpath, [](int t) {
+        return t == 4 ? 0.004 : 0.005 + 0.0005 * std::abs(t - 4);
+      });
+    }
+    check(std::filesystem::exists(dir / "threads.tsv"),
+          "run_calibrated_in persists completed calibration to threads.tsv");
+
+    GroupThreadCalibrations proc2;
+    std::mutex m2;
+    std::vector<int> proc2_used;
+    for (int i = 0; i < 3; ++i) {
+      smkov::threading::run_calibrated_in(proc2, m2, "persist_key", 12, tpath, [&](int t) {
+        proc2_used.push_back(t);
+        return 0.01;
+      });
+    }
+    check(proc2_used == std::vector<int>({4, 4, 4}),
+          "fresh process performs zero exploratory thread trials when threads.tsv matches");
+
+    // Unwritable file path (path inside a regular file) degrades cleanly.
+    const std::string bad_path = (dir / "threads.tsv" / "nested.tsv").string();
+    GroupThreadCalibrations proc3;
+    std::mutex m3;
+    const double s = smkov::threading::run_calibrated_in(proc3, m3, "bad_dir_key", 4, bad_path,
+                                                         [](int) { return 0.01; });
+    check(close(s, 0.01), "unwritable calibration path does not fail solves");
+    std::filesystem::remove_all(dir, ec);
+  }
 }
 
 void check_compiled_module_eviction() {
@@ -1469,6 +1559,24 @@ void check_module_source_and_calibration_store() {
         "load_thread_calibrations round-trips records on matching machine");
   check(rt::load_thread_calibrations(tpath, "other-machine").empty(),
         "load_thread_calibrations ignores records from another machine");
+
+  // Out-of-range and leading-whitespace integers must be rejected uniformly
+  // across LP64 and LLP64 platforms.
+  {
+    const std::string bad_int_path = (dir / "bad_ints.tsv").string();
+    std::ofstream out(bad_int_path, std::ios::binary);
+    out << "smkov-cal-v1\tthreads\t" << rt::detail::cs_escape(fp) << "\n"
+        << "ok\t4\t12,4\t0.01,0.004\t100\n"
+        << "wrap64\t4294967297\t12\t0.01\t100\n"
+        << "over32\t2147483648\t12\t0.01\t100\n"
+        << "under32\t-2147483649\t12\t0.01\t100\n"
+        << "padded\t 4\t12\t0.01\t100\n"
+        << "badcand\t4\t4294967297\t0.01\t100\n";
+    out.close();
+    const auto parsed = rt::load_thread_calibrations(bad_int_path, fp);
+    check(parsed.size() == 1 && parsed[0].hash == "ok" && parsed[0].best == 4,
+          "load_thread_calibrations rejects out-of-range and whitespace-padded integers");
+  }
 
   const std::string dpath = (dir / "devices.tsv").string();
   std::vector<rt::DeviceCalibrationRecord> old_devs;

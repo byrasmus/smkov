@@ -131,11 +131,14 @@ test_that("group thread counts persist only for the same machine and headers", {
   record <- smkov:::thread_record
   file <- file.path(dir, "threads.tsv")
   secs <- c(`12` = 0.008, `6` = 0.006, `4` = 0.004, `3` = 0.005, `2` = 0.0055, `1` = 0.008)
-  for (i in 1:12) {
+  calls <- 0L
+  while (!file.exists(file) && calls < 12L) {
     k <- choice("p", 12L)
     expect_false(file.exists(file)) # nothing is written while measuring
     record("p", 12L, k, secs[[as.character(k)]])
+    calls <- calls + 1L
   }
+  expect_lt(calls, 12L)
   expect_identical(choice("p", 12L), 4L)
   expect_true(file.exists(file))
   # the file holds format header, machine id, thread counts and times only
@@ -166,9 +169,11 @@ test_that("group thread counts persist only for the same machine and headers", {
   writeLines("not a calibration file", file)
   env$threads <- NULL
   expect_identical(choice("p", 12L), 12L)
-  for (i in 1:12) {
+  calls2 <- 0L
+  while (calls2 < 12L && length(smkov:::thread_saved()) == 0L) {
     k <- choice("p", 12L)
     record("p", 12L, k, secs[[as.character(k)]])
+    calls2 <- calls2 + 1L
   }
   expect_identical(smkov:::thread_saved()[[1L]]$best, 4L) # written anew
 })
