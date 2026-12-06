@@ -131,6 +131,72 @@ year_five
 
 </details>
 
+<details>
+<summary>Run the Python example</summary>
+
+Follow the [Python installation guide](frontends/python/README.md#installation) before running the example.
+
+```python
+import jact
+import jax.numpy as jnp
+import numpy as np
+from jact import cashflows as cf
+
+import smkov
+
+rng = np.random.default_rng(1)
+age = rng.uniform(30, 70, 5000)
+sex = rng.choice(["female", "male"], 5000)
+exposure = rng.uniform(0.5, 1.0, 5000)
+level = exposure * np.exp(0.06 * (age - 50) + 0.4 * (sex == "male"))
+
+
+def fit_rate(events):
+    return smkov.glm(events, {"age": age, "sex": sex}, "poisson", offset=np.log(exposure))
+
+
+onset = fit_rate(rng.poisson(0.02 * level))
+death = fit_rate(rng.poisson(0.01 * level))
+
+
+def terms(t, d, *, age, sex):
+    return {"age": age[:, None] + t, "sex": sex[:, None]}
+
+
+space = jact.StateSpace(
+    ["healthy", "disabled", "dead"],
+    [("healthy", "disabled"), ("healthy", "dead"), ("disabled", "healthy"), ("disabled", "dead")],
+)
+model = space.build(
+    transitions={
+        ("healthy", "disabled"): onset.intensity(terms),
+        ("healthy", "dead"): death.intensity(terms),
+        ("disabled", "healthy"): lambda t, d, **_: 0.8 * jnp.exp(-0.7 * d) + 0.05,
+        ("disabled", "dead"): death.intensity(terms),
+    }
+)
+care = space.cashflows({"care": cf.StateRate({"disabled": lambda t, d, **_: 12000.0})})
+
+result = smkov.solve(
+    model,
+    initial="healthy",
+    horizon=10,
+    steps_per_unit=12,
+    record_every=12,
+    cashflows=care,
+    cashflow_views={
+        "yearly": cf.Total(),
+        "present_value": cf.Total(weight=lambda t, **_: 1.02**-t, terminal=True),
+    },
+    age=jnp.asarray([45.0, 60.0]),
+    sex=jnp.asarray(onset.encode("sex", ["male", "female"])),
+)
+print(result.probability[-1])  # one row per person, one column per state
+print(result.cashflows["present_value"])
+```
+
+</details>
+
 ![Results from the quickstart: fitted annual disability onset by age and duration, projected state occupancy, and expected annual care and onset costs for a member starting at age 55.](.github/assets/smkov-quickstart-output.png)
 
 For the member starting at age 55, the fitted model gives a 7.1% probability

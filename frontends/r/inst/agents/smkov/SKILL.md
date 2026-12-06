@@ -152,7 +152,6 @@ When working outside the repository, these paths are relative to
 | Published CPU benchmark protocol | `docs/benchmark.md` |
 | Equations, GLM estimation, and numerical method | `docs/method.md` |
 | Engine design and options | `docs/architecture.md` |
-| Check a routine change or select an extended CI check | `docs/releasing.md` |
 | C++ and C interfaces | `core/README.md`, `examples/README.md` |
 | Documentation checks and maintenance | `CONTRIBUTING.md` |
 

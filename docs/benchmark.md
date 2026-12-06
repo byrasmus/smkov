@@ -2,6 +2,7 @@
 
 ## Run the live notebook
 
+The benchmark notebook and published CPU runner currently measure the R package.
 Install the current R package, Quarto, `knitr`, and `rmarkdown`. Render
 the notebook from the repository root.
 
