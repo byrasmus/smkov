@@ -87,10 +87,16 @@ inline void apply_pow_tile(const double* ap, const double* bp, double* __restric
   lanes::map<W>(dp + k, m - k, lanes::Pow(), lanes::Each<W>{ap + k}, lanes::Each<W>{bp + k});
 }
 
+struct DotScratch {
+  std::vector<const double*> ap_heap;
+  std::vector<double> w_heap;
+};
+
 template <int W>
 SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const double* t_vec,
                              const double* d_vec, int m, const double* x, const double* par,
-                             int par_head_base, const double* sval, double* vbuf, double* out) {
+                             int par_head_base, const double* sval, double* vbuf, double* out,
+                             DotScratch& dot_scratch) {
 #if SM_HAVE_SIMD
   typedef smkov::simd::pack<W> P;
 #endif
@@ -245,14 +251,22 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
         }
 
         const double* ap_stack[64];
-        std::vector<const double*> ap_heap;
         const double** aps = ap_stack;
         if (len > 64) {
-          ap_heap.resize(static_cast<std::size_t>(len));
-          aps = ap_heap.data();
+          if (dot_scratch.ap_heap.size() < static_cast<std::size_t>(len)) {
+            dot_scratch.ap_heap.resize(static_cast<std::size_t>(len));
+          }
+          aps = dot_scratch.ap_heap.data();
         }
-        Scratch<4 * 64> weights(grp * len);
-        double* ws = weights.data();
+        alignas(32) double w_stack[4 * 64];
+        double* ws = w_stack;
+        const std::size_t w_need = static_cast<std::size_t>(grp) * static_cast<std::size_t>(len);
+        if (w_need > 4u * 64u) {
+          if (dot_scratch.w_heap.size() < w_need) {
+            dot_scratch.w_heap.resize(w_need);
+          }
+          ws = dot_scratch.w_heap.data();
+        }
         for (int j = 0; j < len; ++j) {
           aps[j] = slot_ptr(static_cast<int>(args0[j]));
         }
@@ -502,10 +516,11 @@ SM_INLINE void eval_bytecode(const BytecodeView& bc, double t_scalar, const doub
   }
   Scratch<kStackVecSlotsCap * kEvalTile> vectors(bc.max_live_vec * kEvalTile);
   double* vbuf = vectors.data();
+  DotScratch dot_scratch;
   for (int off = 0; off < n; off += kEvalTile) {
     const int m = std::min(kEvalTile, n - off);
     run_loop_tile<W>(bc, t_scalar, t_vec ? t_vec + off : nullptr, d_vec + off, m, x, par,
-                     par_head_base, sval, vbuf, Multi ? nullptr : out + off);
+                     par_head_base, sval, vbuf, Multi ? nullptr : out + off, dot_scratch);
     if constexpr (Multi)
       copy_multi_vector_results(*prog, vbuf, m, out + off, out_stride);
   }

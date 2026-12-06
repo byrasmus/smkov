@@ -1020,10 +1020,20 @@ inline bool emit_dual_loop(Asm& a, const IrProgram& prog, bool multi_output, std
         break;
       }
       case OP_LOOKUP:
-      case OP_INTERP:
-        for (int half = 0; half < 2; ++half)
-          emit_table_call(a, prog, in, true, dual_off(in.a, half), dual_off(in.dst, half));
+      case OP_INTERP: {
+        const TableSpan& ts = prog.tables[in.b];
+        if (ts.len >= 1) {
+          emit_par_base(a, ts.par_idx, kArg1);
+          if (ts.par_offset != 0)
+            a.add_ri(kArg1, ts.par_offset * 8);
+        }
+        for (int half = 0; half < 2; ++half) {
+          a.vmovapd_ym(kTmp0, kRsp, dual_off(in.a, half));
+          emit_inline_table4(a, prog, in, kTmp0);
+          a.vmovapd_my(kRsp, dual_off(in.dst, half), kTmp2);
+        }
         break;
+      }
       case OP_STAGE_TIME:
       case OP_STAGE_DUR:
       case OP_STAGE_SCALAR:

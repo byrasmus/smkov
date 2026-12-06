@@ -38,6 +38,7 @@ constexpr std::int32_t scalar_off(int slot) {
 // when an operand is NaN.
 constexpr std::uint8_t kCmpEqual = 0x00;
 constexpr std::uint8_t kCmpUnordered = 0x03;
+constexpr std::uint8_t kCmpOrdered = 0x07;
 constexpr std::uint8_t kCmpNotEqual = 0x0C;
 constexpr std::uint8_t kCmpLess = 0x11;
 constexpr std::uint8_t kCmpLessEqual = 0x12;
@@ -190,6 +191,68 @@ inline void emit_table_call(Asm& a, const IrProgram& prog, const Inst& in, bool 
     emit_call(a, vec ? fn_addr(&d::jit_lookup_4) : fn_addr(&d::jit_lookup_1));
   else
     emit_call(a, vec ? fn_addr(&d::jit_interp_4) : fn_addr(&d::jit_interp_1));
+}
+
+// Inline 4-wide AVX2 sm_lookup() or sm_interp() for `x_ymm` (must not be kTmp1
+// or kTmp2; may be kTmp0). Leaves result in kTmp2 and clobbers kTmp0, kTmp1,
+// kRax, kArg1, and (for OP_INTERP with len >= 2) stack scratch kArg0Off/kArg1Off/kResOff.
+// Caller must emit `emit_par_base` BEFORE loading `x_ymm` into kTmp0 if `x_ymm == kTmp0`,
+// so `base_ready` tells whether `kArg1` already holds the table pointer.
+inline void emit_inline_table4(Asm& a, const IrProgram& prog, const Inst& in, int x_ymm) {
+  const TableSpan& ts = prog.tables[in.b];
+  if (ts.len < 1) {
+    a.vbroadcastsd_pool(kTmp2, kPoolNaN);
+    return;
+  }
+  const int max_pool = kPoolFixed + static_cast<int>(prog.consts.size()) + in.b;
+  // Ordered mask in kTmp1 (all-1s for ordered lanes, all-0s for NaN lanes).
+  a.vcmppd(kTmp1, x_ymm, x_ymm, kCmpOrdered);
+  // Clamp to [0.0, len - 1.0]: vmaxpd(x, 0.0) maps NaN and <= 0 to 0.0, then
+  // vminpd clamps +Inf and >= len - 1 to len - 1, guaranteeing in-bounds indices.
+  a.vbroadcastsd_pool(kTmp2, kPoolZero);
+  a.vmaxpd(kTmp0, x_ymm, kTmp2);
+  a.vbroadcastsd_pool(kTmp2, max_pool);
+  a.vminpd(kTmp0, kTmp0, kTmp2);
+
+  if (in.op == OP_LOOKUP || ts.len == 1) {
+    a.vcvttpd2dq(kTmp0, kTmp0);
+    a.vbroadcastsd_pool(kTmp2, kPoolNaN);
+    a.vgatherdpd(kTmp2, kArg1, kTmp0, kTmp1);
+    return;
+  }
+
+  // OP_INTERP with len >= 2: gather t0 = table[i0] and t1 = table[min(i0+1, len-1)],
+  // returning exact t0 whenever frac == 0 (covers x <= 0, x >= len - 1, and NaN).
+  a.vmovapd_my(kRsp, kArg0Off, kTmp0);  // clamped c
+  a.vmovapd_my(kRsp, kArg1Off, kTmp1);  // ordered mask
+  a.vcvttpd2dq(kTmp0, kTmp0);           // i0 in [0, len - 1]
+  a.vbroadcastsd_pool(kTmp2, kPoolNaN);
+  a.vgatherdpd(kTmp2, kArg1, kTmp0, kTmp1);  // t0 (qNaN on NaN lanes)
+  a.vmovapd_my(kRsp, kResOff, kTmp2);        // save t0
+
+  a.vcvtdq2pd(kTmp0, kTmp0);            // i0 as double
+  a.vmovapd_ym(kTmp1, kRsp, kArg0Off);  // reload c
+  a.vsubpd(kTmp1, kTmp1, kTmp0);        // frac = c - i0 in [0, 1)
+  a.vmovapd_my(kRsp, kArg0Off, kTmp1);  // save frac
+
+  a.vbroadcastsd_pool(kTmp2, kPoolOne);
+  a.vaddpd(kTmp0, kTmp0, kTmp2);  // i0 + 1
+  a.vbroadcastsd_pool(kTmp2, max_pool);
+  a.vminpd(kTmp0, kTmp0, kTmp2);  // min(i0 + 1, len - 1)
+  a.vcvttpd2dq(kTmp0, kTmp0);     // i1 in [1, len - 1]
+
+  a.vmovapd_ym(kTmp1, kRsp, kArg1Off);  // reload ordered mask
+  a.vbroadcastsd_pool(kTmp2, kPoolNaN);
+  a.vgatherdpd(kTmp2, kArg1, kTmp0, kTmp1);  // t1
+
+  a.vmovapd_ym(kTmp0, kRsp, kResOff);   // t0
+  a.vsubpd(kTmp2, kTmp2, kTmp0);        // t1 - t0
+  a.vmovapd_ym(kTmp1, kRsp, kArg0Off);  // frac
+  a.vfmadd213pd(kTmp2, kTmp1, kTmp0);   // t0 + frac * (t1 - t0)
+  a.vbroadcastsd_pool(kTmp0, kPoolZero);
+  a.vcmppd(kTmp1, kTmp1, kTmp0, kCmpNotEqual);  // frac != 0
+  a.vmovapd_ym(kTmp0, kRsp, kResOff);           // t0
+  a.vblendvpd(kTmp2, kTmp0, kTmp2, kTmp1);      // frac != 0 ? interp : t0
 }
 
 // Store the coordinates of pack `pack` of the current iteration that a 4-wide

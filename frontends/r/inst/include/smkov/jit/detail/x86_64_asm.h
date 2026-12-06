@@ -790,6 +790,25 @@ class Asm {
     modrm_rr(2, src);
     u8(imm8);
   }
+  // Convert 4 packed doubles in ymm to 4 signed 32-bit ints in xmm (truncating).
+  void vcvttpd2dq(int xmm_dst, int ymm_src) {
+    vex3(1, 1, 1, 0, xmm_dst, 0, ymm_src);
+    u8(0xE6);
+    modrm_rr(xmm_dst, ymm_src);
+  }
+  // Convert 4 signed 32-bit ints in xmm to 4 packed doubles in ymm.
+  void vcvtdq2pd(int ymm_dst, int xmm_src) {
+    vex3(1, 2, 1, 0, ymm_dst, 0, xmm_src);
+    u8(0xE6);
+    modrm_rr(ymm_dst, xmm_src);
+  }
+  // Gather 4 doubles from [base + xmm_idx * 8] under ymm_mask (zeroes ymm_mask).
+  // Caller must ensure ymm_dst, xmm_idx, and ymm_mask are three distinct registers.
+  void vgatherdpd(int ymm_dst, int base, int xmm_idx, int ymm_mask) {
+    vex3(1, 1, 2, 1, ymm_dst, ymm_mask, base, xmm_idx);
+    u8(0x92);
+    modrm_sib8(ymm_dst, base, xmm_idx);
+  }
 };
 
 }  // namespace x64
