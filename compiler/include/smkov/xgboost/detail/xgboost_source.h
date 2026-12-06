@@ -126,7 +126,6 @@ inline std::string specialized_source(const std::vector<Node>& nodes, const std:
   return out;
 }
 
-inline constexpr std::size_t kParHeaderLen = 4u;
 inline constexpr double kMaxPathsCells = 2e9;
 
 // Single-pass validated forest builder: packs trees, maps feature names to
