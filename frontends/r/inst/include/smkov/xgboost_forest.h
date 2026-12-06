@@ -146,7 +146,7 @@ class Evaluator {
         intercept_(log_link_ ? std::log(smkov::detail::xgb_float(par[1]))
                              : smkov::detail::xgb_float(par[1])),
         jumps_(static_cast<std::size_t>(par[3])),
-        roots_(par + 4),
+        roots_(par + kParHeaderLen),
         starts_(roots_ + trees_),
         nodes_(starts_ + jumps_) {}
 
@@ -187,7 +187,7 @@ class Evaluator {
   void predict_row(double t, const double* d, int n, const double* x, double* out) const {
     if (n <= 0)
       return;
-    const detail::CompactForest& cf = detail::get_compact_forest(roots_ - 4);
+    const detail::CompactForest& cf = detail::get_compact_forest(roots_ - kParHeaderLen);
     const detail::CompactNode* cnodes = cf.nodes.data();
     const std::int32_t* croots = cf.roots.data();
     const std::size_t n_trees = cf.trees;

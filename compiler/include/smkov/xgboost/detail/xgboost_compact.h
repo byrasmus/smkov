@@ -7,15 +7,22 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace smkov {
 namespace xgboost {
 namespace detail {
 
+// Compact node code encoding shared by CPU compact traversal and OpenCL packing.
+// Non-negative codes index the per-individual covariate jump table directly.
+inline constexpr std::int32_t kCodeLeaf = kLeaf;
+inline constexpr std::int32_t kCodeTimeMissLeft = -1;
+inline constexpr std::int32_t kCodeTimeMissRight = -4;
+inline constexpr std::int32_t kCodeDurMissLeft = -2;
+inline constexpr std::int32_t kCodeDurMissRight = -5;
+
 // Compact 16-byte node (vs 48-byte double layout) for L1/L2-friendly CPU traversal.
-// code: -3 leaf, -1 time (miss left), -4 time (miss right),
-//       -2 dur (miss left), -5 dur (miss right), >= 0 covariate jump slot.
 struct CompactNode {
   std::int32_t code;
   std::int32_t left;
@@ -24,35 +31,38 @@ struct CompactNode {
 };
 
 struct CompactForest {
-  const double* key_ptr = nullptr;
+  bool valid = false;
+  double hash_lo = 0.0;
+  double hash_hi = 0.0;
   std::size_t trees = 0;
   std::size_t jumps = 0;
-  double base = 0.0;
+  std::uint64_t base_bits = 0;
   bool log_link = false;
   float intercept = 0.0f;
-  double sig_first = 0.0;
-  double sig_last = 0.0;
   std::vector<std::int32_t> roots;
   std::vector<CompactNode> nodes;
 };
 
-inline const CompactForest& get_compact_forest(const double* par) {
-  thread_local CompactForest cache;
+inline std::int32_t encode_compact_node_code(int feat, int left, int miss, int jslot) {
+  if (feat == kLeaf)
+    return kCodeLeaf;
+  if (feat >= 0)
+    return static_cast<std::int32_t>(jslot);
+  if (feat == kTime)
+    return (miss == left) ? kCodeTimeMissLeft : kCodeTimeMissRight;
+  return (miss == left) ? kCodeDurMissLeft : kCodeDurMissRight;
+}
+
+inline std::size_t count_forest_nodes(const double* par, std::size_t par_len = 0u) {
   const std::size_t trees = static_cast<std::size_t>(par[0]);
-  const double base = par[1];
-  const bool log_link = (par[2] != 0.0);
   const std::size_t jumps = static_cast<std::size_t>(par[3]);
-  const double* roots = par + 4;
+  const std::size_t head = kParHeaderLen + trees + jumps;
+  if (par_len >= head) {
+    return (par_len - head) / 6u;
+  }
+  const double* roots = par + kParHeaderLen;
   const double* starts = roots + trees;
   const double* nodes = starts + jumps;
-  const double sig_first = (trees > 0) ? roots[0] : 0.0;
-  const double sig_last = (trees > 0) ? roots[trees - 1] : 0.0;
-  if (cache.key_ptr == par && cache.trees == trees && cache.jumps == jumps && cache.base == base &&
-      cache.log_link == log_link && cache.sig_first == sig_first && cache.sig_last == sig_last &&
-      !cache.nodes.empty()) {
-    return cache;
-  }
-
   std::vector<std::size_t> stack;
   stack.reserve(trees + jumps);
   std::size_t max_id = 0;
@@ -87,15 +97,36 @@ inline const CompactForest& get_compact_forest(const double* par) {
       push_id(nd[3]);
     }
   }
-  const std::size_t n_nodes = any_node ? (max_id + 1u) : 0u;
-  cache.key_ptr = par;
+  return any_node ? (max_id + 1u) : 0u;
+}
+
+inline const CompactForest& get_compact_forest(const double* par) {
+  thread_local CompactForest cache;
+  const std::size_t trees = static_cast<std::size_t>(par[0]);
+  const double base = par[1];
+  const bool log_link = (par[2] != 0.0);
+  const std::size_t jumps = static_cast<std::size_t>(par[3]);
+  const double hash_lo = par[4];
+  const double hash_hi = par[5];
+  std::uint64_t base_bits = 0;
+  std::memcpy(&base_bits, &base, sizeof(base_bits));
+  if (cache.valid && cache.hash_lo == hash_lo && cache.hash_hi == hash_hi && cache.trees == trees &&
+      cache.jumps == jumps && cache.base_bits == base_bits && cache.log_link == log_link) {
+    return cache;
+  }
+
+  const double* roots = par + kParHeaderLen;
+  const double* starts = roots + trees;
+  const double* nodes = starts + jumps;
+  const std::size_t n_nodes = count_forest_nodes(par);
+  cache.valid = true;
+  cache.hash_lo = hash_lo;
+  cache.hash_hi = hash_hi;
   cache.trees = trees;
   cache.jumps = jumps;
-  cache.base = base;
+  cache.base_bits = base_bits;
   cache.log_link = log_link;
   cache.intercept = initial_score(base, log_link);
-  cache.sig_first = sig_first;
-  cache.sig_last = sig_last;
   cache.roots.resize(trees);
   for (std::size_t i = 0; i < trees; ++i)
     cache.roots[i] = static_cast<std::int32_t>(roots[i]);
@@ -106,16 +137,8 @@ inline const CompactForest& get_compact_forest(const double* par) {
     const int left = static_cast<int>(nd[1]);
     const int right = static_cast<int>(nd[2]);
     const int miss = static_cast<int>(nd[3]);
-    int code = kLeaf;
-    if (feat == kLeaf) {
-      code = kLeaf;
-    } else if (feat >= 0) {
-      code = static_cast<int>(nd[5]);
-    } else if (feat == kTime) {
-      code = (miss == left) ? -1 : -4;
-    } else {
-      code = (miss == left) ? -2 : -5;
-    }
+    const std::int32_t code =
+        encode_compact_node_code(feat, left, miss, static_cast<int>(nd[5]));
     cache.nodes[i] = {code, left, right, static_cast<float>(nd[4])};
   }
   return cache;
@@ -125,11 +148,11 @@ SM_INLINE const CompactNode* compact_advance_xt(const CompactNode* nodes, std::i
                                                 float tf, bool t_nan, const double* x) {
   const CompactNode* node = nodes + idx;
   int code = node->code;
-  while (code != kLeaf && code != -2 && code != -5) {
+  while (code != kCodeLeaf && code != kCodeDurMissLeft && code != kCodeDurMissRight) {
     if (code >= 0) {
       node = nodes + static_cast<std::size_t>(x[code]);
     } else {
-      const bool left = t_nan ? (code == -1) : (tf < node->val);
+      const bool left = t_nan ? (code == kCodeTimeMissLeft) : (tf < node->val);
       node = nodes + (left ? node->left : node->right);
     }
     code = node->code;
@@ -142,12 +165,12 @@ SM_INLINE float compact_leaf_d(const CompactNode* nodes, const CompactNode* node
   smkov::detail::XgbCoordinate<false> t(tf);
   smkov::detail::XgbCoordinate<true> d(df);
   int code = node->code;
-  while (code != kLeaf) {
+  while (code != kCodeLeaf) {
     if (code >= 0) {
       node = nodes + static_cast<std::size_t>(x[code]);
     } else {
-      const bool is_t = (code == -1 || code == -4);
-      const bool miss_left = (code == -1 || code == -2);
+      const bool is_t = (code == kCodeTimeMissLeft || code == kCodeTimeMissRight);
+      const bool miss_left = (code == kCodeTimeMissLeft || code == kCodeDurMissLeft);
       const bool left = is_t ? t.left(node->val, miss_left) : d.left(node->val, miss_left);
       node = nodes + (left ? node->left : node->right);
     }

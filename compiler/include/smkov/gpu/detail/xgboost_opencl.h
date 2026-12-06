@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -50,9 +51,9 @@ inline bool is_xgboost_forest_fn(smkov::sm_row_fn fn) {
 inline bool valid_xgboost_par(const double* par) {
   if (par == nullptr)
     return false;
-  if (!std::isfinite(par[0]) || !std::isfinite(par[1]) || !std::isfinite(par[2]) ||
-      !std::isfinite(par[3])) {
-    return false;
+  for (std::size_t i = 0; i < smkov::xgboost::kParHeaderLen; ++i) {
+    if (!std::isfinite(par[i]))
+      return false;
   }
   return par[0] >= 0.0 && par[3] >= 0.0;
 }
@@ -60,51 +61,7 @@ inline bool valid_xgboost_par(const double* par) {
 inline std::size_t xgboost_node_count(const double* par, std::size_t par_len = 0u) {
   if (!valid_xgboost_par(par))
     return 0u;
-  const std::size_t trees = static_cast<std::size_t>(par[0]);
-  const std::size_t jumps = static_cast<std::size_t>(par[3]);
-  const std::size_t head = 4u + trees + jumps;
-  if (par_len >= head) {
-    return (par_len - head) / 6u;
-  }
-  const double* roots = par + 4;
-  const double* starts = roots + trees;
-  const double* nodes = starts + jumps;
-  std::vector<std::size_t> stack;
-  stack.reserve(trees + jumps);
-  std::size_t max_id = 0;
-  bool any_node = false;
-  std::vector<unsigned char> seen;
-  auto push_id = [&](double raw) {
-    if (!std::isfinite(raw) || raw < 0.0)
-      return;
-    const std::size_t id = static_cast<std::size_t>(raw);
-    if (!any_node || id > max_id) {
-      max_id = id;
-      any_node = true;
-    }
-    if (id >= seen.size())
-      seen.resize(id + 1u, 0);
-    if (!seen[id]) {
-      seen[id] = 1;
-      stack.push_back(id);
-    }
-  };
-  for (std::size_t i = 0; i < trees; ++i)
-    push_id(roots[i]);
-  for (std::size_t i = 0; i < jumps; ++i)
-    push_id(starts[i]);
-  while (!stack.empty()) {
-    const std::size_t id = stack.back();
-    stack.pop_back();
-    const double* nd = nodes + id * 6u;
-    const int feat = static_cast<int>(nd[0]);
-    if (feat != -3) {
-      push_id(nd[1]);
-      push_id(nd[2]);
-      push_id(nd[3]);
-    }
-  }
-  return any_node ? (max_id + 1u) : 0u;
+  return smkov::xgboost::detail::count_forest_nodes(par, par_len);
 }
 
 inline std::size_t xgboost_par_extent(const double* par, std::size_t par_len = 0u) {
@@ -113,7 +70,7 @@ inline std::size_t xgboost_par_extent(const double* par, std::size_t par_len = 0
   const std::size_t trees = static_cast<std::size_t>(par[0]);
   const std::size_t jumps = static_cast<std::size_t>(par[3]);
   const std::size_t n_nodes = xgboost_node_count(par, par_len);
-  return 4u + trees + jumps + 6u * n_nodes;
+  return smkov::xgboost::kParHeaderLen + trees + jumps + 6u * n_nodes;
 }
 
 // Pack a 48B/node double XGBoost forest buffer into compact 16B/node int32 words
@@ -128,7 +85,7 @@ inline std::size_t pack_xgboost_forest_ints(const double* par, std::size_t par_l
   const float intercept_f = log_link ? std::log(base_f) : base_f;
   const int n_jumps = static_cast<int>(par[3]);
   const std::size_t n_nodes = xgboost_node_count(par, par_len);
-  const double* roots = par + 4;
+  const double* roots = par + smkov::xgboost::kParHeaderLen;
   const double* nodes =
       roots + static_cast<std::size_t>(n_trees) + static_cast<std::size_t>(n_jumps);
 
@@ -154,22 +111,26 @@ inline std::size_t pack_xgboost_forest_ints(const double* par, std::size_t par_l
     const int miss = static_cast<int>(nd[3]);
     const float val = static_cast<float>(nd[4]);
     const int jslot = static_cast<int>(nd[5]);
-    int code = -3;
-    if (feat == -3) {
-      code = -3;
-    } else if (feat >= 0) {
-      code = jslot;  // >= 0: jump table slot directly
-    } else if (feat == -1) {
-      code = (miss == left) ? -1 : -4;  // time split (miss left vs right)
-    } else {
-      code = (miss == left) ? -2 : -5;  // duration split (miss left vs right)
-    }
+    const int code =
+        static_cast<int>(smkov::xgboost::detail::encode_compact_node_code(feat, left, miss, jslot));
     dst.push_back(code);
     dst.push_back(left);
     dst.push_back(right);
     dst.push_back(f32_to_i32(val));
   }
   return off;
+}
+
+inline std::string xgboost_opencl_constants() {
+  return "#define SM_XGB_CODE_LEAF (" + std::to_string(smkov::xgboost::detail::kCodeLeaf) + ")\n" +
+         "#define SM_XGB_CODE_TIME_MISS_LEFT (" +
+         std::to_string(smkov::xgboost::detail::kCodeTimeMissLeft) + ")\n" +
+         "#define SM_XGB_CODE_TIME_MISS_RIGHT (" +
+         std::to_string(smkov::xgboost::detail::kCodeTimeMissRight) + ")\n" +
+         "#define SM_XGB_CODE_DUR_MISS_LEFT (" +
+         std::to_string(smkov::xgboost::detail::kCodeDurMissLeft) + ")\n" +
+         "#define SM_XGB_CODE_DUR_MISS_RIGHT (" +
+         std::to_string(smkov::xgboost::detail::kCodeDurMissRight) + ")\n";
 }
 
 inline const char* kXgboostOpenclHelpers = R"CL(
@@ -206,7 +167,7 @@ static sm_real sm_xgb_eval_cl(sm_real t, sm_real d, __global const int* x_soa,
     for (;;) {
       __global const int* node = nodes + idx * 4UL;
       const int code = node[0];
-      if (code == -3) {
+      if (code == SM_XGB_CODE_LEAF) {
         margin += as_float(node[3]);
         break;
       }
@@ -214,8 +175,10 @@ static sm_real sm_xgb_eval_cl(sm_real t, sm_real d, __global const int* x_soa,
         idx = (size_t)x_data[(size_t)code * x_stride + b_idx];
       } else {
         const float thr = as_float(node[3]);
-        const int is_t = (code == -1 || code == -4);
-        const int miss_left = (code == -1 || code == -2);
+        const int is_t =
+            (code == SM_XGB_CODE_TIME_MISS_LEFT || code == SM_XGB_CODE_TIME_MISS_RIGHT);
+        const int miss_left =
+            (code == SM_XGB_CODE_TIME_MISS_LEFT || code == SM_XGB_CODE_DUR_MISS_LEFT);
         const int is_nan = is_t ? t_nan : d_nan;
         const float val = is_t ? tf : df;
         const int go_left = is_nan ? miss_left : (val < thr);

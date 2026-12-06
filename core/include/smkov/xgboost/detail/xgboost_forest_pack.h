@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <string>
@@ -54,6 +56,7 @@ constexpr int kLeaf = -3;
 inline constexpr double kFloatLimit = static_cast<double>(std::numeric_limits<float>::max());
 constexpr int kTime = -1;
 constexpr int kDuration = -2;
+inline constexpr std::size_t kParHeaderLen = 6u;
 
 // The distinct nodes of a forest and each tree's root, in tree order.
 struct Packed {
@@ -137,6 +140,54 @@ inline int pack_tree(const Tree& tree, const int* features, int n_features, cons
   return remap[0];
 }
 
+inline std::uint64_t hash_mix_u64(std::uint64_t h, std::uint64_t v) {
+  h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return h;
+}
+
+inline std::uint64_t forest_content_hash(const std::vector<int>& roots,
+                                         const std::vector<int>& jumps,
+                                         const std::vector<Node>& nodes,
+                                         const std::vector<int>& slots, double base,
+                                         bool log_link) {
+  std::uint64_t h = 0x517cc1b727220a95ULL;
+  std::uint64_t base_bits = 0;
+  std::memcpy(&base_bits, &base, sizeof(base_bits));
+  h = hash_mix_u64(h, static_cast<std::uint64_t>(roots.size()));
+  h = hash_mix_u64(h, base_bits);
+  h = hash_mix_u64(h, log_link ? 1ULL : 0ULL);
+  h = hash_mix_u64(h, static_cast<std::uint64_t>(jumps.size()));
+  for (int r : roots) {
+    h = hash_mix_u64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(r)));
+  }
+  for (int j : jumps) {
+    h = hash_mix_u64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(j)));
+  }
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    const Node& node = nodes[i];
+    std::uint32_t val_bits = 0;
+    std::memcpy(&val_bits, &node.value, sizeof(val_bits));
+    const std::uint64_t w0 =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(node.feature)) << 32) |
+        static_cast<std::uint64_t>(static_cast<std::uint32_t>(node.left));
+    const std::uint64_t w1 =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(node.right)) << 32) |
+        static_cast<std::uint64_t>(static_cast<std::uint32_t>(node.missing));
+    const std::uint64_t w2 =
+        (static_cast<std::uint64_t>(val_bits) << 32) |
+        static_cast<std::uint64_t>(static_cast<std::uint32_t>(slots[i]));
+    h = hash_mix_u64(h, w0);
+    h = hash_mix_u64(h, w1);
+    h = hash_mix_u64(h, w2);
+  }
+  return h;
+}
+
 }  // namespace detail
 
 // The base_score of a model must be a finite float, and positive with a log link.
@@ -181,8 +232,9 @@ inline Packed pack(const std::vector<Tree>& trees, const std::vector<std::string
 }
 
 // The parameter block of a forest: tree count, intercept, log-link flag, jump
-// count, roots, jump starts, then per node its input code, left, right and
-// missing ids, value and jump slot (six values).
+// count, low/high 32-bit halves of the 64-bit content hash, roots, jump starts,
+// then per node its input code, left, right and missing ids, value and jump slot
+// (six values).
 struct Forest {
   std::vector<Node> nodes;  // with input codes
   std::vector<int> slots;   // per node: its jump slot, -1 for none
@@ -225,12 +277,16 @@ inline Forest forest(const Packed& packed, const std::vector<int>& codes, double
     }
   }
   out.n_jumps = static_cast<int>(jumps.size());
+  const std::uint64_t content_hash =
+      detail::forest_content_hash(packed.roots, jumps, out.nodes, out.slots, base, log_link);
   std::vector<double>& p = out.params;
-  p.reserve(4 + packed.roots.size() + jumps.size() + 6 * static_cast<std::size_t>(n));
+  p.reserve(kParHeaderLen + packed.roots.size() + jumps.size() + 6 * static_cast<std::size_t>(n));
   p.push_back(static_cast<double>(packed.roots.size()));
   p.push_back(base);
   p.push_back(log_link ? 1.0 : 0.0);
   p.push_back(static_cast<double>(jumps.size()));
+  p.push_back(static_cast<double>(content_hash & 0xffffffffULL));
+  p.push_back(static_cast<double>(content_hash >> 32));
   for (int r : packed.roots)
     p.push_back(r);
   for (int j : jumps)

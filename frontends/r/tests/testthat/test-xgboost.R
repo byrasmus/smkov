@@ -116,8 +116,8 @@ test_that("covariate paths are fixed by structure and reused within a solve", {
   expect_identical(native, sm_xgboost(file)$terms[[1L]][[1L]]$native)
   expect_identical(native$data, c("salary", "age"))
   expect_identical(native$n_jumps, 2L)
-  # Three roots, two jump starts and nine distinct six-value nodes.
-  expect_length(native$values$.forest, 4 + 3 + 2 + 9 * 6)
+  # Six-value header, three roots, two jump starts and nine distinct six-value nodes.
+  expect_length(native$values$.forest, 6 + 3 + 2 + 9 * 6)
 
   ss <- state_space(c("active", "disabled"), c("active -> disabled", "disabled -> active"))
   model <- function(hazard) {
@@ -213,4 +213,61 @@ test_that("invalid or unsupported booster JSON is rejected during import", {
   model$learner$gradient_booster$model$trees[[1L]]$left_children[[1L]] <- 0
   write(model)
   expect_error(sm_xgboost(file), "cycle or shared child")
+})
+
+test_that("sequential same-shape XGBoost models do not reuse a stale compact cache", {
+  skip_if_not_installed("jsonlite")
+  file <- withr::local_tempfile(fileext = ".json")
+  ss <- state_space(c("alive", "dead"), "alive -> dead")
+  data <- data.frame(age = c(40, 50, NA_real_))
+  for (leaves in list(c(0.125, 0.375), c(0.625, 1.125), c(0.25, 0.875))) {
+    tree <- list(
+      tree_param = list(num_nodes = "3", num_deleted = "0", size_leaf_vector = "1"),
+      left_children = c(1L, -1L, -1L),
+      right_children = c(2L, -1L, -1L),
+      split_indices = c(0L, 0L, 0L),
+      split_conditions = c(50, leaves[1L], leaves[2L]),
+      default_left = c(1L, 0L, 0L),
+      split_type = c(0L, 0L, 0L)
+    )
+    booster <- list(
+      learner = list(
+        feature_names = list("age"),
+        learner_model_param = list(
+          num_class = "0",
+          num_target = "1",
+          num_feature = "1",
+          base_score = "0.125"
+        ),
+        objective = list(name = "reg:squarederror"),
+        gradient_booster = list(
+          name = "gbtree",
+          model = list(
+            gbtree_model_param = list(num_trees = "1"),
+            tree_info = list(0L),
+            trees = list(tree)
+          )
+        )
+      )
+    )
+    jsonlite::write_json(booster, file, auto_unbox = TRUE)
+    hazard <- sm_xgboost(file, baseline = 0.5)
+    model <- build_model(ss, transitions = list("alive -> dead" = hazard))
+    res <- withr::with_options(list(smkov.kernel = "generic"), {
+      solve_model(
+        model,
+        "alive",
+        1,
+        1,
+        data = data,
+        probability = prob_state(),
+        threads = 1L
+      )
+    })
+    expected <- exp(-0.5 * (0.125 + c(leaves[1L], leaves[2L], leaves[1L])))
+    got <- as.numeric(res$probability[2L, , "alive"])
+    expect_equal(got, expected, tolerance = 1e-12)
+    rm(res, model, hazard)
+    gc(FALSE)
+  }
 })
