@@ -1,5 +1,10 @@
 # smkov (development version)
 
+- Cohort and parallel-in-time SIMD paths now propagate `NaN` exit hazards and
+  half-step survival factors instead of replacing them with zero, compute
+  parallel block bounds without 32-bit signed integer overflow on very long
+  horizons, and validate floating-point table group codes before integer
+  conversion on both CPU and OpenCL GPU.
 - `sm_xgboost()` no longer reuses a cached compact forest from an earlier model
   of the same shape when models are loaded and freed in the same session.
 - OpenCL GPU runs now propagate `NaN` exit hazards to state-rate cashflows like

@@ -137,10 +137,11 @@ static sm_real sm_table_eval_cl(sm_real t, sm_real d, __global const sm_real* x,
   if (group_column >= 0) {
     const sm_real raw_g = x[group_column];
     if (isnan(raw_g)) return nan_value;
-    g = (int)raw_g;
-    if (g < 0 || g >= (int)par[SM_TABLE_GROUP_COUNT]) {
+    const sm_real n_groups = par[SM_TABLE_GROUP_COUNT];
+    if (!(raw_g >= SM_C(0.0) && raw_g < n_groups && floor(raw_g) == raw_g)) {
       return (par[SM_TABLE_HAS_MISSING] != SM_C(0.0)) ? par[SM_TABLE_MISSING_VALUE] : nan_value;
     }
+    g = (int)raw_g;
   }
   __global const sm_real* meta = par + SM_TABLE_HEADER_LEN + (size_t)g * SM_TABLE_GROUP_META_LEN;
   __global const sm_real* values = par + (size_t)meta[SM_TABLE_VALUES];

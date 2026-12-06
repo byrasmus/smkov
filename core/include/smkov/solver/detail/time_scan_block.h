@@ -20,6 +20,34 @@
 namespace smkov {
 namespace time_scan {
 
+// Compute floor(total * p / P) * scale without signed 32-bit overflow.
+inline int block_bound(int total, int p, int P, int scale = 1) noexcept {
+  return static_cast<int>((static_cast<long long>(total) * p / P) * scale);
+}
+
+// Partition [0, N) into P parallel blocks, aligning boundaries to recording
+// intervals when streaming outputs are requested.
+inline std::vector<int> block_bounds(int N, int R, int rec_every, bool align_rec, int& P) {
+  std::vector<int> bounds(P + 1, 0);
+  if (align_rec && R >= P) {
+    for (int p = 1; p < P; ++p)
+      bounds[p] = block_bound(R, p, P, rec_every);
+    bounds[P] = N;
+  } else if (align_rec) {
+    P = std::max(1, R);
+    bounds.resize(P + 1);
+    bounds[0] = 0;
+    for (int p = 1; p < P; ++p)
+      bounds[p] = static_cast<int>(static_cast<long long>(p) * rec_every);
+    bounds[P] = N;
+  } else {
+    for (int p = 1; p < P; ++p)
+      bounds[p] = block_bound(N, p, P);
+    bounds[P] = N;
+  }
+  return bounds;
+}
+
 namespace detail {
 
 #if SM_HAVE_SIMD
@@ -142,7 +170,7 @@ SM_INLINE void run_block(SolverT& s, int b, int n_beg, int n_end, const double* 
       Pack4 pt(0.0);
       for (int e : sd.exits) {
         const Pack4 raw = h4 * detail::eval_tab_4(s.exits[e].point, b, n);
-        const Pack4 cl = smkov::simd::select(raw >= zero4, raw, zero4);
+        const Pack4 cl = smkov::simd::select(raw < zero4, zero4, raw);
         ph4[e] = cl;
         pt = pt + cl;
       }

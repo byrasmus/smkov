@@ -381,7 +381,7 @@ SM_INLINE void solve_one_cohort(SolverT& s, const Topology& topo, int b, CohortS
         for (int j = 0; j < n_ex; ++j) {
           const int e = sd.exits[j];
           const Pack4 raw_h = h4 * detail::eval_k_rev4(s.exits[e].grid, b, n, k0);
-          dh4[j] = smkov::simd::select(raw_h >= zero4, raw_h, zero4);
+          dh4[j] = smkov::simd::select(raw_h < zero4, zero4, raw_h);
           tot = tot + dh4[j];
         }
         if (n_ex > 0) {
@@ -407,7 +407,7 @@ SM_INLINE void solve_one_cohort(SolverT& s, const Topology& topo, int b, CohortS
           Pack4 mf(1.0);
           if (n_ex > 0) {
             const Pack4 s1 = one4 + em;
-            mf = smkov::math::sqrt(smkov::simd::select(s1 >= zero4, s1, zero4));
+            mf = smkov::math::sqrt(smkov::simd::select(s1 < zero4, zero4, s1));
           }
           for (int ti : c_tasks) {
             const auto& tk = s.tasks[ti];

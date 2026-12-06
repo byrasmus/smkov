@@ -482,6 +482,19 @@ inline double unlocated_value(const AxisLocate& l) noexcept {
   return (l.status == kStatusZero) ? 0.0 : std::numeric_limits<double>::quiet_NaN();
 }
 
+// Validate a floating-point group code before narrowing to int so non-integer
+// values never truncate and out-of-int-range values avoid UB. Because int fits
+// exactly in IEEE-754 double, 0 <= raw_g < n_groups_d guarantees trunc(raw_g)
+// is representable in int without calling libm floor(). Returns -1 if invalid.
+SM_INLINE int resolve_group_index(double raw_g, double n_groups_d) noexcept {
+  if (__builtin_expect(raw_g >= 0.0 && raw_g < n_groups_d, 1)) {
+    const int candidate = static_cast<int>(raw_g);
+    if (__builtin_expect(static_cast<double>(candidate) == raw_g, 1))
+      return candidate;
+  }
+  return -1;
+}
+
 // The table's group of an individual with covariates x. False when the group
 // is missing or unknown; every value is then `fill`.
 inline bool select_group(const double* par, const double* x, int& g, double& fill) noexcept {
@@ -490,17 +503,18 @@ inline bool select_group(const double* par, const double* x, int& g, double& fil
   if (x_group_col < 0)
     return true;
   const double raw_g = x[x_group_col];
+  const int resolved = resolve_group_index(raw_g, par[kGroupCountAt]);
+  if (__builtin_expect(resolved >= 0, 1)) {
+    g = resolved;
+    return true;
+  }
   if (std::isnan(raw_g)) {
     fill = std::numeric_limits<double>::quiet_NaN();
     return false;
   }
-  g = static_cast<int>(raw_g);
-  if (g < 0 || g >= static_cast<int>(par[kGroupCountAt])) {
-    fill = (par[kHasMissingAt] != 0.0) ? par[kMissingValueAt]
-                                       : std::numeric_limits<double>::quiet_NaN();
-    return false;
-  }
-  return true;
+  fill =
+      (par[kHasMissingAt] != 0.0) ? par[kMissingValueAt] : std::numeric_limits<double>::quiet_NaN();
+  return false;
 }
 
 // The value of group tg at one point (t_val, d_val), with a cursor per axis.
@@ -808,26 +822,30 @@ inline void tabulate_grouped(const smkov::table::TableCoord& t, const smkov::tab
   }
   const std::size_t row_len = static_cast<std::size_t>(nn) * static_cast<std::size_t>(nk_eff);
 
-  // Deduplicate group ids present in this batch (including missing slot -1).
-  // Slot index 0..n_groups maps group g -> slot (with g == -1 mapped to slot index n_groups).
-  std::vector<int> group_to_slot(static_cast<std::size_t>(n_groups) + 1u, -1);
+  // Deduplicate group ids present in this batch (separating out-of-range
+  // missing sentinel at slot n_groups from NaN at slot n_groups + 1).
+  std::vector<int> group_to_slot(static_cast<std::size_t>(n_groups) + 2u, -1);
   std::vector<double> unique_x;
   std::vector<int> b_slot(static_cast<std::size_t>(nb), 0);
-  unique_x.reserve(static_cast<std::size_t>(std::min(nb, n_groups + 1)));
+  unique_x.reserve(static_cast<std::size_t>(std::min(nb, n_groups + 2)));
 
+  const double n_groups_d = par[kGroupCountAt];
   for (int b = 0; b < nb; ++b) {
     const double raw = group_x[b];
-    int key = n_groups;  // missing / out-of-range sentinel
-    if (!std::isnan(raw)) {
-      const int g = static_cast<int>(raw);
-      if (g >= 0 && g < n_groups)
-        key = g;
-    }
+    int key = detail::resolve_group_index(raw, n_groups_d);
+    if (__builtin_expect(key < 0, 0))
+      key = std::isnan(raw) ? (n_groups + 1) : n_groups;
     int slot = group_to_slot[static_cast<std::size_t>(key)];
     if (slot < 0) {
       slot = static_cast<int>(unique_x.size());
       group_to_slot[static_cast<std::size_t>(key)] = slot;
-      unique_x.push_back(key < n_groups ? static_cast<double>(key) : -1.0);
+      if (key < n_groups) {
+        unique_x.push_back(static_cast<double>(key));
+      } else if (key == n_groups) {
+        unique_x.push_back(-1.0);
+      } else {
+        unique_x.push_back(std::numeric_limits<double>::quiet_NaN());
+      }
     }
     b_slot[static_cast<std::size_t>(b)] = slot;
   }

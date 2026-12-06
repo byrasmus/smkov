@@ -1406,9 +1406,9 @@ int main() {
                       "Pre-NaN STATE_RATE cashflows match CPU within 1e-12");
         }
         const std::size_t nan_idx = static_cast<std::size_t>(b) * N + 4u;
-        assert_true(std::isnan(cpu_nan.stream_rec[nan_idx]) &&
-                        std::isnan(gpu_nan.stream_rec[nan_idx]),
-                    "GPU propagates NaN exit hazard to STATE_RATE cashflow matching CPU");
+        assert_true(
+            std::isnan(cpu_nan.stream_rec[nan_idx]) && std::isnan(gpu_nan.stream_rec[nan_idx]),
+            "GPU propagates NaN exit hazard to STATE_RATE cashflow matching CPU");
       }
     }
 
@@ -1473,8 +1473,8 @@ int main() {
       w.max_red_channels_2d = 2;
       w.gpu_eligible = true;
       const auto dev16 = make_mock_dev(16384u);
-      const auto ep = smkov::gpu::choose_plan(
-          host, &dev16, w, smkov::gpu::DevicePreference::Gpu, false, true, 0, &empty_cache);
+      const auto ep = smkov::gpu::choose_plan(host, &dev16, w, smkov::gpu::DevicePreference::Gpu,
+                                              false, true, 0, &empty_cache);
       assert_true(ep.mode == smkov::gpu::LaunchMode::Gpu2DCoop,
                   "16 KiB device with 10 density states allows global-dens 2D");
       const std::size_t slm = smkov::gpu::static_local_mem_2d_bytes(w.S, 0, false, sizeof(double));
@@ -1497,8 +1497,8 @@ int main() {
       w.max_red_channels_2d = 1;
       w.gpu_eligible = true;
       const auto dev4 = make_mock_dev(4096u);
-      const auto ep = smkov::gpu::choose_plan(
-          host, &dev4, w, smkov::gpu::DevicePreference::Gpu, false, true, 0, &empty_cache);
+      const auto ep = smkov::gpu::choose_plan(host, &dev4, w, smkov::gpu::DevicePreference::Gpu,
+                                              false, true, 0, &empty_cache);
       assert_true(ep.mode == smkov::gpu::LaunchMode::Gpu1D,
                   "4 KiB device with S=600 downgrades force_2d to Gpu1D");
     }
@@ -1570,6 +1570,103 @@ int main() {
                   "GPU phase timings sum within total_ms");
     }
     std::printf("[PASS] GPU constants, 2D local-mem budget, and H2D sync/phase timing.\n");
+  }
+  {
+    // Grouped table code validation on OpenCL GPU: non-integer, out-of-range,
+    // +/-Inf, and NaN group codes must match CPU without truncating to a valid group.
+    namespace tbl = smkov::interp_table;
+    tbl::TableSpec tspec;
+    tspec.has_t = true;
+    tspec.has_by = true;
+    tspec.t_method = tbl::kLinear;
+    tspec.has_missing_val = true;
+    tspec.missing_val = 0.05;
+    tbl::GroupData g0{{0.0, 4.0}, {}, {0.10, 0.10}};
+    tbl::GroupData g1{{0.0, 4.0}, {}, {0.20, 0.20}};
+    tbl::GroupData g2{{0.0, 4.0}, {}, {0.30, 0.30}};
+    const std::vector<double> par = tbl::pack(tspec, {g0, g1, g2});
+
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<double> gx{0.0, -0.0,         2.0,  -0.5, 1.9,  2.0000001, -1.0,
+                                 3.0, 2147483648.0, 1e10, inf,  -inf, nan};
+    const int B = static_cast<int>(gx.size());
+    const int N = 16;
+    const double h = 0.25;
+    std::vector<double> t_grid(N);
+    for (int n = 0; n < N; ++n)
+      t_grid[n] = (n + 0.5) * h;
+    const double d0 = 0.0;
+    std::vector<double> init0(static_cast<std::size_t>(B) * 2u, 0.0);
+    for (int b = 0; b < B; ++b)
+      init0[static_cast<std::size_t>(b) * 2u] = 1.0;
+
+    smkov::FactorSpec tf;
+    tf.fn = &tbl::table_row;
+    tf.t = {t_grid.data(), t_grid.size(), 0, 1, 0};
+    tf.d = {&d0, 1u, 0, 0, 0};
+    tf.x = gx.data();
+    tf.x_len = gx.size();
+    tf.nx = 1;
+    tf.par = par.data();
+    tf.par_len = par.size();
+    smkov::ExprSpec rate_expr;
+    rate_expr.terms.push_back({tf});
+
+    smkov::ModelSpec spec;
+    spec.B = B;
+    spec.S = 2;
+    spec.N = N;
+    spec.Wt = 1;
+    spec.Kr = 1;
+    spec.h = h;
+    spec.whole = true;
+    spec.record_every = 4;
+    spec.rec_mask = 5;  // point + occupancy
+    spec.need_density = false;
+    spec.point_init = init0.data();
+    spec.point_init_len = init0.size();
+    spec.init_sb = 2;
+    spec.init_ss = 1;
+    spec.states.resize(2);
+    spec.states[0].has_point = true;
+    spec.states[0].exits.push_back({1, {}, rate_expr});
+    spec.states[1].incoming = true;
+
+    smkov::Solver s_cpu(spec);
+    smkov::Solver s_gpu(spec);
+    smkov::gpu::SolveOptions o_cpu;
+    o_cpu.preference = smkov::gpu::DevicePreference::Cpu;
+    runner.solve(s_cpu, o_cpu);
+
+    smkov::gpu::SolveOptions o_gpu;
+    o_gpu.preference = smkov::gpu::DevicePreference::Gpu;
+    o_gpu.allow_cpu_fallback = false;
+    o_gpu.force_1d = true;
+    const auto rep = runner.solve(s_gpu, o_gpu);
+    assert_true(rep.executed_mode != smkov::gpu::LaunchMode::Cpu,
+                "Table group edge test ran on GPU");
+
+    const std::size_t T_rec = static_cast<std::size_t>(N / 4) + 1u;
+    const double expected_rates[] = {0.10, 0.10, 0.30, 0.05, 0.05, 0.05, 0.05,
+                                     0.05, 0.05, 0.05, 0.05, 0.05, nan};
+    for (int b = 0; b < B; ++b) {
+      const double want_end =
+          std::isnan(expected_rates[b]) ? nan : std::exp(-expected_rates[b] * (N * h));
+      const std::size_t end_idx = static_cast<std::size_t>(b) * T_rec + (T_rec - 1u);
+      const double cpu_v = s_cpu.rec[0][end_idx];
+      const double gpu_v = s_gpu.rec[0][end_idx];
+      if (std::isnan(want_end)) {
+        assert_true(std::isnan(cpu_v) && std::isnan(gpu_v),
+                    "Table NaN group code yields NaN on both CPU and GPU");
+      } else {
+        assert_true(std::isfinite(cpu_v) && std::fabs(cpu_v - want_end) < 1e-12,
+                    "Table group edge code matches closed form on CPU");
+        assert_true(std::isfinite(gpu_v) && std::fabs(gpu_v - want_end) < 1e-12,
+                    "Table group edge code matches closed form on GPU");
+      }
+    }
+    std::printf("[PASS] GPU table group-code edge validation parity.\n");
   }
   std::printf("[ALL PASS] smkov GPU backend verified.\n");
   return 0;

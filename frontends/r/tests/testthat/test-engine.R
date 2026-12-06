@@ -417,3 +417,60 @@ test_that("overlapping table columns equal group views on every kernel", {
   skip_if_not(has_toolchain(), "no C++ toolchain")
   expect_tree_equal(solve("fused"), generic, tol = 1e-12)
 })
+
+test_that("cohort and time-scan SIMD paths propagate NaN exit hazards and abort", {
+  # Each factor is finite so pre-solve checks pass, while their product
+  # overflows to Inf * 0 = NaN inside the SIMD cohort and time-scan loops.
+  ss_coh <- state_space(
+    c("healthy", "disabled", "dead"),
+    transitions = c("healthy -> disabled", "disabled -> dead")
+  )
+  m_coh <- build_model(
+    ss_coh,
+    transitions = list(
+      "healthy -> disabled" = function(t) rep(0.2, length(t)),
+      "disabled -> dead" = sm_product(
+        function(t, d) ifelse(d >= 1.25 & d <= 1.4, 1e300, 0.04 + 0.001 * t + 0.002 * d),
+        function(d) ifelse(d >= 1.25 & d <= 1.4, 1e300, 1.0),
+        function(d) ifelse(d >= 1.25 & d <= 1.4, 0.0, 1.0)
+      )
+    )
+  )
+  dat <- data.frame(id = seq_len(8L))
+  withr::local_options(smkov.hints = FALSE, smkov.kernel = "generic")
+  expect_error(
+    solve_model(m_coh, "healthy", 8, 8, data = dat, threads = 1L),
+    "The solve produced non-finite values in",
+    fixed = TRUE
+  )
+  expect_error(
+    solve_model(m_coh, "healthy", 8, 8, data = dat, threads = 2L),
+    "The solve produced non-finite values in",
+    fixed = TRUE
+  )
+
+  ss_ts <- state_space(c("alive", "dead"), transitions = "alive -> dead")
+  m_ts <- build_model(
+    ss_ts,
+    transitions = list(
+      "alive -> dead" = sm_product(
+        function(t) ifelse(t >= 6.0 & t < 6.0625, 1e300, 0.02 + 0.001 * t),
+        function(t) ifelse(t >= 6.0 & t < 6.0625, 1e300, 1.0),
+        function(t) ifelse(t >= 6.0 & t < 6.0625, 0.0, 1.0)
+      )
+    )
+  )
+  expect_error(
+    solve_model(
+      m_ts,
+      "alive",
+      32,
+      16,
+      data = dat[1L, , drop = FALSE],
+      record_interval = 1,
+      threads = 2L
+    ),
+    "The solve produced non-finite values in",
+    fixed = TRUE
+  )
+})
