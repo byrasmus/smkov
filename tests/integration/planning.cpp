@@ -1110,6 +1110,166 @@ void simd_and_math() {
                      "fft_volterra matches direct solve_one across probs, tail, cashflows, NaN");
   check_fft_volterra(30.0, "fft_volterra matches direct solve_one at large step hazards");
 
+  // Parametrized horizon boundary (191/192 threshold and 255/256/257 power-of-2 wrap)
+  // plus identical-individuals fast path and mid-solve interruption coverage.
+  {
+    auto run_case = [&](int N, int B, bool identical, int threads, const char* label) {
+      constexpr int S = 3;
+      constexpr int Kr = 64;
+      constexpr int Wt = 65;
+      constexpr double h = 1.0 / 12.0;
+      std::vector<double> h01_k(Wt), h10_k(Wt), h12_k(Wt), pay_k(Wt), disc(N);
+      std::vector<double> h02_b(B);
+      std::vector<double> init(static_cast<std::size_t>(B) * S, 0.0);
+      for (int b = 0; b < B; ++b) {
+        init[static_cast<std::size_t>(b) * S + 0] = 1.0;
+        h02_b[b] = identical ? 0.015 : (0.01 + 0.005 * b);
+      }
+      for (int k = 0; k < Wt; ++k) {
+        const double d = (k + 0.5) * h;
+        h01_k[k] = 0.05 * (1.0 + 0.3 * std::exp(-0.3 * d));
+        h10_k[k] = 0.25 * std::exp(-0.5 * d);
+        h12_k[k] = 0.07 * (1.0 + std::exp(-0.4 * d));
+        pay_k[k] = 12.0 + 0.4 * d;
+      }
+      for (int n = 0; n < N; ++n)
+        disc[n] = std::exp(-0.02 * (n + 0.5) * h);
+      auto tab1 = [](const std::vector<double>& v, long sb, long sn, long sk) {
+        smkov::ExprSpec e;
+        smkov::FactorSpec f;
+        f.v = v.data();
+        f.len = v.size();
+        f.sb = sb;
+        f.sn = sn;
+        f.sk = sk;
+        e.terms.push_back({f});
+        return e;
+      };
+      smkov::ModelSpec spec;
+      spec.B = B;
+      spec.S = S;
+      spec.N = N;
+      spec.Kr = Kr;
+      spec.Wt = Wt;
+      spec.has_tail = true;
+      spec.h = h;
+      spec.whole = true;
+      spec.slots = 1;
+      spec.record_every = 1;
+      spec.rec_mask = 15;
+      spec.point_init = init.data();
+      spec.point_init_len = init.size();
+      spec.init_sb = identical ? 0 : S;
+      spec.init_ss = 1;
+      spec.states.resize(S);
+      spec.states[0].has_point = true;
+      spec.states[0].incoming = true;
+      spec.states[1].incoming = true;
+      spec.states[2].incoming = true;
+      spec.states[0].exits.push_back({1, tab1(h01_k, 0, 0, 1), tab1(h01_k, 0, 0, 0)});
+      spec.states[0].exits.push_back(
+          {2, tab1(h02_b, identical ? 0 : 1, 0, 0), tab1(h02_b, identical ? 0 : 1, 0, 0)});
+      spec.states[1].exits.push_back({0, tab1(h10_k, 0, 0, 1), tab1(h10_k, 0, 0, 0)});
+      spec.states[1].exits.push_back({2, tab1(h12_k, 0, 0, 1), tab1(h12_k, 0, 0, 0)});
+      smkov::TaskSpec t0;
+      t0.kind = 0;
+      t0.state = 1;
+      t0.grid = tab1(pay_k, 0, 0, 1);
+      t0.point = tab1(pay_k, 0, 0, 0);
+      t0.inflow = tab1(pay_k, 0, 0, 0);
+      spec.tasks = {t0};
+      spec.atts = {{0, false, {}}};
+      spec.views = {{tab1(disc, 0, 1, 0), tab1(disc, 0, 1, 0), true, {{0}}},
+                    {tab1(disc, 0, 1, 0), tab1(disc, 0, 1, 0), false, {{0}}}};
+
+      smkov::Solver s_fft(spec), s_ref(spec);
+      if (N < 192) {
+        check(!smkov::fft_volterra::eligible(s_fft, false),
+              "fft_volterra ineligible below N=192 threshold");
+        return;
+      }
+      check(smkov::fft_volterra::eligible(s_fft, false), label);
+      if (identical) {
+        check(smkov::fft_volterra::outputs_identical_across_individuals(s_fft),
+              "outputs_identical_across_individuals true for identical B=4 batch");
+      }
+      smkov::solve_whole(s_fft, threads, nullptr, [] {});
+      s_ref.ensure_generic(1);
+      for (int b = 0; b < B; ++b)
+        s_ref.solve_one(b, 0);
+      bool ok = true;
+      auto cmp = [&](const std::vector<double>& a, const std::vector<double>& ref) {
+        if (a.size() != ref.size()) {
+          ok = false;
+          return;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+          if (std::fabs(a[i] - ref[i]) > 1e-12 * std::max(1.0, std::fabs(ref[i])))
+            ok = false;
+        }
+      };
+      for (int t = 0; t < 4; ++t)
+        cmp(s_fft.rec[t], s_ref.rec[t]);
+      cmp(s_fft.terminal, s_ref.terminal);
+      cmp(s_fft.stream_rec, s_ref.stream_rec);
+      check(ok, label);
+    };
+
+    for (int N : {191, 192, 255, 256, 257}) {
+      run_case(N, 4, false, 2, "fft_volterra horizon boundary distinct B=4");
+    }
+    run_case(256, 4, true, 2, "fft_volterra identical-individuals B=4 copy path");
+
+    // Mid-solve interruption inside single-individual FFT Volterra CDQ (N = 8192).
+    const int N_int = 8192;
+    std::vector<double> h01(65, 0.05), h10(65, 0.2), disc_i(N_int, 1.0);
+    const double init1[2] = {1.0, 0.0};
+    auto tab_s = [](const std::vector<double>& v, long sk) {
+      smkov::ExprSpec e;
+      smkov::FactorSpec f;
+      f.v = v.data();
+      f.len = v.size();
+      f.sk = sk;
+      e.terms.push_back({f});
+      return e;
+    };
+    smkov::ModelSpec sp_i;
+    sp_i.B = 1;
+    sp_i.S = 2;
+    sp_i.N = N_int;
+    sp_i.Kr = 64;
+    sp_i.Wt = 65;
+    sp_i.has_tail = true;
+    sp_i.h = 1.0 / 12.0;
+    sp_i.whole = true;
+    sp_i.slots = 1;
+    sp_i.record_every = 64;
+    sp_i.rec_mask = 1;
+    sp_i.point_init = init1;
+    sp_i.point_init_len = 2;
+    sp_i.init_sb = 0;
+    sp_i.init_ss = 1;
+    sp_i.states.resize(2);
+    sp_i.states[0].has_point = true;
+    sp_i.states[0].incoming = true;
+    sp_i.states[1].incoming = true;
+    sp_i.states[0].exits.push_back({1, tab_s(h01, 1), tab_s(h01, 0)});
+    sp_i.states[1].exits.push_back({0, tab_s(h10, 1), tab_s(h10, 0)});
+    smkov::Solver s_int(sp_i);
+    int checks_seen = 0;
+    bool aborted = false;
+    try {
+      smkov::fft_volterra::solve_parallel(s_int, 1, [&] {
+        if (++checks_seen >= 3)
+          throw std::runtime_error("fft_cancelled");
+      });
+    } catch (const std::runtime_error& e) {
+      aborted = std::string(e.what()) == "fft_cancelled";
+    }
+    check(aborted && checks_seen == 3,
+          "fft_volterra checks interrupt mid-solve during coarse CDQ splits");
+  }
+
   // Pre-solve linear portfolio aggregation: grouping + weighted PI + exact solver linearity
   {
     const int B = 6;

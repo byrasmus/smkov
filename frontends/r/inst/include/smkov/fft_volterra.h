@@ -178,7 +178,7 @@ inline void solve_parallel(SolverT& s, int threads, Interrupt&& interrupt) {
   const int B = s.B;
   const int team = std::max(1, std::min(threads, B));
   detail::FftPlan plan;
-  plan.ensure(detail::next_pow2(2 * s.N + 1));
+  plan.ensure(detail::next_pow2(2 * s.N));
 #if SM_X86_AVX512_DISPATCH
   plan.use_avx512 = smkov::detail::cpu_has_avx512();
 #endif
@@ -187,7 +187,8 @@ inline void solve_parallel(SolverT& s, int threads, Interrupt&& interrupt) {
 #endif
   if (outputs_identical_across_individuals(s)) {
     detail::ThreadWork work0;
-    if (detail::solve_individual(s, 0, plan, work0, nullptr)) {
+    if (detail::solve_individual(s, 0, plan, work0, nullptr, interrupt)) {
+      interrupt();
       const std::size_t T_rec = static_cast<std::size_t>(s.R) + 1;
       const std::size_t B_sz = static_cast<std::size_t>(B);
       const std::size_t strm_stride = static_cast<std::size_t>(s.R) * s.n_stream;
@@ -241,15 +242,15 @@ inline void solve_parallel(SolverT& s, int threads, Interrupt&& interrupt) {
     const double t0 = smkov::detail::wall_time();
     if (team <= 1 || n <= 1) {
       for (int b = b0; b < b1; ++b) {
-        if (!detail::solve_individual(s, b, plan, works[0], shared_ptr))
+        if (!detail::solve_individual(s, b, plan, works[0], shared_ptr, interrupt))
           fallback[b] = 1;
       }
     } else {
       const int chunk = std::max(1, std::min(8, n / (team * 2)));
       smkov::threading::for_dynamic(team, n, chunk, [&](int slot, int i) {
         const int b = b0 + i;
-        if (!detail::solve_individual(s, b, plan, works[static_cast<std::size_t>(slot)],
-                                      shared_ptr)) {
+        if (!detail::solve_individual(s, b, plan, works[static_cast<std::size_t>(slot)], shared_ptr,
+                                      [] {})) {
           fallback[b] = 1;
         }
       });
