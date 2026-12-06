@@ -1005,9 +1005,10 @@ inline void predict_glm(const DesignMatrix& dm, const double* beta, const double
                         const FamilySpec& spec, bool response_scale, const double* r_mat,
                         const int* pivot, int rank, double dispersion, int threads, double* fit_out,
                         double* se_out) {
+  const int val_threads = std::max(1, threads);
   detail::validate_family(spec);
-  detail::validate_design(dm);
-  detail::validate_glm_offset(offset, dm.n_rows);
+  detail::validate_design(dm, val_threads);
+  detail::validate_glm_offset(offset, dm.n_rows, val_threads);
   if (beta == nullptr || fit_out == nullptr) {
     fail("internal: null beta or output pointer in predict_glm().");
   }
@@ -1095,7 +1096,8 @@ inline void predict_terms_glm(const DesignMatrix& dm, const double* beta, const 
                               const int* term_indices, int n_sel_terms, const double* r_mat,
                               const int* pivot, int rank, double dispersion, int threads,
                               double* fit_out, double* se_out) {
-  detail::validate_design(dm);
+  const int val_threads = std::max(1, threads);
+  detail::validate_design(dm, val_threads);
   const int p = dm.n_cols;
   const std::size_t n = dm.n_rows;
   if (n_sel_terms < 0 ||

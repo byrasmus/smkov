@@ -162,6 +162,27 @@ class SplineTerm(Term):
 class FactorTerm(Term):
     levels: tuple[Any, ...]
     reference: int  # 1-based, as in the native design; 0 gives every level a column
+    _sorted_levels: np.ndarray | None = field(init=False, repr=False, compare=False, default=None)
+    _sorted_codes: np.ndarray | None = field(init=False, repr=False, compare=False, default=None)
+
+    def __post_init__(self) -> None:
+        if not self.levels:
+            return
+        # Guard against mixed bool/int/float/str tuples: only enable the vectorized
+        # searchsorted path when every level shares the same scalar Python type family
+        # and produces a non-object NumPy array.
+        if any(isinstance(lv, bool) for lv in self.levels) and not all(
+            isinstance(lv, bool) for lv in self.levels
+        ):
+            return
+        levels_arr = np.asarray(self.levels)
+        if levels_arr.ndim != 1 or levels_arr.dtype.kind not in ("b", "i", "u", "f", "U", "S"):
+            return
+        if levels_arr.dtype.kind == "f" and np.isnan(levels_arr).any():
+            return
+        order = np.argsort(levels_arr, kind="mergesort")
+        object.__setattr__(self, "_sorted_levels", np.ascontiguousarray(levels_arr[order]))
+        object.__setattr__(self, "_sorted_codes", (order + 1).astype(np.int32))
 
     @property
     def native(self) -> tuple[Any, int, int]:
@@ -176,8 +197,29 @@ class FactorTerm(Term):
         """The 1-based codes of the values."""
         if isinstance(values, Factor):
             values = values.values
+        arr = one_dimensional(values, self.name)
+        sorted_levels = self._sorted_levels
+        sorted_codes = self._sorted_codes
+        if (
+            sorted_levels is not None
+            and sorted_codes is not None
+            and arr.dtype.kind == sorted_levels.dtype.kind
+        ):
+            if arr.size == 0:
+                return np.empty(0, dtype=np.int32)
+            pos = np.searchsorted(sorted_levels, arr)
+            in_bounds = pos < len(sorted_levels)
+            clamped = np.minimum(pos, len(sorted_levels) - 1)
+            bad = ~in_bounds | (sorted_levels[clamped] != arr)
+            if bad.any():
+                first = arr[int(np.argmax(bad))].item()
+                raise ValueError(
+                    f"'{self.name}' has the value {first!r}, which is not one of its levels: "
+                    f"{', '.join(map(str, self.levels))}."
+                )
+            return sorted_codes[pos]
         codes = {level: code for code, level in enumerate(self.levels, start=1)}
-        items = one_dimensional(values, self.name).tolist()
+        items = arr.tolist()
         unknown = [item for item in items if item not in codes]
         if unknown:
             raise ValueError(
@@ -261,9 +303,16 @@ def _factor_columns(
 
 
 def _make_factor(name: str, factor: Factor, array: np.ndarray) -> Term:
-    if any(item is None or item != item for item in array.tolist()):
-        raise ValueError(f"The factor '{name}' has missing values. Remove those rows.")
-    given = sorted(set(array.tolist())) if factor.levels is None else list(factor.levels)
+    kind = array.dtype.kind
+    if kind in ("b", "i", "u", "f", "U", "S"):
+        if kind == "f" and np.isnan(array).any():
+            raise ValueError(f"The factor '{name}' has missing values. Remove those rows.")
+        given = np.unique(array).tolist() if factor.levels is None else list(factor.levels)
+    else:
+        items = array.tolist()
+        if any(item is None or item != item for item in items):
+            raise ValueError(f"The factor '{name}' has missing values. Remove those rows.")
+        given = sorted(set(items)) if factor.levels is None else list(factor.levels)
     levels = tuple(np.asarray(given).tolist())
     if len(set(levels)) != len(levels) or len(levels) < 2:
         raise ValueError(f"The factor '{name}' must have at least two different levels.")

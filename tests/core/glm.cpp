@@ -1520,11 +1520,94 @@ void test_boundary_flag_and_lasso_zero_curvature_and_nb() {
   }
 }
 
+void test_parallel_predict_validation_deterministic() {
+  using namespace smkov::glm;
+  const std::size_t n = 100000;
+  std::vector<double> x(n, 0.25);
+  std::vector<std::int32_t> f(n, 1);
+  std::vector<double> off(n, 0.0);
+  std::vector<double> out(n, 0.0);
+  const double beta[3] = {0.1, 0.2, 0.3};
+  FamilySpec spec;
+  spec.family = FamilyKind::kPoisson;
+  spec.link = LinkKind::kLog;
+
+  auto make_dm = [&]() {
+    DesignMatrix dm;
+    dm.n_rows = n;
+    dm.n_cols = 3;
+    dm.n_terms = 2;
+    dm.has_intercept = true;
+    dm.intercept_col = 0;
+    DesignBlock b0;
+    b0.kind = BlockKind::kIntercept;
+    b0.col_offset = 0;
+    b0.n_cols = 1;
+    b0.term_index = 0;
+    DesignBlock b1;
+    b1.kind = BlockKind::kDense;
+    b1.col_offset = 1;
+    b1.n_cols = 1;
+    b1.term_index = 1;
+    b1.num_cols.push_back(x.data());
+    DesignBlock b2;
+    b2.kind = BlockKind::kCategorical;
+    b2.col_offset = 2;
+    b2.n_cols = 1;
+    b2.term_index = 2;
+    b2.cat_codes = f.data();
+    b2.n_levels = 2;
+    b2.ref_level = 1;
+    dm.blocks = {b0, b1, b2};
+    return dm;
+  };
+
+  auto capture_err = [&](const DesignMatrix& dm, const double* off_ptr, int threads) {
+    try {
+      predict_glm(dm, beta, off_ptr, spec, true, nullptr, nullptr, 3, 1.0, threads, out.data(),
+                  nullptr);
+    } catch (const std::exception& e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+
+  // (1) Injected NaN in numeric column at two positions -> always reports first row.
+  x[71234] = std::numeric_limits<double>::quiet_NaN();
+  x[89999] = std::numeric_limits<double>::quiet_NaN();
+  const DesignMatrix dm_nan = make_dm();
+  const std::string e1_nan = capture_err(dm_nan, off.data(), 1);
+  const std::string e4_nan = capture_err(dm_nan, off.data(), 4);
+  check(!e1_nan.empty() && e1_nan == e4_nan,
+        "parallel predict_glm validation reports deterministic first NaN row");
+  x[71234] = 0.25;
+  x[89999] = 0.25;
+
+  // (2) Injected invalid factor code -> identical message across 1 and 4 threads.
+  f[68000] = 9;
+  f[95000] = 0;
+  const std::string e1_cat = capture_err(dm_nan, off.data(), 1);
+  const std::string e4_cat = capture_err(dm_nan, off.data(), 4);
+  check(!e1_cat.empty() && e1_cat == e4_cat,
+        "parallel predict_glm validation reports deterministic first invalid factor code");
+  f[68000] = 1;
+  f[95000] = 1;
+
+  // (3) Injected NaN in offset -> identical message across 1 and 4 threads.
+  off[75000] = std::numeric_limits<double>::quiet_NaN();
+  off[99000] = std::numeric_limits<double>::infinity();
+  const std::string e1_off = capture_err(dm_nan, off.data(), 1);
+  const std::string e4_off = capture_err(dm_nan, off.data(), 4);
+  check(!e1_off.empty() && e1_off == e4_off,
+        "parallel predict_glm offset validation reports deterministic first bad row");
+}
+
 int main() {
   test_spline_polynomial();
   test_spline_knot_bounds();
   test_quasi_response_validation();
   test_boundary_flag_and_lasso_zero_curvature_and_nb();
+  test_parallel_predict_validation_deterministic();
   test_full_indicator_factor_prediction();
   test_family_parser_and_contrast_classifier();
   test_fit_rejects_invalid_options();

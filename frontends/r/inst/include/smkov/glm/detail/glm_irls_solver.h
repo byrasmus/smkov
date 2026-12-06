@@ -546,6 +546,7 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
   std::vector<double> delta(static_cast<std::size_t>(p), 0.0);
   std::vector<double> h_mat(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
   std::vector<double> g_vec(static_cast<std::size_t>(p), 0.0);
+  ElasticNetCdScratch cd_scratch;
 
   double dev = std::numeric_limits<double>::infinity();
   double obj = std::numeric_limits<double>::infinity();
@@ -664,13 +665,8 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
           // solve around beta = 0 so delta = beta_1.
           std::fill(beta.begin(), beta.end(), 0.0);
         }
-        solve_elastic_net_cd(h_mat.data(), g_vec.data(), beta.data(), l1_pen.data(), l2_pen.data(),
-                             p, delta.data());
-        std::vector<double> h_ridge = h_mat;
-        for (int j = 0; j < p; ++j) {
-          h_ridge[static_cast<std::size_t>(j) * p + j] += l2_pen[static_cast<std::size_t>(j)];
-        }
-        chol = pivoted_cholesky(h_ridge.data(), p, opt.rank_tol);
+        solve_elastic_net_cd_inplace(h_mat.data(), g_vec.data(), beta.data(), l1_pen.data(),
+                                     l2_pen.data(), p, delta.data(), cd_scratch);
       } else {
         chol = pivoted_cholesky(h_mat.data(), p, opt.rank_tol);
         if (tsqr_eligible && should_trigger_tsqr(chol, p)) {

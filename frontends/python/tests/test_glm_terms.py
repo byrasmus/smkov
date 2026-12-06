@@ -349,3 +349,23 @@ def test_spline_threads_forwarded_to_core_in_fit_and_predict(monkeypatch):
     fit = smkov.glm(EVENTS, {"age": smkov.Spline(AGE, df=4)}, threads=1)
     fit.predict({"age": AGE}, threads=1)
     assert seen == [1, 1]
+
+
+def test_factor_codes_vectorized_edge_cases():
+    # String factor: exact codes, unknown string longer than any level, object array with None.
+    fit = smkov.glm(EVENTS, {"sex": SEX})
+    np.testing.assert_array_equal(fit.encode("sex", SEX), np.where(SEX == "f", 1, 2))
+    np.testing.assert_array_equal(fit.encode("sex", []), np.empty(0, dtype=np.int32))
+    with pytest.raises(ValueError, match="much_longer_unknown_level"):
+        fit.encode("sex", np.array(["f", "much_longer_unknown_level", "m"]))
+    with pytest.raises(ValueError, match="None"):
+        fit.encode("sex", np.array(["f", None], dtype=object))
+
+    # Integer and float factors: NaN rejection and cross-kind fallback.
+    int_codes = np.array([10, 20, 30, 10, 20, 30, 10, 20, 30, 10])
+    fit_int = smkov.glm(EVENTS, {"grp": smkov.Factor(int_codes)})
+    np.testing.assert_array_equal(fit_int.encode("grp", np.array([30, 10, 20])), [3, 1, 2])
+    with pytest.raises(ValueError, match="99"):
+        fit_int.encode("grp", np.array([10, 99]))
+    with pytest.raises(ValueError, match="nan"):
+        fit_int.encode("grp", np.array([10.0, float("nan")]))
