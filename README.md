@@ -44,8 +44,7 @@ in every frontend. See the [cross-language checks](tests/integration/cross_langu
 
 ## Fit a rate and project
 
-Start with the [Python fit-and-project example](frontends/python/README.md#from-data-to-a-projection)
-or the R example below. The [native C++ GLM API](core/include/smkov/glm.h)
+Start with the Python or R example below. The [native C++ GLM API](core/include/smkov/glm.h)
 accepts a design matrix and exposure offsets.
 
 Fit a disability onset rate from simulated event counts and person-years at risk. In the projection, attained age is starting age plus elapsed time `t`, and `d` is time since entering the current state.
@@ -55,8 +54,7 @@ The solve returns state occupancy, annual costs, and present values. Use
 or request `prob_full(as_df = TRUE)` for probabilities filtered by time,
 duration, state, or individual. [Probability outputs](frontends/r/vignettes/smkov.Rmd)
 
-<details>
-<summary>Run the R example</summary>
+### R
 
 Follow the [R installation guide](frontends/r/README.md#installation) before running the example.
 
@@ -129,10 +127,7 @@ year_five <- as.data.frame(
 year_five
 ```
 
-</details>
-
-<details>
-<summary>Run the Python example</summary>
+### Python
 
 Follow the [Python installation guide](frontends/python/README.md#installation) before running the example.
 
@@ -194,8 +189,6 @@ result = smkov.solve(
 print(result.probability[-1])  # one row per person, one column per state
 print(result.cashflows["present_value"])
 ```
-
-</details>
 
 ![Results from the quickstart: fitted annual disability onset by age and duration, projected state occupancy, and expected annual care and onset costs for a member starting at age 55.](.github/assets/smkov-quickstart-output.png)
 
