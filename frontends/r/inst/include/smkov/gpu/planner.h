@@ -121,6 +121,15 @@ inline int compute_vram_safe_chunk(const DeviceInfo& dev, const WorkloadShape& w
 
   int chunk = static_cast<int>(
       std::min<std::size_t>(static_cast<std::size_t>(w.B), std::min(by_total, by_alloc)));
+  // Multi-chunk solves double-buffer device output slots to overlap D2H transfers
+  // with the next chunk's kernel; keep both slots within the 70% VRAM budget.
+  if (chunk < w.B && out_bytes > 0) {
+    const std::size_t per_ind_db =
+        std::max<std::size_t>(64, scratch_per_ind + init_per_ind + 2u * out_bytes);
+    const std::size_t by_total_db = static_cast<std::size_t>(usable / per_ind_db);
+    chunk = static_cast<int>(
+        std::min<std::size_t>(static_cast<std::size_t>(w.B), std::min(by_total_db, by_alloc)));
+  }
   // Scale cohort chunk cap with GPU size (8192 on consumer GPUs, up to 65536 on datacenter GPUs).
   const int cohort_cap =
       std::min<int>(65536, std::max<int>(8192, static_cast<int>(dev.compute_units) * 256));

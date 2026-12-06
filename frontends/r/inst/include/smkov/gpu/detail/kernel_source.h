@@ -12,15 +12,12 @@ namespace gpu {
 namespace detail {
 
 inline void emit_view_term(std::ostream& out, const char* accumulator, const char* prefix,
-                           int attachment, double coefficient) {
-  if (coefficient == 1.0) {
+                           int attachment, bool has_coeff, std::size_t coeff_table_idx) {
+  if (!has_coeff) {
     out << " " << accumulator << " += " << prefix << attachment << ";";
-  } else if (coefficient == -1.0) {
-    out << " " << accumulator << " -= " << prefix << attachment << ";";
   } else {
-    char value[64];
-    std::snprintf(value, sizeof(value), "%.17g", coefficient);
-    out << " " << accumulator << " += SM_C(" << value << ") * " << prefix << attachment << ";";
+    out << " " << accumulator << " += tables[" << coeff_table_idx << "UL] * " << prefix
+        << attachment << ";";
   }
 }
 
@@ -59,7 +56,13 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
   for (std::size_t fi = 0; fi < tables.ir_functions.size(); ++fi) {
     gk.packed.fn_id.emplace(tables.ir_functions[fi].key, static_cast<int>(fi));
   }
-  gk.packed.tables.reserve(std::max<std::size_t>(1, tables.double_count()));
+  gk.packed.tables.reserve(std::max<std::size_t>(1, tables.double_count() + s.view_coeffs.size()));
+  // Pack view weights first at fixed offset 0 so changing weights never alters
+  // OpenCL kernel source or forces recompilation.
+  gk.packed.view_coeffs_offset = gk.packed.tables.size();
+  if (!s.view_coeffs.empty()) {
+    gk.packed.tables.insert(gk.packed.tables.end(), s.view_coeffs.begin(), s.view_coeffs.end());
+  }
   // Identify B-varying strided tables (sb > 1) and multi-column IR covariates
   // (nx > 1) eligible for b-major SoA transposition (coalesced warp loads).
   // Skip original packing for pointers whose only uses are transposed so H2D
@@ -408,12 +411,14 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
             << (vw.w_left.present() ? detail::emit_expr(vw.w_left, gk.packed, "b", "n", "0")
                                     : std::string("SM_C(1.0)"))
             << ";\n";
+        std::size_t coeff_cursor =
+            gk.packed.view_coeffs_offset + static_cast<std::size_t>(vw.coeff_offset);
         for (std::size_t j = 0; j < vw.sources.size(); ++j) {
           out << ind << "  { sm_real mid = SM_C(0.0), ev = SM_C(0.0);";
           for (std::size_t k = 0; k < vw.sources[j].size(); ++k) {
             const int ai = vw.sources[j][k];
-            const double coeff = vw.has_coeffs ? vw.coeffs[j][k] : 1.0;
-            emit_view_term(out, s.atts[ai].event ? "ev" : "mid", "att_c_", ai, coeff);
+            const std::size_t cidx = vw.has_coeffs ? coeff_cursor++ : 0u;
+            emit_view_term(out, s.atts[ai].event ? "ev" : "mid", "att_c_", ai, vw.has_coeffs, cidx);
           }
           const int slot = vw.offset + static_cast<int>(j);
           out << (vw.terminal ? " term_" : " strm_") << slot << " += mid * wm + ev * wl; }\n";
@@ -1518,18 +1523,24 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
              << (vw.w_left.present() ? detail::emit_expr(vw.w_left, gk.packed, "b", n_var, "0")
                                      : std::string("SM_C(1.0)"))
              << ";\n";
+          std::size_t coeff_cursor =
+              gk.packed.view_coeffs_offset + static_cast<std::size_t>(vw.coeff_offset);
           for (std::size_t jj = 0; jj < vw.sources.size(); ++jj) {
             const int slot = vw.offset + static_cast<int>(jj);
             const int cslot = vw.terminal ? term_to_cslot[slot] : stream_to_cslot[slot];
-            if (cslot < 0)
+            if (cslot < 0) {
+              if (vw.has_coeffs) {
+                coeff_cursor += vw.sources[jj].size();
+              }
               continue;
+            }
             os << ind << "    { sm_real mid = SM_C(0.0), ev = SM_C(0.0);";
             for (std::size_t kk = 0; kk < vw.sources[jj].size(); ++kk) {
               const int ai = vw.sources[jj][kk];
+              const std::size_t cidx = vw.has_coeffs ? coeff_cursor++ : 0u;
               if (!is_cohort_att[ai])
                 continue;
-              const double coeff = vw.has_coeffs ? vw.coeffs[jj][kk] : 1.0;
-              emit_view_term(os, s.atts[ai].event ? "ev" : "mid", "ac_", ai, coeff);
+              emit_view_term(os, s.atts[ai].event ? "ev" : "mid", "ac_", ai, vw.has_coeffs, cidx);
             }
             if (vw.terminal) {
               os << " acc_term_" << cslot << " += mid * wm + ev * wl; }\n";

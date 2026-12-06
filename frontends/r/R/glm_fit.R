@@ -181,6 +181,9 @@ glm_pack_fit_options <- function(
 }
 
 glm_fit_design <- function(design, response, family, options) {
+  if (!identical(options$device_mode, glm_fit_constants()$devices[["cpu"]])) {
+    gpu_binary_cache_configure()
+  }
   .sm_glm_fit_cpp(
     blocks_r = design$blocks,
     n_rows_d = as.numeric(design$n_obs),

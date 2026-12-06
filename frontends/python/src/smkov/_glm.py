@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.special
 
-from . import _core, _design
+from . import _core, _design, _kernels
 from ._terms import FactorTerm, Term, check_device, make_term, numbers
 
 DEFAULT_LINKS = {
@@ -335,7 +335,12 @@ def glm(
             penalty,
             None,
         ),
-        (device, None, device == "auto"),
+        (
+            device,
+            None,
+            device == "auto",
+            "" if device == "cpu" else _kernels.program_directory(None),
+        ),
     )
     theta = fit["theta"] if family == "negbin" else None
     estimates = np.frombuffer(fit["coefficients"], dtype=np.float64).tolist()

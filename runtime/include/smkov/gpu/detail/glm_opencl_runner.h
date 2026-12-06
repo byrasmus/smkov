@@ -21,6 +21,7 @@
 
 #include "../device.h"
 #include "../opencl_loader.h"
+#include "binary_cache.h"
 
 namespace smkov {
 namespace gpu {
@@ -90,7 +91,7 @@ struct GlmClCache {
   std::mutex mu;
   std::unordered_map<cl::cl_handle, std::unique_ptr<GlmClState>> by_device;
 
-  GlmClState* get_or_init(const DeviceInfo& dev) {
+  GlmClState* get_or_init(const DeviceInfo& dev, const std::string& cache_dir = {}) {
     std::lock_guard<std::mutex> lk(mu);
     auto it = by_device.find(dev.device_id);
     if (it != by_device.end()) {
@@ -106,8 +107,13 @@ struct GlmClCache {
     if (!cl::create_context_and_queue(dev.device_id, st->context, st->queue, st->err)) {
       return store(std::move(st));
     }
-    st->program = cl::build_program_from_source(st->context.get(), dev.device_id,
-                                                glm_opencl_source(), st->err, "OpenCL GLM", 300);
+    const std::string resolved_dir = cache_dir.empty() ? shared_binary_cache_dir() : cache_dir;
+    const std::string_view src(glm_opencl_source());
+    const std::uint64_t src_hash = binary_cache_fnv1a(src);
+    bool from_bin = false;
+    st->program =
+        build_program_cached(st->context.get(), dev.device_id, dev.fingerprint(), resolved_dir, src,
+                             src_hash, from_bin, st->err, "OpenCL GLM", 300);
     if (!st->program) {
       return store(std::move(st));
     }

@@ -55,6 +55,7 @@ struct PackedModelData {
   std::vector<std::size_t> ev_offset;
   std::vector<std::size_t> dur_cell_offset;
   std::vector<std::size_t> dur_trig_offset;
+  std::size_t view_coeffs_offset = 0;
   std::size_t stop_step_offset = 0;
   bool has_stop_step = false;
 };

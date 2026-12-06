@@ -114,7 +114,7 @@ glm::FitOptions read_options(PyObject* object) {
   return options;
 }
 
-// (device mode, device index or None, allow CPU fallback)
+// (device mode, device index or None, allow CPU fallback[, binary cache dir])
 smkov::gpu::GlmGpuOptions read_device(PyObject* object) {
   const TupleView parts(object);
   smkov::gpu::GlmGpuOptions options;
@@ -126,6 +126,9 @@ smkov::gpu::GlmGpuOptions read_device(PyObject* object) {
     options.device_index = to_int(parts[1]);
   }
   options.allow_cpu_fallback = to_bool(parts[2]);
+  if (parts.size() >= 4 && !is_none(parts[3])) {
+    options.binary_cache_dir = to_string(parts[3]);
+  }
   return options;
 }
 

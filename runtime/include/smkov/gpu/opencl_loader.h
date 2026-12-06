@@ -73,7 +73,12 @@ constexpr cl_ulong kFpSoftFloat = 1ULL << 6;
 constexpr cl_ulong kMemReadWrite = 1ULL << 0;
 constexpr cl_ulong kMemWriteOnly = 1ULL << 1;
 constexpr cl_ulong kMemReadOnly = 1ULL << 2;
+constexpr cl_ulong kMemAllocHostPtr = 1ULL << 4;
 constexpr cl_ulong kMemCopyHostPtr = 1ULL << 5;
+
+// Map flags
+constexpr cl_ulong kMapRead = 1ULL << 0;
+constexpr cl_ulong kMapWrite = 1ULL << 1;
 
 // Program info & build info
 constexpr cl_uint kProgramBinarySizes = 0x1165;
@@ -114,7 +119,14 @@ struct Api {
                               cl_uint, const void*, void*) = nullptr;
   cl_int (*EnqueueWriteBuffer)(cl_handle, cl_handle, cl_bool, std::size_t, std::size_t, const void*,
                                cl_uint, const void*, void*) = nullptr;
+  void* (*EnqueueMapBuffer)(cl_handle, cl_handle, cl_bool, cl_ulong, std::size_t, std::size_t,
+                            cl_uint, const void*, void*, cl_int*) = nullptr;
+  cl_int (*EnqueueUnmapMemObject)(cl_handle, cl_handle, void*, cl_uint, const void*,
+                                  void*) = nullptr;
+  cl_int (*Flush)(cl_handle) = nullptr;
   cl_int (*Finish)(cl_handle) = nullptr;
+  cl_int (*WaitForEvents)(cl_uint, const cl_handle*) = nullptr;
+  cl_int (*ReleaseEvent)(cl_handle) = nullptr;
   cl_int (*ReleaseMemObject)(cl_handle) = nullptr;
   cl_int (*ReleaseKernel)(cl_handle) = nullptr;
   cl_int (*ReleaseProgram)(cl_handle) = nullptr;
@@ -177,10 +189,16 @@ inline Api load_api() {
     unavailable.load_error = std::move(a.load_error);
     return unavailable;
   }
-  // Optional binary-caching symbols (do not fail OpenCL discovery if absent).
+  // Optional binary-caching and async-event symbols (do not fail OpenCL discovery if absent).
   a.CreateProgramWithBinary =
       lib.symbol<decltype(a.CreateProgramWithBinary)>("clCreateProgramWithBinary");
   a.GetProgramInfo = lib.symbol<decltype(a.GetProgramInfo)>("clGetProgramInfo");
+  a.Flush = lib.symbol<decltype(a.Flush)>("clFlush");
+  a.WaitForEvents = lib.symbol<decltype(a.WaitForEvents)>("clWaitForEvents");
+  a.ReleaseEvent = lib.symbol<decltype(a.ReleaseEvent)>("clReleaseEvent");
+  a.EnqueueMapBuffer = lib.symbol<decltype(a.EnqueueMapBuffer)>("clEnqueueMapBuffer");
+  a.EnqueueUnmapMemObject =
+      lib.symbol<decltype(a.EnqueueUnmapMemObject)>("clEnqueueUnmapMemObject");
   a.ok = true;
   lib.keep_for_process();
   return a;
@@ -251,6 +269,7 @@ using ScopedQueue = ScopedHandle<&Api::ReleaseCommandQueue>;
 using ScopedProgram = ScopedHandle<&Api::ReleaseProgram>;
 using ScopedKernel = ScopedHandle<&Api::ReleaseKernel>;
 using ScopedBuffer = ScopedHandle<&Api::ReleaseMemObject>;
+using ScopedEvent = ScopedHandle<&Api::ReleaseEvent>;
 
 inline std::string program_build_log(cl_handle program, cl_handle device_id,
                                      std::size_t max_chars = 0) {

@@ -1,5 +1,11 @@
 # smkov (development version)
 
+- OpenCL GPU execution now overlaps multi-chunk device-to-host transfers with
+  kernel execution using double-buffered pinned host staging, deduplicates
+  static float32 uploads against source doubles with a reused staging buffer,
+  packs view weights into table memory so changing weights reuses the compiled
+  kernel, and shares the bounded on-disk OpenCL binary cache with GPU
+  `sm_glm()`.
 - Compiled-module and OpenCL binary caches now bound on-disk OpenCL binary
   growth under LRU eviction, sweep orphaned temporary files, automatically
   rebuild corrupt cached modules once, invalidate toolchain and failure caches
