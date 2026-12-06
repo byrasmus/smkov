@@ -58,23 +58,7 @@ inline void solve_point_parallel(SolverT& s, int threads, Interrupt&& interrupt)
   // Align block boundaries on recording intervals when streaming/recording,
   // or split evenly across threads when only terminal outputs are needed.
   int P = std::max(1, std::min(threads, N / threading::kMinStepsPerWorker));
-  std::vector<int> bounds(P + 1, 0);
-  if (s.n_stream > 0 && R >= P) {
-    for (int p = 1; p < P; ++p)
-      bounds[p] = (R * p / P) * rec_every;
-    bounds[P] = N;
-  } else if (s.n_stream > 0) {
-    P = std::max(1, R);
-    bounds.resize(P + 1);
-    bounds[0] = 0;
-    for (int p = 1; p <= P; ++p)
-      bounds[p] = p * rec_every;
-    bounds[P] = N;
-  } else {
-    for (int p = 1; p < P; ++p)
-      bounds[p] = (N * p / P);
-    bounds[P] = N;
-  }
+  std::vector<int> bounds = block_bounds(N, R, rec_every, s.n_stream > 0, P);
 
   std::vector<double> block_dls(static_cast<std::size_t>(P) * S, 0.0);
   std::vector<double> start_ls(static_cast<std::size_t>(P) * S, 0.0);
@@ -116,7 +100,7 @@ inline void solve_point_parallel(SolverT& s, int threads, Interrupt&& interrupt)
             for (; n + 4 <= ne; n += 4) {
               for (int e : sd.exits) {
                 const Pack4 raw = h4 * detail::eval_tab_4(s.exits[e].point, b, n);
-                acc4 = acc4 + smkov::simd::select(raw >= zero4, raw, zero4);
+                acc4 = acc4 + smkov::simd::select(raw < zero4, zero4, raw);
               }
             }
             sum = (acc4[0] + acc4[1]) + (acc4[2] + acc4[3]);

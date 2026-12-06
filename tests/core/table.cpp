@@ -320,6 +320,79 @@ int main() {
     expect_bad_coord({values, 4, 0.0, 0x1p53, 0.0}, "tabulate_rows_rejects_out_of_range_stride");
   }
 
+  // Non-integer, out-of-range, +/-Inf, and NaN group codes must never truncate
+  // to valid groups or trigger float-to-int UB across table_row, table_points,
+  // and tabulate_grouped.
+  {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<double> raw_groups{0.0, -0.0,         2.0,  -0.5, 1.9,  2.0000001, -1.0,
+                                         3.0, 2147483648.0, 1e10, inf,  -inf, nan};
+    const std::vector<double> expect_with_missing{10.0, 10.0, 30.0, 99.0, 99.0, 99.0, 99.0,
+                                                  99.0, 99.0, 99.0, 99.0, 99.0, nan};
+    const std::vector<double> expect_no_missing{10.0, 10.0, 30.0, nan, nan, nan, nan,
+                                                nan,  nan,  nan,  nan, nan, nan};
+
+    auto run_group_edge_case = [&](bool has_missing, const std::vector<double>& want,
+                                   const char* tag) {
+      tbl::TableSpec spec;
+      spec.has_t = true;
+      spec.has_by = true;
+      spec.t_method = tbl::kLinear;
+      spec.has_missing_val = has_missing;
+      spec.missing_val = 99.0;
+      tbl::GroupData g0{{0.0, 1.0}, {}, {10.0, 10.0}};
+      tbl::GroupData g1{{0.0, 1.0}, {}, {20.0, 20.0}};
+      tbl::GroupData g2{{0.0, 1.0}, {}, {30.0, 30.0}};
+      const std::vector<double> par = tbl::pack(spec, {g0, g1, g2});
+
+      const double t0 = 0.5;
+      const double d0 = 0.0;
+      for (std::size_t i = 0; i < raw_groups.size(); ++i) {
+        const double x = raw_groups[i];
+        double out_row = -1.0;
+        double out_pts = -1.0;
+        tbl::table_row(t0, &d0, 1, &x, par.data(), &out_row);
+        tbl::table_points(&t0, &d0, 1, &x, par.data(), &out_pts);
+        if (std::isnan(want[i])) {
+          check_true(std::isnan(out_row), tag);
+          check_true(std::isnan(out_pts), tag);
+        } else {
+          check_near(out_row, want[i], 0.0, tag);
+          check_near(out_pts, want[i], 0.0, tag);
+        }
+      }
+
+      // Repeat raw_groups twice so nb > n_unique and tabulate_grouped takes its
+      // deduplicated group-to-slot path.
+      std::vector<double> batch_g;
+      batch_g.reserve(raw_groups.size() * 2u);
+      batch_g.insert(batch_g.end(), raw_groups.begin(), raw_groups.end());
+      batch_g.insert(batch_g.end(), raw_groups.begin(), raw_groups.end());
+      const int nb = static_cast<int>(batch_g.size());
+      const double ts[2] = {0.25, 0.75};
+      smkov::table::TableCoord tc{ts, 2u, 0.0, 1.0, 0.0};
+      smkov::table::TableCoord dc{&d0, 1u, 0.0, 0.0, 0.0};
+      std::vector<double> out_grp(static_cast<std::size_t>(nb) * 2u, -1.0);
+      tbl::tabulate_grouped(tc, dc, batch_g.data(), nb, par.data(), par.size(), 2, 1, 2,
+                            out_grp.data());
+      for (int b = 0; b < nb; ++b) {
+        const double w = want[static_cast<std::size_t>(b) % raw_groups.size()];
+        for (int n = 0; n < 2; ++n) {
+          const double got = out_grp[static_cast<std::size_t>(b) * 2u + n];
+          if (std::isnan(w)) {
+            check_true(std::isnan(got), tag);
+          } else {
+            check_near(got, w, 0.0, tag);
+          }
+        }
+      }
+    };
+
+    run_group_edge_case(true, expect_with_missing, "group_code_edge_with_missing");
+    run_group_edge_case(false, expect_no_missing, "group_code_edge_no_missing");
+  }
+
   if (failures > 0) {
     std::fprintf(stderr, "table example FAILED (%d failures)\n", failures);
     return 1;
