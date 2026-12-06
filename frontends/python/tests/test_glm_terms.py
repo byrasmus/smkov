@@ -355,7 +355,8 @@ def test_factor_codes_vectorized_edge_cases():
     # String factor: exact codes, unknown string longer than any level, object array with None.
     fit = smkov.glm(EVENTS, {"sex": SEX})
     np.testing.assert_array_equal(fit.encode("sex", SEX), np.where(SEX == "f", 0, 1))
-    np.testing.assert_array_equal(fit.encode("sex", []), np.empty(0, dtype=np.int32))
+    with pytest.raises(ValueError, match="one value per observation"):
+        fit.encode("sex", [])
     with pytest.raises(ValueError, match="much_longer_unknown_level"):
         fit.encode("sex", np.array(["f", "much_longer_unknown_level", "m"]))
     with pytest.raises(ValueError, match="None"):

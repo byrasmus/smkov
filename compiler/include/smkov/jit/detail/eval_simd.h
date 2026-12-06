@@ -90,6 +90,8 @@ inline void apply_pow_tile(const double* ap, const double* bp, double* __restric
 struct DotScratch {
   std::vector<const double*> ap_heap;
   std::vector<double> w_heap;
+  std::vector<double> tail_x;
+  std::vector<const double*> tail_ptrs;
 };
 
 template <int W>
@@ -384,45 +386,49 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
           double* dg = dps[g];
           const double* wg = ws + static_cast<std::size_t>(g) * len;
           const double init_v = inits[g];
-          int kg = 0;
 #if SM_HAVE_SIMD
-          for (; kg + 2 * W <= m; kg += 2 * W) {
-            P acc0(init_v);
-            P acc1(init_v);
-            for (int j = 0; j < len; ++j) {
-              const P w(wg[j]);
-              const double* ap = aps[j];
-              acc0 = acc0 + P::load(ap + kg) * w;
-              acc1 = acc1 + P::load(ap + kg + W) * w;
-            }
-            acc0.store(dg + kg);
-            acc1.store(dg + kg + W);
-          }
-          for (; kg + W <= m; kg += W) {
-            P acc(init_v);
-            for (int j = 0; j < len; ++j) {
-              acc = acc + P::load(aps[j] + kg) * P(wg[j]);
-            }
-            acc.store(dg + kg);
-          }
-          if (kg < m) {
-            const int rem = m - kg;
-            P acc(init_v);
-            for (int j = 0; j < len; ++j) {
-              alignas(32) double buf[W] = {};
-              for (int l = 0; l < rem; ++l) {
-                buf[l] = aps[j][kg + l];
+          // Run full packs and the single padded tail pack through the exact
+          // same inner loop so every compiler emits identical FMA contraction.
+          for (int kg = 0; kg < m; kg += W) {
+            const bool full = (kg + W <= m);
+            const double* const* src = aps;
+            int off = kg;
+            if (!full) {
+              const int rem = m - kg;
+              const std::size_t need = static_cast<std::size_t>(len) * static_cast<std::size_t>(W);
+              if (dot_scratch.tail_x.size() < need) {
+                dot_scratch.tail_x.resize(need);
               }
-              acc = acc + P::load(buf) * P(wg[j]);
+              if (dot_scratch.tail_ptrs.size() < static_cast<std::size_t>(len)) {
+                dot_scratch.tail_ptrs.resize(static_cast<std::size_t>(len));
+              }
+              for (int j = 0; j < len; ++j) {
+                double* row = dot_scratch.tail_x.data() + static_cast<std::size_t>(j) * W;
+                for (int l = 0; l < W; ++l) {
+                  row[l] = aps[j][kg + (l < rem ? l : 0)];
+                }
+                dot_scratch.tail_ptrs[static_cast<std::size_t>(j)] = row;
+              }
+              src = dot_scratch.tail_ptrs.data();
+              off = 0;
             }
-            alignas(32) double res[W];
-            acc.store(res);
-            for (int l = 0; l < rem; ++l) {
-              dg[kg + l] = res[l];
+            P acc(init_v);
+            for (int j = 0; j < len; ++j) {
+              acc = acc + P::load(src[j] + off) * P(wg[j]);
+            }
+            if (full) {
+              acc.store(dg + kg);
+            } else {
+              alignas(32) double res[W];
+              acc.store(res);
+              const int rem = m - kg;
+              for (int l = 0; l < rem; ++l) {
+                dg[kg + l] = res[l];
+              }
             }
           }
 #else
-          for (; kg < m; ++kg) {
+          for (int kg = 0; kg < m; ++kg) {
             double acc = init_v;
             for (int j = 0; j < len; ++j) {
               acc = acc + aps[j][kg] * wg[j];
