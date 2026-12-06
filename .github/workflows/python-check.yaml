@@ -116,7 +116,7 @@ jobs:
           OMP_NUM_THREADS: "1"
         run: |
           mkdir -p "$R_LIBS"
-          Rscript --vanilla -e 'missing <- setdiff(c("Rcpp", "nnet"), rownames(installed.packages())); if (length(missing)) install.packages(missing, lib = Sys.getenv("R_LIBS"))'
+          Rscript --vanilla -e 'repo <- Sys.getenv("RSPM"); if (!nzchar(repo)) repo <- "https://cloud.r-project.org"; missing <- setdiff(c("Rcpp", "nnet"), rownames(installed.packages())); if (length(missing)) install.packages(missing, lib = Sys.getenv("R_LIBS"), repos = repo)'
           R CMD INSTALL --no-multiarch -l "$R_LIBS" frontends/r
           cmake -S . -B "$RUNNER_TEMP/exchange-build" -DBUILD_TESTING=OFF \
             -DSMKOV_BUILD_C_API=ON -DCMAKE_BUILD_TYPE=Release
