@@ -57,7 +57,7 @@ flowchart LR
   Generic --> Result["Output arrays"]
   Special --> Result
   GPU --> Result
-  Result --> Report["R data frames, summaries, and views"]
+  Result --> Report["R data frames, Python arrays, and native buffers"]
 ```
 
 ## 2. Repository layout
