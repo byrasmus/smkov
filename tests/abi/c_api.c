@@ -251,6 +251,40 @@ static int check_saved_xgboost(void) {
   smkov_v1_free_result(result);
   smkov_v1_free_model(projection);
   smkov_v1_bound_fn_free(rate);
+
+  // Second same-shape model after freeing the first (guards compact-cache ABA).
+  const char json2[] =
+      "{\"learner\":{\"learner_model_param\":{\"num_class\":\"0\",\"num_feature\":\"1\","
+      "\"base_score\":\"0.125\"},\"feature_names\":[\"age\"],"
+      "\"objective\":{\"name\":\"reg:squarederror\"},\"gradient_booster\":{\"name\":\"gbtree\","
+      "\"model\":{\"gbtree_model_param\":{\"num_trees\":\"1\"},\"tree_info\":[0],\"trees\":["
+      "{\"tree_param\":{\"num_nodes\":\"3\",\"num_deleted\":\"0\"},"
+      "\"left_children\":[1,-1,-1],\"right_children\":[2,-1,-1],\"split_indices\":[0,0,0],"
+      "\"default_left\":[true,false,false],\"split_conditions\":[50,0.625,1.125]}]}}}}";
+  model = NULL;
+  rate = NULL;
+  projection = NULL;
+  result = NULL;
+  ok = ok &&
+       smkov_v1_xgboost_read(json2, sizeof(json2) - 1, NULL, 0, &model, message,
+                             sizeof(message)) == SMKOV_V1_OK &&
+       smkov_v1_bind_xgboost(model, columns, 1, 3, 0.5, 1, &rate, message, sizeof(message)) ==
+           SMKOV_V1_OK;
+  smkov_v1_xgboost_free(model);
+  const smkov_v1_transition edge2 = {"alive", "dead", smkov_v1_bound_function(rate)};
+  ok = ok &&
+       smkov_v1_prepare(states, 2, &edge2, 1, &projection, message, sizeof(message)) ==
+           SMKOV_V1_OK &&
+       smkov_v1_solve(projection, &request, &result, message, sizeof(message)) == SMKOV_V1_OK &&
+       smkov_v1_get_array(result, 0, 0, &probability);
+  if (ok) {
+    const double rates2[] = {0.375, 0.625, 0.375};
+    for (int person = 0; person < 3; ++person)
+      ok = ok && within(probability.data.values[1 + 2 * person], exp(-rates2[person]));
+  }
+  smkov_v1_free_result(result);
+  smkov_v1_free_model(projection);
+  smkov_v1_bound_fn_free(rate);
   if (!ok)
     fprintf(stderr, "Saved XGBoost model through C ABI failed (%s).\n", message);
   return ok;

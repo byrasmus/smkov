@@ -1,5 +1,7 @@
 # smkov (development version)
 
+- `sm_xgboost()` no longer reuses a cached compact forest from an earlier model
+  of the same shape when models are loaded and freed in the same session.
 - Intensities and payments compiled with `sm_r()` that compute the same expression
   of time, duration and data evaluate it once per person and step, in the fused
   and the generic kernel. Two transitions and two payments that share one field

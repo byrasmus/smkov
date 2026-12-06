@@ -268,7 +268,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
     os << detail::table_opencl_constants() << detail::kTableOpenclHelpers << "\n";
   }
   if (tables.uses_xgb) {
-    os << detail::kXgboostOpenclHelpers << "\n";
+    os << detail::xgboost_opencl_constants() << detail::kXgboostOpenclHelpers << "\n";
   }
   if (!tables.ir_functions.empty()) {
     os << detail::kIrOpenclHelpers << "\n";
