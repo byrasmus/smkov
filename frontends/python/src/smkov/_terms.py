@@ -265,6 +265,12 @@ class BinsTerm(FactorTerm):
         return np.concatenate([outside, basis, outside])
 
 
+def check_device(device: Any) -> None:
+    """Validate the shared device mode option across Python entry points."""
+    if device not in ("auto", "cpu", "gpu"):
+        raise ValueError(f"device must be 'auto', 'cpu' or 'gpu', got {device!r}.")
+
+
 def make_term(name: str, values: Any, rows: int, *, threads: int | None = None) -> Term:
     """A term of the data that the model is fitted to."""
     if isinstance(values, Spline):

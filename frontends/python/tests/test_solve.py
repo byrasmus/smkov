@@ -869,3 +869,88 @@ def test_model_functions_run_as_machine_code(has_machine_code):
             lambda t, d, a, f=rate: f(t, d, age=a)[None], layout, uses_duration=True
         )
         assert function.is_machine_code
+
+
+@pytest.mark.parametrize("bad_device", ["Auto", "", None])
+def test_device_validation_matches_between_solve_and_glm(bad_device):
+    with pytest.raises(ValueError) as solve_err:
+        smkov.solve(MODEL, "healthy", 2, 4, age=AGE, device=bad_device)
+    with pytest.raises(ValueError) as glm_err:
+        smkov.glm(np.zeros(4), {"x": np.arange(4.0)}, device=bad_device)
+    assert str(solve_err.value) == str(glm_err.value)
+
+
+@pytest.mark.parametrize("bad_prob_type", [-1, 99])
+def test_core_solve_rejects_out_of_range_probability_output_type(bad_prob_type):
+    from smkov import _core
+
+    model_spec = (("alive", "dead"), (("alive", "dead", (0.1,)),))
+    grid_spec = (1, 2, 1, None, None, None)
+    initial_spec = (("alive", np.array([1.0], dtype=np.float64), None),)
+    cashflows_spec = ((), ())
+    outputs_spec = (bad_prob_type, ())
+    with pytest.raises(ValueError, match="unknown probability output type"):
+        _core.solve(
+            model_spec,
+            grid_spec,
+            initial_spec,
+            1,
+            cashflows_spec,
+            outputs_spec,
+            1,
+            False,
+            "cpu",
+            "",
+            False,
+        )
+
+
+def test_jit_row_major_transpose_releases_gil_and_matches_eager(same_result):
+    import threading
+
+    @jax.jit
+    def solve_jit(age, duration):
+        return smkov.solve(
+            MODEL,
+            "healthy",
+            4,
+            4,
+            initial_duration=duration,
+            probability=prob.Full(),
+            engine="smkov",
+            kernel="generic",
+            device="cpu",
+            age=age,
+        )
+
+    eager = smkov.solve(
+        MODEL,
+        "healthy",
+        4,
+        4,
+        initial_duration=DURATION,
+        probability=prob.Full(),
+        engine="smkov",
+        kernel="generic",
+        device="cpu",
+        age=AGE,
+    )
+    # Warm up JIT compilation, then run concurrently with a Python ticker thread.
+    same_result(solve_jit(AGE, DURATION), eager)
+    stop = threading.Event()
+    ticks = 0
+
+    def ticker():
+        nonlocal ticks
+        while not stop.is_set():
+            ticks += 1
+
+    worker = threading.Thread(target=ticker)
+    worker.start()
+    try:
+        actual = solve_jit(AGE, DURATION)
+    finally:
+        stop.set()
+        worker.join()
+    same_result(actual, eager)
+    assert ticks > 0

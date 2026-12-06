@@ -13,7 +13,7 @@ import numpy as np
 import scipy.special
 
 from . import _core, _design
-from ._terms import FactorTerm, Term, make_term, numbers
+from ._terms import FactorTerm, Term, check_device, make_term, numbers
 
 DEFAULT_LINKS = {
     "gaussian": "identity",
@@ -307,8 +307,7 @@ def glm(
     if theta is not None and family != "negbin":
         raise ValueError(f"theta is only used with family='negbin', got family={family!r}.")
     resolved_var_power = 1.5 if var_power is None else float(var_power)
-    if device not in ("auto", "cpu", "gpu"):
-        raise ValueError(f"device must be 'auto', 'cpu' or 'gpu', got {device!r}.")
+    check_device(device)
     if device == "gpu" and family == "negbin" and theta is None:
         raise ValueError("A GPU cannot estimate theta. Pass theta, or use device='auto'.")
     link, power = _core.parse_link(DEFAULT_LINKS[family] if link is None else link)
