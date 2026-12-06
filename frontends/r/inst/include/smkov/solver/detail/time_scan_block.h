@@ -25,6 +25,16 @@ inline int block_bound(int total, int p, int P, int scale = 1) noexcept {
   return static_cast<int>((static_cast<long long>(total) * p / P) * scale);
 }
 
+// Effective parallel time-block count accounting for per-worker step minimum
+// and streaming-record alignment.
+inline int effective_blocks(int N, int R, bool align_rec, int threads) noexcept {
+  int P = std::max(1, std::min(threads, N / threading::kMinStepsPerWorker));
+  if (align_rec && R < P) {
+    P = std::max(1, R);
+  }
+  return P;
+}
+
 // Partition [0, N) into P parallel blocks, aligning boundaries to recording
 // intervals when streaming outputs are requested.
 inline std::vector<int> block_bounds(int N, int R, int rec_every, bool align_rec, int& P) {
@@ -83,9 +93,11 @@ template <class SolverT>
 inline bool eligible(const SolverT& s, int threads) {
   if (!s.whole || s.N < 256)
     return false;
-  // Use parallel-in-time when individuals do not saturate threads (small B,
-  // long N) or when horizon is very long and generic kernel runs.
-  if (s.B >= threads && s.N < 2048)
+  // Parallel-in-time only helps when individuals do not already saturate threads
+  // and the horizon splits into at least two parallel blocks.
+  if (s.B >= threads)
+    return false;
+  if (effective_blocks(s.N, s.R, s.n_stream > 0, threads) < 2)
     return false;
   if ((s.rec_mask & 24) != 0)
     return false;  // density / tail outputs excluded
@@ -142,6 +154,13 @@ SM_INLINE void run_block(SolverT& s, int b, int n_beg, int n_end, const double* 
     LS[i] = ls_init[i];
   }
   std::vector<double> strm_buf(s.n_stream, 0.0);
+  double term_small[16] = {};
+  std::vector<double> term_vec;
+  double* term_acc = term_small;
+  if (s.n_terminal > 16) {
+    term_vec.assign(static_cast<std::size_t>(s.n_terminal), 0.0);
+    term_acc = term_vec.data();
+  }
   std::vector<double> ph_buf(E, 0.0), task_c(NT, 0.0), att_c(NA, 0.0);
   std::vector<double> pv(S, 0.0), pmid(S, 0.0), ptf(S, 1.0);
 
@@ -224,7 +243,7 @@ SM_INLINE void run_block(SolverT& s, int b, int n_beg, int n_end, const double* 
       }
       for (const auto& vw : s.views) {
         const Pack4 wm = vw.w_mid.present() ? detail::eval_tab_4(vw.w_mid, b, n) : Pack4(1.0);
-        double* acc = (vw.terminal ? block_term : strm_buf.data()) + vw.offset;
+        double* acc = (vw.terminal ? term_acc : strm_buf.data()) + vw.offset;
         for (std::size_t j = 0; j < vw.sources.size(); ++j) {
           Pack4 mid(0.0);
           if (!vw.has_coeffs) {
@@ -301,7 +320,7 @@ SM_INLINE void run_block(SolverT& s, int b, int n_beg, int n_end, const double* 
       smkov::detail::fold_views(
           s, [&](int task) { return task_c[task]; },
           [&](const auto& weight) { return smkov::detail::eval_table_expr(weight, b, n); },
-          att_c.data(), strm_buf.data(), block_term);
+          att_c.data(), strm_buf.data(), term_acc);
     }
     if ((n + 1) % rec_every == 0) {
       const int r = (n + 1) / rec_every;
@@ -330,6 +349,8 @@ SM_INLINE void run_block(SolverT& s, int b, int n_beg, int n_end, const double* 
   }
   for (int i = 0; i < S; ++i)
     block_inflow[i] = inflow_acc[i];
+  for (int j = 0; j < s.n_terminal; ++j)
+    block_term[j] = term_acc[j];
 }
 
 }  // namespace time_scan

@@ -41,6 +41,8 @@ inline bool markov_eligible(const SolverT& s, int threads, bool has_kernel) {
     return false;
   if (s.B >= threads)
     return false;
+  if (effective_blocks(s.N, s.R, s.n_stream > 0, threads) < 2)
+    return false;
   if ((s.rec_mask & 16) != 0)
     return false;
   bool has_active_scalar = false;
@@ -493,7 +495,7 @@ inline void solve_markov_parallel(SolverT& s, int threads, Interrupt&& interrupt
       false;
 #endif
 
-  int P = std::max(1, std::min(threads, N / 256));
+  int P = effective_blocks(N, R, s.n_stream > 0, threads);
   std::vector<int> bounds = block_bounds(N, R, rec_every, s.n_stream > 0, P);
 
   std::vector<double> block_dls(static_cast<std::size_t>(P) * S, 0.0);

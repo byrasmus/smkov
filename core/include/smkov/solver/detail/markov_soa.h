@@ -118,8 +118,66 @@ SM_INLINE smkov::simd::pack<W> simd_half_survival(const smkov::simd::pack<W>& to
   return smkov::simd::select(in_poly, fast, slow);
 }
 
-template <int W, class Expr>
-SM_INLINE smkov::simd::pack<W> eval_expr_pack(const Expr& e, int b_base, int n) {
+template <int W>
+struct MarkovSoaScratch {
+  using P = smkov::simd::pack<W>;
+  std::vector<P> D, PV, PI, LS;
+  std::vector<P> tot, em, tf, mf;
+  std::vector<P> ptotal, ptf;
+  std::vector<P> dh, ph, exit_sum, chained;
+  std::vector<P> raw, surv_in, next0, next1;
+  std::vector<P> task_c, att_c;
+  std::vector<P> strm_buf, term_buf;
+
+  void init(int S, int E, int NT, int NA, int n_stream, int n_terminal) {
+    const P zero(0.0);
+    const P one(1.0);
+    D.assign(S, zero);
+    PV.assign(S, zero);
+    PI.assign(S, zero);
+    LS.assign(S, zero);
+    tot.assign(S, zero);
+    em.assign(S, zero);
+    tf.assign(S, one);
+    mf.assign(S, one);
+    ptotal.assign(S, zero);
+    ptf.assign(S, one);
+    dh.assign(std::max(1, E), zero);
+    ph.assign(std::max(1, E), zero);
+    exit_sum.assign(std::max(1, E), zero);
+    chained.assign(std::max(1, E), zero);
+    raw.assign(S, zero);
+    surv_in.assign(S, zero);
+    next0.assign(S, zero);
+    next1.assign(S, zero);
+    task_c.assign(std::max(1, NT), zero);
+    att_c.assign(std::max(1, NA), zero);
+    strm_buf.assign(std::max(1, n_stream), zero);
+    term_buf.assign(std::max(1, n_terminal), zero);
+  }
+
+  void reset_for_pack() {
+    const P zero(0.0);
+    const P one(1.0);
+    std::fill(D.begin(), D.end(), zero);
+    std::fill(LS.begin(), LS.end(), zero);
+    std::fill(tot.begin(), tot.end(), zero);
+    std::fill(em.begin(), em.end(), zero);
+    std::fill(tf.begin(), tf.end(), one);
+    std::fill(mf.begin(), mf.end(), one);
+    std::fill(ptotal.begin(), ptotal.end(), zero);
+    std::fill(ptf.begin(), ptf.end(), one);
+    std::fill(dh.begin(), dh.end(), zero);
+    std::fill(ph.begin(), ph.end(), zero);
+    std::fill(exit_sum.begin(), exit_sum.end(), zero);
+    std::fill(chained.begin(), chained.end(), zero);
+    std::fill(strm_buf.begin(), strm_buf.end(), zero);
+    std::fill(term_buf.begin(), term_buf.end(), zero);
+  }
+};
+
+template <int W, bool Partial = false, class Expr>
+SM_INLINE smkov::simd::pack<W> eval_expr_pack(const Expr& e, int b_base, int valid, int n) {
   using P = smkov::simd::pack<W>;
   P sum(0.0);
   for (const auto& term : e.terms) {
@@ -128,14 +186,15 @@ SM_INLINE smkov::simd::pack<W> eval_expr_pack(const Expr& e, int b_base, int n) 
       const std::size_t n_off = static_cast<std::size_t>(n) * static_cast<std::size_t>(f.sn);
       if (f.sb == 0) {
         prod = prod * P(f.p[n_off]);
-      } else if (f.sb == 1) {
+      } else if (!Partial && f.sb == 1) {
         prod = prod * P::load(f.p + static_cast<std::size_t>(b_base) + n_off);
       } else {
         double tmp[W];
-        const std::size_t base =
-            static_cast<std::size_t>(b_base) * static_cast<std::size_t>(f.sb) + n_off;
-        for (int l = 0; l < W; ++l)
-          tmp[l] = f.p[base + static_cast<std::size_t>(l) * static_cast<std::size_t>(f.sb)];
+        const std::size_t sb = static_cast<std::size_t>(f.sb);
+        for (int l = 0; l < W; ++l) {
+          const int lb = b_base + (Partial ? (l < valid ? l : (valid - 1)) : l);
+          tmp[l] = f.p[static_cast<std::size_t>(lb) * sb + n_off];
+        }
         prod = prod * P::load(tmp);
       }
     }
@@ -144,13 +203,11 @@ SM_INLINE smkov::simd::pack<W> eval_expr_pack(const Expr& e, int b_base, int n) 
   return sum;
 }
 
-template <int W, class SolverT>
-SM_INLINE void solve_pack_impl(SolverT& s, int b_base) {
+template <int W, bool Partial, class SolverT>
+SM_INLINE void solve_pack_impl(SolverT& s, int b_base, int valid, MarkovSoaScratch<W>& sc) {
   using P = smkov::simd::pack<W>;
   const int S = s.S;
-  const int E = static_cast<int>(s.exits.size());
   const int NT = static_cast<int>(s.tasks.size());
-  const int NA = static_cast<int>(s.atts.size());
   const int N = s.N;
   const int R = s.R;
   const int rec_every = s.rec_every;
@@ -161,21 +218,38 @@ SM_INLINE void solve_pack_impl(SolverT& s, int b_base) {
   const P half(0.5);
   const std::size_t T_rec = static_cast<std::size_t>(R) + 1u;
   const std::size_t B_sz = static_cast<std::size_t>(s.B);
+  const int n_store = Partial ? valid : W;
 
-  std::vector<P> D(S, zero), PV(S, zero), PI(S, zero), LS(S, zero);
-  std::vector<P> tot(S, zero), em(S, zero), tf(S, P(1.0)), mf(S, P(1.0));
-  std::vector<P> ptotal(S, zero), ptf(S, P(1.0));
-  std::vector<P> dh(std::max(1, E), zero), ph(std::max(1, E), zero);
-  std::vector<P> exit_sum(std::max(1, E), zero), chained(std::max(1, E), zero);
-  std::vector<P> raw(S, zero), surv_in(S, zero), next0(S, zero), next1(S, zero);
-  std::vector<P> task_c(std::max(1, NT), zero), att_c(std::max(1, NA), zero);
-  std::vector<P> strm_buf(std::max(1, s.n_stream), zero);
-  std::vector<P> term_buf(std::max(1, s.n_terminal), zero);
+  sc.reset_for_pack();
+  auto& D = sc.D;
+  auto& PV = sc.PV;
+  auto& PI = sc.PI;
+  auto& LS = sc.LS;
+  auto& tot = sc.tot;
+  auto& em = sc.em;
+  auto& tf = sc.tf;
+  auto& mf = sc.mf;
+  auto& ptotal = sc.ptotal;
+  auto& ptf = sc.ptf;
+  auto& dh = sc.dh;
+  auto& ph = sc.ph;
+  auto& exit_sum = sc.exit_sum;
+  auto& chained = sc.chained;
+  auto& raw = sc.raw;
+  auto& surv_in = sc.surv_in;
+  auto& next0 = sc.next0;
+  auto& next1 = sc.next1;
+  auto& task_c = sc.task_c;
+  auto& att_c = sc.att_c;
+  auto& strm_buf = sc.strm_buf;
+  auto& term_buf = sc.term_buf;
 
   for (int i = 0; i < S; ++i) {
     double init_v[W];
-    for (int l = 0; l < W; ++l)
-      init_v[l] = s.init0[static_cast<std::size_t>(b_base + l) * S + i];
+    for (int l = 0; l < W; ++l) {
+      const int lb = b_base + (Partial ? (l < valid ? l : (valid - 1)) : l);
+      init_v[l] = s.init0[static_cast<std::size_t>(lb) * S + i];
+    }
     PI[i] = P::load(init_v);
     PV[i] = PI[i];
   }
@@ -190,7 +264,7 @@ SM_INLINE void solve_pack_impl(SolverT& s, int b_base) {
       PV[i].store(p_pt);
       dn.store(p_dn);
       const std::size_t state_off = static_cast<std::size_t>(i) * T_rec * B_sz;
-      for (int l = 0; l < W; ++l) {
+      for (int l = 0; l < n_store; ++l) {
         const std::size_t idx = state_off + static_cast<std::size_t>(b_base + l) * T_rec + r_off;
         if (rec_mask & 1)
           s.rec_ptr[0][idx] = p_tot[l];
@@ -217,7 +291,7 @@ SM_INLINE void solve_pack_impl(SolverT& s, int b_base) {
       if (!sd.empty) {
         P tsum(0.0);
         for (int e : sd.exits) {
-          P v = ph_scale * eval_expr_pack<W>(s.exits[e].grid, b_base, n);
+          P v = ph_scale * eval_expr_pack<W, Partial>(s.exits[e].grid, b_base, valid, n);
           v = smkov::simd::select(v < zero, zero, v);
           dh[e] = v;
           tsum = tsum + v;
@@ -228,7 +302,7 @@ SM_INLINE void solve_pack_impl(SolverT& s, int b_base) {
       if (sd.has_point) {
         P ptsum(0.0);
         for (int e : sd.exits) {
-          P v = ph_scale * eval_expr_pack<W>(s.exits[e].point, b_base, n);
+          P v = ph_scale * eval_expr_pack<W, Partial>(s.exits[e].point, b_base, valid, n);
           v = smkov::simd::select(v < zero, zero, v);
           ph[e] = v;
           ptsum = ptsum + v;
@@ -312,28 +386,31 @@ SM_INLINE void solve_pack_impl(SolverT& s, int b_base) {
         if (tk.kind == smkov::engine::STATE_RATE) {
           if (!sd.empty) {
             const P mid = sd.exits.empty() ? D[si] : (D[si] * mf[si]);
-            c = ph_scale * mid * eval_expr_pack<W>(tk.grid, b_base, n);
+            c = ph_scale * mid * eval_expr_pack<W, Partial>(tk.grid, b_base, valid, n);
           }
           if (sd.has_point) {
             const P pmid = PI[si] * smkov::math::exp(LS[si] - half * ptotal[si]);
-            c = c + ph_scale * pmid * eval_expr_pack<W>(tk.point, b_base, n);
+            c = c + ph_scale * pmid * eval_expr_pack<W, Partial>(tk.point, b_base, valid, n);
           }
           if (!sd.empty && sd.incoming) {
-            c = c + (half * ph_scale) * surv_in[si] * eval_expr_pack<W>(tk.inflow, b_base, n);
+            c = c + (half * ph_scale) * surv_in[si] *
+                        eval_expr_pack<W, Partial>(tk.inflow, b_base, valid, n);
           }
         } else if (tk.kind == smkov::engine::TRANSITION_LUMP) {
           const int e = tk.exit;
           if (!sd.empty)
-            c = exit_sum[e] * eval_expr_pack<W>(tk.grid, b_base, n);
+            c = exit_sum[e] * eval_expr_pack<W, Partial>(tk.grid, b_base, valid, n);
           if (sd.has_point)
-            c = c + PV[si] * ph[e] * ptf[si] * eval_expr_pack<W>(tk.point, b_base, n);
+            c = c +
+                PV[si] * ph[e] * ptf[si] * eval_expr_pack<W, Partial>(tk.point, b_base, valid, n);
           if (!sd.empty && sd.incoming)
-            c = c + chained[e] * eval_expr_pack<W>(tk.chain, b_base, n);
+            c = c + chained[e] * eval_expr_pack<W, Partial>(tk.chain, b_base, valid, n);
         } else if (tk.kind == smkov::engine::SCHEDULED) {
           double mask_v[W];
           bool any = false;
           for (int l = 0; l < W; ++l) {
-            const bool hit = (tk.ev_idx[b_base + l] == n);
+            const int lb = b_base + (Partial ? (l < valid ? l : (valid - 1)) : l);
+            const bool hit = (!Partial || l < valid) && (tk.ev_idx[lb] == n);
             mask_v[l] = hit ? 1.0 : 0.0;
             if (hit)
               any = true;
@@ -341,9 +418,9 @@ SM_INLINE void solve_pack_impl(SolverT& s, int b_base) {
           if (any) {
             const P hit_m = P::load(mask_v);
             if (!sd.empty)
-              c = D[si] * eval_expr_pack<W>(tk.grid, b_base, n);
+              c = D[si] * eval_expr_pack<W, Partial>(tk.grid, b_base, valid, n);
             if (sd.has_point)
-              c = c + PV[si] * eval_expr_pack<W>(tk.point, b_base, n);
+              c = c + PV[si] * eval_expr_pack<W, Partial>(tk.point, b_base, valid, n);
             c = c * hit_m;
           }
         }
@@ -351,8 +428,8 @@ SM_INLINE void solve_pack_impl(SolverT& s, int b_base) {
       }
       smkov::detail::fold_views<P>(
           s, [&](int ti) { return task_c[ti]; },
-          [&](const auto& w) { return eval_expr_pack<W>(w, b_base, n); }, att_c.data(),
-          strm_buf.data(), term_buf.data());
+          [&](const auto& w) { return eval_expr_pack<W, Partial>(w, b_base, valid, n); },
+          att_c.data(), strm_buf.data(), term_buf.data());
     }
 
     // 4. Advance point masses & scalar densities
@@ -383,7 +460,7 @@ SM_INLINE void solve_pack_impl(SolverT& s, int b_base) {
           double sv[W];
           strm_buf[c].store(sv);
           strm_buf[c] = zero;
-          for (int l = 0; l < W; ++l) {
+          for (int l = 0; l < n_store; ++l) {
             s.stream_rec[(static_cast<std::size_t>(b_base + l) * R + r_pos) * s.n_stream + c] =
                 sv[l];
           }
@@ -396,30 +473,79 @@ SM_INLINE void solve_pack_impl(SolverT& s, int b_base) {
     for (int c = 0; c < s.n_terminal; ++c) {
       double tv[W];
       term_buf[c].store(tv);
-      for (int l = 0; l < W; ++l) {
+      for (int l = 0; l < n_store; ++l) {
         s.terminal[static_cast<std::size_t>(b_base + l) * s.n_terminal + c] = tv[l];
       }
     }
   }
 }
 
+template <int W, class SolverT, class Interrupt, class FullFn, class PartialFn>
+inline void run_packs(SolverT& s, int threads, Interrupt&& interrupt, FullFn&& full_fn,
+                      PartialFn&& partial_fn) {
+  const int n_packs = s.B / W;
+  const int rem_beg = n_packs * W;
+  const int team = std::max(1, std::min(threads, std::max(1, n_packs)));
+  std::vector<MarkovSoaScratch<W>> scratches(static_cast<std::size_t>(team));
+  const int E = static_cast<int>(s.exits.size());
+  const int NT = static_cast<int>(s.tasks.size());
+  const int NA = static_cast<int>(s.atts.size());
+  for (int t = 0; t < team; ++t) {
+    scratches[static_cast<std::size_t>(t)].init(s.S, E, NT, NA, s.n_stream, s.n_terminal);
+  }
+  const int chunk_packs = std::max(1, std::min(n_packs, std::max(team * 4, 256 / W)));
+  for (int p0 = 0; p0 < n_packs; p0 += chunk_packs) {
+    const int p1 = std::min(n_packs, p0 + chunk_packs);
+    smkov::threading::for_static(std::min(team, p1 - p0), p1 - p0, [&](int tid, int beg, int end) {
+      auto& sc = scratches[static_cast<std::size_t>(tid)];
+      for (int idx = beg; idx < end; ++idx)
+        full_fn(s, (p0 + idx) * W, sc);
+    });
+    interrupt();
+  }
+  if (rem_beg < s.B) {
+    partial_fn(s, rem_beg, s.B - rem_beg, scratches[0]);
+    interrupt();
+  }
+}
+
 template <class SolverT>
-inline void solve_pack_base(SolverT& s, int b_base) {
-  solve_pack_impl<SM_NATIVE_WIDTH>(s, b_base);
+inline void solve_pack_base(SolverT& s, int b_base, MarkovSoaScratch<SM_NATIVE_WIDTH>& sc) {
+  solve_pack_impl<SM_NATIVE_WIDTH, false>(s, b_base, SM_NATIVE_WIDTH, sc);
+}
+
+template <class SolverT>
+inline void solve_pack_partial_base(SolverT& s, int b_base, int valid,
+                                    MarkovSoaScratch<SM_NATIVE_WIDTH>& sc) {
+  solve_pack_impl<SM_NATIVE_WIDTH, true>(s, b_base, valid, sc);
 }
 
 #if SM_X86_DISPATCH
 template <class SolverT>
-__attribute__((target("avx2,fma"))) inline void solve_pack_avx2(SolverT& s, int b_base) {
-  solve_pack_impl<4>(s, b_base);
+__attribute__((target("avx2,fma"))) inline void solve_pack_avx2(SolverT& s, int b_base,
+                                                                MarkovSoaScratch<4>& sc) {
+  solve_pack_impl<4, false>(s, b_base, 4, sc);
+}
+
+template <class SolverT>
+__attribute__((target("avx2,fma"))) inline void solve_pack_partial_avx2(SolverT& s, int b_base,
+                                                                        int valid,
+                                                                        MarkovSoaScratch<4>& sc) {
+  solve_pack_impl<4, true>(s, b_base, valid, sc);
 }
 #endif
 
 #if SM_X86_AVX512_DISPATCH
 template <class SolverT>
-__attribute__((target("avx512f,avx512dq,avx512vl,fma"))) inline void solve_pack_avx512(SolverT& s,
-                                                                                       int b_base) {
-  solve_pack_impl<8>(s, b_base);
+__attribute__((target("avx512f,avx512dq,avx512vl,fma"))) inline void solve_pack_avx512(
+    SolverT& s, int b_base, MarkovSoaScratch<8>& sc) {
+  solve_pack_impl<8, false>(s, b_base, 8, sc);
+}
+
+template <class SolverT>
+__attribute__((target("avx512f,avx512dq,avx512vl,fma"))) inline void solve_pack_partial_avx512(
+    SolverT& s, int b_base, int valid, MarkovSoaScratch<8>& sc) {
+  solve_pack_impl<8, true>(s, b_base, valid, sc);
 }
 #endif
 #endif  // SM_HAVE_SIMD
@@ -446,37 +572,22 @@ inline bool eligible(const SolverT& s, bool has_compiled_kernel) {
 template <class SolverT, class Interrupt>
 inline void solve_parallel(SolverT& s, int threads, Interrupt&& interrupt) {
 #if SM_HAVE_SIMD
-  int width = SM_NATIVE_WIDTH;
-  void (*pack_fn)(SolverT&, int) = &detail::solve_pack_base<SolverT>;
 #if SM_X86_AVX512_DISPATCH
   if (smkov::detail::cpu_has_avx512()) {
-    width = 8;
-    pack_fn = &detail::solve_pack_avx512<SolverT>;
-  } else
+    detail::run_packs<8>(s, threads, interrupt, &detail::solve_pack_avx512<SolverT>,
+                         &detail::solve_pack_partial_avx512<SolverT>);
+    return;
+  }
 #endif
 #if SM_X86_DISPATCH
-      if (smkov::detail::cpu_has_avx2_fma()) {
-    width = 4;
-    pack_fn = &detail::solve_pack_avx2<SolverT>;
+  if (smkov::detail::cpu_has_avx2_fma()) {
+    detail::run_packs<4>(s, threads, interrupt, &detail::solve_pack_avx2<SolverT>,
+                         &detail::solve_pack_partial_avx2<SolverT>);
+    return;
   }
 #endif
-  const int n_packs = s.B / width;
-  const int rem_beg = n_packs * width;
-  const int team = std::max(1, std::min(threads, std::max(1, n_packs)));
-  const int chunk_packs = std::max(1, std::min(n_packs, std::max(team * 4, 256 / width)));
-  for (int p0 = 0; p0 < n_packs; p0 += chunk_packs) {
-    const int p1 = std::min(n_packs, p0 + chunk_packs);
-    smkov::threading::for_static(std::min(team, p1 - p0), p1 - p0, [&](int, int beg, int end) {
-      for (int idx = beg; idx < end; ++idx)
-        pack_fn(s, (p0 + idx) * width);
-    });
-    interrupt();
-  }
-  if (rem_beg < s.B) {
-    s.ensure_generic(1);
-    for (int b = rem_beg; b < s.B; ++b)
-      s.solve_one(b, 0);
-  }
+  detail::run_packs<SM_NATIVE_WIDTH>(s, threads, interrupt, &detail::solve_pack_base<SolverT>,
+                                     &detail::solve_pack_partial_base<SolverT>);
 #else
   (void)s;
   (void)threads;
