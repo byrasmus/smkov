@@ -136,15 +136,12 @@ SM_INLINE bool with_binary_op(Op op, const Use& use) {
   }
 }
 
-// The fused products. A double uses std::fma(); a pack is fused by the
-// compiler where the target has FMA instructions.
+// Multiply-accumulate ops use the same contraction rule for both scalar double
+// and SIMD pack<W> so body and tail stay bit-identical on every ISA build.
 struct MulAdd {
   template <class R>
   SM_INLINE R operator()(const R& a, const R& b, const R& c) const {
     return a * b + c;
-  }
-  SM_INLINE double operator()(const double& a, const double& b, const double& c) const {
-    return std::fma(a, b, c);
   }
 };
 struct MulSub {
@@ -152,17 +149,11 @@ struct MulSub {
   SM_INLINE R operator()(const R& a, const R& b, const R& c) const {
     return a * b - c;
   }
-  SM_INLINE double operator()(const double& a, const double& b, const double& c) const {
-    return std::fma(a, b, -c);
-  }
 };
 struct NegMulAdd {
   template <class R>
   SM_INLINE R operator()(const R& a, const R& b, const R& c) const {
     return c - a * b;
-  }
-  SM_INLINE double operator()(const double& a, const double& b, const double& c) const {
-    return std::fma(-a, b, c);
   }
 };
 
@@ -246,7 +237,7 @@ inline void run_prologue_bc(const BytecodeView& bc, double t_scalar, const doubl
         const double* pbase = par + static_cast<std::ptrdiff_t>(par[par_head_base + par_idx]);
         double acc = (init_slot >= 0) ? sval[init_slot] : 0.0;
         for (int j = 0; j < len; ++j) {
-          acc = std::fma(sval[static_cast<int>(args[j])], pbase[static_cast<int>(offs[j])], acc);
+          acc = acc + sval[static_cast<int>(args[j])] * pbase[static_cast<int>(offs[j])];
         }
         sval[dst] = acc;
         break;

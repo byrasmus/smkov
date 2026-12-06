@@ -326,10 +326,10 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
             double a0 = inits[0], a1 = inits[1], a2 = inits[2], a3 = inits[3];
             for (int j = 0; j < len; ++j) {
               const double xv = aps[j][k];
-              a0 = std::fma(xv, w0[j], a0);
-              a1 = std::fma(xv, w1[j], a1);
-              a2 = std::fma(xv, w2[j], a2);
-              a3 = std::fma(xv, w3[j], a3);
+              a0 = a0 + xv * w0[j];
+              a1 = a1 + xv * w1[j];
+              a2 = a2 + xv * w2[j];
+              a3 = a3 + xv * w3[j];
             }
             dps[0][k] = a0;
             dps[1][k] = a1;
@@ -368,7 +368,7 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
           for (; kg < m; ++kg) {
             double acc = init_v;
             for (int j = 0; j < len; ++j) {
-              acc = std::fma(aps[j][kg], wg[j], acc);
+              acc = acc + aps[j][kg] * wg[j];
             }
             dg[kg] = acc;
           }

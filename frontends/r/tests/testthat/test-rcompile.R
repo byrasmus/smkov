@@ -396,3 +396,41 @@ test_that("sm_r supports -0.0, chained assignments, if/else locals, constant ind
   r_dag_r <- withr::with_options(list(smkov.auto_r = FALSE), solve_model(m_dag, "a", 2, 4))
   expect_tree_equal(r_dag$probability, r_dag_r$probability, tol = 1e-12)
 })
+
+test_that("external C++ sm_r() path preserves three-valued NaN semantics", {
+  skip_on_cran()
+  skip_if_not(has_compiler(), "no C++ toolchain")
+  cache <- withr::local_tempdir()
+  withr::local_options(smkov.cpp_cache = cache, smkov.ir_jit = "off", smkov.hints = FALSE)
+
+  ss <- state_space(c("a", "b"), "a -> b")
+  check_nan_abort <- function(fn, params = list()) {
+    m <- build_model(ss, transitions = list("a -> b" = sm_r(fn)))
+    expect_error(
+      solve_model(m, "a", 2, 4, params = params),
+      "The solve produced non-finite values in",
+      fixed = TRUE
+    )
+  }
+
+  # Vector comparison + ifelse, !, &, | with intermediate NaN from log(t - 0.5)
+  check_nan_abort(function(t) ifelse(log(t - 0.5) > 0, 0.02, 0.01))
+  check_nan_abort(function(t) 0.01 + 0.01 * as.numeric(!(log(t - 0.5) > 0)))
+  check_nan_abort(function(t) 0.01 + 0.01 * as.numeric((log(t - 0.5) > 0) & (t >= 0)))
+  check_nan_abort(function(t) 0.01 + 0.01 * as.numeric((log(t - 0.5) > 0) | (t < 0)))
+
+  # Lazy uniform if/else with branch-exclusive ops and NaN condition from log(flag)
+  f_lazy <- function(t, d, flag) {
+    ifelse(log(flag) > 0, 0.01 + 0.01 * log1p(d), 0.01 + 0.01 * exp(-t))
+  }
+  check_nan_abort(f_lazy, params = list(flag = -1.0))
+
+  # Finite inputs match JIT and R within 1e-12.
+  m_ok <- build_model(ss, transitions = list("a -> b" = sm_r(f_lazy)))
+  r_cpp <- solve_model(m_ok, "a", 2, 4, params = list(flag = 2.0))
+  r_jit <- withr::with_options(
+    list(smkov.ir_jit = "on"),
+    solve_model(m_ok, "a", 2, 4, params = list(flag = 2.0))
+  )
+  expect_tree_equal(r_cpp$probability, r_jit$probability, tol = 1e-12)
+})

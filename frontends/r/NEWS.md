@@ -1,5 +1,11 @@
 # smkov (development version)
 
+- External C++ code generated for `sm_r()` (such as `sm_precompile()` and
+  `options(smkov.ir_jit = "off")`) now preserves R's three-valued `NaN`
+  semantics for comparisons, logical operators, and `ifelse()` (including lazy
+  uniform branches), matching the JIT, bytecode, and OpenCL backends.
+- Scalar `pow()` and bytecode scalar tails for `OP_FMA`/`OP_DOT_SPAN` now match
+  the SIMD body bit-for-bit across lane positions and instruction-set widths.
 - `sm_glm()` now validates response bounds for `stats::quasi()` variance
   functions (`"mu(1-mu)"`, `"mu"`, `"mu^2"`, `"mu^3"`, and `"mu^p"`) before
   fitting instead of silently fitting out-of-domain responses.

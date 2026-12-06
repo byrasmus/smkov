@@ -13,6 +13,7 @@
 
 #include <smkov/plugin.h>
 
+#include <cmath>
 #include <limits>
 
 namespace sm_r_ops {
@@ -53,8 +54,9 @@ SM_INLINE R intdiv(const R& a, const R& b) {
   return select(b == 0.0, q, floor(q) + floor(tmp / b));
 }
 // Comparisons, logical operators and ifelse() as in R for doubles that hold
-// TRUE as 1, FALSE as 0 and NA as NaN. Generated kernels reject missing values
-// and test them away; the evaluators that run in R's place keep them.
+// TRUE as 1, FALSE as 0 and NA as NaN. All IR backends (JIT, bytecode,
+// OpenCL and emitted C++) route through these helpers so missing values
+// propagate identically everywhere.
 template <class R>
 SM_INLINE R missing() {
   return R(std::numeric_limits<double>::quiet_NaN());

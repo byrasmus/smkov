@@ -290,6 +290,103 @@ SM_INLINE double sincos_impl(double x, int which) {
   return sincos_fast(x, which);
 }
 
+// Double-double helpers for extended-precision pow(a, b) = exp(b * log(a)).
+// Splitting the significand by bitwise masking (26 + 27 bits) is immune to
+// FMA contraction and never overflows. Shared across scalar double and SIMD
+// pack<W> so pow() is bit-identical across lane positions and widths.
+template <class T>
+SM_INLINE void two_sum(const T& a, const T& b, T& s, T& e) {
+  s = a + b;
+  const T bb = s - a;
+  e = (a - (s - bb)) + (b - bb);
+}
+
+template <class T>
+SM_INLINE void quick_two_sum(const T& a, const T& b, T& s, T& e) {
+  s = a + b;
+  e = b - (s - a);
+}
+
+template <class T>
+SM_INLINE void split_f64(const T& a, T& hi, T& lo) {
+  hi = bits_to<T>(to_bits(a) & static_cast<uint64_t>(0xfffffffff8000000ULL));
+  lo = a - hi;
+}
+
+template <class T>
+SM_INLINE void two_prod(const T& a, const T& b, T& p, T& e) {
+  p = a * b;
+  T ah;
+  T al;
+  T bh;
+  T bl;
+  split_f64(a, ah, al);
+  split_f64(b, bh, bl);
+  e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+}
+
+// Extended-precision log(x) = hi + lo for normal positive finite x.
+template <class T>
+SM_INLINE void log_dd(const T& x, T& hi, T& lo) {
+  typedef typename traits<T>::bits B;
+  const B u = to_bits(x) + kLogOffsetBits;
+  const T k = bits_to<T>((u >> 52) | kTwo52Bits) - kTwo52PlusBias;
+  const T m = bits_to<T>((u & kMantissaMask) + kSqrtHalfBits);
+  const T f = m - 1.0;
+  // s + s_lo = f / (2 + f) with a single division: the residual is O(1e-17), so
+  // a 3-term reciprocal of (2 + f) preserves 58+ bits without a second divide.
+  const T s = f / (2.0 + f);
+  T sf_hi;
+  T sf_lo;
+  two_prod(s, f, sf_hi, sf_lo);
+  const T u2 = 0.5 * f;
+  const T s_lo = ((f - 2.0 * s) - sf_hi - sf_lo) * (0.5 * (1.0 - u2 + u2 * u2));
+  const T z = s * s;
+  const T w = z * z;
+  const T t1 = w * (kLg2 + w * (kLg4 + w * kLg6));
+  const T t2 = z * (kLg1 + w * (kLg3 + w * (kLg5 + w * kLg7)));
+  const T poly = s * (t2 + t1);
+  // k is an integer in [-1022, 1023] and kLn2Hi has 21 trailing zero bits, so
+  // k * kLn2Hi is exact.
+  const T kh_hi = k * kLn2Hi;
+  const T kh_lo = k * kLn2Lo;
+  T s1;
+  T e1;
+  T s2;
+  T e2;
+  two_sum(kh_hi, 2.0 * s, s1, e1);
+  two_sum(s1, poly, s2, e2);
+  quick_two_sum(s2, (e1 + e2) + (kh_lo + 2.0 * s_lo), hi, lo);
+}
+
+// exp(hi + lo) folding the low correction directly into the reduced remainder.
+template <class T>
+SM_INLINE T exp_dd(const T& hi, const T& lo) {
+  const T k = rint(hi * kInvLn2);
+  T r = hi - k * kLn2Hi;
+  r = (r - k * kLn2Lo) + lo;
+  const T r2 = r * r;
+  return exp_finish((r + r2 * exp_tail(r, r2)) + 1.0, k, hi);
+}
+
+SM_INLINE double pow_impl(double a, double b) {
+  double lhi;
+  double llo;
+  log_dd(a, lhi, llo);
+  double phi;
+  double plo;
+  two_prod(b, lhi, phi, plo);
+  plo = plo + b * llo;
+  double shi;
+  double slo;
+  quick_two_sum(phi, plo, shi, slo);
+  const bool ok = (a >= kMinNormal) && (a <= kMaxFinite) && (abs_impl(b) <= kMaxFinite) &&
+                  (shi > -708.0) && (shi < 709.0);
+  if (__builtin_expect(!ok, 0))
+    return std::pow(a, b);
+  return exp_dd(shi, slo);
+}
+
 #if SM_HAVE_SIMD
 // Rare arguments: evaluate the flagged lanes out of line with the scalar
 // function so the hot SIMD path keeps zero stack spills and low register use.
@@ -369,89 +466,6 @@ SM_INLINE simd::pack<W> sincos_impl(const simd::pack<W>& x, int which) {
   // huge, infinite or NaN arguments
   replace_cold_lanes(res, x, ok, which == 0 ? &scalar_sin : &scalar_cos);
   return res;
-}
-
-// Double-double helpers for extended-precision pow(a, b) = exp(b * log(a)).
-// Splitting the significand by bitwise masking (26 + 27 bits) is immune to
-// FMA contraction and never overflows.
-template <int W>
-SM_INLINE void two_sum(const simd::pack<W>& a, const simd::pack<W>& b, simd::pack<W>& s,
-                       simd::pack<W>& e) {
-  s = a + b;
-  const simd::pack<W> bb = s - a;
-  e = (a - (s - bb)) + (b - bb);
-}
-
-template <int W>
-SM_INLINE void quick_two_sum(const simd::pack<W>& a, const simd::pack<W>& b, simd::pack<W>& s,
-                             simd::pack<W>& e) {
-  s = a + b;
-  e = b - (s - a);
-}
-
-template <int W>
-SM_INLINE void split_f64(const simd::pack<W>& a, simd::pack<W>& hi, simd::pack<W>& lo) {
-  hi = bits_to<simd::pack<W>>(to_bits(a) & static_cast<uint64_t>(0xfffffffff8000000ULL));
-  lo = a - hi;
-}
-
-template <int W>
-SM_INLINE void two_prod(const simd::pack<W>& a, const simd::pack<W>& b, simd::pack<W>& p,
-                        simd::pack<W>& e) {
-  p = a * b;
-  simd::pack<W> ah;
-  simd::pack<W> al;
-  simd::pack<W> bh;
-  simd::pack<W> bl;
-  split_f64(a, ah, al);
-  split_f64(b, bh, bl);
-  e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
-}
-
-// Extended-precision log(x) = hi + lo for normal positive finite x.
-template <int W>
-SM_INLINE void log_dd(const simd::pack<W>& x, simd::pack<W>& hi, simd::pack<W>& lo) {
-  typedef simd::pack<W> P;
-  typedef typename traits<P>::bits B;
-  const B u = to_bits(x) + kLogOffsetBits;
-  const P k = bits_to<P>((u >> 52) | kTwo52Bits) - kTwo52PlusBias;
-  const P m = bits_to<P>((u & kMantissaMask) + kSqrtHalfBits);
-  const P f = m - 1.0;
-  // s + s_lo = f / (2 + f) with a single division: the residual is O(1e-17), so
-  // a 3-term reciprocal of (2 + f) preserves 58+ bits without a second divide.
-  const P s = f / (2.0 + f);
-  P sf_hi;
-  P sf_lo;
-  two_prod(s, f, sf_hi, sf_lo);
-  const P u2 = 0.5 * f;
-  const P s_lo = ((f - 2.0 * s) - sf_hi - sf_lo) * (0.5 * (1.0 - u2 + u2 * u2));
-  const P z = s * s;
-  const P w = z * z;
-  const P t1 = w * (kLg2 + w * (kLg4 + w * kLg6));
-  const P t2 = z * (kLg1 + w * (kLg3 + w * (kLg5 + w * kLg7)));
-  const P poly = s * (t2 + t1);
-  // k is an integer in [-1022, 1023] and kLn2Hi has 21 trailing zero bits, so
-  // k * kLn2Hi is exact.
-  const P kh_hi = k * kLn2Hi;
-  const P kh_lo = k * kLn2Lo;
-  P s1;
-  P e1;
-  P s2;
-  P e2;
-  two_sum(kh_hi, 2.0 * s, s1, e1);
-  two_sum(s1, poly, s2, e2);
-  quick_two_sum(s2, (e1 + e2) + (kh_lo + 2.0 * s_lo), hi, lo);
-}
-
-// exp(hi + lo) folding the low correction directly into the reduced remainder.
-template <int W>
-SM_INLINE simd::pack<W> exp_dd(const simd::pack<W>& hi, const simd::pack<W>& lo) {
-  typedef simd::pack<W> P;
-  const P k = rint(hi * kInvLn2);
-  P r = hi - k * kLn2Hi;
-  r = (r - k * kLn2Lo) + lo;
-  const P r2 = r * r;
-  return exp_finish((r + r2 * exp_tail(r, r2)) + 1.0, k, hi);
 }
 
 template <int W>

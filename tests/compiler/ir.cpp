@@ -806,6 +806,160 @@ int main() {
         }
       }
     }
+
+    // (h) to_cpp() emits sm_r_ops three-valued NaN helpers for comparisons,
+    // logical ops, inline ifelse, and lazy uniform if/else.
+    {
+      ir::Graph ng;
+      const int nd = ng.add("leaf", {}, none, "d");
+      const int nflag = ng.add("leaf", {}, none, "flag");
+      const int gt = ng.add(">", {nd, ng.add("const", {}, 0.0)});
+      const int lnot = ng.add("not", {gt});
+      const int land = ng.add("&", {gt, ng.add("const", {}, 1.0)});
+      const int lor = ng.add("|", {lnot, ng.add("const", {}, 0.0)});
+      const int vec_if = ng.add("ifelse", {land, lor, ng.add("const", {}, 2.0)});
+      const int scal_cond = ng.add(">", {nflag, ng.add("const", {}, 0.0)});
+      const int scal_if = ng.add("ifelse", {scal_cond, ng.add("const", {}, 1.0), vec_if});
+      ir::Trace ntr{ng, {scal_if}, {}};
+      const ir::Cpp nc = ir::to_cpp(ntr, scal_if, {"d", "flag"});
+      check(nc.code.find("sm_r_ops::compared<") != std::string::npos,
+            "to_cpp emits sm_r_ops::compared for comparisons");
+      check(nc.code.find("sm_r_ops::logical_not<") != std::string::npos,
+            "to_cpp emits sm_r_ops::logical_not for !");
+      check(nc.code.find("sm_r_ops::logical_and<") != std::string::npos,
+            "to_cpp emits sm_r_ops::logical_and for &");
+      check(nc.code.find("sm_r_ops::logical_or<") != std::string::npos,
+            "to_cpp emits sm_r_ops::logical_or for |");
+      check(nc.code.find("sm_r_ops::ifelse<") != std::string::npos,
+            "to_cpp emits sm_r_ops::ifelse for vector ifelse");
+      check(nc.code.find("std::isnan(") != std::string::npos &&
+                nc.code.find("sm_r_ops::missing<") != std::string::npos,
+            "to_cpp emits NaN guard for scalar-condition ifelse");
+      check(nc.code.find("indicator(") == std::string::npos,
+            "to_cpp does not emit raw NaN-dropping indicator()");
+
+      ir::Graph lg;
+      const int lt = lg.add("leaf", {}, none, "t");
+      const int ld = lg.add("leaf", {}, none, "d");
+      const int lf = lg.add("leaf", {}, none, "flag");
+      const int lcond = lg.add(">", {lf, lg.add("const", {}, 0.0)});
+      const int lyes = lg.add("log1p", {ld});
+      const int lno = lg.add("exp", {lt});
+      const int lout = lg.add("ifelse", {lcond, lyes, lno});
+      ir::Trace ltr{lg, {lout}, {}};
+      const ir::Cpp lc = ir::to_cpp(ltr, lout, {"t", "d", "flag"});
+      check(lc.conditional && lc.code.find("if (std::isnan(") != std::string::npos &&
+                lc.code.find("sm_r_ops::missing<") != std::string::npos &&
+                lc.code.find("} else if (") != std::string::npos,
+            "to_cpp lazy uniform ifelse checks std::isnan before branching");
+    }
+
+    // (i) Scalar pow(double, double) matches SIMD pow_impl bit-for-bit across
+    // all lane positions and preserves std::pow edge-case semantics.
+    {
+      const double exp_val = 1.37;
+      ir::Graph pg;
+      const int pd = pg.add("leaf", {}, none, "d");
+      const int pout = pg.add("^", {pd, pg.add("const", {}, exp_val)});
+      const auto prog = smkov::jit::compile(pg, pout, {}, {}, false);
+      check(prog && prog->ok(), "pow graph compiles to bytecode");
+      if (prog && prog->ok()) {
+        const auto params = make_par({}, &prog->bytecode());
+        const double dummy = 0.0;
+        int pow_mismatches = 0;
+        for (int bi = 0; bi < 16; ++bi) {
+          const double base_val = 1.07 + 0.13 * bi;
+          const double scalar_ref = smkov::math::pow(base_val, exp_val);
+          for (int len : {1, 3, 5, 9}) {
+            std::vector<double> ds(static_cast<std::size_t>(len), base_val);
+            std::vector<double> out(static_cast<std::size_t>(len), 0.0);
+            prog->row_fn()(0.0, ds.data(), len, &dummy, params.data(), out.data());
+            for (int k = 0; k < len; ++k) {
+              if (std::memcmp(&out[static_cast<std::size_t>(k)], &scalar_ref, sizeof(double)) != 0)
+                ++pow_mismatches;
+            }
+          }
+        }
+        check(pow_mismatches == 0, "OP_POW is bit-identical across SIMD body and scalar tail");
+      }
+      // Special values match std::pow.
+      const double inf = std::numeric_limits<double>::infinity();
+      const double nan = std::numeric_limits<double>::quiet_NaN();
+      const std::pair<double, double> edges[] = {
+          {0.0, 2.0},     {-0.0, 3.0}, {-2.0, 3.0}, {-2.0, 0.5}, {1e-310, 0.5},
+          {1.0, nan},     {nan, 0.0},  {inf, -1.0}, {-inf, 3.0}, {2.0, 2000.0},
+          {2.0, -2000.0}, {1.5, 0.0},  {0.0, -1.0}, {nan, 2.0},
+      };
+      for (const auto& [a, b] : edges) {
+        const double got = smkov::math::pow(a, b);
+        const double want = std::pow(a, b);
+        if (std::isnan(want)) {
+          check(std::isnan(got), "scalar pow special value preserves NaN");
+        } else {
+          check(got == want && std::signbit(got) == std::signbit(want),
+                "scalar pow special value matches std::pow");
+        }
+      }
+    }
+
+    // (j) OP_FMA and OP_DOT_SPAN produce bit-identical results across SIMD body
+    // and scalar tail even on non-FMA builds (-DSMKOV_NO_DISPATCH).
+    {
+      // (1 + 2^-27) * (1 - 2^-27) - 1 is 0.0 unfused vs -2^-54 under std::fma.
+      const double x_val = 1.0 + std::ldexp(1.0, -27);
+      const double w_val = 1.0 - std::ldexp(1.0, -27);
+      const double dummy = 0.0;
+
+      // OP_FMA: d * w + (-1.0)
+      {
+        ir::Graph fg;
+        const int fd = fg.add("leaf", {}, none, "d");
+        const int prod = fg.add("*", {fd, fg.add("const", {}, w_val)});
+        const int fout = fg.add("+", {prod, fg.add("const", {}, -1.0)});
+        const auto prog = smkov::jit::compile(fg, fout, {}, {}, false);
+        check(prog && prog->ok(), "OP_FMA graph compiles to bytecode");
+        if (prog && prog->ok()) {
+          const auto params = make_par({}, &prog->bytecode());
+          for (int len : {5, 33}) {
+            std::vector<double> ds(static_cast<std::size_t>(len), x_val);
+            std::vector<double> out(static_cast<std::size_t>(len), 0.0);
+            prog->row_fn()(0.0, ds.data(), len, &dummy, params.data(), out.data());
+            for (int k = 1; k < len; ++k) {
+              check(std::memcmp(&out[static_cast<std::size_t>(k)], &out[0], sizeof(double)) == 0,
+                    "OP_FMA is bit-identical across SIMD body and scalar tail");
+            }
+          }
+        }
+      }
+
+      // OP_DOT_SPAN: dot([t, d, d, d, d], w[1..5]) with t = -1.0 and w = [1.0, w_val, 0, 0, 0]
+      {
+        ir::Graph dg;
+        const int dt = dg.add("leaf", {}, none, "t");
+        const int dd = dg.add("leaf", {}, none, "d");
+        const int w1 = dg.add("leaf", {}, none, "w[1]");
+        const int w2 = dg.add("leaf", {}, none, "w[2]");
+        const int w3 = dg.add("leaf", {}, none, "w[3]");
+        const int w4 = dg.add("leaf", {}, none, "w[4]");
+        const int w5 = dg.add("leaf", {}, none, "w[5]");
+        const int dout = dg.add("dot", {dt, dd, dd, dd, dd, w1, w2, w3, w4, w5});
+        const auto prog = smkov::jit::compile(dg, dout, {}, {"w"}, false);
+        check(prog && prog->ok(), "OP_DOT_SPAN graph compiles to bytecode");
+        if (prog && prog->ok()) {
+          const std::vector<std::vector<double>> pvals{{1.0, w_val, 0.0, 0.0, 0.0}};
+          const auto params = make_par(pvals, &prog->bytecode());
+          for (int len : {5, 33}) {
+            std::vector<double> ds(static_cast<std::size_t>(len), x_val);
+            std::vector<double> out(static_cast<std::size_t>(len), 0.0);
+            prog->row_fn()(-1.0, ds.data(), len, &dummy, params.data(), out.data());
+            for (int k = 1; k < len; ++k) {
+              check(std::memcmp(&out[static_cast<std::size_t>(k)], &out[0], sizeof(double)) == 0,
+                    "OP_DOT_SPAN is bit-identical across SIMD body and scalar tail");
+            }
+          }
+        }
+      }
+    }
   }
 
   if (failures == 0)
