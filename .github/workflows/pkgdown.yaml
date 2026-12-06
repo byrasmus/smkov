@@ -34,6 +34,15 @@ jobs:
       - name: Build pkgdown site
         working-directory: frontends/r
         run: Rscript -e "pkgdown::build_site_github_pages(new_process = FALSE, install = FALSE)"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: frontends/python/pyproject.toml
+      - name: Build Python documentation
+        run: |
+          python -m pip install pdoc ./frontends/python
+          python -m pdoc -o frontends/r/docs/python smkov
       - name: Verify published pages and links
         run: Rscript --vanilla tests/docs/check-site.R frontends/r/docs
       - uses: actions/upload-pages-artifact@v3
