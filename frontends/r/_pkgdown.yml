@@ -1,4 +1,4 @@
-url: https://byrasmus.github.io/smkov/
+url: https://byrasmus.github.io/smkov/r/
 
 template:
   bootstrap: 5
@@ -14,8 +14,12 @@ home:
 
 navbar:
   structure:
-    left: [intro, reference, articles, news]
+    left: [intro, reference, articles, python, news]
     right: [search, github, lightswitch]
+  components:
+    python:
+      text: Python
+      href: https://byrasmus.github.io/smkov/python/
 
 reference:
   - title: State space and topology

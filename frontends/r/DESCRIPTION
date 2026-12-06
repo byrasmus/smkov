@@ -20,7 +20,7 @@ Description: Fits transition rates from event counts and exposure using
     C++ and parallelised over individuals with 'OpenMP'.
 License: Apache License (== 2.0)
 URL: https://github.com/byrasmus/smkov,
-    https://byrasmus.github.io/smkov/
+    https://byrasmus.github.io/smkov/r/
 BugReports: https://github.com/byrasmus/smkov/issues
 Encoding: UTF-8
 Depends: R (>= 4.3.0)
