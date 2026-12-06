@@ -82,10 +82,21 @@ inline WorkloadShape inspect_workload(const smkov::Solver& s, const IrRegistry* 
   out_doubles += static_cast<std::size_t>(s.n_terminal);
   w.per_ind_output_bytes = out_doubles * sizeof(double);
 
+  auto bucket_u64 = [](std::uint64_t v) -> std::uint64_t {
+    if (v == 0)
+      return 0;
+    std::uint64_t b = 16;
+    while (b < v && b < (1ULL << 40))
+      b <<= 1;
+    return b;
+  };
   std::ostringstream sig;
   sig << s.S << ":" << s.Wt << ":" << s.Kr << ":" << s.has_tail << ":" << w.shared_states << ":"
       << s.rec_mask << ":" << s.exits.size() << ":" << s.tasks.size() << ":" << s.n_stream << ":"
-      << s.n_terminal;
+      << s.n_terminal << ":ir" << bucket_u64(static_cast<std::uint64_t>(std::max(0, w.ir_ops)))
+      << ":tb" << bucket_u64(static_cast<std::uint64_t>(w.table_bytes / 1024u)) << ":x"
+      << tables.uses_xgb << ":u" << tables.uses_table << ":f" << w.cpu_fft_volterra << ":c"
+      << w.cohort_eligible;
   for (int i = 0; i < s.S; ++i) {
     sig << "," << s.st[i].empty << s.st[i].scalar << s.st[i].has_point << s.st[i].incoming
         << s.st[i].exits.size();

@@ -28,8 +28,8 @@ inline std::size_t round_up_multiple(std::size_t v, std::size_t mult) {
 
 inline std::size_t choose_local_size_1d(const DeviceInfo& dev, int B) {
   const std::size_t sg = std::max<std::size_t>(1, dev.subgroup_width);
-  // Target 128 on NVIDIA/Intel (good register headroom for FP64) and 128/256 on AMD wave64.
-  std::size_t target = (dev.vendor == Vendor::Amd && sg == 64) ? 128 : 128;
+  // Target 128 work-items per group for balanced register headroom across vendors.
+  std::size_t target = 128;
   if (static_cast<std::size_t>(B) < target) {
     target = std::max(sg, round_up_multiple(static_cast<std::size_t>(B), sg));
   }
@@ -318,19 +318,24 @@ inline ExecutionPlan choose_plan(const HostInfo& host, const DeviceInfo* gpu,
     return plan;
   }
 
-  // Consult calibration cache for this hardware + precision + workload shape.
+  // Consult calibration cache for this hardware + precision + workload shape + thread count.
   if (cache != nullptr) {
     CalibrationEntry cal;
-    const std::string key =
-        PlanCache::make_key(gpu->fingerprint(), w.structure_hash, w.B, w.N, w.Kr, prec);
+    const std::string key = PlanCache::make_key(gpu->fingerprint(), w.structure_hash, w.B, w.N,
+                                                w.Kr, prec, host.cpu_threads);
     if (cache->lookup(key, cal)) {
       if (cal.has_cpu && cal.has_gpu) {
         if (cal.gpu_ms * 1.05 < cal.cpu_ms) {
-          plan.mode =
-              force_cohort && can_cohort
-                  ? LaunchMode::GpuCohort
-                  : (force_1d ? LaunchMode::Gpu1D
-                              : (force_2d && can_2d ? LaunchMode::Gpu2DCoop : cal.best_gpu_mode));
+          LaunchMode cached_mode = cal.best_gpu_mode;
+          if (cached_mode == LaunchMode::GpuCohort && !(can_cohort && cohort_good)) {
+            cached_mode = gpu_mode;
+          } else if (cached_mode == LaunchMode::Gpu2DCoop && !can_2d) {
+            cached_mode = gpu_mode;
+          }
+          plan.mode = force_cohort && can_cohort
+                          ? LaunchMode::GpuCohort
+                          : (force_1d ? LaunchMode::Gpu1D
+                                      : (force_2d && can_2d ? LaunchMode::Gpu2DCoop : cached_mode));
           plan.local_size = (plan.mode == LaunchMode::Gpu2DCoop)
                                 ? detail::choose_local_size_2d(*gpu, w.Kr)
                                 : detail::choose_local_size_1d(*gpu, w.B);

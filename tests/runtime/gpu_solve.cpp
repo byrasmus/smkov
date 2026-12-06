@@ -369,15 +369,84 @@ void run_planner_unit_tests() {
       p_tab.mode == LaunchMode::Cpu && p_tab.reason.find("max allocation") != std::string::npos,
       "Packed tables exceeding GPU max allocation plan CPU");
 
-  // 7. Calibration cache overrides analytical model
+  // 7. Calibration cache overrides analytical model (keyed by CPU thread count)
   PlanCache cal_cache;
-  const std::string key = PlanCache::make_key(h100.fingerprint(), big_semi.structure_hash,
-                                              big_semi.B, big_semi.N, big_semi.Kr);
+  const std::string key =
+      PlanCache::make_key(h100.fingerprint(), big_semi.structure_hash, big_semi.B, big_semi.N,
+                          big_semi.Kr, Precision::Float64, host.cpu_threads);
   cal_cache.record_cpu(key, 8.0);
   cal_cache.record_gpu(key, LaunchMode::Gpu1D, 25.0);
   ExecutionPlan p_cal_cpu =
       choose_plan(host, &h100, big_semi, DevicePreference::Auto, false, false, 0, &cal_cache);
   assert_true(p_cal_cpu.mode == LaunchMode::Cpu, "Calibration cache picks measured CPU winner");
+
+  // 7b. Single-threaded CPU calibration must not poison multi-threaded selection
+  HostInfo host1 = host;
+  host1.cpu_threads = 1;
+  HostInfo host16 = host;
+  host16.cpu_threads = 16;
+  PlanCache th_cache;
+  const std::string key_1t =
+      PlanCache::make_key(h100.fingerprint(), big_semi.structure_hash, big_semi.B, big_semi.N,
+                          big_semi.Kr, Precision::Float64, 1);
+  th_cache.record_cpu(key_1t, 100.0);
+  th_cache.record_gpu(key_1t, LaunchMode::Gpu1D, 20.0);
+  ExecutionPlan p_1t =
+      choose_plan(host1, &h100, big_semi, DevicePreference::Auto, false, false, 0, &th_cache);
+  ExecutionPlan p_16t =
+      choose_plan(host16, &h100, big_semi, DevicePreference::Auto, false, false, 0, &th_cache);
+  assert_true(p_1t.mode == LaunchMode::Gpu1D, "1-thread key uses calibrated GPU winner");
+  assert_true(p_16t.reason.find("calibrated") == std::string::npos,
+              "16-thread key does not inherit 1-thread calibration");
+
+  // 7c. Symmetric EMA + work-normalized timings across 4x (B, N) bucket
+  {
+    PlanCache norm_cache;
+    const std::string k = PlanCache::make_key(h100.fingerprint(), big_semi.structure_hash, 513, 65,
+                                              64, Precision::Float64, host.cpu_threads);
+    // Same throughput per cell (10 ms at 513*65 vs 40 ms at 1024*128 -> both ~39.3 ms normalized).
+    const double n_small = PlanCache::normalize_ms(10.0, 513, 65);
+    const double n_large = PlanCache::normalize_ms(40.0, 1024, 128);
+    assert_true(std::fabs(n_small - n_large) < 1.0,
+                "normalize_ms aligns opposite ends of a 4x (B, N) bucket");
+    // Symmetric EMA: noisy sequence [10, 30, 10, 30] yields identical estimate for CPU and GPU.
+    for (double v : {10.0, 30.0, 10.0, 30.0}) {
+      norm_cache.record_cpu(k, v);
+      norm_cache.record_gpu(k, LaunchMode::Gpu1D, v);
+    }
+    CalibrationEntry ce;
+    assert_true(norm_cache.lookup(k, ce) && std::fabs(ce.cpu_ms - ce.gpu_ms) < 1e-12,
+                "record_cpu and record_gpu apply symmetric EMA without monotonic-min bias");
+  }
+
+  // 7d. Guard cached best_gpu_mode when cohort_good or can_2d no longer holds
+  {
+    WorkloadShape coh_ok = big_semi;
+    coh_ok.cohort_eligible = true;
+    coh_ok.n_cohort_states = 2;
+    coh_ok.B = 4096;
+    coh_ok.Kr = 400;
+    coh_ok.N = 700;  // Kr * 2 = 800 >= 700 -> cohort_good == true
+    PlanCache guard_cache;
+    const std::string k_coh =
+        PlanCache::make_key(h100.fingerprint(), coh_ok.structure_hash, coh_ok.B, coh_ok.N,
+                            coh_ok.Kr, Precision::Float64, host.cpu_threads);
+    guard_cache.record_cpu(k_coh, 100.0);
+    guard_cache.record_gpu(k_coh, LaunchMode::GpuCohort, 10.0);
+    // N = 1000 shares bucket 1024 with N = 700, but Kr * 2 = 800 < 1000 -> cohort_good == false!
+    WorkloadShape coh_bad = coh_ok;
+    coh_bad.N = 1000;
+    ExecutionPlan p_guard =
+        choose_plan(host, &h100, coh_bad, DevicePreference::Auto, false, false, 0, &guard_cache);
+    assert_true(p_guard.mode != LaunchMode::GpuCohort,
+                "cached GpuCohort is rejected when N > 2*Kr in same bucket");
+    WorkloadShape coh_cyclic = coh_ok;
+    coh_cyclic.cohort_eligible = false;
+    ExecutionPlan p_cyc =
+        choose_plan(host, &h100, coh_cyclic, DevicePreference::Auto, false, false, 0, &guard_cache);
+    assert_true(p_cyc.mode != LaunchMode::GpuCohort,
+                "cached GpuCohort is rejected when cohort_eligible is false");
+  }
 
   // 8. Shared-state batch (solved once on CPU) stays on CPU even with a datacenter GPU
   WorkloadShape shared_semi = big_semi;
@@ -388,8 +457,9 @@ void run_planner_unit_tests() {
   assert_true(p_shared_h100.mode == LaunchMode::Cpu,
               "Shared-state batch stays on CPU even against H100");
   PlanCache shared_cal;
-  const std::string shared_key = PlanCache::make_key(h100.fingerprint(), shared_semi.structure_hash,
-                                                     shared_semi.B, shared_semi.N, shared_semi.Kr);
+  const std::string shared_key =
+      PlanCache::make_key(h100.fingerprint(), shared_semi.structure_hash, shared_semi.B,
+                          shared_semi.N, shared_semi.Kr, Precision::Float64, host.cpu_threads);
   shared_cal.record_cpu(shared_key, 10.0);
   ExecutionPlan p_shared_probe =
       choose_plan(host, &h100, shared_semi, DevicePreference::Auto, false, false, 0, &shared_cal);
@@ -422,8 +492,9 @@ void run_planner_unit_tests() {
   assert_true(p_rtx_f64.mode == LaunchMode::Cpu,
               "Consumer 1:32 FP64 RTX 2060 yields to 12-thread AVX2+FMA CPU in FP64");
   PlanCache rtx_cal;
-  const std::string rtx_key = PlanCache::make_key(rtx2060.fingerprint(), cov_8state.structure_hash,
-                                                  cov_8state.B, cov_8state.N, cov_8state.Kr);
+  const std::string rtx_key =
+      PlanCache::make_key(rtx2060.fingerprint(), cov_8state.structure_hash, cov_8state.B,
+                          cov_8state.N, cov_8state.Kr, Precision::Float64, host12.cpu_threads);
   rtx_cal.record_cpu(rtx_key, 20.0);
   ExecutionPlan p_rtx_probe = choose_plan(host12, &rtx2060, cov_8state, DevicePreference::Auto,
                                           false, false, 0, &rtx_cal, Precision::Float64);
@@ -1667,6 +1738,94 @@ int main() {
       }
     }
     std::printf("[PASS] GPU table group-code edge validation parity.\n");
+  }
+  {
+    // Workload structure_hash separates table vs IR/table_row, and execute_whole()
+    // applies the unified small-table gate without blocking Kr=1 IR/table_row solves.
+    namespace tbl = smkov::interp_table;
+    const int B = 32;
+    const int N = 32;
+    const double h = 1.0 / 12.0;
+    std::vector<double> r_tab(static_cast<std::size_t>(N), 0.05);
+    std::vector<double> init0(static_cast<std::size_t>(B) * 2u, 0.0);
+    for (int b = 0; b < B; ++b)
+      init0[static_cast<std::size_t>(b) * 2u] = 1.0;
+
+    smkov::ModelSpec sp_tab;
+    sp_tab.B = B;
+    sp_tab.S = 2;
+    sp_tab.N = N;
+    sp_tab.Wt = 1;
+    sp_tab.Kr = 1;
+    sp_tab.h = h;
+    sp_tab.whole = true;
+    sp_tab.record_every = 8;
+    sp_tab.rec_mask = 1;
+    sp_tab.point_init = init0.data();
+    sp_tab.point_init_len = init0.size();
+    sp_tab.init_sb = 2;
+    sp_tab.init_ss = 1;
+    sp_tab.states.resize(2);
+    sp_tab.states[0].has_point = true;
+    sp_tab.states[0].exits.push_back({1, {}, single_table(r_tab, 0, 1, 0)});
+    sp_tab.states[1].incoming = true;
+
+    tbl::TableSpec tspec;
+    tspec.has_t = true;
+    tspec.t_method = tbl::kLinear;
+    const std::vector<double> par =
+        tbl::pack(tspec, {tbl::GroupData{{0.0, 4.0}, {}, {0.05, 0.05}}});
+    std::vector<double> t_grid(static_cast<std::size_t>(N));
+    for (int n = 0; n < N; ++n)
+      t_grid[static_cast<std::size_t>(n)] = (n + 0.5) * h;
+    std::vector<double> dummy_x(static_cast<std::size_t>(B), 0.0);
+    const double d0 = 0.0;
+    smkov::FactorSpec tf;
+    tf.fn = &tbl::table_row;
+    tf.t = {t_grid.data(), t_grid.size(), 0, 1, 0};
+    tf.d = {&d0, 1u, 0, 0, 0};
+    tf.x = dummy_x.data();
+    tf.x_len = dummy_x.size();
+    tf.nx = 0;
+    tf.par = par.data();
+    tf.par_len = par.size();
+    smkov::ExprSpec row_expr;
+    row_expr.terms.push_back({tf});
+
+    smkov::ModelSpec sp_row = sp_tab;
+    sp_row.states[0].exits[0].point = row_expr;
+
+    smkov::Solver s_tab(sp_tab);
+    smkov::Solver s_row(sp_row);
+    const auto w_tab = smkov::gpu::inspect_workload(s_tab);
+    const auto w_row = smkov::gpu::inspect_workload(s_row);
+    assert_true(w_tab.structure_hash != w_row.structure_hash,
+                "structure_hash distinguishes plain table from table_row expression");
+
+    // Small table-only Auto solve hits the unified O(1) "cpu: small solve" fast path;
+    // Kr=1 row_fn solve bypasses it and enters the hardware-adaptive planner.
+    smkov::gpu::SolveOptions o_auto;
+    o_auto.preference = smkov::gpu::DevicePreference::Auto;
+    o_auto.record_calibration = false;
+    const auto rep_tab = smkov::gpu::execute_whole(
+        s_tab, o_auto,
+        [&](int th) {
+          smkov::solve_whole(s_tab, th, nullptr, [] {});
+          return 0.1;
+        },
+        [] {});
+    const auto rep_row = smkov::gpu::execute_whole(
+        s_row, o_auto,
+        [&](int th) {
+          smkov::solve_whole(s_row, th, nullptr, [] {});
+          return 0.1;
+        },
+        [] {});
+    assert_true(rep_tab.plan_reason == "cpu: small solve",
+                "Small pure-table Auto solve takes unified small-solve fast path");
+    assert_true(rep_row.plan_reason != "cpu: small solve",
+                "Kr=1 non-table Auto solve bypasses small-table gate into planner");
+    std::printf("[PASS] GPU structure_hash differentiation and unified auto gate.\n");
   }
   std::printf("[ALL PASS] smkov GPU backend verified.\n");
   return 0;
