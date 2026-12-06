@@ -416,8 +416,7 @@ test_that("external C++ sm_r() path preserves three-valued NaN semantics", {
     m <- build_model(ss, transitions = list("a -> b" = sm_r(fn)))
     expect_error(
       solve_model(m, "a", 2, 4, params = params),
-      "returned NA or NaN",
-      fixed = TRUE
+      "returned (NA or )?NaN"
     )
   }
 

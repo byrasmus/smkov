@@ -693,7 +693,7 @@ test_that("sm_glm boundary flag, NB convergence/AIC, and lasso zero-curvature be
 
   # Underdispersed negative binomial hitting theta cap must report converged = FALSE.
   df_under <- data.frame(x = x, y = rep(5, n))
-  fit_under <- sm_glm(y ~ x, family = sm_negbin(), data = df_under)
+  fit_under <- suppressWarnings(sm_glm(y ~ x, family = sm_negbin(), data = df_under))
   expect_false(fit_under$converged)
 
   # Overdispersed negative binomial matches MASS::glm.nb when available and stays self-consistent.

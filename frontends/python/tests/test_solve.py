@@ -884,9 +884,11 @@ def test_device_validation_matches_between_solve_and_glm(bad_device):
 def test_core_solve_rejects_out_of_range_probability_output_type(bad_prob_type):
     from smkov import _core
 
-    model_spec = (("alive", "dead"), (("alive", "dead", (0.1,)),))
+    model_spec = (("alive", "dead"), (("alive", "dead", 0.1),))
     grid_spec = (1, 2, 1, None, None, None)
-    initial_spec = (("alive", np.array([1.0], dtype=np.float64), None),)
+    initial_spec = (
+        ("alive", np.array([1.0], dtype=np.float64), np.array([0.0], dtype=np.float64)),
+    )
     cashflows_spec = ((), ())
     outputs_spec = (bad_prob_type, ())
     with pytest.raises(ValueError, match="unknown probability output type"):
