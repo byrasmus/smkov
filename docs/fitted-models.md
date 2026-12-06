@@ -74,5 +74,5 @@ The [cross-language suite](../tests/integration/cross_language/README.md)
 runs the four training paths and their consumers and checks format rejection.
 
 [Python exchange examples](../frontends/python/README.md#exchange-fitted-rates) ·
-[R exchange reference](https://byrasmus.github.io/smkov/reference/sm_export_rate.html) ·
+[R exchange reference](https://byrasmus.github.io/smkov/r/reference/sm_export_rate.html) ·
 [Native examples](../examples/README.md)

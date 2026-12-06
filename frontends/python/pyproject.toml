@@ -37,7 +37,7 @@ torch = ["torch"]
 
 [project.urls]
 Homepage = "https://github.com/byrasmus/smkov"
-Documentation = "https://github.com/byrasmus/smkov/blob/main/frontends/python/README.md"
+Documentation = "https://byrasmus.github.io/smkov/python/"
 Changelog = "https://github.com/byrasmus/smkov/blob/main/frontends/python/NEWS.md"
 
 [tool.cibuildwheel]

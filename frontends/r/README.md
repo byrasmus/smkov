@@ -10,14 +10,14 @@ Install with `remotes::install_github("byrasmus/smkov", subdir = "frontends/r")`
 Building from source requires R ≥ 4.3 and a C++17 toolchain (Rtools on Windows).
 The installed package traces supported R expressions and compiles them in
 process. A runtime toolchain is needed for `sm_cpp()` and for building custom
-native modules. [Compiled code guide](https://byrasmus.github.io/smkov/articles/compiled-code.html)
+native modules. [Compiled code guide](https://byrasmus.github.io/smkov/r/articles/compiled-code.html)
 
 ## Quickstart
 
 Start with the [fit-and-project example](https://github.com/byrasmus/smkov/blob/main/README.md#fit-a-rate-and-project)
 to estimate disability rates from event counts and exposure. Project annual
 costs, present value, and state probabilities in one solve, then filter the
-results as you build the table. The [cashflow guide](https://byrasmus.github.io/smkov/articles/valuation.html)
+results as you build the table. The [cashflow guide](https://byrasmus.github.io/smkov/r/articles/valuation.html)
 covers formula views, interval filters, and weighted portfolio totals.
 
 If you already have rates, run the three-person portfolio included with the
@@ -37,20 +37,20 @@ Use `sm_export_rate()` to send a fitted numeric GLM or single-output
 `nnet` model to Python, JACT, or the native engine. XGBoost boosters travel
 as standard JSON. `sm_read_rate()` accepts these files and scalar rate
 files fitted in R or Python. See
-[the R reference](https://byrasmus.github.io/smkov/reference/sm_export_rate.html)
+[the R reference](https://byrasmus.github.io/smkov/r/reference/sm_export_rate.html)
 and [cross-language model exchange guide](https://github.com/byrasmus/smkov/blob/main/docs/fitted-models.md).
 
 | Task | Guide |
 |---|---|
-| Fit counts and exposure, map a fitted model, or use a rate table | [From transition data to projections](https://byrasmus.github.io/smkov/articles/from-data.html) |
-| Define states, initial conditions, and per-person horizons | [Getting started](https://byrasmus.github.io/smkov/articles/smkov.html) |
-| Request multiple cashflow views and export data frames | [Cashflows and views](https://byrasmus.github.io/smkov/articles/valuation.html) |
-| Share predictors across transitions and payments | [Shared calculations](https://byrasmus.github.io/smkov/articles/shared-calculations.html) |
-| Compare CPU and GPU, aggregate, or reuse a solve plan | [Performance](https://byrasmus.github.io/smkov/articles/performance.html) |
-| Model surrender and paid-up policies with rho-modified probabilities | [Policyholder behaviour](https://byrasmus.github.io/smkov/articles/policyholder-behaviour.html) |
-| Choose duration cutoffs and check their effect | [Duration limits](https://byrasmus.github.io/smkov/articles/long-horizons.html) |
-| Trace models, use XGBoost, or precompile custom rates | [Compiled code](https://byrasmus.github.io/smkov/articles/compiled-code.html) |
-| Check accuracy against closed forms | [Validation](https://byrasmus.github.io/smkov/articles/validation.html) |
+| Fit counts and exposure, map a fitted model, or use a rate table | [From transition data to projections](https://byrasmus.github.io/smkov/r/articles/from-data.html) |
+| Define states, initial conditions, and per-person horizons | [Getting started](https://byrasmus.github.io/smkov/r/articles/smkov.html) |
+| Request multiple cashflow views and export data frames | [Cashflows and views](https://byrasmus.github.io/smkov/r/articles/valuation.html) |
+| Share predictors across transitions and payments | [Shared calculations](https://byrasmus.github.io/smkov/r/articles/shared-calculations.html) |
+| Compare CPU and GPU, aggregate, or reuse a solve plan | [Performance](https://byrasmus.github.io/smkov/r/articles/performance.html) |
+| Model surrender and paid-up policies with rho-modified probabilities | [Policyholder behaviour](https://byrasmus.github.io/smkov/r/articles/policyholder-behaviour.html) |
+| Choose duration cutoffs and check their effect | [Duration limits](https://byrasmus.github.io/smkov/r/articles/long-horizons.html) |
+| Trace models, use XGBoost, or precompile custom rates | [Compiled code](https://byrasmus.github.io/smkov/r/articles/compiled-code.html) |
+| Check accuracy against closed forms | [Validation](https://byrasmus.github.io/smkov/r/articles/validation.html) |
 
 Use `help(package = "smkov")` for the function reference and
 `vignette(package = "smkov")` for installed guides. The
@@ -89,4 +89,4 @@ forward equations were inspired by [JACT](https://github.com/stojl/jact).
 The native GLM fitting workflow and the C++17 engine are smkov implementations.
 [Method and references](https://github.com/byrasmus/smkov/blob/main/docs/method.md#6-references-and-prior-art)
 
-[Changelog](https://byrasmus.github.io/smkov/news/index.html) · [Issues](https://github.com/byrasmus/smkov/issues) · [Security](https://github.com/byrasmus/smkov/blob/main/SECURITY.md)
+[Changelog](https://byrasmus.github.io/smkov/r/news/index.html) · [Issues](https://github.com/byrasmus/smkov/issues) · [Security](https://github.com/byrasmus/smkov/blob/main/SECURITY.md)
