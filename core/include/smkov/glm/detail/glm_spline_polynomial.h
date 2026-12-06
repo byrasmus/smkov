@@ -44,9 +44,15 @@ inline SplineBasis prepare_spline_basis(const std::vector<double>& knots, double
   const auto max_index = static_cast<std::size_t>(std::numeric_limits<int>::max());
   if (!std::isfinite(lower) || !std::isfinite(upper) || lower >= upper || degree < 1 ||
       (natural && degree != 3) || knots.size() > max_index ||
-      2 * (static_cast<std::size_t>(degree) + 1) > max_index - knots.size() ||
-      !std::all_of(knots.begin(), knots.end(), [](double knot) { return std::isfinite(knot); })) {
+      2 * (static_cast<std::size_t>(degree) + 1) > max_index - knots.size()) {
     fail("Invalid spline degree or knot boundaries. Check the fitted spline basis.");
+  }
+  for (std::size_t i = 0; i < knots.size(); ++i) {
+    const double knot = knots[i];
+    if (!std::isfinite(knot) || !(knot > lower && knot < upper)) {
+      fail("Interior spline knot %.0f (%g) must lie strictly between boundary knots (%g, %g).",
+           static_cast<double>(i + 1), knot, lower, upper);
+    }
   }
   const int order = degree + 1;
   const int shift = include_intercept ? 0 : 1;

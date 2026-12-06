@@ -1179,8 +1179,180 @@ void test_spline_polynomial() {
   }
 }
 
+void test_quasi_response_validation() {
+  using namespace smkov::glm;
+  const std::size_t n = 100;
+  std::vector<double> x(n);
+  std::vector<double> y_ok(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    x[i] = -1.0 + 2.0 * static_cast<double>(i) / static_cast<double>(n - 1);
+    y_ok[i] = 0.2 + 0.6 / (1.0 + std::exp(-x[i]));
+  }
+  DesignMatrix dm;
+  dm.n_rows = n;
+  dm.n_cols = 2;
+  dm.n_terms = 1;
+  dm.has_intercept = true;
+  dm.intercept_col = 0;
+  DesignBlock b0;
+  b0.kind = BlockKind::kIntercept;
+  b0.col_offset = 0;
+  b0.n_cols = 1;
+  b0.term_index = 0;
+  DesignBlock b1;
+  b1.kind = BlockKind::kDense;
+  b1.col_offset = 1;
+  b1.n_cols = 1;
+  b1.term_index = 1;
+  b1.num_cols.push_back(x.data());
+  dm.blocks.push_back(b0);
+  dm.blocks.push_back(b1);
+
+  FitOptions opt;
+  opt.threads = 1;
+
+  auto expect_throws = [&](const FamilySpec& fam, const std::vector<double>& y, const char* msg) {
+    bool threw = false;
+    try {
+      (void)fit_glm(dm, y.data(), nullptr, nullptr, fam, opt);
+    } catch (const smkov::error& err) {
+      threw = std::string(err.what()).find("observation 1") != std::string::npos;
+    }
+    check(threw, msg);
+  };
+
+  // kind 0: constant variance allows any finite y.
+  {
+    FamilySpec f;
+    f.family = FamilyKind::kQuasi;
+    f.link = LinkKind::kIdentity;
+    f.quasi_var_kind = 0;
+    std::vector<double> y = y_ok;
+    y[0] = -1.0;
+    const FitResult r = fit_glm(dm, y.data(), nullptr, nullptr, f, opt);
+    check(r.converged && std::isfinite(r.deviance), "quasi constant accepts negative y");
+  }
+
+  // kind 1: mu(1-mu) requires 0 <= y <= 1.
+  {
+    FamilySpec f;
+    f.family = FamilyKind::kQuasi;
+    f.link = LinkKind::kLogit;
+    f.quasi_var_kind = 1;
+    std::vector<double> y = y_ok;
+    y[0] = 0.0;
+    y[1] = 1.0;
+    check(fit_glm(dm, y.data(), nullptr, nullptr, f, opt).converged,
+          "quasi mu(1-mu) accepts 0 and 1");
+    y[0] = 2.0;
+    expect_throws(f, y, "quasi mu(1-mu) rejects y > 1");
+    y[0] = -0.1;
+    expect_throws(f, y, "quasi mu(1-mu) rejects y < 0");
+  }
+
+  // kind 2: mu requires y >= 0.
+  {
+    FamilySpec f;
+    f.family = FamilyKind::kQuasi;
+    f.link = LinkKind::kLog;
+    f.quasi_var_kind = 2;
+    std::vector<double> y = y_ok;
+    y[0] = 0.0;
+    check(fit_glm(dm, y.data(), nullptr, nullptr, f, opt).converged, "quasi mu accepts y == 0");
+    y[0] = -1.0;
+    expect_throws(f, y, "quasi mu rejects y < 0");
+  }
+
+  // kind 3: mu^2 requires y > 0.
+  {
+    FamilySpec f;
+    f.family = FamilyKind::kQuasi;
+    f.link = LinkKind::kLog;
+    f.quasi_var_kind = 3;
+    check(fit_glm(dm, y_ok.data(), nullptr, nullptr, f, opt).converged, "quasi mu^2 accepts y > 0");
+    std::vector<double> y = y_ok;
+    y[0] = 0.0;
+    expect_throws(f, y, "quasi mu^2 rejects y == 0");
+    y[0] = -1.0;
+    expect_throws(f, y, "quasi mu^2 rejects y < 0");
+  }
+
+  // kind 4: mu^3 requires y > 0.
+  {
+    FamilySpec f;
+    f.family = FamilyKind::kQuasi;
+    f.link = LinkKind::kLog;
+    f.quasi_var_kind = 4;
+    check(fit_glm(dm, y_ok.data(), nullptr, nullptr, f, opt).converged, "quasi mu^3 accepts y > 0");
+    std::vector<double> y = y_ok;
+    y[0] = 0.0;
+    expect_throws(f, y, "quasi mu^3 rejects y == 0");
+    y[0] = -1.0;
+    expect_throws(f, y, "quasi mu^3 rejects y < 0");
+  }
+
+  // kind 5: mu^p follows Tweedie domain rules.
+  {
+    FamilySpec f;
+    f.family = FamilyKind::kQuasi;
+    f.link = LinkKind::kLog;
+    f.quasi_var_kind = 5;
+    f.var_power = 1.5;
+    std::vector<double> y = y_ok;
+    y[0] = 0.0;
+    check(fit_glm(dm, y.data(), nullptr, nullptr, f, opt).converged, "quasi mu^1.5 accepts y == 0");
+    y[0] = -1.0;
+    expect_throws(f, y, "quasi mu^1.5 rejects y < 0");
+
+    f.var_power = 2.5;
+    y[0] = 0.0;
+    expect_throws(f, y, "quasi mu^2.5 rejects y == 0");
+    y[0] = -1.0;
+    expect_throws(f, y, "quasi mu^2.5 rejects y < 0");
+  }
+}
+
+void test_spline_knot_bounds() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<std::vector<double>> bad_knots{{-0.5}, {0.0}, {1.0}, {1.5}, {0.3, 1.0}, {nan}};
+  for (bool natural : {false, true}) {
+    for (const auto& knots : bad_knots) {
+      bool basis_threw = false;
+      try {
+        (void)smkov::glm::prepare_spline_basis(knots, 0.0, 1.0, 3, natural, false);
+      } catch (const smkov::error&) {
+        basis_threw = true;
+      }
+      check(basis_threw, "prepare_spline_basis rejects out-of-bounds or boundary-equal knots");
+
+      bool poly_threw = false;
+      try {
+        (void)smkov::glm::spline_polynomial(knots, 0.0, 1.0, 3, natural, false);
+      } catch (const smkov::error&) {
+        poly_threw = true;
+      }
+      check(poly_threw, "spline_polynomial rejects out-of-bounds or boundary-equal knots");
+    }
+
+    // Valid interior knots (sorted and unsorted) produce identical bases.
+    const auto b_sorted = smkov::glm::prepare_spline_basis({0.3, 0.6}, 0.0, 1.0, 3, natural, false);
+    const auto b_unsorted =
+        smkov::glm::prepare_spline_basis({0.6, 0.3}, 0.0, 1.0, 3, natural, false);
+    const double pts[] = {-0.2, 0.0, 0.15, 0.3, 0.45, 0.6, 0.85, 1.0, 1.2};
+    std::vector<double> out_s(9u * static_cast<std::size_t>(b_sorted.columns), 0.0);
+    std::vector<double> out_u(9u * static_cast<std::size_t>(b_unsorted.columns), 0.0);
+    smkov::glm::evaluate_spline_basis(b_sorted, pts, 9, true, 1, out_s.data());
+    smkov::glm::evaluate_spline_basis(b_unsorted, pts, 9, true, 1, out_u.data());
+    for (std::size_t i = 0; i < out_s.size(); ++i) {
+      check(out_s[i] == out_u[i], "unsorted valid interior knots match sorted basis bit-for-bit");
+    }
+  }
+}
+
 int main() {
   test_spline_polynomial();
+  test_spline_knot_bounds();
+  test_quasi_response_validation();
   test_full_indicator_factor_prediction();
   test_family_parser_and_contrast_classifier();
   test_fit_rejects_invalid_options();

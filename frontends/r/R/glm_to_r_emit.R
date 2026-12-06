@@ -358,7 +358,7 @@ glm_to_r_emit_spline <- function(pred_expr, kind_nm, subs, new_tmp) {
   mc <- match.call(fn_sp, pred_expr)
   x_sub <- glm_to_r_subst_expr(mc$x, subs)
   poly <- .sm_glm_spline_polynomial(
-    as.numeric(eval(mc$knots, envir = baseenv())),
+    sort(as.numeric(eval(mc$knots, envir = baseenv()))),
     as.numeric(eval(mc$Boundary.knots, envir = baseenv())),
     as.integer(eval(mc$degree %||% 3L, envir = baseenv())),
     natural,

@@ -1,5 +1,12 @@
 # smkov (development version)
 
+- `sm_glm()` now validates response bounds for `stats::quasi()` variance
+  functions (`"mu(1-mu)"`, `"mu"`, `"mu^2"`, `"mu^3"`, and `"mu^p"`) before
+  fitting instead of silently fitting out-of-domain responses.
+- Native spline basis construction now validates that interior knots lie
+  strictly between the boundary knots, falls back cleanly in `sm_glm()` on
+  unusual R knot vectors, and sorts interior knots before lowering in
+  `glm_to_r()`.
 - Cohort and parallel-in-time SIMD paths now propagate `NaN` exit hazards and
   half-step survival factors instead of replacing them with zero, compute
   parallel block bounds without 32-bit signed integer overflow on very long

@@ -349,3 +349,36 @@ test_that("glm_to_r() validates unseen levels, out-of-range codes, and cut() bou
     "whole numbers in 1..2"
   )
 })
+
+test_that("out-of-bounds spline knots fall back in sm_glm() and error in glm_to_r()", {
+  skip_if_not_installed("splines")
+  set.seed(2029L)
+  n <- 5000L
+  x <- stats::runif(n, 0, 1)
+  df <- data.frame(x = x, y = 1.0 + 0.5 * x - 0.3 * x^2 + stats::rnorm(n, 0, 0.05))
+
+  # N >= 4096 exercises the native spline fast path; out-of-bounds knots must
+  # fall back cleanly to splines::bs() rather than silently corrupting the basis.
+  form_oob <- y ~ splines::bs(x, knots = c(-0.5, 0.5), Boundary.knots = c(0, 1))
+  ref_oob <- stats::glm(form_oob, data = df)
+  fit_oob <- sm_glm(form_oob, data = df, threads = 2L)
+  expect_identical(fit_oob$rank, ref_oob$rank)
+  expect_equal(fit_oob$deviance, ref_oob$deviance, tolerance = 1e-10)
+  expect_equal(unname(stats::fitted(fit_oob)), unname(stats::fitted(ref_oob)), tolerance = 1e-10)
+
+  # Lowering out-of-bounds knots with glm_to_r() must error instead of dropping them.
+  expect_error(glm_to_r(fit_oob), "strictly between boundary knots")
+
+  # Unsorted valid interior knots lower accurately across interior and exterior points.
+  form_unsorted <- y ~ splines::bs(x, knots = c(0.6, 0.3), Boundary.knots = c(0, 1))
+  fit_u <- sm_glm(form_unsorted, data = df, threads = 2L)
+  ref_u <- stats::glm(form_unsorted, data = df)
+  expect_equal(coef(fit_u), coef(ref_u), tolerance = 1e-10)
+  fn_u <- glm_to_r(fit_u)
+  grid_x <- seq(-0.2, 1.2, length.out = 200L)
+  expect_equal(
+    fn_u(x = grid_x),
+    as.numeric(suppressWarnings(stats::predict(ref_u, newdata = data.frame(x = grid_x)))),
+    tolerance = 1e-12
+  )
+})
