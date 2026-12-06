@@ -5,6 +5,7 @@
 #define SMKOV_RUNTIME_DETAIL_CALIBRATION_IO_H
 
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -111,13 +112,14 @@ inline bool cs_parse_int(std::string_view sv, int& out) {
   if (sv.empty()) {
     return false;
   }
-  const std::string s(sv);
-  char* end = nullptr;
-  const long v = std::strtol(s.c_str(), &end, 10);
-  if (end == s.c_str() || *end != '\0') {
+  int value = 0;
+  const char* const beg = sv.data();
+  const char* const end = beg + sv.size();
+  const auto res = std::from_chars(beg, end, value);
+  if (res.ec != std::errc{} || res.ptr != end) {
     return false;
   }
-  out = static_cast<int>(v);
+  out = value;
   return true;
 }
 

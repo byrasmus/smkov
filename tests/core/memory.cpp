@@ -80,6 +80,10 @@ void check_zeros() {
       check(zeros.size() == count, "size of the zeros");
       check(std::all_of(zeros.begin(), zeros.end(), [](double value) { return value == 0.0; }),
             "a value that is not zero");
+      const smkov::threading::ZeroedBuffer zbuf(count, threads);
+      check(zbuf.size() == count, "size of ZeroedBuffer");
+      check(std::all_of(zbuf.begin(), zbuf.end(), [](double value) { return value == 0.0; }),
+            "ZeroedBuffer value is not zero");
     }
   }
 }

@@ -3,8 +3,11 @@
 #ifndef SMKOV_DETAIL_THREAD_CALIBRATION_H
 #define SMKOV_DETAIL_THREAD_CALIBRATION_H
 
+#include <smkov/parallel.h>
+
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -14,6 +17,10 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
+
+#include "calibration_store.h"
+#include "detail/md5.h"
 
 namespace smkov {
 namespace threading {
@@ -22,10 +29,13 @@ struct ThreadTrial {
   int threads = 1;
   int samples = 0;
   double minimum = std::numeric_limits<double>::infinity();
+  bool pruned = false;
 };
 
 class GroupThreadCalibration {
  public:
+  static constexpr double kPruneRatio = 1.5;
+
   explicit GroupThreadCalibration(int budget, double saved_threads = 0) {
     constexpr int divisors[] = {1, 2, 3, 4, 6};
     for (int divisor : divisors) {
@@ -42,18 +52,26 @@ class GroupThreadCalibration {
       }
     }
     add_candidate(1, saved_threads);
+    // Keep candidates in strictly descending thread order so exploration
+    // walks top-down and can prune slower smaller thread counts early.
+    std::sort(trials_.begin(), trials_.begin() + size_,
+              [](const ThreadTrial& a, const ThreadTrial& b) { return a.threads > b.threads; });
   }
 
   int choice() const {
     if (best_ != 0) {
       return best_;
     }
-    const auto least_sampled =
-        std::min_element(trials_.begin(), trials_.begin() + size_,
-                         [](const ThreadTrial& first, const ThreadTrial& second) {
-                           return first.samples < second.samples;
-                         });
-    return least_sampled->threads;
+    const ThreadTrial* pick = nullptr;
+    for (std::size_t i = 0; i < size_; ++i) {
+      if (trials_[i].pruned) {
+        continue;
+      }
+      if (pick == nullptr || trials_[i].samples < pick->samples) {
+        pick = &trials_[i];
+      }
+    }
+    return pick ? pick->threads : trials_[0].threads;
   }
 
   // Returns true exactly when the choice first becomes ready to persist.
@@ -67,16 +85,50 @@ class GroupThreadCalibration {
     if (trial == end) {
       return false;
     }
+    const std::size_t idx = static_cast<std::size_t>(trial - trials_.begin());
     trial->minimum = std::min(trial->minimum, seconds);
     trial->samples = std::min(trial->samples + 1, 2);
-    if (std::any_of(trials_.begin(), end, [](const ThreadTrial& x) { return x.samples < 2; })) {
-      return false;
+
+    double best_min = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < size_; ++i) {
+      if (trials_[i].samples > 0 && trials_[i].minimum < best_min) {
+        best_min = trials_[i].minimum;
+      }
     }
-    const auto fastest = std::min_element(trials_.begin(), end,
-                                          [](const ThreadTrial& first, const ThreadTrial& second) {
-                                            return first.minimum < second.minimum;
-                                          });
-    best_ = fastest->threads;
+    if (std::isfinite(best_min)) {
+      const double cutoff = kPruneRatio * best_min;
+      // Skip the second sample for any candidate already >1.5x slower than the
+      // current best, keeping at least the fastest candidate active.
+      for (std::size_t i = 0; i < size_; ++i) {
+        if (trials_[i].samples == 1 && trials_[i].minimum > cutoff) {
+          trials_[i].pruned = true;
+        }
+      }
+      // Stop exploring smaller thread counts once stepping down hurts timing
+      // monotonically by >1.5x relative to the current best.
+      if (trial->samples == 1 && idx > 0 && trial->minimum > cutoff &&
+          trials_[idx - 1].samples > 0 && trial->minimum > trials_[idx - 1].minimum) {
+        for (std::size_t j = idx + 1; j < size_; ++j) {
+          if (trials_[j].samples == 0) {
+            trials_[j].pruned = true;
+          }
+        }
+      }
+    }
+
+    for (std::size_t i = 0; i < size_; ++i) {
+      if (!trials_[i].pruned && trials_[i].samples < 2) {
+        return false;
+      }
+    }
+
+    const ThreadTrial* fastest = nullptr;
+    for (std::size_t i = 0; i < size_; ++i) {
+      if (trials_[i].samples > 0 && (fastest == nullptr || trials_[i].minimum < fastest->minimum)) {
+        fastest = &trials_[i];
+      }
+    }
+    best_ = fastest ? fastest->threads : trials_[0].threads;
     return true;
   }
 
@@ -159,6 +211,104 @@ inline std::string thread_calibration_key(std::string_view structure, double ind
   return out;
 }
 
+namespace detail {
+
+inline std::mutex& thread_calibration_path_mutex() {
+  static std::mutex m;
+  return m;
+}
+
+inline std::string& thread_calibration_path_storage() {
+  static std::string path;
+  return path;
+}
+
+}  // namespace detail
+
+// Optional process-wide path to `threads.tsv` for persisting group thread
+// calibration choices across sessions (empty disables disk I/O).
+inline void set_thread_calibration_file(std::string path) {
+  const std::lock_guard<std::mutex> lock(detail::thread_calibration_path_mutex());
+  detail::thread_calibration_path_storage() = std::move(path);
+}
+
+inline std::string get_thread_calibration_file() {
+  const std::lock_guard<std::mutex> lock(detail::thread_calibration_path_mutex());
+  return detail::thread_calibration_path_storage();
+}
+
+// Runs `solve(threads)` using `calibrations` protected by `mutex`, optionally
+// loading/saving winners in `cache_path` (silently ignoring unwritable paths).
+template <class Solve>
+double run_calibrated_in(GroupThreadCalibrations& calibrations, std::mutex& mutex,
+                         const std::string& key, int budget, const std::string& cache_path,
+                         Solve&& solve) {
+  int threads = budget;
+  bool need_lookup = false;
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (const GroupThreadCalibration* known = calibrations.find(key)) {
+      threads = known->choice();
+    } else if (cache_path.empty()) {
+      threads = calibrations.start(key, budget, 0).choice();
+    } else {
+      need_lookup = true;
+    }
+  }
+  const std::string machine =
+      cache_path.empty() ? std::string() : runtime::machine_fingerprint(max_threads());
+  std::string hash;
+  if (!cache_path.empty()) {
+    runtime::detail::Md5 md5;
+    md5.update(key.data(), key.size());
+    hash = md5.finalize_hex();
+  }
+  if (need_lookup) {
+    double saved = 0.0;
+    const auto records = runtime::load_thread_calibrations(cache_path, machine);
+    for (const auto& rec : records) {
+      if (rec.hash == hash) {
+        saved = static_cast<double>(rec.best);
+        break;
+      }
+    }
+    const std::lock_guard<std::mutex> lock(mutex);
+    const GroupThreadCalibration* known = calibrations.find(key);
+    threads = (known ? *known : calibrations.start(key, budget, saved)).choice();
+  }
+
+  const double seconds = solve(threads);
+
+  runtime::ThreadCalibrationRecord to_save;
+  bool should_save = false;
+  {
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (GroupThreadCalibration* known = calibrations.find(key)) {
+      if (known->record(threads, seconds) && !cache_path.empty()) {
+        to_save.hash = hash;
+        to_save.best = known->choice();
+        to_save.candidates.reserve(known->size());
+        to_save.times.reserve(known->size());
+        for (std::size_t i = 0; i < known->size(); ++i) {
+          const auto& trial = known->trial(i);
+          if (trial.samples > 0 && std::isfinite(trial.minimum)) {
+            to_save.candidates.push_back(trial.threads);
+            to_save.times.push_back(trial.minimum);
+          }
+        }
+        to_save.at =
+            std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        should_save = true;
+      }
+    }
+  }
+  if (should_save) {
+    (void)runtime::save_thread_calibration(cache_path, machine, to_save);
+  }
+  return seconds;
+}
+
 // Runs `solve(threads)`, which returns its seconds, with at most `budget` threads. The first
 // runs of a key try several numbers, and later runs use the fastest. The choices belong to
 // the process and are safe to use from several threads.
@@ -166,18 +316,8 @@ template <class Solve>
 double run_calibrated(const std::string& key, int budget, Solve&& solve) {
   static std::mutex mutex;
   static GroupThreadCalibrations calibrations;
-  int threads = budget;
-  {
-    const std::lock_guard<std::mutex> lock(mutex);
-    const GroupThreadCalibration* known = calibrations.find(key);
-    threads = (known ? *known : calibrations.start(key, budget, 0)).choice();
-  }
-  const double seconds = solve(threads);
-  const std::lock_guard<std::mutex> lock(mutex);
-  if (GroupThreadCalibration* known = calibrations.find(key)) {
-    known->record(threads, seconds);
-  }
-  return seconds;
+  return run_calibrated_in(calibrations, mutex, key, budget, get_thread_calibration_file(),
+                           std::forward<Solve>(solve));
 }
 
 }  // namespace threading

@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.16)
 project(smkov VERSION 0.2.0 LANGUAGES CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  get_property(smkov_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+  if(NOT smkov_is_multi_config AND "${CMAKE_BUILD_TYPE}" STREQUAL "")
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING
+        "Build type (Release, Debug, RelWithDebInfo, MinSizeRel, None)" FORCE)
+    set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS
+        "Release" "Debug" "RelWithDebInfo" "MinSizeRel" "None")
+  endif()
   include(CTest)
   set(smkov_build_tests ${BUILD_TESTING})
   set(smkov_build_examples_default ON)

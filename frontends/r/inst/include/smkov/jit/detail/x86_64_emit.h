@@ -61,6 +61,8 @@ inline bool emit_function(Asm& a, const IrProgram& prog, bool multi_output = fal
       a.u64(v.bits);
     for (double c : prog.consts)
       a.u64(PoolValue(c).bits);
+    for (const TableSpan& ts : prog.tables)
+      a.u64(PoolValue(static_cast<double>(std::max(0, ts.len - 1))).bits);
     if (a.overflow || a.buf.size() > Asm::kMaxCodeBytes)
       return false;
     for (std::size_t fi = fixup_start; fi < a.pool_fixups.size(); ++fi) {
@@ -862,13 +864,15 @@ inline bool emit_function(Asm& a, const IrProgram& prog, bool multi_output = fal
       }
       case OP_LOOKUP:
       case OP_INTERP: {
+        const TableSpan& ts = prog.tables[in.b];
+        if (ts.len >= 1) {
+          emit_par_base(a, ts.par_idx, kArg1);
+          if (ts.par_offset != 0)
+            a.add_ri(kArg1, ts.par_offset * 8);
+        }
         const int ra = load_vec(in.a, kTmp0);
-        a.vmovapd_my(kRsp, kArg0Off, ra);
-        save_live(live_after[i]);
-        emit_table_call(a, prog, in, true, kArg0Off, kResOff);
-        restore_live(live_after[i]);
-        a.vmovapd_ym(dr, kRsp, kResOff);
-        commit_dst(in.dst, dr);
+        emit_inline_table4(a, prog, in, ra);
+        commit_dst(in.dst, kTmp2);
         break;
       }
       case OP_STAGE_TIME:

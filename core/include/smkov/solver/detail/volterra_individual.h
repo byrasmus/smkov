@@ -117,7 +117,8 @@ struct ThreadWork {
   // Raw K0_e, K1_e for direct base-case convolution (E * (kBaseCase + 1)).
   std::vector<double> K0_raw;
   std::vector<double> K1_raw;
-  // Post-CDQ spectra of a_s and b_s at full size M_full = next_pow2(2 * N + 1).
+  // Post-CDQ spectra of a_s and b_s at full size M_full = next_pow2(2 * N)
+  // (max linear convolution index is (N - 1) + N = 2*N - 1 < 2*N <= M_full).
   // S * M_full
   std::vector<double> A_full_r;
   std::vector<double> A_full_i;
@@ -336,9 +337,14 @@ inline void build_shared_density_cache(const SolverT& s, const FftPlan& plan,
   }
 }
 
-template <class SolverT>
+struct NoopInterrupt {
+  void operator()() const noexcept {}
+};
+
+template <class SolverT, class Interrupt = NoopInterrupt>
 inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork& w,
-                             const SharedDensityCache* shared = nullptr) {
+                             const SharedDensityCache* shared = nullptr,
+                             Interrupt&& interrupt = {}) {
   const int S = s.S;
   const int E = static_cast<int>(s.exits.size());
   const int N = s.N;
@@ -354,7 +360,7 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
   const int NA = static_cast<int>(s.atts.size());
 
   const int M_cdq = next_pow2(std::max(N, 2));
-  const int M_full = next_pow2(2 * N + 1);
+  const int M_full = next_pow2(2 * N);
 
   // Build level offsets for CDQ kernel FFTs (sizes > kBaseCase up to M_cdq).
   const int max_lg = ilog2(M_cdq);
@@ -400,21 +406,34 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
   ensure_sz(w.sc_tf_hist, static_cast<std::size_t>(S) * N);
   ensure_sz(w.sc_mf_hist, static_cast<std::size_t>(S) * N);
 
-  ensure_sz(w.dh_grid, static_cast<std::size_t>(E) * Wt);
-  ensure_sz(w.tot_grid, static_cast<std::size_t>(S) * Wt);
-  ensure_sz(w.em_grid, static_cast<std::size_t>(S) * Wt);
-  ensure_sz(w.tf_grid, static_cast<std::size_t>(S) * Wt);
-  ensure_sz(w.mf_grid, static_cast<std::size_t>(S) * Wt);
-  ensure_sz(w.U0, static_cast<std::size_t>(S) * (N + 1));
-  ensure_sz(w.U1, static_cast<std::size_t>(S) * (N + 1));
+  auto state_is_shared = [&](int i) -> bool {
+    return shared != nullptr && i < static_cast<int>(shared->state_ready.size()) &&
+           shared->state_ready[i];
+  };
+  bool any_unshared_dens = false;
+  for (int i = 0; i < S; ++i) {
+    if (!s.st[i].empty && !s.st[i].scalar && !state_is_shared(i)) {
+      any_unshared_dens = true;
+      break;
+    }
+  }
+  if (any_unshared_dens) {
+    ensure_sz(w.dh_grid, static_cast<std::size_t>(E) * Wt);
+    ensure_sz(w.tot_grid, static_cast<std::size_t>(S) * Wt);
+    ensure_sz(w.em_grid, static_cast<std::size_t>(S) * Wt);
+    ensure_sz(w.tf_grid, static_cast<std::size_t>(S) * Wt);
+    ensure_sz(w.mf_grid, static_cast<std::size_t>(S) * Wt);
+    ensure_sz(w.U0, static_cast<std::size_t>(S) * (N + 1));
+    ensure_sz(w.U1, static_cast<std::size_t>(S) * (N + 1));
+    ensure_sz(w.K0_re, static_cast<std::size_t>(E) * std::max(1, total_fft));
+    ensure_sz(w.K0_im, static_cast<std::size_t>(E) * std::max(1, total_fft));
+    ensure_sz(w.K1_re, static_cast<std::size_t>(E) * std::max(1, total_fft));
+    ensure_sz(w.K1_im, static_cast<std::size_t>(E) * std::max(1, total_fft));
+    ensure_sz(w.K0_raw, static_cast<std::size_t>(E) * (kBaseCase + 1));
+    ensure_sz(w.K1_raw, static_cast<std::size_t>(E) * (kBaseCase + 1));
+  }
   ensure_sz(w.half_surv, S);
   ensure_sz(w.half_tf, S);
-  ensure_sz(w.K0_re, static_cast<std::size_t>(E) * std::max(1, total_fft));
-  ensure_sz(w.K0_im, static_cast<std::size_t>(E) * std::max(1, total_fft));
-  ensure_sz(w.K1_re, static_cast<std::size_t>(E) * std::max(1, total_fft));
-  ensure_sz(w.K1_im, static_cast<std::size_t>(E) * std::max(1, total_fft));
-  ensure_sz(w.K0_raw, static_cast<std::size_t>(E) * (kBaseCase + 1));
-  ensure_sz(w.K1_raw, static_cast<std::size_t>(E) * (kBaseCase + 1));
   ensure_sz(w.A_full_r, static_cast<std::size_t>(S) * M_full);
   ensure_sz(w.A_full_i, static_cast<std::size_t>(S) * M_full);
   ensure_sz(w.B_full_r, static_cast<std::size_t>(S) * M_full);
@@ -454,45 +473,70 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
   dens_states.reserve(S);
   dens_exits.reserve(E);
 
+  // Read-only per-state / per-exit pointer tables avoid copying SharedDensityCache
+  // spectra into per-thread buffers when density states are individual-invariant.
+  std::vector<const double*> tf_ptr(static_cast<std::size_t>(S), nullptr);
+  std::vector<const double*> mf_ptr(static_cast<std::size_t>(S), nullptr);
+  std::vector<const double*> u0_ptr(static_cast<std::size_t>(S), nullptr);
+  std::vector<const double*> u1_ptr(static_cast<std::size_t>(S), nullptr);
+  std::vector<const double*> dh_ptr(static_cast<std::size_t>(std::max(1, E)), nullptr);
+  std::vector<const double*> k0_raw_ptr(static_cast<std::size_t>(std::max(1, E)), nullptr);
+  std::vector<const double*> k1_raw_ptr(static_cast<std::size_t>(std::max(1, E)), nullptr);
+  std::vector<const double*> k0_re_ptr(static_cast<std::size_t>(std::max(1, E)), nullptr);
+  std::vector<const double*> k0_im_ptr(static_cast<std::size_t>(std::max(1, E)), nullptr);
+  std::vector<const double*> k1_re_ptr(static_cast<std::size_t>(std::max(1, E)), nullptr);
+  std::vector<const double*> k1_im_ptr(static_cast<std::size_t>(std::max(1, E)), nullptr);
+
   for (int i = 0; i < S; ++i) {
     const auto& sd = s.st[i];
     if (sd.empty || sd.scalar)
       continue;
     dens_states.push_back(i);
+
+    if (state_is_shared(i)) {
+      tf_ptr[i] = shared->tf_grid.data() + static_cast<std::size_t>(i) * Wt;
+      mf_ptr[i] = shared->mf_grid.data() + static_cast<std::size_t>(i) * Wt;
+      u0_ptr[i] = shared->U0.data() + static_cast<std::size_t>(i) * (N + 1);
+      u1_ptr[i] = shared->U1.data() + static_cast<std::size_t>(i) * (N + 1);
+      w.half_surv[i] = shared->half_surv[i];
+      w.half_tf[i] = shared->half_tf[i];
+      for (int e : sd.exits) {
+        dens_exits.push_back(e);
+        dh_ptr[e] = shared->dh_grid.data() + static_cast<std::size_t>(e) * Wt;
+        k0_raw_ptr[e] = shared->K0_raw.data() + static_cast<std::size_t>(e) * (kBaseCase + 1);
+        k1_raw_ptr[e] = shared->K1_raw.data() + static_cast<std::size_t>(e) * (kBaseCase + 1);
+        if (total_fft > 0) {
+          const std::size_t eo = static_cast<std::size_t>(e) * total_fft;
+          k0_re_ptr[e] = shared->K0_re.data() + eo;
+          k0_im_ptr[e] = shared->K0_im.data() + eo;
+          k1_re_ptr[e] = shared->K1_re.data() + eo;
+          k1_im_ptr[e] = shared->K1_im.data() + eo;
+        }
+      }
+      continue;
+    }
+
     double* tot = w.tot_grid.data() + static_cast<std::size_t>(i) * Wt;
     double* em = w.em_grid.data() + static_cast<std::size_t>(i) * Wt;
     double* tf = w.tf_grid.data() + static_cast<std::size_t>(i) * Wt;
     double* mf = w.mf_grid.data() + static_cast<std::size_t>(i) * Wt;
     double* U0 = w.U0.data() + static_cast<std::size_t>(i) * (N + 1);
     double* U1 = w.U1.data() + static_cast<std::size_t>(i) * (N + 1);
-
-    if (shared != nullptr && i < static_cast<int>(shared->state_ready.size()) &&
-        shared->state_ready[i]) {
-      std::copy_n(shared->tot_grid.data() + static_cast<std::size_t>(i) * Wt, Wt, tot);
-      std::copy_n(shared->em_grid.data() + static_cast<std::size_t>(i) * Wt, Wt, em);
-      std::copy_n(shared->tf_grid.data() + static_cast<std::size_t>(i) * Wt, Wt, tf);
-      std::copy_n(shared->mf_grid.data() + static_cast<std::size_t>(i) * Wt, Wt, mf);
-      std::copy_n(shared->U0.data() + static_cast<std::size_t>(i) * (N + 1), N + 1, U0);
-      std::copy_n(shared->U1.data() + static_cast<std::size_t>(i) * (N + 1), N + 1, U1);
-      w.half_surv[i] = shared->half_surv[i];
-      w.half_tf[i] = shared->half_tf[i];
-      for (int e : sd.exits) {
-        dens_exits.push_back(e);
-        std::copy_n(shared->dh_grid.data() + static_cast<std::size_t>(e) * Wt, Wt,
-                    w.dh_grid.data() + static_cast<std::size_t>(e) * Wt);
-        std::copy_n(shared->K0_raw.data() + static_cast<std::size_t>(e) * (kBaseCase + 1),
-                    kBaseCase + 1, w.K0_raw.data() + static_cast<std::size_t>(e) * (kBaseCase + 1));
-        std::copy_n(shared->K1_raw.data() + static_cast<std::size_t>(e) * (kBaseCase + 1),
-                    kBaseCase + 1, w.K1_raw.data() + static_cast<std::size_t>(e) * (kBaseCase + 1));
-        if (total_fft > 0) {
-          const std::size_t eo = static_cast<std::size_t>(e) * total_fft;
-          std::copy_n(shared->K0_re.data() + eo, total_fft, w.K0_re.data() + eo);
-          std::copy_n(shared->K0_im.data() + eo, total_fft, w.K0_im.data() + eo);
-          std::copy_n(shared->K1_re.data() + eo, total_fft, w.K1_re.data() + eo);
-          std::copy_n(shared->K1_im.data() + eo, total_fft, w.K1_im.data() + eo);
-        }
+    tf_ptr[i] = tf;
+    mf_ptr[i] = mf;
+    u0_ptr[i] = U0;
+    u1_ptr[i] = U1;
+    for (int e : sd.exits) {
+      dh_ptr[e] = w.dh_grid.data() + static_cast<std::size_t>(e) * Wt;
+      k0_raw_ptr[e] = w.K0_raw.data() + static_cast<std::size_t>(e) * (kBaseCase + 1);
+      k1_raw_ptr[e] = w.K1_raw.data() + static_cast<std::size_t>(e) * (kBaseCase + 1);
+      if (total_fft > 0) {
+        const std::size_t eo = static_cast<std::size_t>(e) * total_fft;
+        k0_re_ptr[e] = w.K0_re.data() + eo;
+        k0_im_ptr[e] = w.K0_im.data() + eo;
+        k1_re_ptr[e] = w.K1_re.data() + eo;
+        k1_im_ptr[e] = w.K1_im.data() + eo;
       }
-      continue;
     }
 
     if (sd.exits.empty()) {
@@ -701,8 +745,8 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
           w.a_s[static_cast<std::size_t>(i) * N + n] += zero;
           w.b_s[static_cast<std::size_t>(i) * N + n] += survived - zero;
           for (int e : sd.exits) {
-            const double dh0 = sd.scalar ? w.sc_dh_hist[static_cast<std::size_t>(e) * N + n]
-                                         : w.dh_grid[static_cast<std::size_t>(e) * Wt + 0];
+            const double dh0 =
+                sd.scalar ? w.sc_dh_hist[static_cast<std::size_t>(e) * N + n] : dh_ptr[e][0];
             const double ch = inflow * (0.5 * dh0) * htf;
             w.a_s[static_cast<std::size_t>(s.exits[e].target) * N + n] += ch;
             w.chained[static_cast<std::size_t>(e) * N + n] = ch;
@@ -750,8 +794,8 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
             const double* as = w.a_s.data() + static_cast<std::size_t>(i) * N;
             const double* bs = w.b_s.data() + static_cast<std::size_t>(i) * N;
             for (int e : sd.exits) {
-              const double* k0 = w.K0_raw.data() + static_cast<std::size_t>(e) * (kBaseCase + 1);
-              const double* k1 = w.K1_raw.data() + static_cast<std::size_t>(e) * (kBaseCase + 1);
+              const double* k0 = k0_raw_ptr[e];
+              const double* k1 = k1_raw_ptr[e];
               double acc = 0.0;
               for (int m = l; m < n; ++m) {
                 const int d = n - m;
@@ -766,8 +810,14 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
       return;
     }
 
+    if (len >= 4096) {
+      interrupt();
+    }
     const int mid = l + (len >> 1);
     self(self, l, mid);
+    if (len >= 4096) {
+      interrupt();
+    }
 
     // Transfer [l, mid) -> [mid, r) via circular FFT of size M = next_pow2(len).
     // For p in [0, mid - l) and q in [mid - l, len), d = q - p is in [1, len - 1] < M,
@@ -799,16 +849,16 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
       const int ne = static_cast<int>(sd.exits.size());
       for (int ei = 0; ei < ne; ei += 2) {
         const int e0 = sd.exits[ei];
-        const double* k0r0 = w.K0_re.data() + static_cast<std::size_t>(e0) * total_fft + off;
-        const double* k0i0 = w.K0_im.data() + static_cast<std::size_t>(e0) * total_fft + off;
-        const double* k1r0 = w.K1_re.data() + static_cast<std::size_t>(e0) * total_fft + off;
-        const double* k1i0 = w.K1_im.data() + static_cast<std::size_t>(e0) * total_fft + off;
+        const double* k0r0 = k0_re_ptr[e0] + off;
+        const double* k0i0 = k0_im_ptr[e0] + off;
+        const double* k1r0 = k1_re_ptr[e0] + off;
+        const double* k1i0 = k1_im_ptr[e0] + off;
         if (ei + 1 < ne) {
           const int e1 = sd.exits[ei + 1];
-          const double* k0r1 = w.K0_re.data() + static_cast<std::size_t>(e1) * total_fft + off;
-          const double* k0i1 = w.K0_im.data() + static_cast<std::size_t>(e1) * total_fft + off;
-          const double* k1r1 = w.K1_re.data() + static_cast<std::size_t>(e1) * total_fft + off;
-          const double* k1i1 = w.K1_im.data() + static_cast<std::size_t>(e1) * total_fft + off;
+          const double* k0r1 = k0_re_ptr[e1] + off;
+          const double* k0i1 = k0_im_ptr[e1] + off;
+          const double* k1r1 = k1_re_ptr[e1] + off;
+          const double* k1i1 = k1_im_ptr[e1] + off;
           for (int k = 0; k < m; ++k) {
             const double a0r = w.x0r[k];
             const double a0i = w.x0i[k];
@@ -850,7 +900,9 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
     self(self, mid, r);
   };
 
+  interrupt();
   cdq(cdq, 0, N);
+  interrupt();
 
   // 4. Transform full-length a_s and b_s once per density state (used for
   //    recorded occupancies/tails and post-CDQ separable cashflow convolutions).
@@ -935,8 +987,8 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
             s.rec_ptr[3][base + r] = 0.0;
         }
       } else {
-        const double* U0 = w.U0.data() + static_cast<std::size_t>(i) * (N + 1);
-        const double* U1 = w.U1.data() + static_cast<std::size_t>(i) * (N + 1);
+        const double* U0 = u0_ptr[i];
+        const double* U1 = u1_ptr[i];
         if (rec_mask & (1 | 2)) {
           w.x0r[0] = 0.0;
           w.x1r[0] = 0.0;
@@ -1062,9 +1114,9 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
       }
 
       // Density state tasks.
-      const double* U0 = w.U0.data() + static_cast<std::size_t>(st_idx) * (N + 1);
-      const double* U1 = w.U1.data() + static_cast<std::size_t>(st_idx) * (N + 1);
-      const double* mf = w.mf_grid.data() + static_cast<std::size_t>(st_idx) * Wt;
+      const double* U0 = u0_ptr[st_idx];
+      const double* U1 = u1_ptr[st_idx];
+      const double* mf = mf_ptr[st_idx];
 
       if (t.kind == model::STATE_RATE) {
         if (t.grid_kconst) {
@@ -1116,8 +1168,8 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
           for (int n = 0; n < N; ++n)
             tc[n] = es[n] * smkov::detail::eval_table_expr(t.grid, b, n, 0);
         } else {
-          const double* dh = w.dh_grid.data() + static_cast<std::size_t>(e) * Wt;
-          const double* tf = w.tf_grid.data() + static_cast<std::size_t>(st_idx) * Wt;
+          const double* dh = dh_ptr[e];
+          const double* tf = tf_ptr[st_idx];
           for (const auto& term : t.grid.terms) {
             w.x0r[0] = 0.0;
             w.x1r[0] = 0.0;

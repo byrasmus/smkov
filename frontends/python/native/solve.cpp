@@ -187,6 +187,9 @@ std::vector<model::Output> read_outputs(PyObject* object, int individuals) {
   std::vector<model::Output> out;
   if (!is_none(parts[0])) {
     const int type = to_int(parts[0]);
+    if (type < smkov::plan::OUTPUT_STATE || type > smkov::plan::OUTPUT_FULL) {
+      smkov::fail("internal: unknown probability output type %d.", type);
+    }
     out.push_back(model::ProbabilityOutput{"probability", static_cast<smkov::plan::Output>(type)});
   }
   for (std::size_t i = 0; i < views.size(); ++i) {
@@ -207,32 +210,66 @@ std::vector<model::Output> read_outputs(PyObject* object, int individuals) {
   return out;
 }
 
-// The values, with the first axis fastest as in the engine, or the last one if `row_major`.
-Ref values_to_python(model::ResultArray& array, int threads, bool row_major) {
-  const std::size_t size = array.values.size();
-  if (!row_major || array.dimensions.size() < 2) {
-    return to_python(std::move(array.values));
+struct PreparedArray {
+  std::string name;
+  std::vector<int> dimensions;
+  std::vector<double> col_values;
+  std::shared_ptr<double> row_values;
+  std::size_t row_size = 0;
+};
+
+struct PreparedResult {
+  std::vector<std::string> states;
+  std::vector<std::vector<PreparedArray>> outputs;
+};
+
+// Prepare output arrays without the GIL held: when row_major is requested,
+// transpose each array in turn and release its column-major buffer immediately
+// so peak RAM stays ~1x instead of holding both full layouts at once.
+PreparedResult prepare_result(model::Result&& result, int threads, bool row_major) {
+  PreparedResult out;
+  out.states = std::move(result.states);
+  out.outputs.reserve(result.outputs.size());
+  for (auto& output : result.outputs) {
+    std::vector<PreparedArray> prepared_arrays;
+    prepared_arrays.reserve(output.arrays.size());
+    for (auto& array : output.arrays) {
+      PreparedArray item;
+      item.name = std::move(array.name);
+      item.dimensions = std::move(array.dimensions);
+      const std::size_t size = array.values.size();
+      if (!row_major || item.dimensions.size() < 2) {
+        item.col_values = std::move(array.values);
+      } else {
+        // Left uninitialised so copying threads are the first to touch the memory.
+        std::shared_ptr<double> values(new double[size], std::default_delete<double[]>());
+        smkov::to_row_major(array.values.data(), item.dimensions, values.get(), threads);
+        std::vector<double>{}.swap(array.values);
+        item.row_values = std::move(values);
+        item.row_size = size;
+      }
+      prepared_arrays.push_back(std::move(item));
+    }
+    out.outputs.push_back(std::move(prepared_arrays));
   }
-  // Left uninitialised, so that the copying threads are the first to touch the memory.
-  std::shared_ptr<double> values(new double[size], std::default_delete<double[]>());
-  smkov::to_row_major(array.values.data(), array.dimensions, values.get(), threads);
-  return to_python(std::move(values), size);
+  return out;
 }
 
-Ref array_to_python(model::ResultArray& array, int threads, bool row_major) {
+Ref array_to_python(PreparedArray& array) {
   Ref out(PyTuple_New(3));
   set_item(out.get(), 0, to_python(array.name));
   set_item(out.get(), 1, make_tuple(array.dimensions.size(), [&](std::size_t axis) {
              return Ref(PyLong_FromLong(array.dimensions[axis]));
            }));
-  set_item(out.get(), 2, values_to_python(array, threads, row_major));
+  Ref values = array.row_values ? to_python(std::move(array.row_values), array.row_size)
+                                : to_python(std::move(array.col_values));
+  set_item(out.get(), 2, std::move(values));
   return out;
 }
 
 // (states, ((array name, dimensions, values), ...) for each output, missing kernels,
 // why a GPU that started the solve did not finish it)
-Ref result_to_python(model::Result result, int threads, bool row_major, Ref missing_kernels,
-                     Ref gpu_failure) {
+Ref result_to_python(PreparedResult result, Ref missing_kernels, Ref gpu_failure) {
   Ref out(PyTuple_New(4));
   set_item(out.get(), 2, std::move(missing_kernels));
   set_item(out.get(), 3, std::move(gpu_failure));
@@ -240,10 +277,9 @@ Ref result_to_python(model::Result result, int threads, bool row_major, Ref miss
              return to_python(result.states[state]);
            }));
   set_item(out.get(), 1, make_tuple(result.outputs.size(), [&](std::size_t output) {
-             auto& arrays = result.outputs[output].arrays;
-             return make_tuple(arrays.size(), [&](std::size_t i) {
-               return array_to_python(arrays[i], threads, row_major);
-             });
+             auto& arrays = result.outputs[output];
+             return make_tuple(arrays.size(),
+                               [&](std::size_t i) { return array_to_python(arrays[i]); });
            }));
   return out;
 }
@@ -308,10 +344,14 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
 
     const smkov::gpu::SolveOptions device = read_device(parts[8]);
     const std::string program_directory = to_string(parts[9]);
+    if (!program_directory.empty()) {
+      smkov::threading::set_thread_calibration_file(program_directory + "/threads.tsv");
+    }
+    const bool row_major = to_bool(parts[10]);
     smkov::gpu::SolveReport report;
     Ref failure(Py_NewRef(Py_None));
     std::optional<std::string> gpu_failure;
-    model::Result result;
+    PreparedResult prepared_result;
     {
       AllowThreads unlocked;
       execution.interrupt = [&unlocked] { unlocked.check_signals(); };
@@ -325,7 +365,8 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
           }
         };
       }
-      result = model::solve(prepared, request, cashflows, execution);
+      model::Result result = model::solve(prepared, request, cashflows, execution);
+      prepared_result = prepare_result(std::move(result), execution.threads, row_major);
     }
     end_bucket();
     Ref missing_kernels = make_tuple(missing.size(), [&](std::size_t bucket) {
@@ -337,8 +378,8 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
     if (gpu_failure) {
       failure = to_python(*gpu_failure);
     }
-    return result_to_python(std::move(result), execution.threads, to_bool(parts[10]),
-                            std::move(missing_kernels), std::move(failure));
+    return result_to_python(std::move(prepared_result), std::move(missing_kernels),
+                            std::move(failure));
   });
 }
 

@@ -26,8 +26,10 @@ cmake --build build-cpp --target smkov_portfolio
 ctest --test-dir build-cpp -R "^portfolio$" --verbose
 ```
 
-With Visual Studio or Xcode, pass `--config Release` to `cmake --build` and
-`-C Release` to `ctest`.
+With single-config generators (Makefiles, Ninja), configuring from the
+repository root defaults to `Release`; pass `-DCMAKE_BUILD_TYPE=Debug` for
+unoptimized debug builds. With Visual Studio or Xcode, pass `--config Release`
+to `cmake --build` and `-C Release` to `ctest`.
 
 ## C ABI
 

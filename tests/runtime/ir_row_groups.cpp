@@ -163,7 +163,8 @@ void register_rows(const std::vector<Row>& rows, smkov::gpu::IrRegistry& out) {
   }
 }
 
-bool same_bits(const std::vector<double>& a, const std::vector<double>& b) {
+template <class V>
+bool same_bits(const V& a, const V& b) {
   return a.size() == b.size() &&
          (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
 }

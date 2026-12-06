@@ -97,7 +97,8 @@ smkov::KernelEntry entry(bool group) {
   return result;
 }
 
-bool identical(const std::vector<double>& a, const std::vector<double>& b) {
+template <class V>
+bool identical(const V& a, const V& b) {
   return a.size() == b.size() &&
          (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
 }
@@ -135,7 +136,8 @@ void native_pay_fn(double t, const double*, int n, const double* x, const double
     out[i] = -50.0 - 3.0 * x[0] - 2.0 * t;
 }
 
-bool close_vec(const std::vector<double>& a, const std::vector<double>& b, double tol) {
+template <class V>
+bool close_vec(const V& a, const V& b, double tol) {
   if (a.size() != b.size())
     return false;
   for (std::size_t i = 0; i < a.size(); ++i) {

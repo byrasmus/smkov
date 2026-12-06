@@ -7,6 +7,7 @@
 #include <smkov/error.h>
 #include <smkov/ir.h>
 #include <smkov/model.h>
+#include <smkov/parallel.h>
 #include <smkov/plan.h>
 #include <smkov/plugin.h>
 #include <smkov/solver.h>
@@ -297,7 +298,7 @@ struct RowFunction {
 using RunOnCpu = std::function<double(int threads)>;
 
 struct Execution {
-  int threads = 1;
+  int threads = smkov::threading::max_threads();
   std::function<void()> interrupt;  // called on the calling thread, may throw
   const KernelEntry* kernel = nullptr;
   std::function<const KernelEntry*(const char* structure)> kernel_provider;

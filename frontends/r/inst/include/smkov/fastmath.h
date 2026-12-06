@@ -84,7 +84,7 @@ SM_INLINE double fmax(double a, double b) {
   return std::fmax(a, b);
 }
 SM_INLINE double pow(double a, double b) {
-  return std::pow(a, b);
+  return detail::pow_impl(a, b);
 }
 
 // ---- pack interface ---------------------------------------------------------

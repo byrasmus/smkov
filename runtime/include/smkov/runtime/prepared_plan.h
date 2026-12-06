@@ -77,7 +77,8 @@ class EngineHost : public answer::Host {
 
   void reject(int, int) override {}
 
-  bool table(int, int, const std::vector<std::string>&, const double*&, std::size_t&) override {
+  bool table(int, int, const std::vector<std::string>&, const double*&, std::size_t&,
+             bool) override {
     throw NeedsHostEvaluation{};
   }
 

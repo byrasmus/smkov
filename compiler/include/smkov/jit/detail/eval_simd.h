@@ -87,10 +87,18 @@ inline void apply_pow_tile(const double* ap, const double* bp, double* __restric
   lanes::map<W>(dp + k, m - k, lanes::Pow(), lanes::Each<W>{ap + k}, lanes::Each<W>{bp + k});
 }
 
+struct DotScratch {
+  std::vector<const double*> ap_heap;
+  std::vector<double> w_heap;
+  std::vector<double> tail_x;
+  std::vector<const double*> tail_ptrs;
+};
+
 template <int W>
 SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const double* t_vec,
                              const double* d_vec, int m, const double* x, const double* par,
-                             int par_head_base, const double* sval, double* vbuf, double* out) {
+                             int par_head_base, const double* sval, double* vbuf, double* out,
+                             DotScratch& dot_scratch) {
 #if SM_HAVE_SIMD
   typedef smkov::simd::pack<W> P;
 #endif
@@ -245,14 +253,22 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
         }
 
         const double* ap_stack[64];
-        std::vector<const double*> ap_heap;
         const double** aps = ap_stack;
         if (len > 64) {
-          ap_heap.resize(static_cast<std::size_t>(len));
-          aps = ap_heap.data();
+          if (dot_scratch.ap_heap.size() < static_cast<std::size_t>(len)) {
+            dot_scratch.ap_heap.resize(static_cast<std::size_t>(len));
+          }
+          aps = dot_scratch.ap_heap.data();
         }
-        Scratch<4 * 64> weights(grp * len);
-        double* ws = weights.data();
+        alignas(32) double w_stack[4 * 64];
+        double* ws = w_stack;
+        const std::size_t w_need = static_cast<std::size_t>(grp) * static_cast<std::size_t>(len);
+        if (w_need > 4u * 64u) {
+          if (dot_scratch.w_heap.size() < w_need) {
+            dot_scratch.w_heap.resize(w_need);
+          }
+          ws = dot_scratch.w_heap.data();
+        }
         for (int j = 0; j < len; ++j) {
           aps[j] = slot_ptr(static_cast<int>(args0[j]));
         }
@@ -321,21 +337,48 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
             a2.store(dps[2] + k);
             a3.store(dps[3] + k);
           }
-#endif
+          if (k < m) {
+            const int rem = m - k;
+            P a0(inits[0]), a1(inits[1]), a2(inits[2]), a3(inits[3]);
+            for (int j = 0; j < len; ++j) {
+              alignas(32) double buf[W] = {};
+              for (int l = 0; l < rem; ++l) {
+                buf[l] = aps[j][k + l];
+              }
+              const P xv = P::load(buf);
+              a0 = a0 + xv * P(w0[j]);
+              a1 = a1 + xv * P(w1[j]);
+              a2 = a2 + xv * P(w2[j]);
+              a3 = a3 + xv * P(w3[j]);
+            }
+            alignas(32) double r0[W], r1[W], r2[W], r3[W];
+            a0.store(r0);
+            a1.store(r1);
+            a2.store(r2);
+            a3.store(r3);
+            for (int l = 0; l < rem; ++l) {
+              dps[0][k + l] = r0[l];
+              dps[1][k + l] = r1[l];
+              dps[2][k + l] = r2[l];
+              dps[3][k + l] = r3[l];
+            }
+          }
+#else
           for (; k < m; ++k) {
             double a0 = inits[0], a1 = inits[1], a2 = inits[2], a3 = inits[3];
             for (int j = 0; j < len; ++j) {
               const double xv = aps[j][k];
-              a0 = std::fma(xv, w0[j], a0);
-              a1 = std::fma(xv, w1[j], a1);
-              a2 = std::fma(xv, w2[j], a2);
-              a3 = std::fma(xv, w3[j], a3);
+              a0 = a0 + xv * w0[j];
+              a1 = a1 + xv * w1[j];
+              a2 = a2 + xv * w2[j];
+              a3 = a3 + xv * w3[j];
             }
             dps[0][k] = a0;
             dps[1][k] = a1;
             dps[2][k] = a2;
             dps[3][k] = a3;
           }
+#endif
           i += 3;
           break;
         }
@@ -343,35 +386,56 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
           double* dg = dps[g];
           const double* wg = ws + static_cast<std::size_t>(g) * len;
           const double init_v = inits[g];
-          int kg = 0;
 #if SM_HAVE_SIMD
-          for (; kg + 2 * W <= m; kg += 2 * W) {
-            P acc0(init_v);
-            P acc1(init_v);
-            for (int j = 0; j < len; ++j) {
-              const P w(wg[j]);
-              const double* ap = aps[j];
-              acc0 = acc0 + P::load(ap + kg) * w;
-              acc1 = acc1 + P::load(ap + kg + W) * w;
+          // Run full packs and the single padded tail pack through the exact
+          // same inner loop so every compiler emits identical FMA contraction.
+          for (int kg = 0; kg < m; kg += W) {
+            const bool full = (kg + W <= m);
+            const double* const* src = aps;
+            int off = kg;
+            if (!full) {
+              const int rem = m - kg;
+              const std::size_t need = static_cast<std::size_t>(len) * static_cast<std::size_t>(W);
+              if (dot_scratch.tail_x.size() < need) {
+                dot_scratch.tail_x.resize(need);
+              }
+              if (dot_scratch.tail_ptrs.size() < static_cast<std::size_t>(len)) {
+                dot_scratch.tail_ptrs.resize(static_cast<std::size_t>(len));
+              }
+              for (int j = 0; j < len; ++j) {
+                double* row = dot_scratch.tail_x.data() + static_cast<std::size_t>(j) * W;
+                for (int l = 0; l < W; ++l) {
+                  row[l] = aps[j][kg + (l < rem ? l : 0)];
+                }
+                dot_scratch.tail_ptrs[static_cast<std::size_t>(j)] = row;
+              }
+              src = dot_scratch.tail_ptrs.data();
+              off = 0;
             }
-            acc0.store(dg + kg);
-            acc1.store(dg + kg + W);
-          }
-          for (; kg + W <= m; kg += W) {
             P acc(init_v);
             for (int j = 0; j < len; ++j) {
-              acc = acc + P::load(aps[j] + kg) * P(wg[j]);
+              acc = acc + P::load(src[j] + off) * P(wg[j]);
             }
-            acc.store(dg + kg);
+            if (full) {
+              acc.store(dg + kg);
+            } else {
+              alignas(32) double res[W];
+              acc.store(res);
+              const int rem = m - kg;
+              for (int l = 0; l < rem; ++l) {
+                dg[kg + l] = res[l];
+              }
+            }
           }
-#endif
-          for (; kg < m; ++kg) {
+#else
+          for (int kg = 0; kg < m; ++kg) {
             double acc = init_v;
             for (int j = 0; j < len; ++j) {
-              acc = std::fma(aps[j][kg], wg[j], acc);
+              acc = acc + aps[j][kg] * wg[j];
             }
             dg[kg] = acc;
           }
+#endif
         }
         i += grp - 1;
         break;
@@ -502,10 +566,11 @@ SM_INLINE void eval_bytecode(const BytecodeView& bc, double t_scalar, const doub
   }
   Scratch<kStackVecSlotsCap * kEvalTile> vectors(bc.max_live_vec * kEvalTile);
   double* vbuf = vectors.data();
+  DotScratch dot_scratch;
   for (int off = 0; off < n; off += kEvalTile) {
     const int m = std::min(kEvalTile, n - off);
     run_loop_tile<W>(bc, t_scalar, t_vec ? t_vec + off : nullptr, d_vec + off, m, x, par,
-                     par_head_base, sval, vbuf, Multi ? nullptr : out + off);
+                     par_head_base, sval, vbuf, Multi ? nullptr : out + off, dot_scratch);
     if constexpr (Multi)
       copy_multi_vector_results(*prog, vbuf, m, out + off, out_stride);
   }

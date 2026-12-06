@@ -253,8 +253,18 @@ struct PooledBuffer {
   std::size_t content_bytes = 0;
 };
 
+struct FailedProgramEntry {
+  std::uint64_t source_hash = 0;
+  std::size_t source_len = 0;
+  LaunchMode mode = LaunchMode::Gpu1D;
+  Precision precision = Precision::Float64;
+  std::string error;
+  std::uint64_t last_used = 0;
+};
+
 struct DeviceRuntime {
   static constexpr std::size_t kMaxCachedPrograms = 64;
+  static constexpr std::size_t kMaxFailedPrograms = 64;
   std::mutex exec_mu;  // Per-device execution lock (allows concurrent multi-GPU solves)
   DeviceInfo info;
   cl::ScopedContext context;
@@ -262,6 +272,8 @@ struct DeviceRuntime {
   std::unordered_map<std::uint64_t, std::vector<std::unique_ptr<CachedProgram>>> programs;
   std::size_t program_count = 0;
   std::uint64_t program_clock = 0;
+  std::vector<FailedProgramEntry> failed_programs;
+  std::uint64_t source_build_attempts = 0;
   std::unordered_map<std::string, PooledBuffer> buffers;
   std::uint64_t buffer_epoch = 0;
 };
@@ -397,7 +409,18 @@ class Runner {
     for (auto& kv : runtimes_) {
       kv.second->programs.clear();
       kv.second->program_count = 0;
+      kv.second->failed_programs.clear();
+      kv.second->source_build_attempts = 0;
     }
+  }
+
+  std::uint64_t source_build_attempts() {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::uint64_t total = 0;
+    for (const auto& kv : runtimes_) {
+      total += kv.second->source_build_attempts;
+    }
+    return total;
   }
 
   // Minimal IEEE-754 compile + execute probe on one OpenCL device.
@@ -540,6 +563,16 @@ class Runner {
       }
     }
 
+    for (auto& failed : rt.failed_programs) {
+      if (failed.source_hash == gk.source_hash && failed.source_len == gk.source.size() &&
+          failed.mode == gk.mode && failed.precision == prec) {
+        failed.last_used = ++rt.program_clock;
+        err = failed.error;
+        compile_ms = 0.0;
+        return nullptr;
+      }
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
     const cl::Api& a = cl::api();
     cl::cl_handle dev_id = rt.info.device_id;
@@ -568,8 +601,21 @@ class Runner {
     }
 
     if (!built_from_binary) {
+      ++rt.source_build_attempts;
       prog = cl::build_program_from_source(rt.context.get(), dev_id, gk.source, err);
       if (!prog) {
+        if (rt.failed_programs.size() >= detail::DeviceRuntime::kMaxFailedPrograms) {
+          auto oldest = std::min_element(
+              rt.failed_programs.begin(), rt.failed_programs.end(),
+              [](const detail::FailedProgramEntry& a, const detail::FailedProgramEntry& b) {
+                return a.last_used < b.last_used;
+              });
+          if (oldest != rt.failed_programs.end()) {
+            rt.failed_programs.erase(oldest);
+          }
+        }
+        rt.failed_programs.push_back(
+            {gk.source_hash, gk.source.size(), gk.mode, prec, err, ++rt.program_clock});
         return nullptr;
       }
 

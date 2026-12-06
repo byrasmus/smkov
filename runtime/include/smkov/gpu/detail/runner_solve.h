@@ -131,13 +131,14 @@ SolveReport Runner::solve(smkov::Solver& s, const SolveOptions& opt, RunCpu&& ru
   report.plan_reason = plan.reason;
   const auto calibration_key = [&] {
     return PlanCache::make_key(device->fingerprint(), shape.structure_hash, shape.B, shape.N,
-                               shape.Kr, plan.precision);
+                               shape.Kr, plan.precision, host.cpu_threads);
   };
   if (plan.mode == LaunchMode::Cpu) {
     detail::report_unavailable_device(report, opt, plan.reason);
     report = detail::run_on_cpu(std::move(report), threads, run_cpu);
     if (opt.record_calibration && device != nullptr && shape.gpu_eligible) {
-      global_plan_cache().record_cpu(calibration_key(), report.total_ms);
+      global_plan_cache().record_cpu(calibration_key(),
+                                     PlanCache::normalize_ms(report.total_ms, shape.B, shape.N));
     }
     return report;
   }
@@ -160,8 +161,9 @@ SolveReport Runner::solve(smkov::Solver& s, const SolveOptions& opt, RunCpu&& ru
     report.total_ms = detail::elapsed_ms(start);
     if (opt.record_calibration) {
       const double warm_ms = report.h2d_ms + report.kernel_ms + report.d2h_ms;
+      const double measured = warm_ms > 0.0 ? warm_ms : report.total_ms;
       global_plan_cache().record_gpu(calibration_key(), report.executed_mode,
-                                     warm_ms > 0.0 ? warm_ms : report.total_ms);
+                                     PlanCache::normalize_ms(measured, shape.B, shape.N));
     }
     return report;
   }
@@ -182,8 +184,47 @@ inline Runner& global_runner() {
   return instance;
 }
 
+namespace detail {
+
+// O(1) scan checking whether any transition, payment, or weight expression uses
+// a non-table factor (e.g. compiled IR, neural net, or XGBoost forest).
+inline bool has_non_table_expression(const smkov::Solver& s) noexcept {
+  for (const auto& x : s.exits) {
+    if (!smkov::detail::is_table_expression(x.grid) || !smkov::detail::is_table_expression(x.point))
+      return true;
+  }
+  for (const auto& tk : s.tasks) {
+    if (!smkov::detail::is_table_expression(tk.grid) ||
+        !smkov::detail::is_table_expression(tk.point) ||
+        !smkov::detail::is_table_expression(tk.inflow) ||
+        !smkov::detail::is_table_expression(tk.chain) ||
+        !smkov::detail::is_table_expression(tk.value)) {
+      return true;
+    }
+  }
+  for (const auto& at : s.atts) {
+    if (!smkov::detail::is_table_expression(at.weight))
+      return true;
+  }
+  for (const auto& vw : s.views) {
+    if (!smkov::detail::is_table_expression(vw.w_mid) ||
+        !smkov::detail::is_table_expression(vw.w_left)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace detail
+
+// Small pure-table solves finish faster on CPU than OpenCL inspection takes.
+// Models with IR/MLP/XGBoost expressions bypass this gate so Kr = 1 Markov
+// models with expensive rates still reach the hardware-adaptive planner.
+constexpr double kMinTableCellsForGpu = 2e6;
+
 // Execute a whole-horizon solve via CPU or OpenCL GPU according to `opt`.
-// When `opt.preference == DevicePreference::Cpu`, runs directly on CPU without
+// When `opt.preference == DevicePreference::Cpu` or a tiny table-only Auto
+// solve falls below `kMinTableCellsForGpu`, runs directly on CPU without
 // touching `global_runner()` or initializing the OpenCL driver.
 template <class RunCpu, class Interrupt>
 inline SolveReport execute_whole(smkov::Solver& s, const SolveOptions& opt, RunCpu&& run_cpu,
@@ -193,6 +234,16 @@ inline SolveReport execute_whole(smkov::Solver& s, const SolveOptions& opt, RunC
     report.plan_reason = "cpu: requested or diagnostic counters active";
     const int budget = opt.cpu_threads > 0 ? opt.cpu_threads : smkov::openmp_threads();
     return detail::run_on_cpu(std::move(report), budget, std::forward<RunCpu>(run_cpu));
+  }
+  if (opt.preference == DevicePreference::Auto && s.whole) {
+    const double cells =
+        static_cast<double>(s.B) * static_cast<double>(s.N) * static_cast<double>(s.Kr);
+    if (cells < kMinTableCellsForGpu && !detail::has_non_table_expression(s)) {
+      SolveReport report;
+      report.plan_reason = "cpu: small solve";
+      const int budget = opt.cpu_threads > 0 ? opt.cpu_threads : smkov::openmp_threads();
+      return detail::run_on_cpu(std::move(report), budget, std::forward<RunCpu>(run_cpu));
+    }
   }
   return global_runner().solve(s, opt, std::forward<RunCpu>(run_cpu),
                                std::forward<Interrupt>(interrupt));

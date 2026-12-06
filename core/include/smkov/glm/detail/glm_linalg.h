@@ -911,33 +911,33 @@ SM_INLINE double soft_threshold(double z, double gamma) {
   return 0.0;
 }
 
-// Proximal Newton subproblem solver for Elastic Net (L1 + L2) penalties:
+struct ElasticNetCdScratch {
+  std::vector<double> b;
+  std::vector<double> r_vec;
+  std::vector<int> active;
+};
+
+// Shared active-set cyclic coordinate descent on a full symmetric P x P Hessian.
 // Minimises 0.5 * (b - b0)^T H (b - b0) - g^T (b - b0)
 //           + 0.5 * sum_j l2[j] * b[j]^2 + sum_j l1[j] * |b[j]|
-// using active-set cyclic coordinate descent on the P x P quadratic model.
-// Writes the Newton step delta = b_new - b0 to delta_out.
-inline void solve_elastic_net_cd(const double* h_mat, const double* g_vec, const double* beta_cur,
-                                 const double* l1_pen, const double* l2_pen, int p,
-                                 double* delta_out, int max_cd_iter = 2000, double cd_tol = 1e-10) {
-  // Construct symmetric full H copy for fast row access and q = H * beta_cur + g.
-  std::vector<double> h_sym(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
-  for (int i = 0; i < p; ++i) {
-    h_sym[static_cast<std::size_t>(i) * p + i] = h_mat[static_cast<std::size_t>(i) * p + i];
-    for (int j = i + 1; j < p; ++j) {
-      const double v = h_mat[static_cast<std::size_t>(i) * p + j];
-      h_sym[static_cast<std::size_t>(i) * p + j] = v;
-      h_sym[static_cast<std::size_t>(j) * p + i] = v;
-    }
-  }
-
-  std::vector<double> b(beta_cur, beta_cur + p);
+// and writes the Newton step delta = b_new - b0 to delta_out.
+inline void solve_elastic_net_cd_sym(const double* h_sym, const double* g_vec,
+                                     const double* beta_cur, const double* l1_pen,
+                                     const double* l2_pen, int p, double* delta_out,
+                                     ElasticNetCdScratch& scratch, int max_cd_iter = 2000,
+                                     double cd_tol = 1e-10) {
+  const auto p_sz = static_cast<std::size_t>(p);
+  scratch.b.assign(beta_cur, beta_cur + p);
   // Maintain r_vec = H * (b - beta_cur) - g; initially r_vec = -g.
-  std::vector<double> r_vec(static_cast<std::size_t>(p), 0.0);
+  scratch.r_vec.resize(p_sz);
   for (int i = 0; i < p; ++i) {
-    r_vec[static_cast<std::size_t>(i)] = -g_vec[i];
+    scratch.r_vec[static_cast<std::size_t>(i)] = -g_vec[i];
   }
+  scratch.active.assign(p_sz, 1);
 
-  std::vector<int> active(static_cast<std::size_t>(p), 1);
+  double* b = scratch.b.data();
+  double* r_vec = scratch.r_vec.data();
+  int* active = scratch.active.data();
 
   auto sweep = [&](bool active_only) -> double {
     double max_diff = 0.0;
@@ -947,10 +947,23 @@ inline void solve_elastic_net_cd(const double* h_mat, const double* g_vec, const
       }
       const double h_jj = h_sym[static_cast<std::size_t>(j) * p + j];
       const double denom = h_jj + l2_pen[j];
+      const double old_b = b[static_cast<std::size_t>(j)];
       if (denom <= 1e-30) {
+        if (l1_pen[j] > 0.0) {
+          const double z = h_jj * old_b - r_vec[static_cast<std::size_t>(j)];
+          if (std::fabs(z) <= l1_pen[j]) {
+            if (old_b != 0.0) {
+              b[static_cast<std::size_t>(j)] = 0.0;
+              const double* col_j = h_sym + static_cast<std::size_t>(j) * p;
+              for (int i = 0; i < p; ++i) {
+                r_vec[static_cast<std::size_t>(i)] -= col_j[i] * old_b;
+              }
+            }
+            active[static_cast<std::size_t>(j)] = 0;
+          }
+        }
         continue;
       }
-      const double old_b = b[static_cast<std::size_t>(j)];
       // Partial derivative w.r.t. b_j excluding diagonal term h_jj * b_j:
       // grad_j = r_vec[j] + l2[j] * old_b => z = h_jj * old_b - r_vec[j]
       const double z = h_jj * old_b - r_vec[static_cast<std::size_t>(j)];
@@ -958,7 +971,7 @@ inline void solve_elastic_net_cd(const double* h_mat, const double* g_vec, const
       const double diff = new_b - old_b;
       if (diff != 0.0) {
         b[static_cast<std::size_t>(j)] = new_b;
-        const double* col_j = h_sym.data() + static_cast<std::size_t>(j) * p;
+        const double* col_j = h_sym + static_cast<std::size_t>(j) * p;
         for (int i = 0; i < p; ++i) {
           r_vec[static_cast<std::size_t>(i)] += col_j[i] * diff;
         }
@@ -985,6 +998,39 @@ inline void solve_elastic_net_cd(const double* h_mat, const double* g_vec, const
   for (int j = 0; j < p; ++j) {
     delta_out[j] = b[static_cast<std::size_t>(j)] - beta_cur[j];
   }
+}
+
+// Symmetrise upper-triangular H in place and solve the Elastic Net CD subproblem
+// reusing caller-owned scratch buffers across IRLS iterations.
+inline void solve_elastic_net_cd_inplace(double* h_mat, const double* g_vec, const double* beta_cur,
+                                         const double* l1_pen, const double* l2_pen, int p,
+                                         double* delta_out, ElasticNetCdScratch& scratch,
+                                         int max_cd_iter = 2000, double cd_tol = 1e-10) {
+  for (int i = 0; i < p; ++i) {
+    for (int j = i + 1; j < p; ++j) {
+      h_mat[static_cast<std::size_t>(j) * p + i] = h_mat[static_cast<std::size_t>(i) * p + j];
+    }
+  }
+  solve_elastic_net_cd_sym(h_mat, g_vec, beta_cur, l1_pen, l2_pen, p, delta_out, scratch,
+                           max_cd_iter, cd_tol);
+}
+
+// Convenience wrapper accepting a const upper-triangular H.
+inline void solve_elastic_net_cd(const double* h_mat, const double* g_vec, const double* beta_cur,
+                                 const double* l1_pen, const double* l2_pen, int p,
+                                 double* delta_out, int max_cd_iter = 2000, double cd_tol = 1e-10) {
+  std::vector<double> h_sym(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
+  for (int i = 0; i < p; ++i) {
+    h_sym[static_cast<std::size_t>(i) * p + i] = h_mat[static_cast<std::size_t>(i) * p + i];
+    for (int j = i + 1; j < p; ++j) {
+      const double v = h_mat[static_cast<std::size_t>(i) * p + j];
+      h_sym[static_cast<std::size_t>(i) * p + j] = v;
+      h_sym[static_cast<std::size_t>(j) * p + i] = v;
+    }
+  }
+  ElasticNetCdScratch scratch;
+  solve_elastic_net_cd_sym(h_sym.data(), g_vec, beta_cur, l1_pen, l2_pen, p, delta_out, scratch,
+                           max_cd_iter, cd_tol);
 }
 
 }  // namespace detail

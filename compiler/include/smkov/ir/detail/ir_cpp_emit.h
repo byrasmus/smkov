@@ -331,16 +331,20 @@ inline Cpp to_cpp(const Trace& tr, int out, const std::vector<std::string>& form
     } else if (o == "neg") {
       expr = "(-" + code[a[0]] + ")";
     } else if (o == "not") {
-      expr = "indicator(!(" + code[a[0]] + " != 0.0))";
+      expr = "sm_r_ops::logical_not<" + val_type(vd, vt) + ">(" + code[a[0]] + ")";
     } else if (o == "+" || o == "-" || o == "*" || o == "/") {
       expr = binary(o);
     } else if (o == "<" || o == "<=" || o == ">" || o == ">=" || o == "==" || o == "!=") {
-      expr = "indicator(" + lift(a[0], vd, vt) + " " + o + " " + lift(a[1], vd, vt) + ")";
+      const std::string lhs = lift(a[0], vd, vt);
+      const std::string rhs = lift(a[1], vd, vt);
+      expr = "sm_r_ops::compared<" + val_type(vd, vt) + ">(" + lhs + ", " + rhs + ", " + lhs + " " +
+             o + " " + rhs + ")";
     } else if (o == "&") {
-      expr = "(indicator(" + lift(a[0], vd, vt) + " != 0.0) * indicator(" + lift(a[1], vd, vt) +
-             " != 0.0))";
+      expr = "sm_r_ops::logical_and<" + val_type(vd, vt) + ">(" + lift(a[0], vd, vt) + ", " +
+             lift(a[1], vd, vt) + ")";
     } else if (o == "|") {
-      expr = "indicator((" + lift(a[0], vd, vt) + " != 0.0) | (" + lift(a[1], vd, vt) + " != 0.0))";
+      expr = "sm_r_ops::logical_or<" + val_type(vd, vt) + ">(" + lift(a[0], vd, vt) + ", " +
+             lift(a[1], vd, vt) + ")";
     } else if (o == "^") {
       int kv = 0;
       if (g.op[a[1]] == "const" && whole_power(g.val[a[1]], kv)) {
@@ -358,10 +362,12 @@ inline Cpp to_cpp(const Trace& tr, int out, const std::vector<std::string>& form
              ">(" + lift(a[0], vd, vt) + ", " + lift(a[1], vd, vt) + ")";
     } else if (o == "ifelse") {
       const bool cond_varies = vary_d[a[0]] || vary_t[a[0]];
-      expr = (v && cond_varies) ? "select(" + lift(a[0], vd, vt) + " != 0.0, " +
+      const std::string t = val_type(vd, vt);
+      expr = (v && cond_varies) ? "sm_r_ops::ifelse<" + t + ">(" + lift(a[0], vd, vt) + ", " +
                                       lift(a[1], vd, vt) + ", " + lift(a[2], vd, vt) + ")"
-                                : "((" + code[a[0]] + " != 0.0) ? " + lift(a[1], vd, vt) + " : " +
-                                      lift(a[2], vd, vt) + ")";
+                                : "(std::isnan(" + code[a[0]] + ") ? sm_r_ops::missing<" + t +
+                                      ">() : ((" + code[a[0]] + " != 0.0) ? " + lift(a[1], vd, vt) +
+                                      " : " + lift(a[2], vd, vt) + "))";
     } else if (o == "pmin" || o == "min") {
       expr = fold("pmin");
     } else if (o == "pmax" || o == "max") {
@@ -565,9 +571,12 @@ inline Cpp to_cpp(const Trace& tr, int out, const std::vector<std::string>& form
           }
           const bool vd = vary_d[i] != 0;
           const bool vt = vary_t[i] != 0;
+          const std::string t = val_type(vd, vt);
           code[i] = "v" + format_int(id[i]);
-          lines.push_back(val_type(vd, vt) + " " + code[i] + "{};");
-          lines.push_back("if (" + code[a[0]] + " != 0.0) {");
+          lines.push_back(t + " " + code[i] + "{};");
+          lines.push_back("if (std::isnan(" + code[a[0]] + ")) {");
+          lines.push_back(code[i] + " = sm_r_ops::missing<" + t + ">();");
+          lines.push_back("} else if (" + code[a[0]] + " != 0.0) {");
           emit_rec(a[1], a[1]);
           lines.push_back(code[i] + " = " + lift(a[1], vd, vt) + ";");
           lines.push_back("} else {");

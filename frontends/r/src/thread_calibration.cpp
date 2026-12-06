@@ -65,16 +65,20 @@ SEXP sm_thread_record(SEXP handle, SEXP key, int used, double seconds) {
     return R_NilValue;
   }
 
-  const auto size = static_cast<R_xlen_t>(entry->size());
-  Rcpp::IntegerVector candidates(size);
-  Rcpp::NumericVector times(size);
-  for (R_xlen_t index = 0; index < size; ++index) {
-    const auto& trial = entry->trial(static_cast<std::size_t>(index));
-    candidates[index] = trial.threads;
-    times[index] = trial.minimum;
+  std::vector<int> kept_cand;
+  std::vector<double> kept_times;
+  kept_cand.reserve(entry->size());
+  kept_times.reserve(entry->size());
+  for (std::size_t index = 0; index < entry->size(); ++index) {
+    const auto& trial = entry->trial(index);
+    if (trial.samples > 0 && std::isfinite(trial.minimum)) {
+      kept_cand.push_back(trial.threads);
+      kept_times.push_back(trial.minimum);
+    }
   }
-  return Rcpp::List::create(Rcpp::_["best"] = entry->choice(), Rcpp::_["cand"] = candidates,
-                            Rcpp::_["times"] = times);
+  return Rcpp::List::create(Rcpp::_["best"] = entry->choice(),
+                            Rcpp::_["cand"] = Rcpp::wrap(kept_cand),
+                            Rcpp::_["times"] = Rcpp::wrap(kept_times));
 }
 
 // [[Rcpp::export(.sm_machine_fingerprint, rng = false)]]

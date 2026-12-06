@@ -656,7 +656,8 @@ void test_tweedie_and_negbin() {
     x[i] = -1.0 + 2.0 * rng.uniform();
     const double mu = std::exp(0.5 + 0.6 * x[i]);
     y_tw[i] = (i % 5 == 0) ? 0.0 : mu * (0.5 + rng.uniform());
-    y_nb[i] = std::floor(mu * (0.2 + 1.6 * rng.uniform()) + 0.5);
+    const double over = (rng.uniform() < 0.4) ? 0.0 : (1.0 + 3.0 * rng.uniform());
+    y_nb[i] = std::floor(mu * over + 0.5);
   }
 
   DesignMatrix dm;
@@ -1349,10 +1350,264 @@ void test_spline_knot_bounds() {
   }
 }
 
+void test_boundary_flag_and_lasso_zero_curvature_and_nb() {
+  using namespace smkov::glm;
+  const std::size_t n = 200;
+  std::vector<double> x(n);
+  std::vector<double> zeros(n, 0.0);
+  std::vector<double> y_pois(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    x[i] = -1.0 + 2.0 * static_cast<double>(i) / static_cast<double>(n - 1);
+    const double mu = std::exp(0.3 + 0.5 * x[i]);
+    y_pois[i] = std::floor(mu + ((i % 3 == 0) ? 1.0 : 0.0));
+  }
+
+  auto make_2col = [&]() {
+    DesignMatrix dm;
+    dm.n_rows = n;
+    dm.n_cols = 2;
+    dm.n_terms = 1;
+    dm.has_intercept = true;
+    dm.intercept_col = 0;
+    DesignBlock b0;
+    b0.kind = BlockKind::kIntercept;
+    b0.col_offset = 0;
+    b0.n_cols = 1;
+    b0.term_index = 0;
+    DesignBlock b1;
+    b1.kind = BlockKind::kDense;
+    b1.col_offset = 1;
+    b1.n_cols = 1;
+    b1.term_index = 1;
+    b1.num_cols.push_back(x.data());
+    dm.blocks.push_back(b0);
+    dm.blocks.push_back(b1);
+    return dm;
+  };
+
+  // (1) Finite deviance overshoot does NOT set boundary; domain violation DOES.
+  {
+    const DesignMatrix dm = make_2col();
+    FamilySpec pois_log;
+    pois_log.family = FamilyKind::kPoisson;
+    pois_log.link = LinkKind::kLog;
+    FitOptions opt;
+    opt.threads = 1;
+    // Negative start_beta yields tiny mu -> huge finite working step -> finite deviance overshoot.
+    opt.start_beta = {-3.5, 0.0};
+    const FitResult r_fin = fit_glm(dm, y_pois.data(), nullptr, nullptr, pois_log, opt);
+    check(r_fin.converged && !r_fin.boundary, "finite deviance overshoot keeps boundary == false");
+
+    FamilySpec pois_id;
+    pois_id.family = FamilyKind::kPoisson;
+    pois_id.link = LinkKind::kIdentity;
+    std::vector<double> y_convex(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const double u = 0.5 * (x[i] + 1.0);
+      y_convex[i] = 2.0 + 25.0 * u * u * u * u;
+    }
+    // Valid constant start (mu = 10 > 0 everywhere), but first linear step overshoots below 0.
+    opt.start_beta = {10.0, 0.0};
+    const FitResult r_bnd = fit_glm(dm, y_convex.data(), nullptr, nullptr, pois_id, opt);
+    check(r_bnd.converged && r_bnd.boundary, "genuine domain violation sets boundary == true");
+  }
+
+  // (2) Pure lasso zeroes zero-curvature column even with nonzero start_beta.
+  {
+    // Direct CD subproblem check: zero-curvature coordinate must zero on sweep 1.
+    const double h_cd[9] = {
+        4.0, 0.5, 0.0, 0.5, 3.0, 0.0, 0.0, 0.0, 0.0,
+    };
+    const double g_cd[3] = {1.0, -0.5, 0.0};
+    const double b0_cd[3] = {0.0, 0.0, 10.0};
+    const double l1_cd[3] = {0.0, 0.2, 0.2};
+    const double l2_cd[3] = {0.0, 0.0, 0.0};
+    double delta_cd[3] = {0.0, 0.0, 0.0};
+    detail::solve_elastic_net_cd(h_cd, g_cd, b0_cd, l1_cd, l2_cd, 3, delta_cd);
+    check(b0_cd[2] + delta_cd[2] == 0.0,
+          "solve_elastic_net_cd zeroes zero-curvature coordinate under pure L1");
+
+    DesignMatrix dm3 = make_2col();
+    dm3.n_cols = 3;
+    dm3.n_terms = 2;
+    DesignBlock b2;
+    b2.kind = BlockKind::kDense;
+    b2.col_offset = 2;
+    b2.n_cols = 1;
+    b2.term_index = 2;
+    b2.num_cols.push_back(zeros.data());
+    dm3.blocks.push_back(b2);
+
+    const DesignMatrix dm2 = make_2col();
+    FamilySpec pois_log;
+    pois_log.family = FamilyKind::kPoisson;
+    pois_log.link = LinkKind::kLog;
+
+    FitOptions opt2;
+    opt2.threads = 1;
+    opt2.alpha = 1.0;
+    opt2.lambda = 0.05;
+    opt2.maxit = 60;
+    opt2.start_beta = {0.0, 0.0};
+    const FitResult ref = fit_glm(dm2, y_pois.data(), nullptr, nullptr, pois_log, opt2);
+
+    FitOptions opt3 = opt2;
+    opt3.start_beta = {0.0, 0.0, 1e6};
+    const FitResult got = fit_glm(dm3, y_pois.data(), nullptr, nullptr, pois_log, opt3);
+    check(got.converged, "pure lasso with zero-curvature column converges");
+    check(near(got.coefficients[0], ref.coefficients[0], 1e-10) &&
+              near(got.coefficients[1], ref.coefficients[1], 1e-10) &&
+              near(got.deviance, ref.deviance, 1e-10),
+          "pure lasso with zero-curvature column matches reduced design");
+  }
+
+  // (3) NB underdispersed fit reports converged == false, and deviance/AIC are
+  // self-consistent with reported (fitted_values, theta).
+  {
+    const DesignMatrix dm = make_2col();
+    std::vector<double> y_under(n, 5.0);  // zero variance < mean 5 -> theta -> +Inf
+    FamilySpec nb;
+    nb.family = FamilyKind::kNegBinomial;
+    nb.link = LinkKind::kLog;
+    nb.estimate_theta = true;
+    FitOptions opt;
+    opt.threads = 1;
+    opt.keep_fitted = true;
+    opt.compute_aic = true;
+    const FitResult r_under = fit_glm(dm, y_under.data(), nullptr, nullptr, nb, opt);
+    check(!r_under.converged, "underdispersed NB hitting theta cap reports converged == false");
+
+    // Extreme overdispersion: check deviance & AIC self-consistency at reported theta.
+    std::vector<double> y_over(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      y_over[i] = (i % 10 == 0) ? (40.0 + 15.0 * (x[i] + 1.0)) : 0.0;
+    }
+    const FitResult r_over = fit_glm(dm, y_over.data(), nullptr, nullptr, nb, opt);
+    FamilySpec check_spec = nb;
+    check_spec.theta = r_over.theta;
+    double dev_recomp = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      dev_recomp += detail::unit_deviance(check_spec, y_over[i], r_over.fitted_values[i]);
+    }
+    const double aic_recomp = detail::compute_nb_profile_aic(
+        r_over.theta, y_over.data(), r_over.fitted_values.data(), nullptr, n, r_over.rank);
+    check(near(r_over.deviance, dev_recomp, 1e-10),
+          "NB reported deviance matches recomputed deviance at reported theta");
+    check(near(r_over.aic, aic_recomp, 1e-10),
+          "NB reported AIC matches recomputed AIC at reported theta");
+
+    // Verify profile MLE optimality at reported interior theta (no stalled info <= 0).
+    auto nb_ll = [&](double th) {
+      double s = 0.0;
+      const double lt = std::log(th);
+      const double lgt = std::lgamma(th);
+      for (std::size_t i = 0; i < n; ++i) {
+        const double m = std::max(r_over.fitted_values[i], detail::kMachEps);
+        s += std::lgamma(y_over[i] + th) - lgt + th * lt - (y_over[i] + th) * std::log(m + th);
+      }
+      return s;
+    };
+    const double ll_opt = nb_ll(r_over.theta);
+    check(ll_opt >= nb_ll(r_over.theta * 0.999) - 1e-9 &&
+              ll_opt >= nb_ll(r_over.theta * 1.001) - 1e-9,
+          "NB interior theta maximizes profile log-likelihood");
+
+    // Direct call from a non-concave initial theta (info <= 0) must still find the MLE.
+    const auto est_hi =
+        detail::estimate_nb_theta(y_over.data(), r_over.fitted_values.data(), nullptr, n, 1e4);
+    check(est_hi.converged && near(est_hi.theta, r_over.theta, 1e-5),
+          "estimate_nb_theta recovers MLE from non-concave high init_theta");
+  }
+}
+
+void test_parallel_predict_validation_deterministic() {
+  using namespace smkov::glm;
+  const std::size_t n = 100000;
+  std::vector<double> x(n, 0.25);
+  std::vector<std::int32_t> f(n, 1);
+  std::vector<double> off(n, 0.0);
+  std::vector<double> out(n, 0.0);
+  const double beta[3] = {0.1, 0.2, 0.3};
+  FamilySpec spec;
+  spec.family = FamilyKind::kPoisson;
+  spec.link = LinkKind::kLog;
+
+  auto make_dm = [&]() {
+    DesignMatrix dm;
+    dm.n_rows = n;
+    dm.n_cols = 3;
+    dm.n_terms = 2;
+    dm.has_intercept = true;
+    dm.intercept_col = 0;
+    DesignBlock b0;
+    b0.kind = BlockKind::kIntercept;
+    b0.col_offset = 0;
+    b0.n_cols = 1;
+    b0.term_index = 0;
+    DesignBlock b1;
+    b1.kind = BlockKind::kDense;
+    b1.col_offset = 1;
+    b1.n_cols = 1;
+    b1.term_index = 1;
+    b1.num_cols.push_back(x.data());
+    DesignBlock b2;
+    b2.kind = BlockKind::kCategorical;
+    b2.col_offset = 2;
+    b2.n_cols = 1;
+    b2.term_index = 2;
+    b2.cat_codes = f.data();
+    b2.n_levels = 2;
+    b2.ref_level = 1;
+    dm.blocks = {b0, b1, b2};
+    return dm;
+  };
+
+  auto capture_err = [&](const DesignMatrix& dm, const double* off_ptr, int threads) {
+    try {
+      predict_glm(dm, beta, off_ptr, spec, true, nullptr, nullptr, 3, 1.0, threads, out.data(),
+                  nullptr);
+    } catch (const std::exception& e) {
+      return std::string(e.what());
+    }
+    return std::string();
+  };
+
+  // (1) Injected NaN in numeric column at two positions -> always reports first row.
+  x[71234] = std::numeric_limits<double>::quiet_NaN();
+  x[89999] = std::numeric_limits<double>::quiet_NaN();
+  const DesignMatrix dm_nan = make_dm();
+  const std::string e1_nan = capture_err(dm_nan, off.data(), 1);
+  const std::string e4_nan = capture_err(dm_nan, off.data(), 4);
+  check(!e1_nan.empty() && e1_nan == e4_nan,
+        "parallel predict_glm validation reports deterministic first NaN row");
+  x[71234] = 0.25;
+  x[89999] = 0.25;
+
+  // (2) Injected invalid factor code -> identical message across 1 and 4 threads.
+  f[68000] = 9;
+  f[95000] = 0;
+  const std::string e1_cat = capture_err(dm_nan, off.data(), 1);
+  const std::string e4_cat = capture_err(dm_nan, off.data(), 4);
+  check(!e1_cat.empty() && e1_cat == e4_cat,
+        "parallel predict_glm validation reports deterministic first invalid factor code");
+  f[68000] = 1;
+  f[95000] = 1;
+
+  // (3) Injected NaN in offset -> identical message across 1 and 4 threads.
+  off[75000] = std::numeric_limits<double>::quiet_NaN();
+  off[99000] = std::numeric_limits<double>::infinity();
+  const std::string e1_off = capture_err(dm_nan, off.data(), 1);
+  const std::string e4_off = capture_err(dm_nan, off.data(), 4);
+  check(!e1_off.empty() && e1_off == e4_off,
+        "parallel predict_glm offset validation reports deterministic first bad row");
+}
+
 int main() {
   test_spline_polynomial();
   test_spline_knot_bounds();
   test_quasi_response_validation();
+  test_boundary_flag_and_lasso_zero_curvature_and_nb();
+  test_parallel_predict_validation_deterministic();
   test_full_indicator_factor_prediction();
   test_family_parser_and_contrast_classifier();
   test_fit_rejects_invalid_options();

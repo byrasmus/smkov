@@ -22,6 +22,7 @@ from ._execution import result_structure, run_program
 from ._interpreter import UnsupportedFunctionError
 from ._program import EventSource, Grid, Program, SolveArrays, event_sources, lower_solve
 from ._program_cache import cached_program, inputs_key, is_concrete_array
+from ._terms import check_device
 
 
 class FallbackWarning(UserWarning):
@@ -82,8 +83,7 @@ def solve(
         raise ValueError(f"engine must be 'auto' or 'smkov', got {engine!r}.")
     if kernel not in ("auto", "compiled", "generic"):
         raise ValueError(f"kernel must be 'auto', 'compiled' or 'generic', got {kernel!r}.")
-    if device not in ("auto", "cpu", "gpu"):
-        raise ValueError(f"device must be 'auto', 'cpu' or 'gpu', got {device!r}.")
+    check_device(device)
     if device == "gpu" and kernel == "compiled":
         raise ValueError("kernel='compiled' is for solves on the CPU. Use one of the two.")
     if "devices" in inputs:

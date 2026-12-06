@@ -113,7 +113,7 @@ struct Host {
   // false when the leaf cannot be tabulated in this batch (then factor() is
   // asked). The values must stay alive as long as the batch's solver.
   virtual bool table(int leaf, int context, const std::vector<std::string>& axes, const double*& v,
-                     std::size_t& len) = 0;
+                     std::size_t& len, bool global) = 0;
   // Any factor in context `context`, made by the binding's own rules.
   virtual FactorSpec factor(int leaf, int context, int dynamic) = 0;
   // Whether a traced leaf's table may be used in this batch (the bindings of
@@ -144,8 +144,17 @@ class Answers {
     reuse_ = reuse;
     ++batch_no_;
     batch_tables_.clear();
+    batch_exp_tables_.clear();
+    batch_owned_.clear();
     factors_.clear();
     exprs_.clear();
+  }
+
+  std::size_t solve_owned_count() const noexcept {
+    return solve_owned_.size();
+  }
+  std::size_t batch_owned_count() const noexcept {
+    return batch_owned_.size();
   }
 
   // The answer to expression `root` (-1: none) in batch context `context`.
@@ -204,8 +213,11 @@ class Answers {
   // tables by value key: for the batch, and those valid for every batch
   std::unordered_map<std::string, std::pair<const double*, std::size_t>> batch_tables_,
       solve_tables_;
-  std::deque<OwnedTable> owned_;  // IR tables and exp() tables
-  std::unordered_map<std::string, std::pair<const double*, std::size_t>> exp_tables_;
+  // IR tables and exp() tables split by lifetime so batch_owned_ frees on begin_batch()
+  // while solve_owned_ keeps global == true pointers valid across all batches.
+  std::deque<OwnedTable> solve_owned_, batch_owned_;
+  std::unordered_map<std::string, std::pair<const double*, std::size_t>> solve_exp_tables_,
+      batch_exp_tables_;
   std::unordered_map<std::uint64_t, FactorSpec> factors_;
   std::unordered_map<std::uint64_t, ExprSpec> exprs_;
 
@@ -288,26 +300,26 @@ class Answers {
     } else {
       int made = -1;  // 1: computed here, 0: rejected, -1: the binding makes it
       if (L.program >= 0 && inputs_ != nullptr && inputs_->engine)
-        made = run(L, leaf, context, ctx, has, host, v, len);
+        made = run(L, leaf, context, ctx, has, global, host, v, len);
       if (made == 0)
         return false;
-      if (made < 0 && !host.table(leaf, context, axes, v, len))
+      if (made < 0 && !host.table(leaf, context, axes, v, len, global))
         return false;
       if (reuse_)
         store.emplace(key, std::make_pair(v, len));
     }
     if (L.exp) {
-      const std::string ek =
-          (global ? std::string("s:") : "b" + std::to_string(batch_no_) + ":") + key;
-      auto e = reuse_ ? exp_tables_.find(ek) : exp_tables_.end();
-      if (e == exp_tables_.end()) {
+      auto& exp_store = global ? solve_exp_tables_ : batch_exp_tables_;
+      auto& owned_store = global ? solve_owned_ : batch_owned_;
+      auto e = reuse_ ? exp_store.find(key) : exp_store.end();
+      if (e == exp_store.end()) {
         auto dst = allocate_table(len);
         const int th = inputs_ != nullptr ? inputs_->threads : 1;
         if (len > 0)
           table::vector_math(v, dst.get(), static_cast<std::ptrdiff_t>(len), table::MATH_EXP, th);
         const double* ptr = dst.get();
-        owned_.push_back(std::move(dst));
-        e = exp_tables_.insert_or_assign(ek, std::make_pair(ptr, len)).first;
+        owned_store.push_back(std::move(dst));
+        e = exp_store.insert_or_assign(key, std::make_pair(ptr, len)).first;
       }
       v = e->second.first;
     }
@@ -338,7 +350,7 @@ class Answers {
   // (Host::reject()), -1 when the binding is to make it (an input it cannot
   // have here, or a missing value in the result).
   int run(const Leaf& L, int leaf, int context, const batch::Context& ctx, const bool (&has)[3],
-          Host& host, const double*& v, std::size_t& len) {
+          bool global, Host& host, const double*& v, std::size_t& len) {
     const Program& P = g_->programs[L.program];
     auto rd = ready_.find(leaf);
     if (rd == ready_.end())
@@ -410,7 +422,7 @@ class Answers {
       if (inputs_->leaf_cache->find(cache_key, hit, hit_len)) {
         v = hit.get();
         len = hit_len;
-        owned_.push_back(std::move(hit));
+        (global ? solve_owned_ : batch_owned_).push_back(std::move(hit));
         return 1;
       }
     }
@@ -442,7 +454,7 @@ class Answers {
       }
       v = out.get();
       len = final_len;
-      owned_.push_back(std::move(out));
+      (global ? solve_owned_ : batch_owned_).push_back(std::move(out));
       return 1;
     } catch (const error&) {
       host.reject(leaf, context);

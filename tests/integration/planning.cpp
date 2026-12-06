@@ -9,6 +9,7 @@
 //   cmake --build build && ctest --test-dir build
 
 #include <smkov/aggregate.h>
+#include <smkov/answer.h>
 #include <smkov/batch.h>
 #include <smkov/gpu/planner.h>
 #include <smkov/gpu/runner.h>
@@ -174,20 +175,67 @@ void check_device_calibration_revision() {
 void check_group_thread_calibration() {
   using smkov::threading::GroupThreadCalibration;
   using smkov::threading::GroupThreadCalibrations;
-  GroupThreadCalibration calibration(12);
-  const int expected[] = {12, 6, 4, 3, 2, 1};
-  check(!calibration.record(12, std::numeric_limits<double>::infinity()),
-        "thread calibration ignores non-finite observations");
-  for (int round = 0; round < 2; ++round) {
-    for (int threads : expected) {
-      check(calibration.choice() == threads, "thread calibration tries every candidate twice");
-      const double time = (threads == 4 ? 0.004 : 0.01) + round * 0.02;
-      const bool ready = calibration.record(threads, time);
-      check(ready == (round == 1 && threads == 1), "thread calibration is saved once, when ready");
+
+  // Flat timings within the 1.5x pruning threshold explore every candidate twice.
+  {
+    GroupThreadCalibration calibration(12);
+    const int expected[] = {12, 6, 4, 3, 2, 1};
+    check(!calibration.record(12, std::numeric_limits<double>::infinity()),
+          "thread calibration ignores non-finite observations");
+    for (int round = 0; round < 2; ++round) {
+      for (int threads : expected) {
+        check(calibration.choice() == threads,
+              "thread calibration tries every close candidate twice");
+        const double time = (threads == 4 ? 0.008 : 0.01) + round * 0.02;
+        const bool ready = calibration.record(threads, time);
+        check(ready == (round == 1 && threads == 1),
+              "thread calibration is saved once, when ready");
+      }
     }
+    check(calibration.choice() == 4 && !calibration.record(6, 0.0),
+          "thread calibration keeps the candidate with the best minimum time");
   }
-  check(calibration.choice() == 4 && !calibration.record(6, 0.0),
-        "thread calibration keeps the candidate with the best minimum time");
+
+  // Linear scaling (12 threads fastest): 6 threads is >1.5x slower and stops
+  // descending exploration immediately, finishing after 3 calls {12, 6, 12}.
+  {
+    GroupThreadCalibration linear(12);
+    std::vector<int> seq;
+    bool ready = false;
+    for (int i = 0; i < 12 && !ready; ++i) {
+      const int c = linear.choice();
+      seq.push_back(c);
+      ready = linear.record(c, 0.012 / static_cast<double>(c));
+    }
+    check(ready && seq == std::vector<int>({12, 6, 12}) && linear.choice() == 12,
+          "linear-scaling calibration prunes smaller thread counts early");
+  }
+
+  // Overhead-dominated (1 thread fastest): descends to 1 and prunes slow high
+  // thread counts from their second sample.
+  {
+    GroupThreadCalibration small(12);
+    int calls = 0;
+    bool ready = false;
+    while (!ready && calls < 12) {
+      const int c = small.choice();
+      ready = small.record(c, 0.001 + 0.001 * static_cast<double>(c));
+      ++calls;
+    }
+    check(ready && calls < 12 && small.choice() == 1,
+          "overhead-dominated calibration still selects 1 thread with fewer trials");
+  }
+
+  // High-core-count budget keeps candidates in strictly descending order.
+  {
+    GroupThreadCalibration wide(24);
+    bool descending = wide.size() >= 7;
+    for (std::size_t i = 1; i < wide.size(); ++i) {
+      descending = descending && (wide.trial(i - 1).threads > wide.trial(i).threads);
+    }
+    check(descending, "high-budget thread candidates are sorted strictly descending");
+  }
+
   check(GroupThreadCalibration(12, 6).choice() == 6 && GroupThreadCalibration(12, 5).choice() == 12,
         "a saved thread count is used only when it is a candidate for that budget");
 
@@ -206,8 +254,51 @@ void check_group_thread_calibration() {
     });
     check(seconds == (used.back() == 3 ? 0.001 : 0.01), "a calibrated run returns its time");
   }
-  check(used.front() == 12 && used[11] == 1 && used.back() == 3,
+  check(used.front() == 12 && used.back() == 3,
         "calibrated runs start with every thread and settle on the fastest number");
+
+  // Persistent threads.tsv round-trip across two independent session registries
+  // (simulating two fresh processes) plus unwritable path safety.
+  {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("smkov_tcal_persist_" + std::to_string(smkov::runtime::detail::cs_pid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const std::string tpath = (dir / "threads.tsv").string();
+
+    GroupThreadCalibrations proc1;
+    std::mutex m1;
+    for (int i = 0; i < 12; ++i) {
+      smkov::threading::run_calibrated_in(proc1, m1, "persist_key", 12, tpath, [](int t) {
+        return t == 4 ? 0.004 : 0.005 + 0.0005 * std::abs(t - 4);
+      });
+    }
+    check(std::filesystem::exists(dir / "threads.tsv"),
+          "run_calibrated_in persists completed calibration to threads.tsv");
+
+    GroupThreadCalibrations proc2;
+    std::mutex m2;
+    std::vector<int> proc2_used;
+    for (int i = 0; i < 3; ++i) {
+      smkov::threading::run_calibrated_in(proc2, m2, "persist_key", 12, tpath, [&](int t) {
+        proc2_used.push_back(t);
+        return 0.01;
+      });
+    }
+    check(proc2_used == std::vector<int>({4, 4, 4}),
+          "fresh process performs zero exploratory thread trials when threads.tsv matches");
+
+    // Unwritable file path (path inside a regular file) degrades cleanly.
+    const std::string bad_path = (dir / "threads.tsv" / "nested.tsv").string();
+    GroupThreadCalibrations proc3;
+    std::mutex m3;
+    const double s = smkov::threading::run_calibrated_in(proc3, m3, "bad_dir_key", 4, bad_path,
+                                                         [](int) { return 0.01; });
+    check(close(s, 0.01), "unwritable calibration path does not fail solves");
+    std::filesystem::remove_all(dir, ec);
+  }
 }
 
 void check_compiled_module_eviction() {
@@ -1086,7 +1177,7 @@ void simd_and_math() {
     for (int b = 0; b < B; ++b)
       s_ref.solve_one(b, 0);
     bool fft_ok = true;
-    auto chk_vec = [&](const std::vector<double>& a, const std::vector<double>& ref) {
+    auto chk_vec = [&](const auto& a, const auto& ref) {
       if (a.size() != ref.size()) {
         fft_ok = false;
         return;
@@ -1109,6 +1200,166 @@ void simd_and_math() {
   check_fft_volterra(1.0,
                      "fft_volterra matches direct solve_one across probs, tail, cashflows, NaN");
   check_fft_volterra(30.0, "fft_volterra matches direct solve_one at large step hazards");
+
+  // Parametrized horizon boundary (191/192 threshold and 255/256/257 power-of-2 wrap)
+  // plus identical-individuals fast path and mid-solve interruption coverage.
+  {
+    auto run_case = [&](int N, int B, bool identical, int threads, const char* label) {
+      constexpr int S = 3;
+      constexpr int Kr = 64;
+      constexpr int Wt = 65;
+      constexpr double h = 1.0 / 12.0;
+      std::vector<double> h01_k(Wt), h10_k(Wt), h12_k(Wt), pay_k(Wt), disc(N);
+      std::vector<double> h02_b(B);
+      std::vector<double> init(static_cast<std::size_t>(B) * S, 0.0);
+      for (int b = 0; b < B; ++b) {
+        init[static_cast<std::size_t>(b) * S + 0] = 1.0;
+        h02_b[b] = identical ? 0.015 : (0.01 + 0.005 * b);
+      }
+      for (int k = 0; k < Wt; ++k) {
+        const double d = (k + 0.5) * h;
+        h01_k[k] = 0.05 * (1.0 + 0.3 * std::exp(-0.3 * d));
+        h10_k[k] = 0.25 * std::exp(-0.5 * d);
+        h12_k[k] = 0.07 * (1.0 + std::exp(-0.4 * d));
+        pay_k[k] = 12.0 + 0.4 * d;
+      }
+      for (int n = 0; n < N; ++n)
+        disc[n] = std::exp(-0.02 * (n + 0.5) * h);
+      auto tab1 = [](const std::vector<double>& v, long sb, long sn, long sk) {
+        smkov::ExprSpec e;
+        smkov::FactorSpec f;
+        f.v = v.data();
+        f.len = v.size();
+        f.sb = sb;
+        f.sn = sn;
+        f.sk = sk;
+        e.terms.push_back({f});
+        return e;
+      };
+      smkov::ModelSpec spec;
+      spec.B = B;
+      spec.S = S;
+      spec.N = N;
+      spec.Kr = Kr;
+      spec.Wt = Wt;
+      spec.has_tail = true;
+      spec.h = h;
+      spec.whole = true;
+      spec.slots = 1;
+      spec.record_every = 1;
+      spec.rec_mask = 15;
+      spec.point_init = init.data();
+      spec.point_init_len = init.size();
+      spec.init_sb = identical ? 0 : S;
+      spec.init_ss = 1;
+      spec.states.resize(S);
+      spec.states[0].has_point = true;
+      spec.states[0].incoming = true;
+      spec.states[1].incoming = true;
+      spec.states[2].incoming = true;
+      spec.states[0].exits.push_back({1, tab1(h01_k, 0, 0, 1), tab1(h01_k, 0, 0, 0)});
+      spec.states[0].exits.push_back(
+          {2, tab1(h02_b, identical ? 0 : 1, 0, 0), tab1(h02_b, identical ? 0 : 1, 0, 0)});
+      spec.states[1].exits.push_back({0, tab1(h10_k, 0, 0, 1), tab1(h10_k, 0, 0, 0)});
+      spec.states[1].exits.push_back({2, tab1(h12_k, 0, 0, 1), tab1(h12_k, 0, 0, 0)});
+      smkov::TaskSpec t0;
+      t0.kind = 0;
+      t0.state = 1;
+      t0.grid = tab1(pay_k, 0, 0, 1);
+      t0.point = tab1(pay_k, 0, 0, 0);
+      t0.inflow = tab1(pay_k, 0, 0, 0);
+      spec.tasks = {t0};
+      spec.atts = {{0, false, {}}};
+      spec.views = {{tab1(disc, 0, 1, 0), tab1(disc, 0, 1, 0), true, {{0}}},
+                    {tab1(disc, 0, 1, 0), tab1(disc, 0, 1, 0), false, {{0}}}};
+
+      smkov::Solver s_fft(spec), s_ref(spec);
+      if (N < 192) {
+        check(!smkov::fft_volterra::eligible(s_fft, false),
+              "fft_volterra ineligible below N=192 threshold");
+        return;
+      }
+      check(smkov::fft_volterra::eligible(s_fft, false), label);
+      if (identical) {
+        check(smkov::fft_volterra::outputs_identical_across_individuals(s_fft),
+              "outputs_identical_across_individuals true for identical B=4 batch");
+      }
+      smkov::solve_whole(s_fft, threads, nullptr, [] {});
+      s_ref.ensure_generic(1);
+      for (int b = 0; b < B; ++b)
+        s_ref.solve_one(b, 0);
+      bool ok = true;
+      auto cmp = [&](const auto& a, const auto& ref) {
+        if (a.size() != ref.size()) {
+          ok = false;
+          return;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+          if (std::fabs(a[i] - ref[i]) > 1e-12 * std::max(1.0, std::fabs(ref[i])))
+            ok = false;
+        }
+      };
+      for (int t = 0; t < 4; ++t)
+        cmp(s_fft.rec[t], s_ref.rec[t]);
+      cmp(s_fft.terminal, s_ref.terminal);
+      cmp(s_fft.stream_rec, s_ref.stream_rec);
+      check(ok, label);
+    };
+
+    for (int N : {191, 192, 255, 256, 257}) {
+      run_case(N, 4, false, 2, "fft_volterra horizon boundary distinct B=4");
+    }
+    run_case(256, 4, true, 2, "fft_volterra identical-individuals B=4 copy path");
+
+    // Mid-solve interruption inside single-individual FFT Volterra CDQ (N = 8192).
+    const int N_int = 8192;
+    std::vector<double> h01(65, 0.05), h10(65, 0.2), disc_i(N_int, 1.0);
+    const double init1[2] = {1.0, 0.0};
+    auto tab_s = [](const std::vector<double>& v, long sk) {
+      smkov::ExprSpec e;
+      smkov::FactorSpec f;
+      f.v = v.data();
+      f.len = v.size();
+      f.sk = sk;
+      e.terms.push_back({f});
+      return e;
+    };
+    smkov::ModelSpec sp_i;
+    sp_i.B = 1;
+    sp_i.S = 2;
+    sp_i.N = N_int;
+    sp_i.Kr = 64;
+    sp_i.Wt = 65;
+    sp_i.has_tail = true;
+    sp_i.h = 1.0 / 12.0;
+    sp_i.whole = true;
+    sp_i.slots = 1;
+    sp_i.record_every = 64;
+    sp_i.rec_mask = 1;
+    sp_i.point_init = init1;
+    sp_i.point_init_len = 2;
+    sp_i.init_sb = 0;
+    sp_i.init_ss = 1;
+    sp_i.states.resize(2);
+    sp_i.states[0].has_point = true;
+    sp_i.states[0].incoming = true;
+    sp_i.states[1].incoming = true;
+    sp_i.states[0].exits.push_back({1, tab_s(h01, 1), tab_s(h01, 0)});
+    sp_i.states[1].exits.push_back({0, tab_s(h10, 1), tab_s(h10, 0)});
+    smkov::Solver s_int(sp_i);
+    int checks_seen = 0;
+    bool aborted = false;
+    try {
+      smkov::fft_volterra::solve_parallel(s_int, 1, [&] {
+        if (++checks_seen >= 3)
+          throw std::runtime_error("fft_cancelled");
+      });
+    } catch (const std::runtime_error& e) {
+      aborted = std::string(e.what()) == "fft_cancelled";
+    }
+    check(aborted && checks_seen == 3,
+          "fft_volterra checks interrupt mid-solve during coarse CDQ splits");
+  }
 
   // Pre-solve linear portfolio aggregation: grouping + weighted PI + exact solver linearity
   {
@@ -1308,6 +1559,24 @@ void check_module_source_and_calibration_store() {
         "load_thread_calibrations round-trips records on matching machine");
   check(rt::load_thread_calibrations(tpath, "other-machine").empty(),
         "load_thread_calibrations ignores records from another machine");
+
+  // Out-of-range and leading-whitespace integers must be rejected uniformly
+  // across LP64 and LLP64 platforms.
+  {
+    const std::string bad_int_path = (dir / "bad_ints.tsv").string();
+    std::ofstream out(bad_int_path, std::ios::binary);
+    out << "smkov-cal-v1\tthreads\t" << rt::detail::cs_escape(fp) << "\n"
+        << "ok\t4\t12,4\t0.01,0.004\t100\n"
+        << "wrap64\t4294967297\t12\t0.01\t100\n"
+        << "over32\t2147483648\t12\t0.01\t100\n"
+        << "under32\t-2147483649\t12\t0.01\t100\n"
+        << "padded\t 4\t12\t0.01\t100\n"
+        << "badcand\t4\t4294967297\t0.01\t100\n";
+    out.close();
+    const auto parsed = rt::load_thread_calibrations(bad_int_path, fp);
+    check(parsed.size() == 1 && parsed[0].hash == "ok" && parsed[0].best == 4,
+          "load_thread_calibrations rejects out-of-range and whitespace-padded integers");
+  }
 
   const std::string dpath = (dir / "devices.tsv").string();
   std::vector<rt::DeviceCalibrationRecord> old_devs;
@@ -1745,7 +2014,136 @@ void check_module_runtime() {
   }
 }
 
+void check_answers_batch_ownership_and_leaf_lru() {
+  // (a) LeafTableCache LRU retains a hot entry across kMaxEntries + 10 cold inserts.
+  {
+    smkov::answer::detail::LeafTableCache cache;
+    const double hot_val = 42.0;
+    const std::vector<smkov::table::IrInput> hot_in = {{&hot_val, 1u, smkov::table::IR_UNIFORM}};
+    smkov::answer::detail::LeafCacheKey hot_key;
+    check(smkov::answer::detail::LeafTableCache::make_key(0, 0, 1, 1, hot_in, hot_key),
+          "LeafTableCache::make_key succeeds for hot scalar");
+    std::shared_ptr<double[]> hot_buf(new double[1]{3.14});
+    cache.put(hot_key, hot_buf, 1u);
+
+    for (std::size_t i = 0; i < smkov::answer::detail::LeafTableCache::kMaxEntries + 10u; ++i) {
+      const double cold_val = static_cast<double>(i + 100);
+      const std::vector<smkov::table::IrInput> cold_in = {
+          {&cold_val, 1u, smkov::table::IR_UNIFORM}};
+      smkov::answer::detail::LeafCacheKey cold_key;
+      smkov::answer::detail::LeafTableCache::make_key(1, 0, 1, 1, cold_in, cold_key);
+      std::shared_ptr<double[]> cold_buf(new double[1]{cold_val});
+      cache.put(cold_key, cold_buf, 1u);
+      // Periodically touch the hot entry so LRU keeps it resident.
+      if (i % 16u == 0u) {
+        std::shared_ptr<double[]> got;
+        std::size_t got_len = 0;
+        check(cache.find(hot_key, got, got_len) && got_len == 1u && got[0] == 3.14,
+              "LeafTableCache hot entry remains resident on touch");
+      }
+    }
+    std::shared_ptr<double[]> final_hot;
+    std::size_t final_len = 0;
+    check(cache.find(hot_key, final_hot, final_len) && final_len == 1u && final_hot[0] == 3.14,
+          "LeafTableCache LRU preserves hot invariant leaf after >kMaxEntries churn");
+  }
+
+  // (b) Answers splits solve-scoped (global == true) vs batch-scoped ownership so
+  //     repeated begin_batch() frees previous batch tables without invalidating global tables.
+  {
+    smkov::answer::Graph g;
+    smkov::answer::Leaf l_global;
+    l_global.kind = smkov::answer::Leaf::TABLE;
+    l_global.uid = 1.0;
+    l_global.t = true;
+    l_global.b = false;
+    l_global.exp = true;
+    smkov::answer::Leaf l_batch;
+    l_batch.kind = smkov::answer::Leaf::TABLE;
+    l_batch.uid = 2.0;
+    l_batch.t = false;
+    l_batch.b = true;
+    l_batch.exp = true;
+    g.leaves = {l_global, l_batch};
+    g.roots = {{{0}}, {{1}}};
+
+    smkov::plan::GridInput gin;
+    gin.horizon = 2;
+    gin.steps_per_unit = 4;
+    const smkov::plan::Grid grid = smkov::plan::make_grid(gin);
+    smkov::batch::Model bmodel;
+    bmodel.states.resize(2);
+    bmodel.states[0].has_point = true;
+    bmodel.states[0].exit_target = {1};
+    bmodel.states[0].mass = {1.0};
+    bmodel.states[0].d0 = {0.0};
+    bmodel.states[1].incoming = true;
+
+    struct CountingHost : smkov::answer::Host {
+      std::vector<std::vector<double>> solve_storage;
+      std::vector<std::vector<double>> batch_storage;
+      int global_calls = 0;
+      int batch_calls = 0;
+      double cur_val = 0.0;
+      bool table(int leaf, int, const std::vector<std::string>&, const double*& v, std::size_t& len,
+                 bool global) override {
+        if (global) {
+          ++global_calls;
+          solve_storage.push_back({0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8});
+          v = solve_storage.back().data();
+          len = solve_storage.back().size();
+        } else {
+          ++batch_calls;
+          batch_storage.push_back({cur_val, cur_val + 0.1, cur_val + 0.2, cur_val + 0.3});
+          v = batch_storage.back().data();
+          len = batch_storage.back().size();
+        }
+        (void)leaf;
+        return true;
+      }
+      smkov::FactorSpec factor(int, int, int) override {
+        return {};
+      }
+      bool ready(int) override {
+        return false;
+      }
+      bool check(int, const std::vector<smkov::table::IrInput>&, const double*, std::size_t, int,
+                 int, int) override {
+        return false;
+      }
+      void reject(int, int) override {}
+    };
+
+    smkov::answer::Answers ans(g);
+    CountingHost host;
+    const double* first_global_ptr = nullptr;
+    for (int batch_i = 0; batch_i < 25; ++batch_i) {
+      smkov::batch::Batch b(grid, bmodel, 4, true);
+      b.place_events({});
+      host.batch_storage.clear();
+      host.cur_val = 0.05 * static_cast<double>(batch_i);
+      ans.begin_batch(b, true, nullptr);
+      const smkov::ExprSpec eg = ans.answer(0, 0, -1, host);
+      const smkov::ExprSpec eb = ans.answer(1, 0, -1, host);
+      const double* gptr = eg.terms.at(0).at(0).v;
+      const double* bptr = eb.terms.at(0).at(0).v;
+      if (batch_i == 0) {
+        first_global_ptr = gptr;
+      }
+      check(gptr == first_global_ptr && close(gptr[0], std::exp(0.1)),
+            "global solve-scoped table survives across batches without re-evaluation or UAF");
+      check(close(bptr[0], std::exp(host.cur_val)),
+            "batch-scoped exp table matches current batch value");
+      check(ans.solve_owned_count() == 1u && ans.batch_owned_count() == 1u,
+            "Answers keeps O(1) batch_owned_ and solve_owned_ across 25 batches");
+    }
+    check(host.global_calls == 1 && host.batch_calls == 25,
+          "global table evaluated once while batch tables evaluate per batch");
+  }
+}
+
 int main() {
+  check_answers_batch_ownership_and_leaf_lru();
   check_module_runtime();
   check_extracted_core_services();
   check_boundary_arithmetic();

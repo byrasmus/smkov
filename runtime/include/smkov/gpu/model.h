@@ -14,10 +14,6 @@
 namespace smkov {
 namespace gpu {
 
-// The CPU solves this many cells in the time that a GPU needs to start. Smaller solves are not
-// inspected for the automatic choice.
-constexpr double kMinCellsForGpu = 2e6;
-
 // Lets model::solve() choose between the CPU and a GPU, as `options` say. `report` is set by
 // each solve and must outlive `execution`. Compiled programs are kept in `program_directory`.
 inline void use_device(model::Execution& execution, SolveOptions options, SolveReport& report,
@@ -27,13 +23,6 @@ inline void use_device(model::Execution& execution, SolveOptions options, SolveR
   execution.device = [options, interrupt, program_directory, &report](
                          Solver& solver, const std::vector<model::RowFunction>& rows,
                          const model::RunOnCpu& run_cpu) {
-    const double cells = static_cast<double>(solver.B) * solver.N * solver.Kr;
-    if (options.preference == DevicePreference::Auto && cells < kMinCellsForGpu) {
-      report = SolveReport();
-      report.plan_reason = "cpu: small solve";
-      run_cpu(options.cpu_threads);
-      return;
-    }
     // Addresses are used again by later solves, so each solve has its own registry.
     IrRegistry functions;
     model::detail::register_rows(rows, functions);

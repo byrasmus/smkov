@@ -65,16 +65,24 @@ inline void jit_idiv_1(const double* a, const double* b, double* out) {
   *out = sm_r_ops::intdiv(*a, *b);
 }
 
+#ifdef SM_JIT_AVX2_ATTR
+#define SM_JIT_TBL_ATTR SM_JIT_AVX2_ATTR
+#else
+#define SM_JIT_TBL_ATTR
+#endif
+
 inline void jit_lookup_1(const double* idx, const double* tab, int len, double* out) {
   eval_table(OP_LOOKUP, idx, 1, tab, len, out);
 }
 inline void jit_interp_1(const double* idx, const double* tab, int len, double* out) {
   eval_table(OP_INTERP, idx, 1, tab, len, out);
 }
-inline void jit_lookup_4(const double* idx, const double* tab, int len, double* out) {
+SM_JIT_TBL_ATTR inline void jit_lookup_4(const double* idx, const double* tab, int len,
+                                         double* out) {
   eval_table(OP_LOOKUP, idx, 4, tab, len, out);
 }
-inline void jit_interp_4(const double* idx, const double* tab, int len, double* out) {
+SM_JIT_TBL_ATTR inline void jit_interp_4(const double* idx, const double* tab, int len,
+                                         double* out) {
   eval_table(OP_INTERP, idx, 4, tab, len, out);
 }
 
@@ -82,7 +90,8 @@ inline void jit_interp_4(const double* idx, const double* tab, int len, double* 
 inline void jit_stage_time_1(const double* t_idx, const double* time_tab, double* out) {
   eval_table(OP_LOOKUP, t_idx, 1, time_tab + 1, static_cast<int>(time_tab[0]), out);
 }
-inline void jit_stage_time_4(const double* t_idx4, const double* time_tab, double* out4) {
+SM_JIT_TBL_ATTR inline void jit_stage_time_4(const double* t_idx4, const double* time_tab,
+                                             double* out4) {
   eval_table(OP_LOOKUP, t_idx4, 4, time_tab + 1, static_cast<int>(time_tab[0]), out4);
 }
 inline void jit_stage_scalar_1(const double* t_idx, const double* b_val, const double* tab,
@@ -90,20 +99,20 @@ inline void jit_stage_scalar_1(const double* t_idx, const double* b_val, const d
   const double idx = (*t_idx) * tab[1] + (*b_val) * tab[2];
   eval_table(OP_LOOKUP, &idx, 1, tab + 3, static_cast<int>(tab[0]), out);
 }
-inline void jit_stage_scalar_4(const double* t_idx4, const double* b_val, const double* tab,
-                               double* out4) {
+SM_JIT_TBL_ATTR inline void jit_stage_scalar_4(const double* t_idx4, const double* b_val,
+                                               const double* tab, double* out4) {
   double idx[4];
   for (int i = 0; i < 4; ++i)
     idx[i] = t_idx4[i] * tab[1] + (*b_val) * tab[2];
   eval_table(OP_LOOKUP, idx, 4, tab + 3, static_cast<int>(tab[0]), out4);
 }
-inline void jit_stage_dur_4(const double* k4, const double* dur_tab, double* out4) {
+SM_JIT_TBL_ATTR inline void jit_stage_dur_4(const double* k4, const double* dur_tab, double* out4) {
   stage_load_tile(k4, 4, dur_tab + 1, static_cast<int>(dur_tab[0]), out4);
 }
 // Reads t_idx from out4[0] and b_val from out4[1] before writing out4[0..3]
 // (keeps 4-argument C ABI identical across Win64 and SysV).
-inline void jit_stage_row_4(const double* k4, const double* tab, const double* dur_tab,
-                            double* out4) {
+SM_JIT_TBL_ATTR inline void jit_stage_row_4(const double* k4, const double* tab,
+                                            const double* dur_tab, double* out4) {
   const double n_idx = out4[0];
   const double b_val = out4[1];
   const int nk = static_cast<int>(dur_tab[0]);
@@ -111,13 +120,15 @@ inline void jit_stage_row_4(const double* k4, const double* tab, const double* d
 }
 // Points-mode variant: `kt8[0..3]` holds k_idx, `kt8[4..7]` holds t_idx, and
 // `out4[0]` holds b_val before writing `out4[0..3]`.
-inline void jit_stage_row_pts_4(const double* kt8, const double* tab, const double* dur_tab,
-                                double* out4) {
+SM_JIT_TBL_ATTR inline void jit_stage_row_pts_4(const double* kt8, const double* tab,
+                                                const double* dur_tab, double* out4) {
   const double b_val = out4[0];
   const int nk = static_cast<int>(dur_tab[0]);
   for (int i = 0; i < 4; ++i)
     stage_row_tile(kt8 + i, 1, tab, kt8[4 + i] * tab[1] + b_val * tab[2], nk, out4 + i);
 }
+
+#undef SM_JIT_TBL_ATTR
 
 }  // namespace detail
 }  // namespace jit

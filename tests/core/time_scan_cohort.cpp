@@ -19,8 +19,8 @@ void check_true(bool cond, const char* label) {
   }
 }
 
-void check_parity_with_nan(const std::vector<double>& ref, const std::vector<double>& got,
-                           double tol, const char* label) {
+template <class V>
+void check_parity_with_nan(const V& ref, const V& got, double tol, const char* label) {
   if (ref.size() != got.size()) {
     std::fprintf(stderr, "FAIL %s: size mismatch ref=%zu got=%zu\n", label, ref.size(), got.size());
     ++failures;
@@ -252,8 +252,10 @@ void test_time_scan_nan_and_negative_clamping() {
     const auto spec = make_spec(r01);
 
     smkov::Solver s_ref(spec);
-    check_true(smkov::time_scan::eligible(s_ref, 1), "time_scan_nan: eligible 1t");
-    check_true(smkov::time_scan::eligible(s_ref, 4), "time_scan_nan: eligible 4t");
+    check_true(!smkov::time_scan::eligible(s_ref, 1), "time_scan_nan: ineligible 1t (P == 1)");
+    if (N >= 2 * smkov::threading::kMinStepsPerWorker) {
+      check_true(smkov::time_scan::eligible(s_ref, 4), "time_scan_nan: eligible 4t");
+    }
     const bool ref_ok =
         s_ref.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
     check_true(ref_ok, "time_scan_nan: reference solve_one succeeded");
@@ -261,7 +263,11 @@ void test_time_scan_nan_and_negative_clamping() {
 
     for (int threads : {1, 4}) {
       smkov::Solver s_got(spec);
-      smkov::solve_whole(s_got, threads, nullptr, [] {});
+      if (threads == 1) {
+        smkov::time_scan::solve_point_parallel(s_got, 1, [] {});
+      } else {
+        smkov::solve_whole(s_got, threads, nullptr, [] {});
+      }
       const char* tag_p = (threads == 1) ? "time_scan_nan_pt_1t" : "time_scan_nan_pt_4t";
       const char* tag_o = (threads == 1) ? "time_scan_nan_occ_1t" : "time_scan_nan_occ_4t";
       const char* tag_t = (threads == 1) ? "time_scan_nan_term_1t" : "time_scan_nan_term_4t";
@@ -328,12 +334,277 @@ void test_block_bounds_large_horizons() {
              "block_bound_intmax_7_of_8");
 }
 
+void test_time_scan_gates_and_terminals() {
+  const int kMinStep = smkov::threading::kMinStepsPerWorker;
+  const int N_ok = std::max(2048, 2 * kMinStep);
+  const int N_short = std::max(256, kMinStep);  // P = N / kMinStep == 1
+
+  // (a) Point-mass time_scan eligibility gates.
+  {
+    std::vector<double> r01(static_cast<std::size_t>(N_ok), 0.04);
+    std::vector<double> init(static_cast<std::size_t>(8) * 2, 0.0);
+    for (int b = 0; b < 8; ++b)
+      init[static_cast<std::size_t>(b) * 2] = 1.0;
+    auto make_pm = [&](int B, int N, int rec_every, bool with_stream) {
+      smkov::ModelSpec spec;
+      spec.S = 2;
+      spec.B = B;
+      spec.N = N;
+      spec.Wt = 1;
+      spec.Kr = 1;
+      spec.h = 1.0 / 12.0;
+      spec.record_every = rec_every;
+      spec.rec_mask = 1;
+      spec.whole = true;
+      spec.point_init = init.data();
+      spec.point_init_len = static_cast<std::size_t>(B) * 2;
+      spec.init_sb = 2;
+      spec.init_ss = 1;
+      spec.states.resize(2);
+      spec.states[0].has_point = true;
+      spec.states[0].exits.push_back({1, {}, table_expr(r01.data(), r01.size(), 0, 1, 0)});
+      spec.states[1].incoming = true;
+      if (with_stream) {
+        static const double kOne = 1.0;
+        smkov::TaskSpec tk;
+        tk.kind = smkov::model::STATE_RATE;
+        tk.state = 0;
+        tk.point = table_expr(&kOne, 1, 0, 0, 0);
+        spec.tasks.push_back(tk);
+        spec.atts.push_back({0, false, {}});
+        spec.views.push_back({{}, {}, false, {{0}}});
+      }
+      return spec;
+    };
+
+    smkov::Solver s_sat(make_pm(4, N_ok, 16, false));
+    check_true(!smkov::time_scan::eligible(s_sat, 4), "time_scan gate: B >= threads rejected");
+    smkov::Solver s_ok(make_pm(2, N_ok, 16, false));
+    check_true(smkov::time_scan::eligible(s_ok, 4), "time_scan gate: B < threads && P >= 2");
+    smkov::Solver s_p1(make_pm(1, N_short, 16, false));
+    check_true(!smkov::time_scan::eligible(s_p1, 4), "time_scan gate: P == 1 rejected");
+    smkov::Solver s_r1(make_pm(1, N_ok, N_ok, true));
+    check_true(!smkov::time_scan::eligible(s_r1, 4),
+               "time_scan gate: n_stream > 0 && R == 1 rejected");
+  }
+
+  // (b) Markov time_scan eligibility respects kMinStepsPerWorker and R == 1 stream clamp.
+  {
+    const int N_m = std::max(1024, 2 * kMinStep);
+    std::vector<double> r01(static_cast<std::size_t>(N_m), 0.05);
+    std::vector<double> r10(static_cast<std::size_t>(N_m), 0.03);
+    const double init[2] = {1.0, 0.0};
+    auto make_mk = [&](int N, int rec_every, bool with_stream) {
+      smkov::ModelSpec spec;
+      spec.S = 2;
+      spec.B = 1;
+      spec.N = N;
+      spec.Wt = 1;
+      spec.Kr = 1;
+      spec.h = 1.0 / 12.0;
+      spec.record_every = rec_every;
+      spec.rec_mask = 1;
+      spec.whole = true;
+      spec.point_init = init;
+      spec.point_init_len = 2;
+      spec.init_sb = 2;
+      spec.init_ss = 1;
+      spec.states.resize(2);
+      spec.states[0].has_point = true;
+      spec.states[0].incoming = true;
+      spec.states[0].exits.push_back({1, table_expr(r01.data(), r01.size(), 0, 1, 0),
+                                      table_expr(r01.data(), r01.size(), 0, 1, 0)});
+      spec.states[1].incoming = true;
+      spec.states[1].exits.push_back({0, table_expr(r10.data(), r10.size(), 0, 1, 0),
+                                      table_expr(r10.data(), r10.size(), 0, 1, 0)});
+      if (with_stream) {
+        static const double kOne = 1.0;
+        smkov::TaskSpec tk;
+        tk.kind = smkov::model::STATE_RATE;
+        tk.state = 0;
+        tk.grid = table_expr(&kOne, 1, 0, 0, 0);
+        tk.point = table_expr(&kOne, 1, 0, 0, 0);
+        tk.inflow = table_expr(&kOne, 1, 0, 0, 0);
+        spec.tasks.push_back(tk);
+        spec.atts.push_back({0, false, {}});
+        spec.views.push_back({{}, {}, false, {{0}}});
+      }
+      return spec;
+    };
+    smkov::Solver sm_ok(make_mk(N_m, 16, false));
+    check_true(smkov::time_scan::markov_eligible(sm_ok, 4, false),
+               "markov_eligible: N >= 2*kMinStepsPerWorker accepted");
+    smkov::Solver sm_r1(make_mk(N_m, N_m, true));
+    check_true(!smkov::time_scan::markov_eligible(sm_r1, 4, false),
+               "markov_eligible: n_stream > 0 && R == 1 rejected");
+    if (kMinStep >= 1024) {
+      smkov::Solver sm_short(make_mk(kMinStep, 16, false));
+      check_true(!smkov::time_scan::markov_eligible(sm_short, 4, false),
+                 "markov_eligible: N < 2*kMinStepsPerWorker rejected");
+    }
+  }
+
+  // (c) Terminal accumulators (1, 2, 10) are consistent across threads=1,4 vs solve_one.
+  for (int n_term : {1, 2, 10}) {
+    const int N = 2048;
+    std::vector<double> r01(static_cast<std::size_t>(N));
+    for (int n = 0; n < N; ++n)
+      r01[static_cast<std::size_t>(n)] = 0.02 + 0.01 * std::sin(0.01 * n);
+    std::vector<double> pays(static_cast<std::size_t>(n_term));
+    for (int j = 0; j < n_term; ++j)
+      pays[static_cast<std::size_t>(j)] = 1.0 + 0.25 * j;
+    const double init[2] = {1.0, 0.0};
+    smkov::ModelSpec spec;
+    spec.S = 2;
+    spec.B = 1;
+    spec.N = N;
+    spec.Wt = 1;
+    spec.Kr = 1;
+    spec.h = 1.0 / 12.0;
+    spec.record_every = 16;
+    spec.rec_mask = 0;
+    spec.whole = true;
+    spec.point_init = init;
+    spec.point_init_len = 2;
+    spec.init_sb = 2;
+    spec.init_ss = 1;
+    spec.states.resize(2);
+    spec.states[0].has_point = true;
+    spec.states[0].exits.push_back({1, {}, table_expr(r01.data(), r01.size(), 0, 1, 0)});
+    spec.states[1].incoming = true;
+    std::vector<std::vector<int>> srcs;
+    for (int j = 0; j < n_term; ++j) {
+      smkov::TaskSpec tk;
+      tk.kind = smkov::model::STATE_RATE;
+      tk.state = 0;
+      tk.point = table_expr(&pays[static_cast<std::size_t>(j)], 1, 0, 0, 0);
+      spec.tasks.push_back(tk);
+      spec.atts.push_back({j, false, {}});
+      srcs.push_back({j});
+    }
+    spec.views.push_back({{}, {}, true, srcs});
+
+    smkov::Solver s_ref(spec);
+    s_ref.run_whole(0, 1, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+    smkov::Solver s_t1(spec);
+    smkov::time_scan::solve_point_parallel(s_t1, 1, [] {});
+    smkov::Solver s_t4(spec);
+    smkov::time_scan::solve_point_parallel(s_t4, 4, [] {});
+    check_parity_with_nan(s_ref.terminal, s_t1.terminal, 1e-12, "time_scan_term_1t_vs_ref");
+    check_parity_with_nan(s_ref.terminal, s_t4.terminal, 1e-12, "time_scan_term_4t_vs_ref");
+  }
+}
+
+void test_markov_soa_remainder_and_scratch() {
+  for (int S : {4, 20}) {
+    const int N = 48;
+    const int max_B = 32;
+    std::vector<double> init(static_cast<std::size_t>(max_B) * S, 0.0);
+    for (int b = 0; b < max_B; ++b) {
+      init[static_cast<std::size_t>(b) * S + 0] = 0.7 + 0.005 * (b % 7);
+      init[static_cast<std::size_t>(b) * S + 1] = 1.0 - init[static_cast<std::size_t>(b) * S + 0];
+    }
+    // Individual- and time-varying hazard tables (sb = 1, sn = max_B -> tests both sb=1 and stride).
+    std::vector<double> r_fwd(static_cast<std::size_t>(max_B) * N);
+    std::vector<double> r_bwd(static_cast<std::size_t>(max_B) * N);
+    std::vector<double> pay_tab(static_cast<std::size_t>(max_B) * N);
+    for (int n = 0; n < N; ++n) {
+      for (int b = 0; b < max_B; ++b) {
+        const std::size_t idx = static_cast<std::size_t>(n) * max_B + b;
+        r_fwd[idx] = 0.03 + 0.002 * (b + 1) + 0.0005 * n;
+        r_bwd[idx] = 0.015 + 0.001 * (b % 5);
+        pay_tab[idx] = 10.0 + 0.5 * b + 0.1 * n;
+      }
+    }
+    std::vector<int> ev_idx(static_cast<std::size_t>(max_B));
+    for (int b = 0; b < max_B; ++b)
+      ev_idx[static_cast<std::size_t>(b)] = 10 + (b % 20);
+
+    auto build_spec = [&](int B) {
+      smkov::ModelSpec spec;
+      spec.S = S;
+      spec.B = B;
+      spec.N = N;
+      spec.Wt = 1;
+      spec.Kr = 1;
+      spec.h = 1.0 / 12.0;
+      spec.record_every = 12;
+      spec.rec_mask = 7;
+      spec.whole = true;
+      spec.point_init = init.data();
+      spec.point_init_len = static_cast<std::size_t>(B) * S;
+      spec.init_sb = S;
+      spec.init_ss = 1;
+      spec.states.resize(S);
+      for (int i = 0; i < S; ++i) {
+        spec.states[i].has_point = (i < 2);
+        spec.states[i].incoming = true;
+      }
+      const auto ex_fwd = table_expr(r_fwd.data(), r_fwd.size(), 1, max_B, 0);
+      const auto ex_bwd = table_expr(r_bwd.data(), r_bwd.size(), 1, max_B, 0);
+      for (int i = 0; i + 1 < S; ++i) {
+        spec.states[i].exits.push_back({i + 1, ex_fwd, ex_fwd});
+        if (i > 0) {
+          spec.states[i].exits.push_back({i - 1, ex_bwd, ex_bwd});
+        }
+      }
+      const auto ex_pay = table_expr(pay_tab.data(), pay_tab.size(), 1, max_B, 0);
+      smkov::TaskSpec t_rate;
+      t_rate.kind = smkov::model::STATE_RATE;
+      t_rate.state = 1;
+      t_rate.grid = ex_pay;
+      t_rate.point = ex_pay;
+      t_rate.inflow = ex_pay;
+      spec.tasks.push_back(t_rate);
+      smkov::TaskSpec t_sched;
+      t_sched.kind = smkov::model::SCHEDULED_EVENT;
+      t_sched.state = 0;
+      t_sched.grid = ex_pay;
+      t_sched.point = ex_pay;
+      t_sched.ev_idx.assign(ev_idx.begin(), ev_idx.begin() + B);
+      spec.tasks.push_back(t_sched);
+      spec.atts.push_back({0, false, {}});
+      spec.atts.push_back({1, true, {}});
+      spec.views.push_back({{}, {}, false, {{0}, {1}}});
+      spec.views.push_back({{}, {}, true, {{0, 1}}});
+      return spec;
+    };
+
+    // Baseline at B = 32 (full packs only on SSE2/NEON/AVX2/AVX-512).
+    const auto spec32 = build_spec(32);
+    smkov::Solver s32(spec32);
+    check_true(smkov::markov_soa::eligible(s32, false), "markov_soa eligible at B=32");
+    smkov::markov_soa::solve_parallel(s32, 4, [] {});
+
+    for (int B : {4, 5, 7, 9, 15, 32}) {
+      const auto spec = build_spec(B);
+      smkov::Solver s_ref(spec);
+      s_ref.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+      smkov::Solver s_got(spec);
+      check_true(smkov::markov_soa::eligible(s_got, false), "markov_soa eligible for remainder B");
+      smkov::markov_soa::solve_parallel(s_got, 4, [] {});
+      check_parity_with_nan(s_ref.rec[0], s_got.rec[0], 1e-12, "markov_soa_occ_vs_ref");
+      check_parity_with_nan(s_ref.stream_rec, s_got.stream_rec, 1e-12, "markov_soa_stream_vs_ref");
+      check_parity_with_nan(s_ref.terminal, s_got.terminal, 1e-12, "markov_soa_term_vs_ref");
+
+      // Valid lanes of partial packs must be bit-identical to full-pack B=32 results.
+      for (int b = 0; b < B; ++b) {
+        check_true(s_got.terminal[static_cast<std::size_t>(b)] ==
+                       s32.terminal[static_cast<std::size_t>(b)],
+                   "markov_soa partial pack terminal bit-identical to B=32");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   test_cohort_nan_and_negative_clamping();
   test_time_scan_nan_and_negative_clamping();
   test_block_bounds_large_horizons();
+  test_time_scan_gates_and_terminals();
+  test_markov_soa_remainder_and_scratch();
   if (failures != 0) {
     std::fprintf(stderr, "time_scan_cohort FAILED (%d failures)\n", failures);
     return 1;

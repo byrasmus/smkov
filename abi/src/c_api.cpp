@@ -264,7 +264,11 @@ int32_t smkov_v1_solve(const smkov_v1_model* model, const smkov_v1_request* requ
     if (!model || !request)
       smkov::fail("A prepared model and a solve request are required.");
     model::Execution execution{};
-    execution.threads = request->threads;
+    if (request->threads < 0) {
+      smkov::fail("`threads` must be non-negative (0 uses all available threads; got %d).",
+                  static_cast<int>(request->threads));
+    }
+    execution.threads = request->threads == 0 ? smkov::threading::max_threads() : request->threads;
     execution.kernel_provider = smkov::runtime::builtin_kernel_provider;
     if (request->cancel) {
       execution.interrupt = [request] {

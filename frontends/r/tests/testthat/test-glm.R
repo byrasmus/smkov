@@ -643,3 +643,69 @@ test_that("quasi() families validate response bounds and match glm() on valid in
     expect_equal(fit_q$deviance, ref_q$deviance, tolerance = 1e-8)
   }
 })
+
+test_that("sm_glm boundary flag, NB convergence/AIC, and lasso zero-curvature behave accurately", {
+  n <- 200L
+  x <- seq(-1, 1, length.out = n)
+  y_pois <- floor(exp(0.3 + 0.5 * x) + ifelse(seq_len(n) %% 3L == 1L, 1, 0))
+  df_pois <- data.frame(x = x, y = y_pois)
+
+  # Finite deviance overshoot from a far-away start must not set boundary = TRUE.
+  fit_fin <- sm_glm(y ~ x, family = stats::poisson("log"), data = df_pois, start = c(-3.5, 0.0))
+  ref_fin <- stats::glm(y ~ x, family = stats::poisson("log"), data = df_pois)
+  expect_true(fit_fin$converged)
+  expect_false(fit_fin$boundary)
+  expect_equal(coef(fit_fin), coef(ref_fin), tolerance = 1e-10)
+
+  # Genuine domain violation (negative mu on trial step) still sets boundary = TRUE.
+  u <- 0.5 * (x + 1)
+  df_bnd <- data.frame(x = x, y = 2.0 + 25.0 * u^4)
+  fit_bnd <- sm_glm(
+    y ~ x,
+    family = stats::poisson("identity"),
+    data = df_bnd,
+    start = c(10.0, 0.0)
+  )
+  expect_true(fit_bnd$converged)
+  expect_true(fit_bnd$boundary)
+
+  # Pure lasso with a zero-curvature column from a huge nonzero start still matches reduced fit.
+  df_zero <- data.frame(x = x, z = rep(0, n), y = y_pois)
+  fit_red <- sm_glm(
+    y ~ x,
+    family = stats::poisson("log"),
+    data = df_pois,
+    lambda = 0.05,
+    alpha = 1.0,
+    start = c(0, 0)
+  )
+  fit_z <- sm_glm(
+    y ~ x + z,
+    family = stats::poisson("log"),
+    data = df_zero,
+    lambda = 0.05,
+    alpha = 1.0,
+    start = c(0, 0, 1e6)
+  )
+  expect_true(fit_z$converged)
+  expect_equal(unname(coef(fit_z)[c("(Intercept)", "x")]), unname(coef(fit_red)), tolerance = 1e-10)
+  expect_equal(fit_z$deviance, fit_red$deviance, tolerance = 1e-10)
+
+  # Underdispersed negative binomial hitting theta cap must report converged = FALSE.
+  df_under <- data.frame(x = x, y = rep(5, n))
+  fit_under <- suppressWarnings(sm_glm(y ~ x, family = sm_negbin(), data = df_under))
+  expect_false(fit_under$converged)
+
+  # Overdispersed negative binomial matches MASS::glm.nb when available and stays self-consistent.
+  set.seed(42)
+  y_over <- stats::rnbinom(n, size = 1.5, mu = exp(1.0 + 0.5 * x))
+  df_over <- data.frame(x = x, y = y_over)
+  fit_nb <- sm_glm(y ~ x, family = sm_negbin(), data = df_over)
+  expect_true(fit_nb$converged)
+  if (requireNamespace("MASS", quietly = TRUE)) {
+    ref_nb <- MASS::glm.nb(y ~ x, data = df_over)
+    expect_equal(fit_nb$theta, ref_nb$theta, tolerance = 1e-4)
+    expect_equal(coef(fit_nb), coef(ref_nb), tolerance = 1e-5)
+    expect_equal(fit_nb$aic, ref_nb$aic, tolerance = 1e-4)
+  }
+})

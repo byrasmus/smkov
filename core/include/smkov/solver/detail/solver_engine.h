@@ -50,10 +50,10 @@ class Solver {
   int rec_mask = 0;
   std::vector<int> stop_step;
   bool has_stop_step = false;
-  std::vector<double> init0;       // B x S initial point masses
-  std::vector<double> rec[5];      // recorded probabilities by output type
-  double* rec_ptr[5] = {};         // external rec_out[type] or rec[type].data()
-  std::vector<double> stream_rec;  // (individual, interval, stream leaf)
+  std::vector<double> init0;                  // B x S initial point masses
+  std::vector<double> rec[5];                 // recorded probabilities by output type
+  double* rec_ptr[5] = {};                    // external rec_out[type] or rec[type].data()
+  smkov::threading::ZeroedBuffer stream_rec;  // (individual, interval, stream leaf)
   std::vector<Scratch> scratch;
   std::vector<const double*> dyn;
   int dyn_cols = 1;  // cells per individual in the per-step buffers
@@ -263,7 +263,7 @@ class Solver {
       if (slen > 2e9)
         fail("The streamed cashflows need %.0f values per batch; use a smaller `batch_size`.",
              slen);
-      stream_rec = smkov::threading::make_zeros(static_cast<size_t>(slen), n_slots);
+      stream_rec.reset_zero(static_cast<size_t>(slen), n_slots);
     } else {
       n_slots = B;
     }

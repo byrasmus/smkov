@@ -146,22 +146,35 @@ class PlanCache {
  public:
   static constexpr std::size_t kMaxEntries = 256u;
 
+  static int bucket(int v) noexcept {
+    if (v <= 16)
+      return 16;
+    int b = 16;
+    while (b < v && b < (1 << 24))
+      b <<= 1;
+    return b;
+  }
+
+  // Scale a measured wall time to the bucket's reference (bucket(B) * bucket(N))
+  // work size so timings from opposite ends of a 4x (B, N) bucket remain comparable.
+  static double normalize_ms(double ms, int B, int N) noexcept {
+    const double actual = std::max(1.0, static_cast<double>(B) * static_cast<double>(N));
+    const double ref = static_cast<double>(bucket(B)) * static_cast<double>(bucket(N));
+    return ms * (ref / actual);
+  }
+
   static std::string make_key(const std::string& device_fp, std::uint64_t struct_hash, int B, int N,
-                              int Kr, Precision prec = Precision::Float64) {
-    auto bucket = [](int v) -> int {
-      if (v <= 16)
-        return 16;
-      int b = 16;
-      while (b < v && b < (1 << 24))
-        b <<= 1;
-      return b;
-    };
+                              int Kr, Precision prec = Precision::Float64, int cpu_threads = 0) {
     const char* ptag = (prec == Precision::Float32) ? "f32#"
                        : (prec == Precision::Mixed) ? "mix#"
                                                     : "f64#";
-    return device_fp + "#" + std::string(ptag) + std::to_string(struct_hash) + "#B" +
-           std::to_string(bucket(B)) + "#N" + std::to_string(bucket(N)) + "#K" +
-           std::to_string(bucket(Kr));
+    std::string key = device_fp + "#" + std::string(ptag) + std::to_string(struct_hash) + "#B" +
+                      std::to_string(bucket(B)) + "#N" + std::to_string(bucket(N)) + "#K" +
+                      std::to_string(bucket(Kr));
+    if (cpu_threads > 0) {
+      key += "#T" + std::to_string(cpu_threads);
+    }
+    return key;
   }
 
   bool lookup(const std::string& key, CalibrationEntry& out) const {
@@ -176,23 +189,38 @@ class PlanCache {
   void record_cpu(const std::string& key, double ms) {
     std::lock_guard<std::mutex> lock(mu_);
     CalibrationEntry& e = entry_for_measurement(key);
+    const bool had_both = e.has_cpu && e.has_gpu;
+    const bool prev_gpu_won = had_both && (e.gpu_ms * 1.05 < e.cpu_ms);
     if (!e.has_cpu) {
       ++revision_;
     }
     e.cpu_ms = e.has_cpu ? (0.5 * e.cpu_ms + 0.5 * ms) : ms;
     e.has_cpu = true;
+    if (had_both && (e.gpu_ms * 1.05 < e.cpu_ms) != prev_gpu_won) {
+      ++revision_;
+    }
   }
 
   void record_gpu(const std::string& key, LaunchMode mode, double ms) {
     std::lock_guard<std::mutex> lock(mu_);
     CalibrationEntry& e = entry_for_measurement(key);
-    if (!e.has_gpu || ms < e.gpu_ms) {
-      if (!e.has_gpu || mode != e.best_gpu_mode) {
-        ++revision_;
-      }
+    const bool had_both = e.has_cpu && e.has_gpu;
+    const bool prev_gpu_won = had_both && (e.gpu_ms * 1.05 < e.cpu_ms);
+    if (!e.has_gpu) {
+      ++revision_;
       e.gpu_ms = ms;
       e.best_gpu_mode = mode;
       e.has_gpu = true;
+    } else if (mode == e.best_gpu_mode) {
+      // Symmetric EMA matching record_cpu() avoids monotonic-minimum bias.
+      e.gpu_ms = 0.5 * e.gpu_ms + 0.5 * ms;
+    } else if (ms < e.gpu_ms) {
+      ++revision_;
+      e.gpu_ms = ms;
+      e.best_gpu_mode = mode;
+    }
+    if (had_both && (e.gpu_ms * 1.05 < e.cpu_ms) != prev_gpu_won) {
+      ++revision_;
     }
   }
 

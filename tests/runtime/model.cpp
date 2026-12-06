@@ -559,5 +559,39 @@ int main() {
     interrupted = std::string(e.what()) == "interrupted";
   }
   check(interrupted && on_calling_thread && checks == 2, "interrupt between blocks");
+
+  // Default Execution uses all available threads, matches Execution(1), and invalid
+  // individuals/threads report the specific offending field.
+  {
+    const model::Execution def_exec{};
+    check(def_exec.threads == smkov::threading::max_threads(),
+          "default Execution uses max_threads()");
+    model::SolveRequest parity_req = request;
+    parity_req.individuals = 16;
+    const auto r_def = model::solve(typed, parity_req, {}, def_exec);
+    const auto r_one = model::solve(typed, parity_req, {}, model::Execution(1));
+    const auto& v_def = r_def.outputs.at(0).arrays.at(0).values;
+    const auto& v_one = r_one.outputs.at(0).arrays.at(0).values;
+    check(v_def.size() == v_one.size(), "default and 1-thread results have same size");
+    for (std::size_t i = 0; i < v_def.size(); ++i) {
+      check(v_def[i] == v_one[i], "default Execution matches Execution(1) element-wise");
+    }
+
+    auto expect_msg = [&](const model::SolveRequest& r, const model::Execution& e,
+                          const char* needle, const char* label) {
+      bool saw = false;
+      try {
+        (void)model::solve(typed, r, {}, e);
+      } catch (const std::exception& ex) {
+        saw = std::string(ex.what()).find(needle) != std::string::npos;
+      }
+      check(saw, label);
+    };
+    model::SolveRequest bad_ind = parity_req;
+    bad_ind.individuals = 0;
+    expect_msg(bad_ind, model::Execution(1), "individuals",
+               "zero individuals error names individuals");
+    expect_msg(parity_req, model::Execution(0), "threads", "zero threads error names threads");
+  }
   std::puts("Checked survival, named portfolio outputs and interruption.");
 }
