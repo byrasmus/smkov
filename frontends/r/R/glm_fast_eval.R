@@ -151,6 +151,9 @@ glm_fast_spline_knots <- function(x, df, knots, n_iknots_mk, bk_expr, data, env,
   if (length(b_knots) != 2L || !all(is.finite(b_knots)) || !(b_knots[2L] > b_knots[1L])) {
     return(NULL)
   }
+  if (length(knots_out) && any(knots_out <= b_knots[1L] | knots_out >= b_knots[2L])) {
+    return(NULL)
+  }
   list(
     knots = knots_out,
     b_knots = b_knots,

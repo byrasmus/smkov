@@ -316,6 +316,11 @@ def _make_spline(name: str, spline: Spline) -> Term:
         if not inside.size:
             raise ValueError(f"The spline '{name}' has no values between its boundaries.")
         knots = np.quantile(inside, np.linspace(0, 1, spline.df - smallest + 2)[1:-1])
+        if len(knots) and not (low < knots[0] and knots[-1] < high):
+            raise ValueError(
+                f"The quantile knots of '{name}' coincide with its boundaries; "
+                "pass explicit knots or a smaller df."
+            )
     shape = (np.ascontiguousarray(knots), float(low), float(high), degree, natural)
     breaks, width, pieces = _core.spline_polynomial(*shape)
     powers = np.zeros((len(pieces), degree + 1, width))

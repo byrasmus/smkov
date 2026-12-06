@@ -581,3 +581,65 @@ test_that("adaptive streaming TSQR matches stats::glm on severely ill-conditione
   expect_equal(coef(fit_v), coef(ref_v), tolerance = 1e-4)
   expect_lt(fit_v$deviance, 1e-16)
 })
+
+test_that("quasi() families validate response bounds and match glm() on valid inputs", {
+  set.seed(2028L)
+  n <- 300L
+  x <- seq(-1, 1, length.out = n)
+  y_ok <- 0.2 + 0.6 * stats::plogis(x)
+  df <- data.frame(x = x, y = y_ok)
+
+  # Out-of-domain responses are rejected naming observation 1.
+  df_gt1 <- transform(df, y = replace(y, 1L, 2.0))
+  df_neg <- transform(df, y = replace(y, 1L, -1.0))
+  df_zero <- transform(df, y = replace(y, 1L, 0.0))
+
+  expect_error(
+    sm_glm(y ~ x, family = stats::quasi(link = "logit", variance = "mu(1-mu)"), data = df_gt1),
+    "observation 1"
+  )
+  expect_error(
+    sm_glm(y ~ x, family = stats::quasi(link = "logit", variance = "mu(1-mu)"), data = df_neg),
+    "observation 1"
+  )
+  expect_error(
+    sm_glm(y ~ x, family = stats::quasi(link = "log", variance = "mu"), data = df_neg),
+    "observation 1"
+  )
+  expect_error(
+    sm_glm(y ~ x, family = stats::quasi(link = "log", variance = "mu^2"), data = df_neg),
+    "observation 1"
+  )
+  expect_error(
+    sm_glm(y ~ x, family = stats::quasi(link = "log", variance = "mu^2"), data = df_zero),
+    "observation 1"
+  )
+  expect_error(
+    sm_glm(y ~ x, family = stats::quasi(link = "log", variance = "mu^3"), data = df_neg),
+    "observation 1"
+  )
+  expect_error(
+    sm_glm(y ~ x, family = stats::quasi(link = "log", variance = "mu^3"), data = df_zero),
+    "observation 1"
+  )
+
+  # Constant variance accepts negative responses; valid quasi fits match stats::glm().
+  fit_c <- sm_glm(y ~ x, family = stats::quasi(variance = "constant"), data = df_neg)
+  ref_c <- stats::glm(y ~ x, family = stats::quasi(variance = "constant"), data = df_neg)
+  expect_true(fit_c$converged)
+  expect_equal(coef(fit_c), coef(ref_c), tolerance = 1e-10)
+  expect_equal(fit_c$deviance, ref_c$deviance, tolerance = 1e-10)
+
+  for (fam in list(
+    stats::quasi(link = "logit", variance = "mu(1-mu)"),
+    stats::quasi(link = "log", variance = "mu"),
+    stats::quasi(link = "log", variance = "mu^2"),
+    stats::quasi(link = "log", variance = "mu^3")
+  )) {
+    fit_q <- sm_glm(y ~ x, family = fam, data = df)
+    ref_q <- stats::glm(y ~ x, family = fam, data = df)
+    expect_true(fit_q$converged)
+    expect_equal(coef(fit_q), coef(ref_q), tolerance = 1e-8)
+    expect_equal(fit_q$deviance, ref_q$deviance, tolerance = 1e-8)
+  }
+})

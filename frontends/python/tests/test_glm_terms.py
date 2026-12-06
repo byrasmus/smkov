@@ -304,6 +304,8 @@ def test_terms_are_checked():
         (smkov.Spline(AGE, df=4, degree=0), "degree of at least 1"),
         (smkov.Spline(AGE, df=4, degree=2, natural=True), "3 if it is natural"),
         (smkov.Spline(AGE, knots=[80]), "between its boundaries"),
+        (smkov.Spline(np.array([0.0] * 8 + [0.5, 1.0]), df=5), "coincide with its boundaries"),
+        (smkov.Spline(np.array([0.0, 0.5] + [1.0] * 8), df=5), "coincide with its boundaries"),
         (smkov.Spline(AGE, df=4, boundary=(60, 30)), "lower boundary below"),
         (smkov.Spline(AGE, df=4, boundary=(0, float("inf"))), "lower boundary below"),
         (smkov.Spline(AGE, df=4, boundary=(0, 10)), "no values between"),

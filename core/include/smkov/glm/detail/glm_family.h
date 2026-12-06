@@ -404,23 +404,28 @@ SM_INLINE double variance(const FamilySpec& spec, double mu) {
   return 1.0;
 }
 
-SM_INLINE double unit_deviance(const FamilySpec& spec, double y, double mu) {
-  FamilyKind eff = spec.family;
-  if (eff == FamilyKind::kQuasi) {
-    if (spec.quasi_var_kind == 0) {
-      eff = FamilyKind::kGaussian;
-    } else if (spec.quasi_var_kind == 1) {
-      eff = FamilyKind::kBinomial;
-    } else if (spec.quasi_var_kind == 2) {
-      eff = FamilyKind::kPoisson;
-    } else if (spec.quasi_var_kind == 3) {
-      eff = FamilyKind::kGamma;
-    } else if (spec.quasi_var_kind == 4) {
-      eff = FamilyKind::kInverseGaussian;
-    } else {
-      eff = FamilyKind::kTweedie;
-    }
+SM_INLINE FamilyKind effective_family(const FamilySpec& spec) noexcept {
+  if (spec.family != FamilyKind::kQuasi) {
+    return spec.family;
   }
+  switch (spec.quasi_var_kind) {
+    case 0:
+      return FamilyKind::kGaussian;
+    case 1:
+      return FamilyKind::kBinomial;
+    case 2:
+      return FamilyKind::kPoisson;
+    case 3:
+      return FamilyKind::kGamma;
+    case 4:
+      return FamilyKind::kInverseGaussian;
+    default:
+      return FamilyKind::kTweedie;
+  }
+}
+
+SM_INLINE double unit_deviance(const FamilySpec& spec, double y, double mu) {
+  const FamilyKind eff = effective_family(spec);
   switch (eff) {
     case FamilyKind::kGaussian: {
       const double diff = y - mu;
@@ -500,6 +505,7 @@ SM_INLINE double unit_deviance(const FamilySpec& spec, double y, double mu) {
 inline void validate_response(const FamilySpec& spec, const double* y, const double* prior_w,
                               std::size_t n, int threads = 1, double* sum_w_out = nullptr,
                               std::size_t* n_pos_out = nullptr) {
+  const FamilyKind eff = effective_family(spec);
   auto check_range = [&](std::size_t beg, std::size_t end, double& sw,
                          std::size_t& np) -> std::size_t {
     sw = 0.0;
@@ -515,7 +521,7 @@ inline void validate_response(const FamilySpec& spec, const double* y, const dou
       }
       sw += wi;
       ++np;
-      switch (spec.family) {
+      switch (eff) {
         case FamilyKind::kBinomial:
         case FamilyKind::kQuasiBinomial:
           if (yi < 0.0 || yi > 1.0) {
@@ -558,7 +564,7 @@ inline void validate_response(const FamilySpec& spec, const double* y, const dou
       fail("Prior `weights` must be finite and non-negative (observation %.0f).",
            static_cast<double>(i + 1));
     }
-    switch (spec.family) {
+    switch (eff) {
       case FamilyKind::kBinomial:
       case FamilyKind::kQuasiBinomial:
         fail("Binomial response `y` must lie in [0, 1] (got %g at observation %.0f).", yi,
