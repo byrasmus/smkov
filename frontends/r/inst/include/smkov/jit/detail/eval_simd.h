@@ -335,7 +335,33 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
             a2.store(dps[2] + k);
             a3.store(dps[3] + k);
           }
-#endif
+          if (k < m) {
+            const int rem = m - k;
+            P a0(inits[0]), a1(inits[1]), a2(inits[2]), a3(inits[3]);
+            for (int j = 0; j < len; ++j) {
+              alignas(32) double buf[W] = {};
+              for (int l = 0; l < rem; ++l) {
+                buf[l] = aps[j][k + l];
+              }
+              const P xv = P::load(buf);
+              a0 = a0 + xv * P(w0[j]);
+              a1 = a1 + xv * P(w1[j]);
+              a2 = a2 + xv * P(w2[j]);
+              a3 = a3 + xv * P(w3[j]);
+            }
+            alignas(32) double r0[W], r1[W], r2[W], r3[W];
+            a0.store(r0);
+            a1.store(r1);
+            a2.store(r2);
+            a3.store(r3);
+            for (int l = 0; l < rem; ++l) {
+              dps[0][k + l] = r0[l];
+              dps[1][k + l] = r1[l];
+              dps[2][k + l] = r2[l];
+              dps[3][k + l] = r3[l];
+            }
+          }
+#else
           for (; k < m; ++k) {
             double a0 = inits[0], a1 = inits[1], a2 = inits[2], a3 = inits[3];
             for (int j = 0; j < len; ++j) {
@@ -350,6 +376,7 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
             dps[2][k] = a2;
             dps[3][k] = a3;
           }
+#endif
           i += 3;
           break;
         }
@@ -378,7 +405,23 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
             }
             acc.store(dg + kg);
           }
-#endif
+          if (kg < m) {
+            const int rem = m - kg;
+            P acc(init_v);
+            for (int j = 0; j < len; ++j) {
+              alignas(32) double buf[W] = {};
+              for (int l = 0; l < rem; ++l) {
+                buf[l] = aps[j][kg + l];
+              }
+              acc = acc + P::load(buf) * P(wg[j]);
+            }
+            alignas(32) double res[W];
+            acc.store(res);
+            for (int l = 0; l < rem; ++l) {
+              dg[kg + l] = res[l];
+            }
+          }
+#else
           for (; kg < m; ++kg) {
             double acc = init_v;
             for (int j = 0; j < len; ++j) {
@@ -386,6 +429,7 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
             }
             dg[kg] = acc;
           }
+#endif
         }
         i += grp - 1;
         break;

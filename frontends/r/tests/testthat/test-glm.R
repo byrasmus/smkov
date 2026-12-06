@@ -697,7 +697,8 @@ test_that("sm_glm boundary flag, NB convergence/AIC, and lasso zero-curvature be
   expect_false(fit_under$converged)
 
   # Overdispersed negative binomial matches MASS::glm.nb when available and stays self-consistent.
-  y_over <- ifelse(seq_len(n) %% 10L == 1L, 40 + 15 * (x + 1), 0)
+  set.seed(42)
+  y_over <- stats::rnbinom(n, size = 1.5, mu = exp(1.0 + 0.5 * x))
   df_over <- data.frame(x = x, y = y_over)
   fit_nb <- sm_glm(y ~ x, family = sm_negbin(), data = df_over)
   expect_true(fit_nb$converged)
