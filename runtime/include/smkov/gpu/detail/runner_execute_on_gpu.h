@@ -26,7 +26,9 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
   const bool is_f32 = (prec == Precision::Float32);
   const std::size_t elem_sz = is_f32 ? sizeof(float) : sizeof(double);
 
-  const GeneratedKernel gk = detail::generate_opencl_kernel(s, ep.mode, prec, tables);
+  const std::size_t min_local_2d = std::max<std::size_t>(1u, dev.subgroup_width);
+  const GeneratedKernel gk =
+      detail::generate_opencl_kernel(s, ep.mode, prec, tables, dev.local_mem_bytes, min_local_2d);
   const LaunchMode mode = gk.mode;
   const bool use_2d = (mode == LaunchMode::Gpu2DCoop);
   const bool use_cohort = (mode == LaunchMode::GpuCohort);
@@ -39,10 +41,13 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
   const std::size_t max_wg = std::min(cp->max_wg, dev.max_work_group_size);
   const std::size_t red_ch = static_cast<std::size_t>(std::max(1, gk.max_red_channels));
   if (use_2d) {
-    const std::size_t reserved_lmem = 2048u + gk.local_dens_bytes;
-    const std::size_t max_lmem = (dev.local_mem_bytes > reserved_lmem)
-                                     ? ((dev.local_mem_bytes - reserved_lmem) / (elem_sz * red_ch))
-                                     : 32;
+    const std::size_t reserved_lmem = gk.static_local_bytes + gk.local_dens_bytes;
+    if (dev.local_mem_bytes <= reserved_lmem ||
+        (dev.local_mem_bytes - reserved_lmem) < elem_sz * red_ch) {
+      err = "2D kernel __local memory exceeds device local_mem_bytes";
+      return false;
+    }
+    const std::size_t max_lmem = (dev.local_mem_bytes - reserved_lmem) / (elem_sz * red_ch);
     local_sz = detail::prev_power_of_two(std::min({local_sz, max_wg, max_lmem}));
     if (local_sz < 1)
       local_sz = 1;
@@ -88,6 +93,7 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
       !upload_static_buffer(*rt, "init0", init0_bytes, init0_ptr, b_init, err)) {
     return false;
   }
+  rep.h2d_ms = detail::elapsed_ms(t_h2d);
 
   // Ensure scratch and chunk output buffers from the persistent pool.
   cl::cl_handle b_dens = nullptr;
@@ -161,7 +167,6 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
                                        std::max<std::size_t>(1, term_chunk_elems) * elem_sz, err);
   if (!b_stream || !b_term)
     return false;
-  rep.h2d_ms = detail::elapsed_ms(t_h2d);
 
   std::vector<double> rec_stage;
   std::vector<float> f32_stage;

@@ -540,3 +540,48 @@ test_that("GPU matches CPU on new IR distributions, hyperbolics, round, and init
   )
   expect_equal(gpu$probability, cpu$probability, tolerance = 1e-12)
 })
+
+test_that("GPU propagates NaN exit hazards to STATE_RATE cashflows matching CPU", {
+  skip_if_not(has_fp64_test_gpu(), "no usable float64 OpenCL GPU")
+  ss <- state_space(
+    c("healthy", "disabled", "dead"),
+    c("healthy -> disabled", "disabled -> dead")
+  )
+  m_nan <- build_model(
+    ss,
+    list(
+      "healthy -> disabled" = function(t) ifelse(t < 1, 0.3, 0),
+      "disabled -> dead" = function(t, d) ifelse(t >= 1 & t < 2 & d >= 0.25, log(t - 2), 0.2)
+    )
+  )
+  cf <- cashflows(ss, ben = cf_state_rate(disabled = function(d) 1 + 0 * d))
+  run_case <- function(model, device) {
+    solve_model(
+      model,
+      "healthy",
+      horizon = 3,
+      steps_per_unit = 4L,
+      cashflows = cf,
+      views = list(stream = view_total()),
+      device = device,
+      threads = 1L
+    )
+  }
+  expect_error(run_case(m_nan, "cpu"), "non-finite")
+  for (dev in c("gpu:1d", "gpu:2d", "gpu:cohort")) {
+    expect_error(run_case(m_nan, dev), "non-finite", info = dev)
+  }
+
+  m_neg <- build_model(
+    ss,
+    list(
+      "healthy -> disabled" = function(t) ifelse(t < 1, 0.3, 0),
+      "disabled -> dead" = function(t, d) -0.5 + 0 * d
+    )
+  )
+  cpu_neg <- run_case(m_neg, "cpu")
+  for (dev in c("gpu:1d", "gpu:2d", "gpu:cohort")) {
+    gpu_neg <- run_case(m_neg, dev)
+    expect_equal(gpu_neg$cashflows, cpu_neg$cashflows, tolerance = 1e-12, info = dev)
+  }
+})

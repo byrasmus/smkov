@@ -39,6 +39,24 @@ inline WorkloadShape inspect_workload(const smkov::Solver& s, const IrRegistry* 
     if (!s.st[i].empty && !s.st[i].scalar)
       ++w.n_dens_states;
   }
+  std::vector<int> non_dur_tasks(static_cast<std::size_t>(std::max(0, s.S)), 0);
+  for (const auto& tk : s.tasks) {
+    if (tk.kind == smkov::engine::DURATION) {
+      w.has_dur_tasks = true;
+    } else if (tk.state >= 0 && tk.state < s.S) {
+      ++non_dur_tasks[static_cast<std::size_t>(tk.state)];
+    }
+  }
+  int max_red_ch = 1;
+  for (int i = 0; i < s.S; ++i) {
+    if (s.st[i].empty || s.st[i].scalar)
+      continue;
+    const int ch =
+        static_cast<int>(s.st[i].exits.size()) + non_dur_tasks[static_cast<std::size_t>(i)];
+    if (ch > max_red_ch)
+      max_red_ch = ch;
+  }
+  w.max_red_channels_2d = std::min(8, max_red_ch);
   const CohortTopology topo = detect_cohort_topology(s);
   w.cohort_eligible = topo.eligible;
   w.n_cohort_states = topo.n_cohort;

@@ -3,6 +3,10 @@
 #ifndef SMKOV_GPU_DETAIL_KERNEL_EXPR_H
 #define SMKOV_GPU_DETAIL_KERNEL_EXPR_H
 
+#include <smkov/kernel.h>
+
+#include <cstdio>
+
 #include "kernel_pack.h"
 
 namespace smkov {
@@ -216,34 +220,32 @@ inline std::string math_preamble(Precision prec) {
         "  return (p01 + y2 * p23) + y4 * p45;\n"
         "}\n\n";
   }
+  char poly_buf[64];
+  std::snprintf(poly_buf, sizeof(poly_buf), "%.17g", smkov::scheme::kPolyMax);
+  out += std::string("#define SM_POLY_MAX ") + poly_buf + "\n";
   out +=
       "static sm_real sm_clip(sm_real x) { return x < SM_C(0.0) ? SM_C(0.0) : x; }\n\n"
       "static sm_real sm_transfer_factor(sm_real x) {\n"
-      "  if (x >= SM_C(0.0) && x < SM_C(0.125)) return sm_transfer_poly(x);\n"
+      "  if (x >= SM_C(0.0) && x < SM_C(SM_POLY_MAX)) return sm_transfer_poly(x);\n"
       "  return x > SM_C(0.0) ? -expm1(-x) / x : SM_C(1.0);\n"
       "}\n\n"
       "static void sm_survival_one(sm_real x, sm_real* em, sm_real* tf) {\n"
-      "  if (x >= SM_C(0.0) && x < SM_C(0.125)) {\n"
+      "  if (x >= SM_C(0.0) && x < SM_C(SM_POLY_MAX)) {\n"
       "    const sm_real t = sm_transfer_poly(x);\n"
       "    *tf = t;\n"
       "    *em = -x * t;\n"
       "    return;\n"
       "  }\n"
-      "  if (x > SM_C(0.0)) {\n"
-      "    const sm_real e = expm1(-x);\n"
-      "    *em = e;\n"
-      "    *tf = -e / x;\n"
-      "    return;\n"
-      "  }\n"
-      "  *em = SM_C(0.0);\n"
-      "  *tf = SM_C(1.0);\n"
+      "  const sm_real e = expm1(-x);\n"
+      "  *em = e;\n"
+      "  *tf = (x > SM_C(0.0)) ? (-e / x) : SM_C(1.0);\n"
       "}\n\n"
       "static sm_real sm_half_survival(sm_real x, sm_real em) {\n"
-      "  if (x >= SM_C(0.0) && x < SM_C(0.125)) {\n"
+      "  if (x >= SM_C(0.0) && x < SM_C(SM_POLY_MAX)) {\n"
       "    const sm_real e = -em;\n"
       "    return (SM_C(1.0) - e) >= SM_C(0.0) ? sqrt(SM_C(1.0) - e) : exp(SM_C(-0.5) * x);\n"
       "  }\n"
-      "  return x > SM_C(0.0) ? exp(SM_C(-0.5) * x) : SM_C(1.0);\n"
+      "  return exp(SM_C(-0.5) * x);\n"
       "}\n\n"
       "static sm_real sm_survive_em(sm_real d, sm_real em) {\n"
       "  const sm_real v = d + d * em;\n"

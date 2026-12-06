@@ -233,10 +233,15 @@ inline ExecutionPlan choose_plan(const HostInfo& host, const DeviceInfo* gpu,
   }
 
   // Decide between GPU Cohort-Parallel, GPU 1D (coalesced SoA), and GPU 2D Cooperative.
-  const bool can_2d = (w.n_dens_states > 0 && gpu->local_mem_bytes >= 4096);
-  const bool can_cohort = w.cohort_eligible;
   const std::size_t cus = std::max<std::size_t>(1, gpu->compute_units);
   const std::size_t sg = std::max<std::size_t>(1, gpu->subgroup_width);
+  const std::size_t elem_sz = (prec == Precision::Float32) ? sizeof(float) : sizeof(double);
+  const std::size_t static_lmem =
+      static_local_mem_2d_bytes(w.S, w.n_tasks, w.has_dur_tasks, elem_sz);
+  const std::size_t red_ch = static_cast<std::size_t>(std::max(1, w.max_red_channels_2d));
+  const bool can_2d =
+      (w.n_dens_states > 0 && static_lmem + sg * red_ch * elem_sz <= gpu->local_mem_bytes);
+  const bool can_cohort = w.cohort_eligible;
   const bool underfills_1d = (static_cast<std::size_t>(w.B) < 2u * cus * sg) && (w.B <= 4096);
   // Cohort-parallel breaks the N*Kr serial chain into N independent cohorts per
   // individual with zero warp divergence and register-resident mass, provided

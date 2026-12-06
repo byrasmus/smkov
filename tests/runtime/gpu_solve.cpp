@@ -1308,6 +1308,269 @@ int main() {
   test_model3_semimarkov_duration(runner);
   test_model4_3axis_ir_neural_net(runner);
   test_model5_cohort_illness_death(runner);
+  {
+    // F-14-1 regression: NaN exit hazard must propagate NaN to STATE_RATE cashflows on GPU
+    // 1D/2D/Cohort just like CPU, while negative exit hazards remain clamped to 0.
+    const int B = 16;
+    const int N = 16;
+    const int Kr = 16;
+    const double h = 0.25;
+    std::vector<double> r01(N, 0.0);
+    for (int n = 0; n < 4; ++n)
+      r01[n] = 0.3;  // Enter disabled on steps 0..3; zero inflow on steps 4..15.
+    std::vector<double> r12_nan(static_cast<std::size_t>(N) * Kr, 0.2);
+    for (int n = 4; n < N; ++n) {
+      for (int k = 1; k < Kr; ++k)
+        r12_nan[static_cast<std::size_t>(n) * Kr + k] = std::numeric_limits<double>::quiet_NaN();
+    }
+    std::vector<double> r12_neg(static_cast<std::size_t>(N) * Kr, -0.5);
+    std::vector<double> pay(Kr, 1.0);
+    std::vector<double> init0(static_cast<std::size_t>(B) * 3u, 0.0);
+    for (int b = 0; b < B; ++b)
+      init0[static_cast<std::size_t>(b) * 3u + 0u] = 1.0;
+
+    auto make_spec = [&](const std::vector<double>& r12) {
+      smkov::ModelSpec spec;
+      spec.B = B;
+      spec.S = 3;
+      spec.Wt = Kr;
+      spec.Kr = Kr;
+      spec.N = N;
+      spec.has_tail = false;
+      spec.h = h;
+      spec.whole = true;
+      spec.record_every = 1;
+      spec.rec_mask = 1;
+      spec.need_density = true;
+      spec.point_init = init0.data();
+      spec.point_init_len = init0.size();
+      spec.init_sb = 3;
+      spec.init_ss = 1;
+      spec.states.resize(3);
+      spec.states[0].has_point = true;
+      spec.states[0].incoming = false;
+      spec.states[0].exits.push_back({1, single_table(r01, 0, 1, 0), single_table(r01, 0, 1, 0)});
+      spec.states[1].has_point = false;
+      spec.states[1].incoming = true;
+      spec.states[1].exits.push_back({2, single_table(r12, 0, Kr, 1), smkov::ExprSpec{}});
+      spec.states[2].has_point = false;
+      spec.states[2].incoming = true;
+
+      smkov::TaskSpec t_rate;
+      t_rate.kind = 0;
+      t_rate.state = 1;
+      t_rate.grid = single_table(pay, 0, 0, 1);
+      t_rate.inflow = single_table(pay, 0, 0, 0);
+      spec.tasks = {t_rate};
+      smkov::AttachmentSpec att;
+      att.task = 0;
+      att.event = false;
+      spec.atts.push_back(att);
+      smkov::ViewSpec v_stream;
+      v_stream.terminal = false;
+      v_stream.sources = {{0}};
+      spec.views = {v_stream};
+      return spec;
+    };
+
+    smkov::gpu::SolveOptions o_cpu;
+    o_cpu.preference = smkov::gpu::DevicePreference::Cpu;
+
+    const auto spec_nan = make_spec(r12_nan);
+    smkov::Solver cpu_nan(spec_nan);
+    runner.solve(cpu_nan, o_cpu);
+    bool cpu_has_nan = false;
+    for (double v : cpu_nan.stream_rec) {
+      if (std::isnan(v))
+        cpu_has_nan = true;
+    }
+    assert_true(cpu_has_nan, "CPU reference propagates NaN exit hazard to STATE_RATE cashflow");
+
+    for (int mode = 0; mode < 3; ++mode) {
+      smkov::Solver gpu_nan(spec_nan);
+      smkov::gpu::SolveOptions opt;
+      opt.preference = smkov::gpu::DevicePreference::Gpu;
+      opt.allow_cpu_fallback = false;
+      opt.force_1d = (mode == 0);
+      opt.force_2d = (mode == 1);
+      opt.force_cohort = (mode == 2);
+      auto rep = runner.solve(gpu_nan, opt);
+      assert_true(rep.executed_mode != smkov::gpu::LaunchMode::Cpu, "NaN survival test ran on GPU");
+      assert_true(gpu_nan.stream_rec.size() == cpu_nan.stream_rec.size(),
+                  "NaN survival stream size matches CPU");
+      for (int b = 0; b < B; ++b) {
+        for (int n = 0; n < 4; ++n) {
+          const std::size_t idx = static_cast<std::size_t>(b) * N + n;
+          assert_true(std::isfinite(gpu_nan.stream_rec[idx]) &&
+                          std::fabs(gpu_nan.stream_rec[idx] - cpu_nan.stream_rec[idx]) < 1e-12,
+                      "Pre-NaN STATE_RATE cashflows match CPU within 1e-12");
+        }
+        const std::size_t nan_idx = static_cast<std::size_t>(b) * N + 4u;
+        assert_true(std::isnan(cpu_nan.stream_rec[nan_idx]) &&
+                        std::isnan(gpu_nan.stream_rec[nan_idx]),
+                    "GPU propagates NaN exit hazard to STATE_RATE cashflow matching CPU");
+      }
+    }
+
+    const auto spec_neg = make_spec(r12_neg);
+    smkov::Solver cpu_neg(spec_neg);
+    runner.solve(cpu_neg, o_cpu);
+    for (int mode = 0; mode < 3; ++mode) {
+      smkov::Solver gpu_neg(spec_neg);
+      smkov::gpu::SolveOptions opt;
+      opt.preference = smkov::gpu::DevicePreference::Gpu;
+      opt.allow_cpu_fallback = false;
+      opt.force_1d = (mode == 0);
+      opt.force_2d = (mode == 1);
+      opt.force_cohort = (mode == 2);
+      auto rep = runner.solve(gpu_neg, opt);
+      assert_true(rep.executed_mode != smkov::gpu::LaunchMode::Cpu,
+                  "Negative hazard clamp test ran on GPU");
+      assert_true(compare_solvers(cpu_neg, gpu_neg) < 1e-12,
+                  "GPU matches CPU 0-clamping on negative exit hazard");
+    }
+    std::printf("[PASS] GPU NaN survival propagation & negative hazard clamp parity.\n");
+  }
+  {
+    // F-14-6: emitted OpenCL constants match core definitions.
+    const std::string preamble = smkov::gpu::detail::math_preamble(smkov::gpu::Precision::Float64);
+    assert_true(preamble.find("#define SM_POLY_MAX 0.125\n") != std::string::npos,
+                "math_preamble emits SM_POLY_MAX from smkov::scheme::kPolyMax");
+    const std::string xgb_defs = smkov::gpu::detail::xgboost_opencl_constants();
+    assert_true(xgb_defs.find("#define SM_XGB_FLOAT_MAX (") != std::string::npos &&
+                    xgb_defs.find("#define SM_XGB_OVERFLOW_LIMIT (") != std::string::npos,
+                "xgboost_opencl_constants emits SM_XGB_FLOAT_MAX and SM_XGB_OVERFLOW_LIMIT");
+
+    // F-10-1: 2D __local memory budget on mocked 4/16/32/64 KiB devices.
+    auto make_mock_dev = [](std::size_t local_mem) {
+      smkov::gpu::DeviceInfo d;
+      d.index = 0;
+      d.available = true;
+      d.compiler_available = true;
+      d.fp64_tier = smkov::gpu::Fp64Tier::Datacenter;
+      d.compute_units = 8;
+      d.subgroup_width = 32;
+      d.max_work_group_size = 256;
+      d.local_mem_bytes = local_mem;
+      d.global_mem_bytes = 4ULL << 30;
+      d.max_mem_alloc_bytes = 2ULL << 30;
+      d.est_fp64_gflops = 200.0;
+      d.est_fp32_gflops = 400.0;
+      return d;
+    };
+    const smkov::gpu::HostInfo host = smkov::gpu::probe_host(4);
+    smkov::gpu::PlanCache empty_cache;
+
+    // (a) 16 KiB device with 10 density states, Wt=128: planner picks 2D, emitter uses global dens.
+    {
+      smkov::gpu::WorkloadShape w;
+      w.B = 64;
+      w.S = 11;
+      w.n_dens_states = 10;
+      w.Kr = 128;
+      w.Wt = 128;
+      w.N = 64;
+      w.max_red_channels_2d = 2;
+      w.gpu_eligible = true;
+      const auto dev16 = make_mock_dev(16384u);
+      const auto ep = smkov::gpu::choose_plan(
+          host, &dev16, w, smkov::gpu::DevicePreference::Gpu, false, true, 0, &empty_cache);
+      assert_true(ep.mode == smkov::gpu::LaunchMode::Gpu2DCoop,
+                  "16 KiB device with 10 density states allows global-dens 2D");
+      const std::size_t slm = smkov::gpu::static_local_mem_2d_bytes(w.S, 0, false, sizeof(double));
+      const std::size_t min_red = 32u * 2u * sizeof(double);
+      const std::size_t cap = smkov::gpu::local_dens_budget_2d_bytes(16384u, slm, min_red);
+      const std::size_t dens_need = 2u * 10u * 128u * sizeof(double);
+      assert_true(dens_need > cap && slm + min_red <= 16384u,
+                  "16 KiB device spills 20 KiB s_dens to global memory while fitting static + red");
+    }
+
+    // (b) 4 KiB device with S=600: static __local exceeds 4096 -> planner downgrades to Gpu1D.
+    {
+      smkov::gpu::WorkloadShape w;
+      w.B = 64;
+      w.S = 600;
+      w.n_dens_states = 1;
+      w.Kr = 64;
+      w.Wt = 64;
+      w.N = 64;
+      w.max_red_channels_2d = 1;
+      w.gpu_eligible = true;
+      const auto dev4 = make_mock_dev(4096u);
+      const auto ep = smkov::gpu::choose_plan(
+          host, &dev4, w, smkov::gpu::DevicePreference::Gpu, false, true, 0, &empty_cache);
+      assert_true(ep.mode == smkov::gpu::LaunchMode::Gpu1D,
+                  "4 KiB device with S=600 downgrades force_2d to Gpu1D");
+    }
+
+    // (c) 64 KiB control device keeps local-dens 2D.
+    {
+      const std::size_t slm = smkov::gpu::static_local_mem_2d_bytes(3, 0, false, sizeof(double));
+      const std::size_t min_red = 32u * 2u * sizeof(double);
+      const std::size_t cap = smkov::gpu::local_dens_budget_2d_bytes(65536u, slm, min_red);
+      assert_true(cap == 20480u, "64 KiB control device keeps full 20 KiB local-dens cap");
+    }
+
+    // F-11-1 & F-11-3: post-upload failure preserves cache; phase timings stay bounded.
+    {
+      const int B = 64;
+      const int N = 32;
+      const int Kr = 16;
+      std::vector<double> r01(static_cast<std::size_t>(B) * N, 0.15);
+      std::vector<double> r12(Kr, 0.08);
+      std::vector<double> init0(static_cast<std::size_t>(B) * 3u, 0.0);
+      for (int b = 0; b < B; ++b)
+        init0[static_cast<std::size_t>(b) * 3u] = 1.0;
+
+      smkov::ModelSpec spec;
+      spec.B = B;
+      spec.S = 3;
+      spec.Wt = Kr;
+      spec.Kr = Kr;
+      spec.N = N;
+      spec.h = 0.25;
+      spec.whole = true;
+      spec.record_every = 4;
+      spec.rec_mask = 1;
+      spec.need_density = true;
+      spec.point_init = init0.data();
+      spec.point_init_len = init0.size();
+      spec.init_sb = 3;
+      spec.init_ss = 1;
+      spec.states.resize(3);
+      spec.states[0].has_point = true;
+      spec.states[0].exits.push_back({1, single_table(r01, N, 1, 0), single_table(r01, N, 1, 0)});
+      spec.states[1].incoming = true;
+      spec.states[1].exits.push_back({2, single_table(r12, 0, 0, 1), smkov::ExprSpec{}});
+      spec.states[2].incoming = true;
+
+      smkov::Solver s_ref(spec), s_fail(spec), s_ok1(spec), s_ok2(spec);
+      smkov::gpu::SolveOptions o_cpu;
+      o_cpu.preference = smkov::gpu::DevicePreference::Cpu;
+      runner.solve(s_ref, o_cpu);
+
+      smkov::gpu::SolveOptions o_fb;
+      o_fb.preference = smkov::gpu::DevicePreference::Gpu;
+      o_fb.allow_cpu_fallback = true;
+      o_fb.simulate_gpu_failure = true;
+      const auto r_fb = runner.solve(s_fail, o_fb);
+      assert_true(r_fb.fell_back_to_cpu && compare_solvers(s_ref, s_fail) == 0.0,
+                  "Post-failure CPU fallback matches reference");
+
+      smkov::gpu::SolveOptions o_gpu;
+      o_gpu.preference = smkov::gpu::DevicePreference::Gpu;
+      o_gpu.allow_cpu_fallback = false;
+      o_gpu.force_1d = true;
+      const auto r1 = runner.solve(s_ok1, o_gpu);
+      const auto r2 = runner.solve(s_ok2, o_gpu);
+      assert_true(compare_solvers(s_ref, s_ok1) < 1e-12 && compare_solvers(s_ref, s_ok2) < 1e-12,
+                  "Subsequent GPU solves match CPU within 1e-12 after fallback");
+      assert_true(r1.h2d_ms + r1.kernel_ms + r1.d2h_ms <= r1.total_ms + 0.5 &&
+                      r2.h2d_ms + r2.kernel_ms + r2.d2h_ms <= r2.total_ms + 0.5,
+                  "GPU phase timings sum within total_ms");
+    }
+    std::printf("[PASS] GPU constants, 2D local-mem budget, and H2D sync/phase timing.\n");
+  }
   std::printf("[ALL PASS] smkov GPU backend verified.\n");
   return 0;
 }
