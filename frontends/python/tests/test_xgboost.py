@@ -274,7 +274,7 @@ def test_files_that_are_not_models_are_rejected(tmp_path):
         smkov.read_xgboost(file)
 
 
-def test_sequential_same_shape_models_do_not_reuse_stale_cache(tmp_path):
+def test_sequential_same_shape_models_do_not_reuse_stale_cache(tmp_path, same_result):
     space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
     age = np.asarray([40.0, 50.0, np.nan])
     for leaf_left, leaf_right in ((0.125, 0.375), (0.625, 1.125), (0.25, 0.875)):
@@ -283,6 +283,7 @@ def test_sequential_same_shape_models_do_not_reuse_stale_cache(tmp_path):
         )
         forest = read(tmp_path, make_model([tree], ["age"], base="0.125"))
         model = space.build(transitions={("alive", "dead"): forest.intensity(baseline=0.5)})
+        expected = jact.solve(model, initial="alive", horizon=1, steps_per_unit=1, age=age)
         for threads in (1, 2):
             result = smkov.solve(
                 model,
@@ -295,10 +296,5 @@ def test_sequential_same_shape_models_do_not_reuse_stale_cache(tmp_path):
                 kernel="generic",
                 threads=threads,
             )
-            expected_rates = np.asarray(
-                [0.5 * (0.125 + leaf_left), 0.5 * (0.125 + leaf_right), 0.5 * (0.125 + leaf_left)]
-            )
-            np.testing.assert_allclose(
-                np.asarray(result.occupancy["alive"])[:, 1], np.exp(-expected_rates), rtol=1e-12
-            )
+            same_result(result, expected)
         del model, forest
