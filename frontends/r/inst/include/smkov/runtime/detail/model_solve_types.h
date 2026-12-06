@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "../native_block.h"
+#include "model_ir_function.h"
 
 namespace smkov {
 namespace model {
@@ -34,22 +35,17 @@ inline int axis_index(const std::string& name) {
   return name == "b" ? 0 : name == "n" ? 1 : 2;
 }
 
-inline std::map<std::string, ir::Axes> make_leaf_axes(const std::vector<std::string>& data_names) {
-  std::map<std::string, ir::Axes> leaf_axes{{"t", {"n"}}, {"d", {"k"}}};
-  for (const auto& column : data_names) {
-    leaf_axes.emplace(column, ir::Axes{"b"});
-  }
-  return leaf_axes;
-}
-
-inline unsigned axes_to_mask(const ir::Axes& axes);
-
 }  // namespace detail
 
 // A scalar, a native SIMD row function, a language-agnostic IR v2 graph, or a
 // callback at time t, duration d and zero-based individual i.
 struct Function {
-  enum Axis : unsigned { time = 1, duration = 2, individual = 4, all = 7 };
+  enum Axis : unsigned {
+    time = kTimeAxis,
+    duration = kDurationAxis,
+    individual = kIndividualAxis,
+    all = kAllAxes
+  };
   using Evaluate = std::function<double(double t, double d, int i)>;
 
   struct NativeBinding {
@@ -63,18 +59,14 @@ struct Function {
     std::vector<double> x_owned;
     std::vector<double> par_owned;
     std::shared_ptr<const void> owner;
+    double scale = 1.0;
   };
 
+  // An expression with the values of its data columns and parameters.
   struct IrBinding {
-    ir::Graph graph;
-    int out = -1;
-    std::vector<std::string> data_names;
+    std::shared_ptr<const IrFunction> function;
     std::vector<double> x_packed;
-    int individuals = 0;
-    std::vector<std::string> param_names;
     std::vector<std::vector<double>> param_values;
-    bool allow_jit = true;
-    bool split_axes = true;
   };
 
   double value;
@@ -136,9 +128,23 @@ struct Function {
                           std::vector<std::string> param_names = {},
                           std::vector<std::vector<double>> param_values = {}, bool allow_jit = true,
                           bool split_axes = true) {
-    if (out < 0 || out >= graph.size()) {
-      fail("IR output node %d is out of range.", out);
+    return bind(std::make_shared<const IrFunction>(std::move(graph), out, std::move(data_names),
+                                                   std::move(param_names), allow_jit, split_axes),
+                data_cols, individuals, std::move(param_values));
+  }
+
+  // Give an expression its values. Binding the same expression again reuses its machine code.
+  // A table may hold numbers that no lookup uses, such as an infinite last limit, so a frontend
+  // that traces functions can allow non-finite parameters.
+  static Function bind(std::shared_ptr<const IrFunction> function,
+                       const std::vector<const double*>& data_cols, int individuals,
+                       std::vector<std::vector<double>> param_values,
+                       bool allow_non_finite_params = false) {
+    if (function == nullptr) {
+      fail("An IR function is required.");
     }
+    const auto& data_names = function->data_names();
+    const auto& param_names = function->param_names();
     if (data_names.size() != data_cols.size()) {
       fail("IR data_names and data_cols must have the same length.");
     }
@@ -153,7 +159,7 @@ struct Function {
         fail("Missing covariate column '%s' for IR function.", data_names[j].c_str());
       }
     }
-    for (std::size_t p = 0; p < param_values.size(); ++p) {
+    for (std::size_t p = 0; p < param_values.size() && !allow_non_finite_params; ++p) {
       for (double v : param_values[p]) {
         if (!std::isfinite(v)) {
           fail("Non-finite parameter value in '%s' for IR function.", param_names[p].c_str());
@@ -161,15 +167,7 @@ struct Function {
       }
     }
     auto irb = std::make_shared<IrBinding>();
-    irb->graph = std::move(graph);
-    irb->out = out;
-    irb->data_names = std::move(data_names);
-    irb->individuals = individuals;
-    irb->param_names = std::move(param_names);
-    irb->param_values = std::move(param_values);
-    irb->allow_jit = allow_jit;
-    irb->split_axes = split_axes;
-    const int nx = static_cast<int>(irb->data_names.size());
+    const int nx = static_cast<int>(data_names.size());
     if (nx > 0) {
       irb->x_packed.resize(static_cast<std::size_t>(individuals) * static_cast<std::size_t>(nx));
       const auto err = smkov::runtime::pack_covariates(data_cols.data(), nx, individuals, false,
@@ -178,28 +176,14 @@ struct Function {
         fail("IR function covariates must be finite (no NA, NaN, or Inf).");
       }
     }
-    const auto axes =
-        ir::axes(irb->graph, detail::make_leaf_axes(irb->data_names), {"b", "n", "k"});
+    irb->param_values = std::move(param_values);
     Function f(0.0);
+    f.axes = function->axes();
+    irb->function = std::move(function);
     f.ir_binding = std::move(irb);
-    f.axes = detail::axes_to_mask(axes.at(static_cast<std::size_t>(out)));
     return f;
   }
 };
-
-inline unsigned detail::axes_to_mask(const ir::Axes& axes) {
-  unsigned mask = 0;
-  for (const auto& axis : axes) {
-    if (axis == "b") {
-      mask |= Function::individual;
-    } else if (axis == "n") {
-      mask |= Function::time;
-    } else if (axis == "k") {
-      mask |= Function::duration;
-    }
-  }
-  return mask;
-}
 
 class Model {
  public:
@@ -292,8 +276,25 @@ struct SolveRequest {
   std::vector<InitialState> initial;
   plan::GridInput grid;
   int individuals = 1;
+  // Horizons of the individuals in units of time, whole numbers of steps, in place of
+  // `grid.horizon`. Probabilities after a horizon are NaN and payments are zero.
+  std::vector<double> horizons{};
   std::vector<Output> outputs{ProbabilityOutput{}};
 };
+
+// A function that a solver calls for each row of durations, as a device needs it.
+struct RowFunction {
+  sm_row_fn fn = nullptr;
+  const double* par = nullptr;
+  std::shared_ptr<const ir::Graph> graph;
+  int out = -1;
+  std::vector<std::string> data_names;     // the columns of a covariate row
+  std::map<std::string, int> par_offsets;  // the first element of each parameter in `par`
+  std::size_t par_len = 0;
+};
+
+// Runs solve_whole() with a number of threads and returns the milliseconds it took.
+using RunOnCpu = std::function<double(int threads)>;
 
 struct Execution {
   int threads = 1;
@@ -301,6 +302,9 @@ struct Execution {
   const KernelEntry* kernel = nullptr;
   std::function<const KernelEntry*(const char* structure)> kernel_provider;
   bool group = true;
+  // Solves the prepared solver in place of solve_whole(), for example on a GPU
+  // (smkov/gpu/model.h).
+  std::function<void(Solver&, const std::vector<RowFunction>&, const RunOnCpu&)> device;
 
   Execution() = default;
   Execution(int threads_in, std::function<void()> interrupt_in = {})

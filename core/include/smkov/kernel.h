@@ -28,7 +28,7 @@
 // ---- the kernel interface (plain C layout) ----------------------------------
 
 // Version of the layout below; part of the cache key of every generated kernel.
-#define SM_KERNEL_ABI 6
+#define SM_KERNEL_ABI 7
 
 extern "C" {
 
@@ -36,6 +36,9 @@ extern "C" {
 // durations d[0..n), covariates x and parameters par, written to out[0..n).
 typedef void (*sm_kernel_row_fn)(double t, const double* d, int n, const double* x,
                                  const double* par, double* out);
+// Several rows of one compiled module: row o goes to out[o * out_stride + k].
+typedef void (*sm_kernel_multi_row_fn)(double t, const double* d, int n, const double* x,
+                                       const double* par, double* out, int out_stride);
 
 // value(b, n, k) = p[b * sb + n * sn + k * sk]
 typedef struct {
@@ -59,7 +62,24 @@ typedef struct {
   long nx;
   const double* par;  // parameter block
   int d_distinct;     // leading regular cells with distinct durations (duration limits)
+  // A compiled leaf that a row group evaluates with others: the group's index in
+  // sm_kernel_io::groups and this leaf's output in it, or group -1.
+  int group;
+  int output;
 } sm_kernel_factor;
+
+// Compiled leaves on one grid that one module evaluates in one call: output o
+// of the call goes to out[o * out_stride + k]. Run-time data, like the factors.
+typedef struct {
+  sm_kernel_multi_row_fn fn;
+  sm_kernel_coord t;
+  sm_kernel_coord d;
+  const double* x;  // covariates, nx per individual, individual-major
+  long nx;
+  const double* par;  // parameter block
+  int outputs;
+  int d_distinct;  // as for a factor
+} sm_kernel_group;
 
 // Everything a kernel reads and writes for one batch of B individuals.
 //
@@ -122,6 +142,9 @@ typedef struct {
   const int* stop_step;
   // Optional flat array of per-source scalar coefficients for weighted views (null when all 1.0).
   const double* view_coeff;
+  // The row groups that factors name in sm_kernel_factor::group.
+  int n_groups;
+  const sm_kernel_group* groups;
 } sm_kernel_io;
 
 // Solve the `count` individuals members[0..count) over the whole horizon.
@@ -209,31 +232,96 @@ SM_INLINE bool same_duration(double a, double b) {
   return a == b && (a != 0.0 || std::signbit(a) == std::signbit(b));
 }
 
-// Call a native row on the distinct regular durations and, when different,
-// the tail. On the solver grids any tail equal to an active regular duration
+// Call native rows on the distinct regular durations and, when different, the
+// tail. On the solver grids any tail equal to an active regular duration
 // equals the last distinct one. `tail` is -1 when there is no tail cell.
+// `row(d, n, out, stride)` writes `outputs` rows of n values, row o at
+// out + o * stride; here `out` holds them `stride` cells apart. The packed
+// buffers hold one more cell than the regular ones, times `outputs`.
 // Return the number of input points sent to the native function.
-SM_INLINE int native_duration_row(sm_kernel_row_fn fn, double t, const double* d, const double* x,
-                                  const double* par, int active, int distinct, int tail,
-                                  double* out, double* packed_d, double* packed_out) {
+template <class Row>
+SM_INLINE int native_duration_rows(const Row& row, const double* d, int active, int distinct,
+                                   int tail, int outputs, int stride, double* out, double* packed_d,
+                                   double* packed_out) {
   const bool share_tail = tail >= 0 && same_duration(d[tail], d[distinct - 1]);
   const bool need_tail = tail >= 0 && !share_tail;
   const int points = distinct + need_tail;
   if (!need_tail || distinct == tail) {
-    fn(t, d, points, x, par, out);
+    row(d, points, out, stride);
   } else {
     std::memcpy(packed_d, d, sizeof(double) * distinct);
     packed_d[distinct] = d[tail];
-    fn(t, packed_d, points, x, par, packed_out);
-    std::memcpy(out, packed_out, sizeof(double) * distinct);
-    out[tail] = packed_out[distinct];
+    row(packed_d, points, packed_out, points);
+    for (int o = 0; o < outputs; ++o) {
+      std::memcpy(out + o * stride, packed_out + o * points, sizeof(double) * distinct);
+      out[o * stride + tail] = packed_out[o * points + distinct];
+    }
   }
-  const double last = out[distinct - 1];
-  if (share_tail)
-    out[tail] = last;
-  for (int k = distinct; k < active; ++k)
-    out[k] = last;
+  for (int o = 0; o < outputs; ++o) {
+    double* values = out + o * stride;
+    const double last = values[distinct - 1];
+    if (share_tail)
+      values[tail] = last;
+    for (int k = distinct; k < active; ++k)
+      values[k] = last;
+  }
   return points;
+}
+
+// One native row: native_duration_rows() with a single output.
+SM_INLINE int native_duration_row(sm_kernel_row_fn fn, double t, const double* d, const double* x,
+                                  const double* par, int active, int distinct, int tail,
+                                  double* out, double* packed_d, double* packed_out) {
+  const auto row = [&](const double* at, int n, double* values, int) {
+    fn(t, at, n, x, par, values);
+  };
+  return native_duration_rows(row, d, active, distinct, tail, 1, 0, out, packed_d, packed_out);
+}
+
+// One thread's rows of a row group: `rows` holds the outputs `stride` cells
+// apart, valid for cells [0, A) and the tail of individual b at step n.
+struct RowGroupCache {
+  double* rows = nullptr;
+  long b = -1;
+  long n = -1;
+  int A = 0;
+  int widest = 0;  // the widest A asked at the last (b, n)
+};
+
+// The rows of group g for individual b at step n, with at least the active
+// cells [0, A). Every output is evaluated in the call that the first of them
+// needs. `points` receives the number of input points evaluated (0 when the
+// cached rows serve). `Kr` is the number of regular cells, `tail` the tail
+// cell or -1, and the packed buffers hold `stride + 1` cells, times the outputs.
+SM_INLINE const double* group_rows(const sm_kernel_group& g, long b, long n, int A, int Kr,
+                                   int tail, int stride, RowGroupCache& cache, double* packed_d,
+                                   double* packed_out, int& points) {
+  const bool same = cache.b == b && cache.n == n;
+  if (same && cache.A >= A) {
+    cache.widest = cache.widest > A ? cache.widest : A;
+    points = 0;
+    return cache.rows;
+  }
+  // The members of a group ask with the active width of their own state, which grows by at
+  // most one cell a step: one call as wide as the widest member of the last step, plus one,
+  // serves them all; a wider request evaluates again.
+  const int reach = n + 1 < Kr ? static_cast<int>(n + 1) : Kr;
+  const int wanted = same ? A : cache.widest + 1;
+  const int capped = wanted < reach ? wanted : reach;
+  const int width = A > capped ? A : capped;
+  cache.widest = same ? (cache.widest > A ? cache.widest : A) : A;
+  const double* x = g.x + b * g.nx;
+  const double* d = g.d.p + b * g.d.sb + n * g.d.sn;
+  const double t = g.t.p[b * g.t.sb + n * g.t.sn];
+  const auto row = [&](const double* at, int count, double* out, int out_stride) {
+    g.fn(t, at, count, x, g.par, out, out_stride);
+  };
+  points = native_duration_rows(row, d, width, width < g.d_distinct ? width : g.d_distinct, tail,
+                                g.outputs, stride, cache.rows, packed_d, packed_out);
+  cache.b = b;
+  cache.n = n;
+  cache.A = width;
+  return cache.rows;
 }
 
 // Small-argument threshold for the polynomial expm1. For 0 <= x < 0.125 the

@@ -128,7 +128,6 @@ inline std::string specialized_source(const std::vector<Node>& nodes, const std:
 
 inline constexpr std::size_t kParHeaderLen = 4u;
 inline constexpr double kMaxPathsCells = 2e9;
-inline constexpr double kFloatLimit = static_cast<double>(std::numeric_limits<float>::max());
 
 // Single-pass validated forest builder: packs trees, maps feature names to
 // solver input codes (time, duration, covariate columns), builds the parameter
@@ -143,28 +142,9 @@ struct BuiltForest {
   std::string code;
 };
 
-inline BuiltForest build_forest(const std::vector<Tree>& trees,
-                                const std::vector<std::string>& features, double base,
-                                bool log_link, const char* label) {
-  const double min_log_base = std::ldexp(1.0, -150);
-  if (!std::isfinite(base) || std::fabs(base) >= kFloatLimit ||
-      (log_link && base <= min_log_base)) {
-    fail("%s: invalid scalar base_score.", label);
-  }
+inline BuiltForest build_forest(const Packed& packed, const std::vector<std::string>& features,
+                                double base, bool log_link, bool generate_source = true) {
   const int n_features = static_cast<int>(features.size());
-  std::vector<int> first_idx(static_cast<std::size_t>(n_features), 0);
-  std::unordered_map<std::string, int> seen_name;
-  for (int i = 0; i < n_features; ++i) {
-    const auto it = seen_name.find(features[static_cast<std::size_t>(i)]);
-    if (it != seen_name.end()) {
-      first_idx[static_cast<std::size_t>(i)] = it->second;
-    } else {
-      seen_name.emplace(features[static_cast<std::size_t>(i)], i);
-      first_idx[static_cast<std::size_t>(i)] = i;
-    }
-  }
-
-  const Packed packed = pack(trees, first_idx.data(), n_features, label);
 
   std::vector<int> used;
   for (const Node& node : packed.nodes) {
@@ -212,10 +192,17 @@ inline BuiltForest build_forest(const std::vector<Tree>& trees,
   const Forest built = forest(packed, codes, base, log_link);
   out.params = built.params;
   out.n_jumps = built.n_jumps;
-  if (out.uses_d && inputs.size() > 1u) {
+  if (generate_source && out.uses_d && inputs.size() > 1u) {
     out.code = specialized_source(built.nodes, packed.roots, built.slots, log_link);
   }
   return out;
+}
+
+inline BuiltForest build_forest(const std::vector<Tree>& trees,
+                                const std::vector<std::string>& features, double base,
+                                bool log_link, const char* label) {
+  check_base_score(base, log_link, label);
+  return build_forest(pack(trees, features, label), features, base, log_link);
 }
 
 }  // namespace xgboost

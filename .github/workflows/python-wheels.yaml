@@ -1,0 +1,114 @@
+# Builds the Python wheels that install without a compiler, and the source archive. Each wheel
+# uses the CPython stable ABI, so one wheel per platform serves Python 3.12 and later. Wheels are
+# repaired for portability (manylinux on Linux, delocate on macOS) and tested after installation.
+# Upload to PyPI happens only when the maintainer dispatches the workflow with `publish` and
+# approves the `pypi` environment.
+name: Python wheels
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload the checked wheels and source archive to PyPI
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-wheels-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  wheels:
+    name: Wheel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build, repair and test the wheel
+        # cibuildwheel also audits the stable ABI of each wheel with abi3audit.
+        uses: pypa/cibuildwheel@v4.3.5
+        with:
+          package-dir: frontends/python
+          output-dir: wheelhouse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  newest-python:
+    name: Wheel on the newest Python (${{ matrix.os }})
+    needs: wheels
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: wheelhouse
+      - name: Test the stable-ABI wheel outside the checkout
+        env:
+          SMKOV_TEST_WHEEL: "1"
+        run: |
+          python -m pip install "$(ls wheelhouse/*.whl)[test]"
+          python -m pip check
+          cd "$RUNNER_TEMP"
+          python -m pytest "$GITHUB_WORKSPACE/frontends/python/tests" -rs
+
+  sdist:
+    name: Source archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build and check the source archive
+        run: |
+          python -m pip install build twine
+          python -m build --sdist --outdir dist frontends/python
+          python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Upload to PyPI
+    if: inputs.publish
+    needs: [wheels, newest-python, sdist]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/smkov/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1

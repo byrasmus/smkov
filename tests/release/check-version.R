@@ -21,30 +21,42 @@ versions <- c(
   citation = read_version(
     "CITATION.cff",
     paste0('^version: "(', version_pattern, ')"$')
+  ),
+  Python = read_version(
+    "frontends/python/pyproject.toml",
+    paste0('^version = "(', version_pattern, ')"$')
   )
 )
-news <- grep(
-  "^# smkov ",
-  readLines("frontends/r/NEWS.md", warn = FALSE),
-  value = TRUE
+news_headings <- function(path) {
+  grep("^# smkov ", readLines(path, warn = FALSE), value = TRUE)
+}
+news <- lapply(
+  c(R = "frontends/r/NEWS.md", Python = "frontends/python/NEWS.md"),
+  news_headings
 )
-released <- setdiff(news, "# smkov (development version)")
-if (
-  any(versions != version) ||
-    !identical(released[1L], paste("# smkov", version))
-) {
+released <- lapply(news, setdiff, "# smkov (development version)")
+# A frontend that has not been released yet has only its development section.
+current <- vapply(
+  released,
+  function(headings) {
+    !length(headings) || identical(headings[1L], paste("# smkov", version))
+  },
+  logical(1L)
+)
+if (any(versions != version) || !all(current)) {
   stop(
-    "Align the R, CMake, citation, and NEWS release versions.",
+    "Align the R, Python, CMake, citation, and NEWS release versions.",
     call. = FALSE
   )
 }
 args <- commandArgs(TRUE)
 if (
   length(args) &&
-    (!identical(args, paste0("v", version)) || length(news) != length(released))
+    (!identical(args, paste0("v", version)) ||
+      !identical(lengths(news), lengths(released)))
 ) {
   stop(
-    "Use the matching release tag and finalize the development NEWS section.",
+    "Use the matching release tag and finalize the development NEWS sections.",
     call. = FALSE
   )
 }

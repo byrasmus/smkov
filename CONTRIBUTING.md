@@ -8,7 +8,7 @@ the repository layout, user-experience principles, language code standards
 
 - **Questions and bug reports:** Use [GitHub Issues](https://github.com/byrasmus/smkov/issues).
   For a bug, include a minimal reproducible example (reprex),
-  your `sessionInfo()` or compiler version, and the expected vs. actual result.
+  your Python, R, or compiler version, and the expected vs. actual result.
 - **Documentation & examples:** Clarifications, vignettes, and worked
   multi-state examples (biostatistics, health economics, insurance,
   reliability, credit/LTV) are always welcome.
@@ -21,8 +21,8 @@ for review, required checks, and tagging.
 
 ## 2. Repository layout
 
-`smkov` has **one shared C++17 engine**, an R package, and an optional C ABI
-shared library.
+`smkov` has **one shared C++17 engine**, an R package, a Python package, and an
+optional C ABI shared library.
 
 | Path | Role |
 |---|---|
@@ -31,6 +31,7 @@ shared library.
 | `runtime/` | Solve orchestration, caching, loading, execution and device selection. |
 | `abi/` | Optional versioned C ABI library. |
 | `frontends/r/` | Standalone CRAN package with R APIs, thin native adapters and package tests. |
+| `frontends/python/` | Python package that runs JAX multi-state models on the engine, with its extension module and tests. |
 | `tests/`, `examples/` | Native contract tests, integration checks and C/C++ quickstarts. |
 | `benchmarks/` | Runner, scenarios and evidence for the README benchmark. |
 | `docs/` | Public mathematical method ([`docs/method.md`](docs/method.md)) and architecture ([`docs/architecture.md`](docs/architecture.md)). |
@@ -40,6 +41,12 @@ user-facing errors. It evaluates R functions and traces them into
 `smkov::ir`, adapts buffer views, manages R object lifetimes and interrupts,
 and handles CRAN packaging and `sm_precompile()`. Put reusable code in the
 native layer that owns its contract. See the [dependency rules](docs/architecture.md#4-dependency-direction).
+
+The Python package owns the JACT adapter, JAX expression translation,
+Python data conversion and wheel assembly. Validate the package from its
+source archive and test the installed wheel against reference results.
+The [release guide](docs/releasing.md#python-distribution) gives the commands.
+Each interface has an [agent skill and shared example](README.md#choose-your-interface).
 
 The R package ships a byte-identical merge of the native headers under
 `frontends/r/inst/include/smkov/` for CRAN source builds. Edit each header
@@ -201,7 +208,16 @@ validate_rates <- function(rates) {
 }
 ```
 
-### C++17 (native layers and `frontends/r/src/`)
+### Python (`frontends/python/`)
+
+Python follows PEP 8 with 4 spaces and at most 100 columns, and the public API has type
+annotations. `ruff` formats and checks it with the settings in `pyproject.toml`. Use the
+objects and names of the modelling library for models, and NumPy arrays for results.
+Numerics, planning and caches belong in the native layers, as for R. A function that
+cannot be translated exactly must raise `UnsupportedFunctionError`, never return an
+approximation.
+
+### C++17 (native layers, `frontends/r/src/` and `frontends/python/native/`)
 
 C++ formatting is configured in [`.clang-format`](.clang-format) (Google-based,
 2 spaces, 100 columns, left-aligned pointers). Format with clang-format 18:
@@ -280,7 +296,9 @@ it exists — if it cannot defend its value, delete or merge it.**
   that lock internal call patterns without a user contract.
 - **Test at the smallest layer that catches the bug:**
   - Shared contracts → the owning layer in `tests/`. Cross-layer checks go in `tests/integration/`.
-  - Documented user behavior → exported R / C++ / C API.
+  - File exchange between frontends → [cross-language integration tests](tests/integration/cross_language/README.md).
+    Drive the public examples with trained model artifacts and compare with an independent oracle.
+  - Documented user behavior → public API of the relevant frontend.
   - Internal tests → *only* for invariants invisible in the final result (ABI
     safety, IR layout, cache reuse, work counters).
   - Expensive package-building / toolchain integration → guarded slow test tier.
@@ -323,8 +341,8 @@ Pandoc available. Then run:
 Rscript --vanilla tests/docs/render.R
 ```
 
-Run this check before pushing. It executes the GitHub and R package
-quickstarts and the bundled agent skill's example. It renders every tracked
+Run this check before pushing. It executes the R quickstarts and the
+installed R skill's example. It renders every tracked
 or unignored `.qmd` and `.Rmd` in temporary directories and checks for
 visible results. Vignettes assert
 model properties such as mass conservation, fitted rates, or totals.
@@ -338,15 +356,14 @@ Use `--workers=1` for serial diagnosis, `--kind=quarto` or
 runtime C++ examples. Set `SMKOV_QUARTO` if Quarto is outside `PATH`.
 R CMD check also runs the vignette assertions when it builds them.
 
-Update the [bundled agent skill](frontends/r/inst/agents/smkov/SKILL.md)
-when the public workflow, options, or document locations change. Keep API
-details in the help and guides. The documentation check verifies the
-installed skill against its source and checks that its references resolve
-and cover every package vignette and notebook in `docs/`. Package tests verify
-its exported API references and the install and refresh commands.
+Update the [relevant frontend skill](README.md#choose-your-interface) when
+public workflows, options, or documentation paths change. The R documentation
+check verifies the installed skill, its guide routes, and its example. The
+Python distribution check verifies the installed skill and runs a bundled
+example against the installed extension.
 
-Keep the README examples runnable from a fresh R session. When changing
-the fit-and-project example, regenerate its figure from the actual output.
+Keep the README examples runnable in the documented environment. When
+changing the R fit-and-project example, regenerate its figure from the actual output.
 
 ```sh
 Rscript --vanilla tests/docs/readmes.R --figure .github/assets/smkov-quickstart-output.png
@@ -366,14 +383,21 @@ Rscript --vanilla tests/docs/readmes.R --figure .github/assets/smkov-quickstart-
    ```
 3. **Formatting & docs:** Run `air format frontends/r/` and `clang-format` on touched files;
    run `roxygen2::roxygenise("frontends/r")` and `Rcpp::compileAttributes("frontends/r")` when
-   relevant; update `frontends/r/NEWS.md` for user-visible changes.
+   relevant; update `frontends/r/NEWS.md` for user-visible changes in R.
 4. **R package tests & CRAN check:**
    ```sh
    R CMD INSTALL frontends/r
    Rscript -e "testthat::test_local('frontends/r')"
    R CMD build frontends/r && R CMD check --as-cran smkov_*.tar.gz
    ```
-5. **Published timings:** Refresh the [paired benchmark](docs/benchmark.md)
+5. **Python package:**
+   ```sh
+   pip install --editable "frontends/python[test]"
+   pytest frontends/python
+   ruff format --check frontends/python && ruff check frontends/python
+   ```
+   For packaging changes, also run the [installed wheel checks](docs/releasing.md#python-distribution).
+6. **Published timings:** Refresh the [paired benchmark](docs/benchmark.md)
    after changes that could affect a workload shown in the README. Run
    `Rscript --vanilla benchmarks/benchmark.R --check` to verify the evidence and table.
 

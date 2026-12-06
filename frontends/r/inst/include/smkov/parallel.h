@@ -6,7 +6,8 @@
 // indirection. When _OPENMP is not defined, work runs across std::thread
 // workers (a lazy persistent pool on POSIX; scoped threads on Windows to avoid
 // DLL-unload loader-lock hazards) while respecting OMP_NUM_THREADS and
-// OMP_THREAD_LIMIT.
+// OMP_THREAD_LIMIT. A Windows module that is never unloaded can define
+// SMKOV_USE_THREAD_POOL to get the persistent pool.
 
 #ifndef SMKOV_PARALLEL_H
 #define SMKOV_PARALLEL_H
@@ -17,7 +18,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <new>
 #include <utility>
+#include <vector>
 #ifdef _OPENMP
 #include <omp.h>
 #else
@@ -26,7 +29,6 @@
 #include <mutex>
 #include <system_error>
 #include <thread>
-#include <vector>
 #if defined(__APPLE__) && !defined(SMKOV_PTHREAD_WORKERS)
 #define SMKOV_PTHREAD_WORKERS 1
 #endif
@@ -280,8 +282,15 @@ class ThreadPool {
 };
 
 inline ThreadPool& global_pool() {
+#ifdef _WIN32
+  // Windows ends the workers before it runs the destructors of a DLL, so joining them there
+  // would wait forever. The process owns this pool until it exits.
+  static ThreadPool* const pool = new ThreadPool;
+  return *pool;
+#else
   static ThreadPool pool;
   return pool;
+#endif
 }
 #endif
 
@@ -317,6 +326,14 @@ inline int max_threads() {
 // it, a team also takes the first-touch page faults of fresh output memory in
 // parallel, which dominate the cost of filling a newly allocated vector.
 constexpr std::size_t kParallelMinValues = std::size_t{1} << 17;
+
+// The steps of a cheap recursion that are worth one more worker. OpenMP keeps its workers spinning
+// between regions. The standard library's workers sleep, and waking them costs about 0.1 ms.
+#ifdef _OPENMP
+constexpr int kMinStepsPerWorker = 256;
+#else
+constexpr int kMinStepsPerWorker = 16384;
+#endif
 
 // Team size for a memory-bound pass over n doubles.
 inline int memory_team(int threads, std::size_t n) {
@@ -426,6 +443,37 @@ inline void for_static(int team, Index count, F&& fn) {
     if (end > beg)
       fn(tid, beg, end);
   });
+}
+
+// AddressSanitizer reports writes between the size and the capacity of a vector.
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kTouchReservedMemory = false;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr bool kTouchReservedMemory = false;
+#else
+constexpr bool kTouchReservedMemory = true;
+#endif
+#else
+constexpr bool kTouchReservedMemory = true;
+#endif
+
+// A vector of n zeros. The threads are the first to touch the pages of a large one, because the
+// page faults of fresh memory cost more than writing the zeros.
+inline std::vector<double> make_zeros(std::size_t n, int threads) {
+  std::vector<double> values;
+  values.reserve(n);
+  const int team = kTouchReservedMemory ? memory_team(threads, n) : 1;
+  if (team > 1) {
+    constexpr std::size_t kPage = 4096 / sizeof(double);
+    double* const memory = values.data();
+    for_static(team, (n + kPage - 1) / kPage, [memory](int, std::size_t begin, std::size_t end) {
+      for (std::size_t page = begin; page < end; ++page)
+        ::new (static_cast<void*>(memory + page * kPage)) double(0.0);
+    });
+  }
+  values.resize(n);
+  return values;
 }
 
 // Dynamic chunked scheduling of [0, count): calls fn(tid, g) for each g.

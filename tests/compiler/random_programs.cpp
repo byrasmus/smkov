@@ -362,7 +362,17 @@ struct Tally {
   long long undecided = 0;
   long long wrong = 0;
   long long machine_code = 0;
+  long long varying = 0;        // machine code that reads an input
+  long long by_individual = 0;  // machine code that also runs over individuals
 };
+
+// Whether an output reads the time, the duration or the data.
+bool reads_input(const ir::Graph& graph, int out) {
+  if (graph.op[out] == "leaf" && !ir::has_index(graph.name[out]))
+    return true;
+  return std::any_of(graph.args[out].begin(), graph.args[out].end(),
+                     [&](int argument) { return reads_input(graph, argument); });
+}
 
 // A time and a duration with the reference value of every node.
 struct Point {
@@ -414,9 +424,32 @@ class Comparison {
           compare(path + ", several outputs", out, row_[k], outputs[out * count + k]);
       }
     }
+    tally_->varying += module->is_jit() && reads_input(program_.graph, program_.outputs[0]);
+    if (module->x_batch_fn() != nullptr) {
+      ++tally_->by_individual;
+      run_by_individual(module->x_batch_fn(), single_block);
+    }
   }
 
  private:
+  // Each point is an individual, with its own time and duration and the same data.
+  void run_by_individual(smkov::sm_row_fn function, const std::vector<double>& block) {
+    const std::size_t padded = (kDurations.size() + 3) / 4 * 4;
+    const std::size_t data_count = kDataNames.size();
+    std::vector<double> columns((data_count + 2) * jit::kXBatchTile, kNaN);
+    for (std::size_t k = 0; k < padded; ++k) {
+      const std::size_t point = std::min(k, kDurations.size() - 1);
+      for (std::size_t column = 0; column < data_count; ++column)
+        columns[column * jit::kXBatchTile + k] = kData[column];
+      columns[data_count * jit::kXBatchTile + k] = kTimes[point];
+      columns[(data_count + 1) * jit::kXBatchTile + k] = kDurations[point];
+    }
+    std::vector<double> values(padded);
+    function(kNaN, columns.data(), static_cast<int>(padded), nullptr, block.data(), values.data());
+    for (std::size_t k = 0; k < kDurations.size(); ++k)
+      compare("machine code, individuals", 0, points_[k], values[k]);
+  }
+
   // Where rounding alone moves the reference (a comparison of two nearly equal
   // numbers, say), every answer within rounding is right: skip the point.
   bool rounding_decides(std::size_t node, const Point& at) {
@@ -487,5 +520,10 @@ int main(int argc, char** argv) {
   const bool compiled = tally.machine_code > 0 || !jit::jit_available();
   if (!compiled)
     std::printf("FAILED: no program ran as machine code\n");
-  return programs > 0 && covered && compiled && tally.wrong == 0 ? 0 : 1;
+  // A few programs lose their inputs when a condition is constant.
+  const bool batched = 20 * tally.by_individual >= 19 * tally.varying;
+  if (!batched)
+    std::printf("FAILED: only %lld of %lld programs ran over individuals\n", tally.by_individual,
+                tally.varying);
+  return programs > 0 && covered && compiled && batched && tally.wrong == 0 ? 0 : 1;
 }

@@ -174,6 +174,88 @@ static int check_c_abi_ir_and_native(void) {
   return ok;
 }
 
+static int check_rate_file(void) {
+  const char rate[] = "smkov-rate 1\n5\nleaf age\nleaf d\n+ 1 2\nconst 0.01\n* 3 4\n";
+  const char* columns[] = {"age"};
+  const double age[] = {50.0};
+  const double durations[] = {0.0, 0.5, 2.0};
+  double values[3];
+  char message[128];
+  int32_t output = -1;
+  smkov_v1_ir* ir = NULL;
+  smkov_v1_compiled_fn* compiled = NULL;
+  int ok = smkov_v1_ir_decode_rate(rate, sizeof(rate) - 1, &ir, &output, message,
+                                   sizeof(message)) == SMKOV_V1_OK &&
+           smkov_v1_ir_compile(ir, output, columns, 1, NULL, 0, 0, &compiled, message,
+                               sizeof(message)) == SMKOV_V1_OK &&
+           smkov_v1_compiled_fn_eval_row(compiled, 0, durations, 3, age, NULL, NULL, 0, values,
+                                         message, sizeof(message)) == SMKOV_V1_OK;
+  for (int i = 0; ok && i < 3; ++i) {
+    ok = within(values[i], 0.01 * (age[0] + durations[i]));
+  }
+  smkov_v1_compiled_fn_free(compiled);
+  smkov_v1_ir_free(ir);
+  return ok &&
+         smkov_v1_ir_decode_rate(rate, 4, &ir, &output, message, sizeof(message)) ==
+             SMKOV_V1_ERROR &&
+         ir == NULL && output == -1;
+}
+
+static int check_saved_xgboost(void) {
+  const char json[] =
+      "{\"learner\":{\"learner_model_param\":{\"num_class\":\"0\",\"num_feature\":\"1\","
+      "\"base_score\":\"0.125\"},\"feature_names\":[\"age\"],"
+      "\"objective\":{\"name\":\"reg:squarederror\"},\"gradient_booster\":{\"name\":\"gbtree\","
+      "\"model\":{\"gbtree_model_param\":{\"num_trees\":\"1\"},\"tree_info\":[0],\"trees\":["
+      "{\"tree_param\":{\"num_nodes\":\"3\",\"num_deleted\":\"0\"},"
+      "\"left_children\":[1,-1,-1],\"right_children\":[2,-1,-1],\"split_indices\":[0,0,0],"
+      "\"default_left\":[true,false,false],\"split_conditions\":[50,0.125,0.375]}]}}}}";
+  char message[128] = "";
+  smkov_v1_xgboost* model = NULL;
+  smkov_v1_bound_fn* rate = NULL;
+  const double age[] = {40, 50, NAN};
+  const double* columns[] = {age};
+  int ok = smkov_v1_xgboost_read(json, sizeof(json) - 1, NULL, 0, &model, message,
+                                 sizeof(message)) == SMKOV_V1_OK &&
+           smkov_v1_xgboost_columns(model) == 1 &&
+           strcmp(smkov_v1_xgboost_column(model, 0), "age") == 0 &&
+           smkov_v1_bind_xgboost(model, columns, 1, 3, 0.5, 1, &rate, message, sizeof(message)) ==
+               SMKOV_V1_OK;
+  smkov_v1_xgboost_free(model);
+  const char* states[] = {"alive", "dead"};
+  const double unit = 1;
+  const smkov_v1_initial start = {"alive", {&unit, 1}, {NULL, 0}};
+  const smkov_v1_output output = {
+      "probabilities", SMKOV_V1_PROBABILITY, SMKOV_V1_OCCUPANCY, NULL, 0, 0, NULL};
+  const smkov_v1_transition edge = {"alive", "dead", smkov_v1_bound_function(rate)};
+  smkov_v1_request request = {0};
+  request.horizon = request.steps_per_unit = request.record_every = request.threads = 1;
+  request.individuals = 3;
+  request.initial = &start;
+  request.initial_count = 1;
+  request.outputs = &output;
+  request.output_count = 1;
+  smkov_v1_model* projection = NULL;
+  smkov_v1_result* result = NULL;
+  smkov_v1_array probability;
+  ok =
+      ok &&
+      smkov_v1_prepare(states, 2, &edge, 1, &projection, message, sizeof(message)) == SMKOV_V1_OK &&
+      smkov_v1_solve(projection, &request, &result, message, sizeof(message)) == SMKOV_V1_OK &&
+      smkov_v1_get_array(result, 0, 0, &probability);
+  if (ok) {
+    const double rates[] = {0.125, 0.25, 0.125};
+    for (int person = 0; person < 3; ++person)
+      ok = ok && within(probability.data.values[1 + 2 * person], exp(-rates[person]));
+  }
+  smkov_v1_free_result(result);
+  smkov_v1_free_model(projection);
+  smkov_v1_bound_fn_free(rate);
+  if (!ok)
+    fprintf(stderr, "Saved XGBoost model through C ABI failed (%s).\n", message);
+  return ok;
+}
+
 int main(void) {
   const char* states[] = {"alive", "dead"};
   double mortality = 0.1;
@@ -233,7 +315,7 @@ int main(void) {
   smkov_v1_free_result(result);
   smkov_v1_free_model(model);
   if (ok) {
-    ok = check_c_abi_ir_and_native();
+    ok = check_c_abi_ir_and_native() && check_rate_file() && check_saved_xgboost();
   }
   if (!ok)
     fprintf(stderr, "C ABI check failed (%s).\n", message);

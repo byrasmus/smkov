@@ -431,8 +431,9 @@ __attribute__((target("avx512f,avx512dq,avx512vl,fma"), flatten)) void point_poi
 }
 #endif
 
+// Also true in a file that is compiled for AVX2 as a whole and has no dispatch.
 inline bool cpu_has_avx2_fma() {
-#if SM_X86_DISPATCH
+#if SM_X86_DISPATCH || (SM_HAVE_SIMD && defined(__x86_64__) && defined(__AVX2__))
   __builtin_cpu_init();
   return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else

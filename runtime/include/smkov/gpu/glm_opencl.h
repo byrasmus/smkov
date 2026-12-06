@@ -51,7 +51,7 @@ inline glm::FitResult fit_glm_device(const glm::DesignMatrix& dm, const double* 
   const bool have_gpu = detail::pick_glm_gpu_device(gpu_opt.device_index, dev, why);
   if (!have_gpu) {
     if (gpu_opt.mode == GlmDeviceMode::kGpu && !gpu_opt.allow_cpu_fallback) {
-      smkov::fail("sm_glm(device = 'gpu'): %s.", why.c_str());
+      smkov::fail("The GPU cannot fit this GLM: %s.", why.c_str());
     }
     rep.fell_back_to_cpu = (gpu_opt.mode == GlmDeviceMode::kGpu);
     rep.reason = why;
@@ -85,7 +85,7 @@ inline glm::FitResult fit_glm_device(const glm::DesignMatrix& dm, const double* 
   if (!st || !st->ok) {
     const std::string err_msg = st ? st->err : "OpenCL init failed";
     if (gpu_opt.mode == GlmDeviceMode::kGpu && !gpu_opt.allow_cpu_fallback) {
-      smkov::fail("sm_glm(device = 'gpu'): %s.", err_msg.c_str());
+      smkov::fail("The GPU cannot fit this GLM: %s.", err_msg.c_str());
     }
     rep.fell_back_to_cpu = true;
     rep.reason = err_msg;
@@ -108,7 +108,7 @@ inline glm::FitResult fit_glm_device(const glm::DesignMatrix& dm, const double* 
   }
 
   if (gpu_opt.mode == GlmDeviceMode::kGpu && !gpu_opt.allow_cpu_fallback) {
-    smkov::fail("sm_glm(device = 'gpu'): %s.", fail_msg.c_str());
+    smkov::fail("The GPU cannot fit this GLM: %s.", fail_msg.c_str());
   }
   rep.fell_back_to_cpu = true;
   rep.reason = fail_msg;

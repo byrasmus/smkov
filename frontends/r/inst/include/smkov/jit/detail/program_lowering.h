@@ -20,7 +20,7 @@ inline IrProgram lower_ir_multi(const smkov::ir::Graph& g_in, const std::vector<
   IrProgram prog;
   if (outs_in.empty())
     return prog;
-  if (x_batch_mode && (points_mode || stage.active || data_names.empty()))
+  if (x_batch_mode && (points_mode || stage.active))
     return prog;
   for (int o : outs_in) {
     if (o < 0 || o >= g_in.size())
@@ -65,9 +65,8 @@ inline IrProgram lower_ir_multi(const smkov::ir::Graph& g_in, const std::vector<
       if (base == "d")
         prog.uses_d = true;
       if (x_batch_mode) {
-        if (base == "t" || base == "d")
-          return IrProgram();
-        if (!smkov::ir::has_index(g.name[id]) && data_map.count(base))
+        if (base == "t" || base == "d" ||
+            (!smkov::ir::has_index(g.name[id]) && data_map.count(base)))
           is_vec[id] = 1;
       } else if (base == "d" || (points_mode && base == "t")) {
         is_vec[id] = 1;
@@ -259,7 +258,13 @@ inline IrProgram lower_ir_multi(const smkov::ir::Graph& g_in, const std::vector<
     } else if (o == "leaf" || o == "ext") {
       const std::string& nm = g.name[id];
       const std::string base = smkov::ir::leaf_base(nm);
-      if (o == "leaf" && base == "t") {
+      if (x_batch_mode && o == "leaf" && (base == "t" || base == "d")) {
+        // The time and the duration are columns after the data.
+        int& slot = base == "t" ? t_slot_vec : d_slot_vec;
+        if (slot < 0)
+          slot = emit_vec(OP_DATA, prog.n_data + (base == "t" ? 0 : 1));
+        dst = slot;
+      } else if (o == "leaf" && base == "t") {
         if (stage.active) {
           if (points_mode) {
             if (t_slot_vec < 0)

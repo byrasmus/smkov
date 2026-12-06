@@ -93,8 +93,7 @@ inline const CompactForest& get_compact_forest(const double* par) {
   cache.jumps = jumps;
   cache.base = base;
   cache.log_link = log_link;
-  const float base_f = smkov::detail::xgb_float(base);
-  cache.intercept = log_link ? std::log(base_f) : base_f;
+  cache.intercept = initial_score(base, log_link);
   cache.sig_first = sig_first;
   cache.sig_last = sig_last;
   cache.roots.resize(trees);

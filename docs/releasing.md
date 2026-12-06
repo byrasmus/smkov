@@ -9,16 +9,21 @@ before pushing a batch or marking a draft ready. Push review fixes together
 after verifying them on the current base.
 
 For a ready pull request, GitHub runs the native tests, R package check and
-benchmark evidence check in one Ubuntu job. When documentation inputs change,
-the documentation check runs the README and skill examples and renders the
-notebooks and vignettes. The release review check validates version bumps.
+benchmark evidence check in one Ubuntu job. The Python check builds from a
+source archive and tests the installed wheel when Python or its native
+dependencies change. The documentation check executes the R quickstarts and
+skill and renders the notebooks and vignettes when their inputs change.
+The release review check validates version bumps.
 The latest revision must pass the required checks. Drafts and merges to
 `main` use no automatic build jobs.
 
 Routine and extended R checks run independent test files in separate workers.
-Documentation and pkgdown reuse the installed package when the package inputs,
-R installation and compiler match. Documentation checks still run on every
-selected change.
+Python wheel builds reuse compiled objects across source archive builds on each
+runner. Kernel compilation tests and the rest of the Python suite run in
+parallel with separate temporary directories and caches. Documentation and
+pkgdown reuse the installed package when the package
+inputs, R installation and compiler match. Documentation checks still run on
+every selected change.
 
 Run the extended checks on the final locally verified revision. Use
 `gh workflow run R-CMD-check.yaml --ref BRANCH -f which=compiled` to test
@@ -58,13 +63,15 @@ When a coherent set of user-facing changes is ready for distribution, use a
    `DESCRIPTION`, and the versions of any other shipping frontends together.
    The versioned C interface has a separate ABI contract. The teaching
    package `disabilityhazards` has its own example version.
-2. Rename the development section of `frontends/r/NEWS.md` to the new version
-   and describe user-visible changes and migration steps. Review the
+2. Rename the development sections of `frontends/r/NEWS.md` and
+   `frontends/python/NEWS.md` to the new version and describe user-visible
+   changes and migration steps. Review the
    install path, executable examples, documentation links, and screenshots.
 3. Check version alignment with
    `Rscript --vanilla tests/release/check-version.R vX.Y.Z`. Run the native
    tests and C/C++ examples, build a clean R tarball, and run
-   `R CMD check --as-cran` on it. Run the documentation workflow and the
+   `R CMD check --as-cran` on it. Build and verify the
+   [Python distribution](#python-distribution). Run the documentation workflow and the
    platform matrix, and run the compiled tests on Ubuntu and macOS. Build
    the pkgdown site locally with
    `pkgdown::build_site("frontends/r", install = FALSE)` and run
@@ -80,6 +87,49 @@ When a coherent set of user-facing changes is ready for distribution, use a
    resolves findings, and requests a fresh review after changes.
 5. Verify the resulting commit on `main` and deploy pkgdown from that branch.
    Create the annotated `vX.Y.Z` tag on that commit and publish a GitHub
-   release using the matching NEWS section. Verify the tag, release notes,
+   release using the matching sections of the R and Python NEWS. Verify the tag, release notes,
    source download, and documentation in the public repository. Keep
    published tags fixed.
+
+## Python distribution
+
+Run the following from the repository root with CPython 3.12 or later and
+a C++17 compiler available. Use a fresh virtual environment for package tests.
+
+```sh
+python -m pip install build twine
+python -m build --outdir frontends/python/dist frontends/python
+python -m twine check --strict frontends/python/dist/*
+```
+
+The default build creates a self-contained source archive and builds the
+wheel from the unpacked archive. Dependency resolution can read the package
+metadata before compilation. Set `CXX` if GCC or Clang is outside `PATH`.
+Set `SMKOV_BUILD_JOBS` to adjust the parallel compiler limit, which defaults
+to two. Install the resulting wheel with its `[test]` extra and run
+`python -m pip check`. Set `SMKOV_TEST_WHEEL=1` and run
+`python -m pytest /path/to/checkout/frontends/python -rs` from outside the
+checkout. The suite compares native results against independent references
+and runs a bundled example from the installed wheel.
+For bidirectional model exchange tests, set `SMKOV_TEST_RSCRIPT` to an
+`Rscript` executable with smkov and XGBoost installed in its R library.
+The Ubuntu job also runs the [cross-language suite](../tests/integration/cross_language/README.md)
+with actual GLM and neural network training. Its consumers include R, Python,
+JACT, C++, and C. Run it with `--gpu` on a machine with compatible OpenCL hardware
+when changing fitted-model execution on that backend.
+
+Dispatch the [Python wheels workflow](../.github/workflows/python-wheels.yaml)
+on the reviewed revision. It builds one stable-ABI wheel per platform with
+cibuildwheel: manylinux for x86-64 and ARM64, macOS 11 and later for Intel and
+Apple silicon, and Windows x86-64. Each wheel is repaired for portability,
+audited for the stable ABI and tested after installation, also on the newest
+CPython. These wheels need no compiler. Without one, solves use the generic
+kernel, and a compiler on `PATH` or in `SMKOV_CXX` enables compiled kernels.
+Published wheels are built with `--config-settings=record-compiler=false`, so
+they contain no path of the build machine.
+
+Uploading to PyPI is a maintainer decision. It needs a PyPI trusted publisher
+for this repository and workflow, and a `pypi` environment with required
+reviewers in the repository settings. Then dispatch the workflow with
+`publish` on the merged, verified release commit. The source archive builds
+with GCC or Clang on the target system.

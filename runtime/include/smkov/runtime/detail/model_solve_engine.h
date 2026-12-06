@@ -3,6 +3,8 @@
 #ifndef SMKOV_DETAIL_MODEL_SOLVE_ENGINE_H
 #define SMKOV_DETAIL_MODEL_SOLVE_ENGINE_H
 
+#include "../row_groups.h"
+#include "../thread_calibration.h"
 #include "model_solve_native.h"
 #include "model_solve_types.h"
 
@@ -32,17 +34,37 @@ using EventValues = std::function<std::vector<double>(int component, int payment
 struct Solution {
   Planned plan;
   std::unique_ptr<batch::Batch> batch;
+  runtime::RowGroupStore row_groups;  // before the solver, which reads it
   std::unique_ptr<Solver> solver;
 };
+
+// The IR graph behind each compiled row, by its function and parameter pointers.
+inline void register_rows(const std::vector<RowFunction>& rows, gpu::IrRegistry& functions) {
+  for (const RowFunction& row : rows) {
+    gpu::GpuIrBinding binding;
+    binding.graph = *row.graph;
+    binding.out = row.out;
+    for (std::size_t i = 0; i < row.data_names.size(); ++i) {
+      binding.data_col[row.data_names[i]] = static_cast<int>(i);
+    }
+    binding.par_off = row.par_offsets;
+    binding.par_len = row.par_len;
+    functions.register_fn(row.fn, std::move(binding), row.par);
+  }
+}
 
 // Solve `d` for B individuals. `mass` and `d0` give each initial state's
 // point mass and its duration (one value or one per individual); `output`
 // is a smkov::plan::Output (or -1 for no probabilities). `interrupt`, if
 // given, runs on the calling thread between blocks of individuals and may
-// throw to stop a long solve (smkov::solve_whole()).
+// throw to stop a long solve (smkov::solve_whole()). `rows` are the functions
+// of the answers that the solver calls, for `execution.device`. `stop_steps` are the last
+// steps of the individuals, if they differ.
 inline Solution run(const Description& d, const plan::Grid& grid, int B,
                     const std::vector<InitialState>& initial, const Answer& answer, int output,
-                    const EventValues& events, const Execution& execution) {
+                    const EventValues& events, const Execution& execution,
+                    const std::vector<RowFunction>& rows = {},
+                    const std::vector<int>& stop_steps = {}) {
   Solution s;
   s.plan = plan_model(d);
   const Planned& p = s.plan;
@@ -126,20 +148,44 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
     o.rec_mask = plan::record_mask(output, grid.probability.set);
     o.need_density = plan::needs_density(output);
   }
-  s.solver = std::make_unique<Solver>(b.assemble(state_answers, task_answers, o));
-  const KernelEntry* resolved = execution.kernel;
-  KernelEntry provided{};
-  if (resolved == nullptr && execution.kernel_provider && s.solver->io.structure != nullptr) {
-    if (const KernelEntry* found = execution.kernel_provider(s.solver->io.structure)) {
-      provided = *found;
-      provided.group = execution.group;
-      resolved = &provided;
-    }
+  ModelSpec spec = b.assemble(state_answers, task_answers, o);
+  if (!rows.empty()) {
+    gpu::IrRegistry functions;
+    register_rows(rows, functions);
+    runtime::group_rows(spec, functions, s.row_groups);
   }
-  solve_whole(*s.solver, execution.threads, resolved, [&execution] {
-    if (execution.interrupt)
-      execution.interrupt();
-  });
+  spec.stop_step = stop_steps;
+  s.solver = std::make_unique<Solver>(spec);
+  const auto run_cpu = [&](int threads) {
+    const KernelEntry* resolved = execution.kernel;
+    KernelEntry provided{};
+    if (resolved == nullptr && execution.kernel_provider && s.solver->io.structure != nullptr) {
+      if (const KernelEntry* found = execution.kernel_provider(s.solver->io.structure)) {
+        provided = *found;
+        provided.group = execution.group;
+        resolved = &provided;
+      }
+    }
+    const auto solve = [&](int used) {
+      return solve_whole(*s.solver, used, resolved, [&execution] {
+        if (execution.interrupt)
+          execution.interrupt();
+      });
+    };
+    // A group solves its states once, which is often too little work for every thread.
+    if (threads > 1 && resolved != nullptr && resolved->group && s.solver->shared_states &&
+        s.solver->io.structure != nullptr) {
+      const std::string key =
+          threading::thread_calibration_key(s.solver->io.structure, s.solver->B, threads);
+      return 1e3 * threading::run_calibrated(key, threads, solve);
+    }
+    return 1e3 * solve(threads);
+  };
+  if (execution.device) {
+    execution.device(*s.solver, rows, run_cpu);
+  } else {
+    run_cpu(execution.threads);
+  }
   return s;
 }
 
@@ -147,13 +193,17 @@ inline ExprSpec tabulate(const Function& fn, const batch::Context& ctx, SolveSto
                          int threads = 1) {
   if (fn.ir_binding) {
     storage.owners.push_back(fn.ir_binding);
-    return evaluate_ir_function(*fn.ir_binding, fn.axes, ctx, threads, storage);
+    return evaluate_ir_function(*fn.ir_binding, ctx, threads, storage);
   }
   if (fn.native_binding) {
     const auto& nb = *fn.native_binding;
     storage.owners.push_back(fn.native_binding);
-    return {{{bind_native_factor(nb.row_fn, nb.points_fn, nb.x, nb.x_len, nb.nx, nb.par, nb.par_len,
-                                 fn.axes, nb.owner, ctx, threads, storage)}}};
+    const NativeCall call{nb.row_fn, nb.points_fn, nullptr, nb.x,
+                          nb.x_len,  nb.nx,        nb.par,  nb.par_len};
+    auto forest = bind_native_factor(call, fn.axes, 1.0, nb.owner, ctx, threads, storage);
+    if (nb.scale != 1.0)
+      return {{{constant_factor(nb.scale, storage), forest}}};
+    return {{{forest}}};
   }
   FactorSpec factor;
   if (!fn.evaluate) {
@@ -180,10 +230,11 @@ inline ExprSpec tabulate(const Function& fn, const batch::Context& ctx, SolveSto
       const auto* time_row = time.v + b * time.sb + n * time.sn;
       const auto* duration_row = duration.v + b * duration.sb + n * duration.sn;
       for (int k = 0; k < rows[2]; ++k) {
-        const double value =
-            fn.evaluate(time_row[k * time.sk], duration_row[k * duration.sk], individual);
+        const double t = time_row[k * time.sk];
+        const double d = duration_row[k * duration.sk];
+        const double value = fn.evaluate(t, d, individual);
         if (!std::isfinite(value))
-          fail("Model function returned a non-finite value at individual %d.", b);
+          fail_non_finite(storage, b, t, d);
         values.push_back(value);
       }
     }
@@ -272,7 +323,9 @@ inline Result collect(Solution& solved, const Description& d, const SolveRequest
                       const plan::Grid& grid, int threads) {
   Solver& s = *solved.solver;
   Result result;
-  const int intervals = grid.N / grid.record_every;
+  const int intervals = plan::recording_intervals(grid.N, grid.record_every);
+  // Probabilities after a horizon are NaN, and so are those of an unfinished interval.
+  const bool complete = !s.has_stop_step && grid.N % grid.record_every == 0;
   for (int index : solved.plan.states)
     result.states.push_back(d.ss.states[index]);
   for (int i = 0; i <= intervals; ++i)
@@ -318,10 +371,11 @@ inline Result collect(Solution& solved, const Description& d, const SolveRequest
         const auto first = terminals.begin() + static_cast<std::size_t>(terminal++) * s.B;
         values.arrays.push_back({name, {"individual"}, {s.B}, {first, first + s.B}});
       } else {
-        values.arrays.push_back({name,
-                                 {"interval", "individual"},
-                                 {intervals, s.B},
-                                 std::vector<double>(static_cast<std::size_t>(intervals) * s.B)});
+        values.arrays.push_back(
+            {name,
+             {"interval", "individual"},
+             {intervals, s.B},
+             threading::make_zeros(static_cast<std::size_t>(intervals) * s.B, threads)});
         streams.push_back(values.arrays.back().values.data());
       }
     }
@@ -330,6 +384,8 @@ inline Result collect(Solution& solved, const Description& d, const SolveRequest
   stream_all(s, streams.data(), threads);
   for (const auto& output : result.outputs) {
     for (const auto& array : output.arrays) {
+      if (!complete && array.axes[0] == "time")
+        continue;
       if (!all_finite(array.values.data(), array.values.size(), threads)) {
         fail("Output '%s' contains a non-finite value.", output.name.c_str());
       }

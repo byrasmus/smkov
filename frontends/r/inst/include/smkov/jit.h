@@ -56,6 +56,9 @@ class CompiledIr {
   sm_points_fn points_fn() const {
     return points_fn_;
   }
+  // One value per individual, in machine code only. `d` is a block of columns with
+  // jit::kXBatchTile values each: the data, the time and the duration. `n` is a multiple
+  // of four of at most kXBatchTile, and the arguments `t` and `x` are not read.
   sm_row_fn x_batch_fn() const {
     return x_batch_fn_;
   }
@@ -89,8 +92,7 @@ class CompiledIr {
       const bool ok_pts = ok_row && x64::emit_function(a, pts_prog);
       std::size_t xbatch_off = 0;
       bool has_xbatch = false;
-      if (ok_pts && row_prog.loop.empty() && !row_prog.uses_t && !row_prog.uses_d &&
-          !data_names.empty() && !stage.active) {
+      if (ok_pts && !stage.active) {
         const IrProgram xb_prog = lower_ir(g, out, data_names, param_names, false, stage, true);
         if (xb_prog.ok && !xb_prog.loop.empty()) {
           const std::size_t saved_pos = a.pos();

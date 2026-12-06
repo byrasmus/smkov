@@ -135,28 +135,27 @@ If a duration limit maps several cells to one duration, they share its entry.
 
 ## An XGBoost model saved as JSON
 
-Pass a saved JSON model file to `sm_xgboost()`. In R, save the fitted booster
-with `xgboost::xgb.save(fit, "model.json")`. For a Cox model, give
-`sm_xgboost()` the baseline hazard fitted on the same scale as the booster's
+Pass an XGBoost JSON model from any language to `sm_read_rate()` or
+`sm_xgboost()`. In R, use `sm_export_rate(fit, "model.json")` or
+`xgboost::xgb.save()`. For a Cox model, supply the baseline hazard fitted
+on the same scale as the booster's
 hazard ratios. This example uses a bundled Cox model and a constant baseline
 of 0.02 per year.
 
 ```{r}
-if (requireNamespace("jsonlite", quietly = TRUE)) {
-  file <- system.file("examples", "xgboost-cox.json", package = "smkov")
-  hazard <- sm_xgboost(file, baseline = 0.02)
-  ss_cox <- state_space(c("healthy", "dead"), "healthy -> dead")
-  model_cox <- build_model(ss_cox, transitions = list("healthy -> dead" = hazard))
-  res_cox <- solve_model(
-    model_cox,
-    "healthy",
-    horizon = 2,
-    steps_per_unit = 12,
-    data = data.frame(age = c(45, 65)),
-    record_interval = 1
-  )
-  round(res_cox$probability[,, "healthy"], 4)
-}
+file <- system.file("examples", "xgboost-cox.json", package = "smkov")
+hazard <- sm_read_rate(file, baseline = 0.02)
+ss_cox <- state_space(c("healthy", "dead"), "healthy -> dead")
+model_cox <- build_model(ss_cox, transitions = list("healthy -> dead" = hazard))
+res_cox <- solve_model(
+  model_cox,
+  "healthy",
+  horizon = 2,
+  steps_per_unit = 12,
+  data = data.frame(age = c(45, 65)),
+  record_interval = 1
+)
+round(res_cox$probability[,, "healthy"], 4)
 ```
 
 Saved feature names match data columns, with `t` and `d` for time and duration.

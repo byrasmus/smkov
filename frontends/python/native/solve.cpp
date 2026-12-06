@@ -1,0 +1,429 @@
+// Translates the tuples of the Python layer to smkov::model::solve().
+
+#include "smkov/solve.h"
+
+#include <optional>
+
+#include "kernels.h"
+#include "python_support.h"
+#include "smkov/gpu/model.h"
+#include "smkov/rate_file.h"
+#include "smkov/rate_network.h"
+#include "smkov/row_major.h"
+#include "smkov/runtime/builtin_kernels.h"
+
+SMKOV_DEFINE_BUILTIN_KERNELS()
+
+namespace smkov_python {
+namespace {
+
+namespace model = smkov::model;
+
+// ((op, (argument, ...), constant, leaf name or None), ...)
+smkov::ir::Graph read_graph(PyObject* object) {
+  const TupleView nodes(object);
+  smkov::ir::Graph graph;
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    const TupleView node(nodes[i]);
+    const std::string op = to_string(node[0]);
+    const TupleView arguments(node[1]);
+    std::vector<int> ids;
+    ids.reserve(arguments.size());
+    for (std::size_t j = 0; j < arguments.size(); ++j) {
+      ids.push_back(to_int(arguments[j]));
+    }
+    const std::string name = is_none(node[3]) ? "" : to_string(node[3]);
+    const double value = is_none(node[2]) ? smkov::ir::missing_value() : to_double(node[2]);
+    if (graph.add(op, ids, value, name.empty() ? nullptr : name.c_str()) != static_cast<int>(i)) {
+      smkov::fail("internal: the IR node list contains a duplicate at %d.", static_cast<int>(i));
+    }
+  }
+  return graph;
+}
+
+constexpr const char* kFunctionCapsule = "smkov.IrFunction";
+using FunctionHandle = std::shared_ptr<const model::IrFunction>;
+
+// A number, or (function handle, data columns, parameter vectors) in the order of its names.
+model::Function read_function(PyObject* object, int individuals) {
+  if (!PyTuple_Check(object)) {
+    return model::Function(to_double(object));
+  }
+  const TupleView parts(object);
+  if (PyCapsule_IsValid(parts[0], kXgboostCapsule))
+    return read_xgboost_binding(object, individuals);
+  auto* handle = static_cast<FunctionHandle*>(PyCapsule_GetPointer(parts[0], kFunctionCapsule));
+  if (handle == nullptr) {
+    throw PythonError{};
+  }
+  const auto& names = (*handle)->data_names();
+  const TupleView data(parts[1]);
+  std::vector<ArrayView<double>> arrays;
+  std::vector<const double*> columns;
+  for (std::size_t i = 0; i < data.size(); ++i) {
+    arrays.emplace_back(data[i]);
+    if (arrays.back().size() != static_cast<std::size_t>(individuals)) {
+      smkov::fail("internal: data column '%s' does not have one value per individual.",
+                  i < names.size() ? names[i].c_str() : "");
+    }
+    columns.push_back(arrays.back().data());
+  }
+  const TupleView parameters(parts[2]);
+  std::vector<std::vector<double>> values;
+  for (std::size_t i = 0; i < parameters.size(); ++i) {
+    values.push_back(ArrayView<double>(parameters[i]).copy());
+  }
+  return model::Function::bind(*handle, columns, individuals, std::move(values), true);
+}
+
+std::vector<std::string> read_names(PyObject* object) {
+  const TupleView names(object);
+  std::vector<std::string> out;
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    out.push_back(to_string(names[i]));
+  }
+  return out;
+}
+
+// (states, ((from, to, intensity), ...))
+model::Model read_model(PyObject* object, int individuals) {
+  const TupleView parts(object);
+  const TupleView transitions(parts[1]);
+  std::vector<model::Transition> edges;
+  std::map<model::Transition, model::Function> intensities;
+  for (std::size_t i = 0; i < transitions.size(); ++i) {
+    const TupleView transition(transitions[i]);
+    const model::Transition edge{to_string(transition[0]), to_string(transition[1])};
+    edges.push_back(edge);
+    intensities.emplace(edge, read_function(transition[2], individuals));
+  }
+  return model::Model(read_names(parts[0]), std::move(edges), std::move(intensities));
+}
+
+smkov::plan::Limit read_limit(PyObject* object) {
+  smkov::plan::Limit limit;
+  if (!is_none(object)) {
+    limit.set = true;
+    limit.value = to_double(object);
+  }
+  return limit;
+}
+
+// (horizon, steps_per_unit, record_every, probability, intensity, payment limit)
+smkov::plan::GridInput read_grid(PyObject* object) {
+  const TupleView parts(object);
+  smkov::plan::GridInput grid;
+  grid.horizon = to_int(parts[0]);
+  grid.steps_per_unit = to_int(parts[1]);
+  grid.record_every = to_int(parts[2]);
+  grid.probability = read_limit(parts[3]);
+  grid.intensity = read_limit(parts[4]);
+  grid.payment = read_limit(parts[5]);
+  return grid;
+}
+
+// ((state, masses, durations), ...)
+std::vector<model::InitialState> read_initial(PyObject* object) {
+  const TupleView entries(object);
+  std::vector<model::InitialState> out;
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    const TupleView entry(entries[i]);
+    out.push_back({to_string(entry[0]), ArrayView<double>(entry[1]).copy(),
+                   ArrayView<double>(entry[2]).copy()});
+  }
+  return out;
+}
+
+// (state, target or None, amount, event values or None, core or None, weight)
+model::CashflowPayment read_payment(PyObject* object, int individuals) {
+  const TupleView parts(object);
+  model::CashflowPayment payment;
+  if (is_none(parts[1])) {
+    payment.where = to_string(parts[0]);
+  } else {
+    payment.where = model::Transition{to_string(parts[0]), to_string(parts[1])};
+  }
+  payment.amount = read_function(parts[2], individuals);
+  if (!is_none(parts[3])) {
+    payment.event = ArrayView<double>(parts[3]).copy();
+  }
+  if (!is_none(parts[4])) {
+    payment.shared_core = to_string(parts[4]);
+  }
+  payment.weight = read_function(parts[5], individuals);
+  return payment;
+}
+
+// (((name, kind, payments), ...), ((name, core), ...))
+model::Cashflows read_cashflows(PyObject* object, int individuals) {
+  const TupleView parts(object);
+  const TupleView components(parts[0]);
+  const TupleView cores(parts[1]);
+  model::Cashflows out;
+  for (std::size_t i = 0; i < components.size(); ++i) {
+    const TupleView component(components[i]);
+    const TupleView payments(component[2]);
+    const int kind = to_int(component[1]);
+    if (kind < model::STATE_RATE || kind > model::DURATION_EVENT) {
+      smkov::fail("internal: unknown cashflow kind %d.", kind);
+    }
+    model::CashflowComponent entry{to_string(component[0]), static_cast<model::Kind>(kind), {}};
+    for (std::size_t j = 0; j < payments.size(); ++j) {
+      entry.payments.push_back(read_payment(payments[j], individuals));
+    }
+    out.components.push_back(std::move(entry));
+  }
+  for (std::size_t i = 0; i < cores.size(); ++i) {
+    const TupleView core(cores[i]);
+    out.cores.emplace(to_string(core[0]), read_function(core[1], individuals));
+  }
+  return out;
+}
+
+// (probability type or None, ((name, view type, members, terminal, weight), ...))
+std::vector<model::Output> read_outputs(PyObject* object, int individuals) {
+  const TupleView parts(object);
+  const TupleView views(parts[1]);
+  std::vector<model::Output> out;
+  if (!is_none(parts[0])) {
+    const int type = to_int(parts[0]);
+    out.push_back(model::ProbabilityOutput{"probability", static_cast<smkov::plan::Output>(type)});
+  }
+  for (std::size_t i = 0; i < views.size(); ++i) {
+    const TupleView view(views[i]);
+    const int type = to_int(view[1]);
+    if (type < model::VIEW_RAW_ALL || type > model::VIEW_BY_KIND) {
+      smkov::fail("internal: unknown cashflow view type %d.", type);
+    }
+    model::CashflowOutput output;
+    // A prefix keeps a view called "probability" apart from the output above.
+    output.name = "view:" + to_string(view[0]);
+    output.type = static_cast<model::ViewType>(type);
+    output.members = read_names(view[2]);
+    output.terminal = to_bool(view[3]);
+    output.weight = read_function(view[4], individuals);
+    out.push_back(std::move(output));
+  }
+  return out;
+}
+
+// The values, with the first axis fastest as in the engine, or the last one if `row_major`.
+Ref values_to_python(model::ResultArray& array, int threads, bool row_major) {
+  const std::size_t size = array.values.size();
+  if (!row_major || array.dimensions.size() < 2) {
+    return to_python(std::move(array.values));
+  }
+  // Left uninitialised, so that the copying threads are the first to touch the memory.
+  std::shared_ptr<double> values(new double[size], std::default_delete<double[]>());
+  smkov::to_row_major(array.values.data(), array.dimensions, values.get(), threads);
+  return to_python(std::move(values), size);
+}
+
+Ref array_to_python(model::ResultArray& array, int threads, bool row_major) {
+  Ref out(PyTuple_New(3));
+  set_item(out.get(), 0, to_python(array.name));
+  set_item(out.get(), 1, make_tuple(array.dimensions.size(), [&](std::size_t axis) {
+             return Ref(PyLong_FromLong(array.dimensions[axis]));
+           }));
+  set_item(out.get(), 2, values_to_python(array, threads, row_major));
+  return out;
+}
+
+// (states, ((array name, dimensions, values), ...) for each output, missing kernels,
+// why a GPU that started the solve did not finish it)
+Ref result_to_python(model::Result result, int threads, bool row_major, Ref missing_kernels,
+                     Ref gpu_failure) {
+  Ref out(PyTuple_New(4));
+  set_item(out.get(), 2, std::move(missing_kernels));
+  set_item(out.get(), 3, std::move(gpu_failure));
+  set_item(out.get(), 0, make_tuple(result.states.size(), [&](std::size_t state) {
+             return to_python(result.states[state]);
+           }));
+  set_item(out.get(), 1, make_tuple(result.outputs.size(), [&](std::size_t output) {
+             auto& arrays = result.outputs[output].arrays;
+             return make_tuple(arrays.size(), [&](std::size_t i) {
+               return array_to_python(arrays[i], threads, row_major);
+             });
+           }));
+  return out;
+}
+
+// "auto", "cpu" or "gpu". "gpu" does not fall back to the CPU.
+smkov::gpu::SolveOptions read_device(PyObject* object) {
+  const std::string mode = to_string(object);
+  smkov::gpu::SolveOptions options;
+  if (!smkov::gpu::parse_device_mode(mode, options)) {
+    smkov::fail("internal: unknown device '%s'.", mode.c_str());
+  }
+  options.allow_cpu_fallback = mode == "auto";
+  return options;
+}
+
+}  // namespace
+
+PyObject* solve(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    const int individuals = to_int(parts[3]);
+    model::SolveRequest request;
+    request.individuals = individuals;
+    request.grid = read_grid(parts[1]);
+    request.initial = read_initial(parts[2]);
+    request.outputs = read_outputs(parts[5], individuals);
+    const model::Model prepared = read_model(parts[0], individuals);
+    const model::Cashflows cashflows = read_cashflows(parts[4], individuals);
+
+    model::Execution execution(to_int(parts[6]));
+    // The structures that have no compiled kernel, and the seconds that each took. A portfolio
+    // is solved in buckets, and each bucket has its own structure.
+    std::vector<std::pair<std::string, double>> missing;
+    double bucket_start = 0;
+    bool timed = false;
+    const auto end_bucket = [&] {
+      const double now = smkov::detail::wall_time();
+      if (timed) {
+        missing.back().second = now - bucket_start;
+      }
+      bucket_start = now;
+      timed = false;
+    };
+    std::shared_ptr<const smkov::runtime::LoadedFusedKernel> compiled;
+    smkov::KernelEntry entry;
+    if (to_bool(parts[7])) {
+      execution.kernel_provider = [&](const char* structure) -> const smkov::KernelEntry* {
+        end_bucket();
+        if (const auto* builtin = smkov::runtime::builtin_kernel_provider(structure)) {
+          return builtin;
+        }
+        compiled = find_compiled_kernel(structure);
+        if (compiled == nullptr) {
+          missing.emplace_back(structure, 0.0);
+          timed = true;
+          return nullptr;
+        }
+        entry = {compiled->solve, compiled->work, compiled->check, nullptr, compiled->lanes, true};
+        return &entry;
+      };
+    }
+
+    const smkov::gpu::SolveOptions device = read_device(parts[8]);
+    const std::string program_directory = to_string(parts[9]);
+    smkov::gpu::SolveReport report;
+    Ref failure(Py_NewRef(Py_None));
+    std::optional<std::string> gpu_failure;
+    model::Result result;
+    {
+      AllowThreads unlocked;
+      execution.interrupt = [&unlocked] { unlocked.check_signals(); };
+      if (device.preference != smkov::gpu::DevicePreference::Cpu) {
+        smkov::gpu::use_device(execution, device, report, program_directory);
+        execution.device = [&, on_device = execution.device](auto& solver, const auto& rows,
+                                                             const auto& run_cpu) {
+          on_device(solver, rows, run_cpu);
+          if (report.fell_back_to_cpu) {
+            gpu_failure = report.fallback_reason;
+          }
+        };
+      }
+      result = model::solve(prepared, request, cashflows, execution);
+    }
+    end_bucket();
+    Ref missing_kernels = make_tuple(missing.size(), [&](std::size_t bucket) {
+      return make_tuple(2, [&](std::size_t i) {
+        return i == 0 ? to_python(missing[bucket].first)
+                      : Ref(PyFloat_FromDouble(missing[bucket].second));
+      });
+    });
+    if (gpu_failure) {
+      failure = to_python(*gpu_failure);
+    }
+    return result_to_python(std::move(result), execution.threads, to_bool(parts[10]),
+                            std::move(missing_kernels), std::move(failure));
+  });
+}
+
+PyObject* default_threads(PyObject*, PyObject*) noexcept {
+  return PyLong_FromLong(smkov::threading::max_threads());
+}
+
+PyObject* rate_limits(PyObject*, PyObject*) noexcept {
+  return Py_BuildValue("(ii)", smkov::ir::kRateFileMaxBytes, smkov::ir::kRateFileMaxNodes);
+}
+
+PyObject* encode_rate(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    const auto bytes = smkov::ir::encode_rate(read_graph(parts[0]), to_int(parts[1]));
+    return Ref(PyBytes_FromStringAndSize(bytes.data(), static_cast<Py_ssize_t>(bytes.size())));
+  });
+}
+
+PyObject* encode_rate_network(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    const auto bytes = smkov::ir::encode_rate_network(
+        read_names(parts[0]), ArrayView<std::int32_t>(parts[1]).copy(),
+        ArrayView<std::int32_t>(parts[2]).copy(), ArrayView<double>(parts[3]).copy(),
+        read_names(parts[4]), to_int(parts[5]), to_bool(parts[6]));
+    return Ref(PyBytes_FromStringAndSize(bytes.data(), static_cast<Py_ssize_t>(bytes.size())));
+  });
+}
+
+PyObject* decode_rate(PyObject*, PyObject* arg) noexcept {
+  return translate_errors([arg] {
+    char* bytes = nullptr;
+    Py_ssize_t size = 0;
+    if (PyBytes_AsStringAndSize(arg, &bytes, &size) != 0)
+      throw PythonError{};
+    const auto rate = smkov::ir::decode_rate({bytes, static_cast<std::size_t>(size)});
+    const auto& graph = rate.g;
+    Ref nodes(PyTuple_New(graph.size()));
+    for (int id = 0; id < graph.size(); ++id) {
+      const auto& args = graph.args[id];
+      Ref inputs(PyTuple_New(static_cast<Py_ssize_t>(args.size())));
+      for (std::size_t i = 0; i < args.size(); ++i)
+        PyTuple_SetItem(inputs.get(), static_cast<Py_ssize_t>(i),
+                        Ref(PyLong_FromLong(args[i])).release());
+      const auto& op = graph.op[id];
+      Ref value(op == "const" ? PyFloat_FromDouble(graph.val[id]) : Py_NewRef(Py_None));
+      Ref name(graph.named[id] ? PyUnicode_FromString(graph.name[id].c_str()) : Py_NewRef(Py_None));
+      Ref node(Py_BuildValue("(sOOO)", op.c_str(), inputs.get(), value.get(), name.get()));
+      PyTuple_SetItem(nodes.get(), id, node.release());
+    }
+    return Ref(Py_BuildValue("(Oi)", nodes.get(), rate.out.front()));
+  });
+}
+
+// (nodes, output node, data column names, parameter names)
+PyObject* ir_function(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    auto handle = std::make_unique<FunctionHandle>(std::make_shared<const model::IrFunction>(
+        read_graph(parts[0]), to_int(parts[1]), read_names(parts[2]), read_names(parts[3]), true,
+        true));
+    Ref capsule(PyCapsule_New(handle.get(), kFunctionCapsule, [](PyObject* object) {
+      delete static_cast<FunctionHandle*>(PyCapsule_GetPointer(object, kFunctionCapsule));
+    }));
+    handle.release();
+    return capsule;
+  });
+}
+
+PyObject* is_machine_code(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    auto* handle = static_cast<FunctionHandle*>(PyCapsule_GetPointer(parts[0], kFunctionCapsule));
+    if (handle == nullptr) {
+      throw PythonError{};
+    }
+    bool compiled = true;
+    for (const auto& term : (*handle)->terms()) {
+      for (const auto& factor : term) {
+        compiled = compiled && (factor.module == nullptr || factor.module->is_jit());
+      }
+    }
+    return Ref(PyBool_FromLong(compiled ? 1 : 0));
+  });
+}
+
+}  // namespace smkov_python

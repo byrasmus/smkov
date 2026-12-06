@@ -130,7 +130,8 @@ double solve_whole(Solver& s, int threads, const KernelEntry* kernel, Interrupt&
   }
   // General Markov parallel-in-time associative SxS block-matrix prefix scan
   // for cyclic / multi-stage Markov models with small B < threads and long N.
-  if (regular_grid && counter_size == 0 && smkov::time_scan::markov_eligible(s, threads)) {
+  if (regular_grid && counter_size == 0 &&
+      smkov::time_scan::markov_eligible(s, threads, kernel != nullptr)) {
     const double t0 = smkov::detail::wall_time();
     smkov::time_scan::solve_markov_parallel(s, threads, interrupt);
     return smkov::detail::wall_time() - t0;

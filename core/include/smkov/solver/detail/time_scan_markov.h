@@ -27,8 +27,15 @@
 namespace smkov {
 namespace time_scan {
 
+// The scan multiplies whole matrices, so it does several times the work of a compiled kernel. On
+// twelve threads it took as long as the kernel on one, for 2 to 4 states and 2,000 to 30,000 steps.
+constexpr int kMinThreadsWithKernel = 16;
+constexpr int kMinStepsWithKernel = 16384;
+
 template <class SolverT>
-inline bool markov_eligible(const SolverT& s, int threads) {
+inline bool markov_eligible(const SolverT& s, int threads, bool has_kernel) {
+  if (has_kernel && (threads < kMinThreadsWithKernel || s.N < kMinStepsWithKernel))
+    return false;
   if (!s.whole || threads < 3 || s.S < 2 || s.S > 8 || s.N < 1024)
     return false;
   if (s.B >= threads)

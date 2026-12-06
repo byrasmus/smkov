@@ -60,6 +60,10 @@ class Solver {
   int n_cache = 0;
   int n_row_slots = 0;              // compiled-row slots in the structure
   std::vector<int> row_slot_cache;  // slot -> cache slot (sm_kernel_io::slot_cache)
+  std::vector<sm_kernel_group> groups;
+  std::vector<std::size_t> group_offset;  // first cell of each group in Scratch::gcache
+  std::size_t group_cells = 0;
+  int group_width = 0;  // the most outputs of a group
 
   explicit Solver(const ModelSpec& spec) {
     B = spec.B;
@@ -103,6 +107,13 @@ class Solver {
     for (int v : row_slot_cache)
       if (v < 0 || v >= n_cache)
         fail("internal: slot map out of range");
+    for (const RowGroupSpec& group : spec.groups) {
+      g.group_outputs.push_back(group.outputs);
+      groups.push_back(make_group(group, g));
+      group_offset.push_back(group_cells);
+      group_cells += static_cast<std::size_t>(group.outputs) * Wt;
+      group_width = std::max(group_width, group.outputs);
+    }
     const bool need_density = spec.need_density;
 
     st.resize(S);
@@ -244,16 +255,7 @@ class Solver {
         if (spec.rec_out[type] != nullptr) {
           rec_ptr[type] = spec.rec_out[type];
         } else {
-          const size_t n_el = static_cast<size_t>(len);
-          rec[type].resize(n_el);
-          const int zteam = (n_el >= 131072u) ? std::max(1, smkov::threading::max_threads()) : 1;
-          if (zteam > 1) {
-            smkov::threading::for_static(zteam, n_el, [&](int, size_t beg, size_t end) {
-              std::fill(rec[type].data() + beg, rec[type].data() + end, 0.0);
-            });
-          } else {
-            std::fill(rec[type].begin(), rec[type].end(), 0.0);
-          }
+          rec[type] = smkov::threading::make_zeros(static_cast<size_t>(len), n_slots);
           rec_ptr[type] = rec[type].data();
         }
       }
@@ -261,16 +263,7 @@ class Solver {
       if (slen > 2e9)
         fail("The streamed cashflows need %.0f values per batch; use a smaller `batch_size`.",
              slen);
-      const size_t n_strm = static_cast<size_t>(slen);
-      stream_rec.resize(n_strm);
-      const int steam = (n_strm >= 131072u) ? std::max(1, smkov::threading::max_threads()) : 1;
-      if (steam > 1) {
-        smkov::threading::for_static(steam, n_strm, [&](int, size_t beg, size_t end) {
-          std::fill(stream_rec.data() + beg, stream_rec.data() + end, 0.0);
-        });
-      } else {
-        std::fill(stream_rec.begin(), stream_rec.end(), 0.0);
-      }
+      stream_rec = smkov::threading::make_zeros(static_cast<size_t>(slen), n_slots);
     } else {
       n_slots = B;
     }
@@ -418,6 +411,17 @@ class Solver {
     return eval(e, b, n, 0, 0, false);
   }
 
+  // The rows of group `index` for individual b at step n, `Wt` cells apart: every
+  // output is evaluated in the call that the first of them needs.
+  SM_INLINE const double* group_rows(int index, long b, long n, int A, Scratch& sc) const {
+    const auto i = static_cast<std::size_t>(index);
+    // Set here rather than once, so that a Scratch moved by a resize stays right.
+    sc.gguard[i].rows = sc.gcache.data() + group_offset[i];
+    int points = 0;
+    return smkov::scheme::group_rows(groups[i], b, n, A, Kr, has_tail ? Wt - 1 : -1, Wt,
+                                     sc.gguard[i], sc.dbuf.data(), sc.gpacked.data(), points);
+  }
+
   // Values of a compiled factor for individual b at step n: buf[k] for the
   // active regular cells k < A and, with a tail, buf[Wt - 1]. The regular
   // cells and the tail are evaluated in one call (one SIMD row), cells that
@@ -426,6 +430,14 @@ class Solver {
   SM_INLINE void native_row(const Factor& f, long b, long n, int A, double* buf,
                             Scratch& sc) const {
     const int tl = Wt - 1;
+    if (f.group >= 0) {
+      const double* row =
+          group_rows(f.group, b, n, A, sc) + static_cast<std::size_t>(f.output) * Wt;
+      std::memcpy(buf, row, sizeof(double) * A);
+      if (has_tail)
+        buf[tl] = row[tl];
+      return;
+    }
     double* slot = f.cache >= 0 ? &sc.ncache[static_cast<size_t>(f.cache) * Wt] : nullptr;
     if (slot != nullptr && sc.ncache_b[f.cache] == b && sc.ncache_n[f.cache] == n &&
         sc.ncache_A[f.cache] >= A) {
@@ -601,6 +613,9 @@ class Solver {
     sc.ncache_b.assign(n_cache, -1);
     sc.ncache_n.assign(n_cache, -1);
     sc.ncache_A.assign(n_cache, 0);
+    sc.gcache.assign(group_cells, 0.0);
+    sc.gguard.assign(groups.size(), scheme::RowGroupCache{});
+    sc.gpacked.assign(static_cast<std::size_t>(group_width) * (Wt + 1), 0.0);
     sc.stream_buf.assign(n_stream, 0.0);
     sc.term_buf.assign(n_terminal, 0.0);
   }
@@ -1381,6 +1396,8 @@ class Solver {
     k.nx = f.nx;
     k.par = f.par;
     k.d_distinct = f.d_distinct;
+    k.group = f.group;
+    k.output = f.output;
     plan_factors.push_back(k);
   }
 
@@ -1491,6 +1508,8 @@ class Solver {
     io.model = this;
     io.stop_step = has_stop_step ? stop_step.data() : nullptr;
     io.view_coeff = view_coeffs.empty() ? nullptr : view_coeffs.data();
+    io.n_groups = static_cast<int>(groups.size());
+    io.groups = groups.empty() ? nullptr : groups.data();
     find_shared_states();
     if (has_stop_step || (N % rec_every) != 0)
       shared_states = false;

@@ -22,6 +22,7 @@
 #include "../inst/include/smkov/batch.h"
 #include "../inst/include/smkov/gpu.h"
 #include "../inst/include/smkov/runtime/prepared_plan.h"
+#include "../inst/include/smkov/runtime/row_groups.h"
 #include "../inst/include/smkov/solver.h"
 #include "../inst/include/smkov/tabulate.h"
 #include "../inst/include/smkov_plugin.h"
@@ -41,6 +42,7 @@ namespace {
 struct RSolver {
   List keep;
   List rec_keep;
+  smkov::runtime::RowGroupStore row_groups;  // before the solver, which reads it
   std::unique_ptr<smkov::Solver> solver;
 };
 
@@ -58,6 +60,9 @@ smkov::Solver& solver_of(SEXP ptr) {
 // had to be converted to double is kept on its own.
 struct Keep {
   List converted;
+  // The IR graph of each compiled row of the solve, by function and parameter pointer.
+  smkov::gpu::IrRegistry rows;
+  std::map<SEXP, smkov::ir::Graph> graphs;  // converted once per solve
 };
 
 SEXP element(SEXP list, const char* name) {
@@ -116,6 +121,29 @@ smkov::ArraySpec array_spec(SEXP c, Keep& keep) {
   return out;
 }
 
+// Records the IR graph that `row` was compiled from (native$ir of a factor, see
+// native_factor() in R/native_stage.R), so that rows several functions share are evaluated together.
+void register_row_ir(const smkov::FactorSpec& row, SEXP ir, Keep& keep) {
+  const SEXP graph = element(ir, "graph");
+  auto known = keep.graphs.find(graph);
+  if (known == keep.graphs.end()) {
+    known = keep.graphs.emplace(graph, smkov_r::ir_graph_from_r(List(graph))).first;
+  }
+  smkov::gpu::GpuIrBinding binding;
+  binding.graph = known->second;
+  binding.out = int_of(ir, "out") - 1;
+  const CharacterVector data(element(ir, "data"));
+  const CharacterVector names(element(ir, "par_names"));
+  const IntegerVector offsets(element(ir, "par_offsets"));
+  if (binding.out < 0 || binding.out >= binding.graph.size() || names.size() != offsets.size())
+    stop("internal: a compiled factor's IR does not match its graph");
+  for (R_xlen_t i = 0; i < data.size(); ++i)
+    binding.data_col[std::string(data[i])] = static_cast<int>(i);
+  for (R_xlen_t i = 0; i < names.size(); ++i)
+    binding.par_off[std::string(names[i])] = offsets[i];
+  keep.rows.register_fn(row.fn, std::move(binding), row.par);
+}
+
 smkov::FactorSpec factor_spec(SEXP f, Keep& keep) {
   smkov::FactorSpec out;
   out.sb = long_of(f, "sb");
@@ -137,6 +165,9 @@ smkov::FactorSpec factor_spec(SEXP f, Keep& keep) {
     out.par = doubles(element(nat, "par"), out.par_len, keep);
     out.cache = Rf_isNull(element(f, "cache")) ? -1 : int_of(f, "cache");
     out.slot = Rf_isNull(element(f, "slot")) ? -1 : int_of(f, "slot");
+    const SEXP ir = element(nat, "ir");
+    if (!Rf_isNull(ir))
+      register_row_ir(out, ir, keep);
     return out;
   }
   if (out.dyn < 0)
@@ -1070,6 +1101,7 @@ SEXP sm_create_batch_answered(SEXP ptr, SEXP answers, List options) {
   auto r = std::make_unique<RSolver>();
   r->keep = keep;
   SM_R_ERRORS(smkov::ModelSpec m = b.assemble(a.state, a.task, o);
+              smkov::runtime::group_rows(m, a.keep.rows, r->row_groups);
               if (smkov_r::has_value(options, "stop_step")) {
                 m.stop_step = as<std::vector<int>>(options["stop_step"]);
               } r->rec_keep = smkov_r::record_arrays(m);

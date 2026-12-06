@@ -442,6 +442,32 @@ int main() {
     check_close_res(ir_bc, "IR bytecode matches scalar reference");
     check_close_res(cpp_point, "SM_POINT_FUNCTION matches scalar reference");
 
+    // The message names the individual of the request, also when the people who start in
+    // different states are solved apart. log(age - 40) is not finite for age 38 at index 2.
+    {
+      const int limit = g_onset.add("const", {}, 40.0);
+      const int bad =
+          g_onset.add("log", {g_onset.add("-", {g_onset.add("leaf", {}, none, "age"), limit})});
+      const std::vector<double> ages{45.0, 50.0, 38.0, 55.0};
+      const model::Transition onset{"healthy", "ill"};
+      const model::Transition death{"ill", "dead"};
+      const model::Model m(
+          {"healthy", "ill", "dead"}, {onset, death},
+          {{onset, 0.1}, {death, F::from_ir(g_onset, bad, {"age"}, {ages.data()}, 4)}});
+      model::SolveRequest request;
+      request.individuals = 4;
+      request.initial = {{"healthy", {1, 0, 0, 1}}, {"ill", {0, 1, 1, 0}}};
+      request.grid.horizon = 2;
+      request.grid.steps_per_unit = 4;
+      std::string message;
+      try {
+        (void)model::solve(m, request, {}, model::Execution(1));
+      } catch (const smkov::error& error) {
+        message = error.what();
+      }
+      check(message.find("individual 2 ") != std::string::npos, "non-finite value names the row");
+    }
+
     // Non-finite covariate rejected at boundary.
     const std::vector<double> bad_age{35.0, std::numeric_limits<double>::quiet_NaN()};
     bool caught = false;

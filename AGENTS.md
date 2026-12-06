@@ -13,14 +13,18 @@ defines the Git workflow for people and agents.
 - Never merge a pull request from another contributor, or enable auto-merge on
   it, before the maintainer (`byrasmus`) has approved the merge.
 - Add a regression test for bug fixes. Use the smallest relevant native or
-  R contract test while developing. Run the required checks before requesting
+  frontend contract test while developing. Run the required checks before requesting
   review. Attach exact commands, results, and any unverified platforms.
 - Keep shared algorithms in their owning native layer. Sync the R header
   mirror with `Rscript frontends/r/tools/sync-core.R`. For hot-path changes,
   measure against the base on identical inputs and check numerical parity.
-- Update executable examples, help pages, and the bundled agent guide with
+- Update executable examples, help pages, and the relevant frontend skill with
   public behavior changes. Add user-visible changes under
-  `# smkov (development version)` in R NEWS.
+  `# smkov (development version)` in the NEWS of each frontend whose users
+  notice them: `frontends/r/NEWS.md` for R and `frontends/python/NEWS.md` for
+  Python. A frontend's NEWS describes only that frontend and the shared engine,
+  with its own API names. A change to the engine goes in every frontend's NEWS
+  that it reaches.
 - Use a separate reviewer agent for release pull requests. Give it the diff
   and evidence, ask for findings against the release checklist, and record
   its verdict in the pull request. Do not review your own work or post
@@ -28,6 +32,66 @@ defines the Git workflow for people and agents.
 - Bump the common project and shipping frontend versions together in a
   release pull request, finalize NEWS, and verify the tag. Publish only
   from the merged, verified commit.
+
+## Equal frontends on one engine
+
+R, Python, C++ and C are equal. Each gets the same care for features, speed, error
+messages, examples, documentation and tests.
+
+- **Same functionality.** A feature is finished when every frontend has it, with the usual
+  names and types of its language. If one frontend has to wait, add the gap and the reason to
+  the [coverage table](docs/architecture.md#frontend-coverage) in the same change. Close a
+  gap before you add a feature that makes it wider.
+- **One skill per frontend.** Maintain a distinct `SKILL.md` for R, Python,
+  C++ and C with that frontend's APIs, executable examples and diagnostics.
+  Link all four from the project README. Ship the R and Python skills in
+  their packages and verify their runnable examples against installed artifacts.
+- **Portable fitted models.** Train a supported model once and load it in every frontend with
+  the same input schema and numeric behavior. Share the format, native reader and evaluator.
+  Reuse a stable standard format when it preserves the fit, as XGBoost model JSON does. Test
+  exchange in both directions for frontends that train models and measure imported models on
+  every supported backend.
+- **Cross-language integration.** Keep producer-to-consumer contracts in
+  `tests/integration/cross_language/`. Exercise the public examples with files produced by
+  real training runs. Compare imported predictions with the training library and projections
+  with an independent oracle. Extend this check when adding an exchange format or a supported
+  model family, and test that an incompatible file is rejected by every reader.
+- **One way to run a function.** A frontend translates the functions of its language to a
+  `smkov::ir::Graph` and hands it to the runtime with its data and parameters.
+  `compiler/` and `runtime/` own the passes, the machine code, the bytecode, the OpenCL source
+  and their caches. A frontend has no optimizer, code generator or evaluator of its own.
+  If an operation or a speed-up is missing, add it to the IR, so that every frontend gets it.
+- **Same numbers.** The same model and inputs give the same results in every frontend.
+  Shared workflows have an example per language with the same model, inputs and
+  expected values, and a change updates all of them.
+- **Same speed on every supported platform.** Give every frontend equal priority on
+  Windows, Linux and macOS with both CPU and OpenCL GPU. Compare end-to-end timings
+  on the same hardware, operating system and backend with identical model, inputs,
+  precision, threads and execution settings. Measure startup and warm calls separately.
+  Treat reproducible frontend slowdowns outside measurement noise as regressions.
+- **The compiled kernel is never slower.** The default switches from the generic kernel to
+  the kernel compiled for the model as soon as that is ready. It never times the two against
+  each other while it runs. So the compiled kernel must be at least as fast as the generic one
+  for every state space and every input (rates, payments, grids, duration limits and data),
+  size, thread count, platform and backend, so that the default is always the fastest choice.
+  Check it with paired timings over generated models that vary all of these, not only over
+  the benchmark scenarios. Its results may differ from the generic kernel's in the last
+  digits (about 1e-16). A model where it is slower is a
+  regression: fix the kernel, not the choice, and add the model to the paired timings. The
+  rule lives in `runtime/` and is the same in every frontend.
+- **One kernel choice.** Users never pick a kernel to get speed. The kernel choice has two
+  values: `auto`, the default, which switches to the compiled kernel when it is ready, and
+  `generic`, which never compiles. `generic` serves places that may not compile, such as
+  help-page examples, results identical to the last digit for a whole session, and
+  debugging. No mode forces compilation: tests and timings wait for the kernel and read from
+  the report which kernel ran.
+- **Same modes.** The kernel choice, the device choice and every other mode have the same
+  values, default and meaning in R, Python, C++ and C, expressed the usual way of the
+  language (an argument, an option or an enum). A new mode or a changed default reaches every
+  frontend in the same change, or the coverage table names the gap.
+- **Same evidence.** Test the shared behavior once in the native layer, and test in each
+  frontend that its own path reaches it: the graph ran as machine code where the
+  platform has it, and the kernel or GPU was used when it was requested.
 
 ## Checks against silent errors
 
@@ -74,6 +138,7 @@ and scalar, compiled and generic kernels, batches and single people, CPU and GPU
 
 ### Before you open a pull request
 
+- [ ] R, Python, C++ and C have the new feature, or the coverage table names the gap.
 - [ ] Each fixed bug has a regression test that fails without the fix.
 - [ ] A refactor gives byte-identical generated code or bit-identical results.
 - [ ] Changes to IR passes, lowering, emitters, the evaluator or `fastmath` pass
@@ -92,5 +157,7 @@ and scalar, compiled and generic kernels, batches and single people, CPU and GPU
       second one before adding yours.
 - [ ] Hot-path changes have paired timings with a second copy of the base build,
       which shows the noise.
+- [ ] Paired timings show the compiled kernel at least as fast as the generic one on
+      the models that the change touches.
 - [ ] Checks that run on one platform only are named in the pull request, with
       the platforms still unverified.

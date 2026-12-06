@@ -96,23 +96,26 @@ inline void tabulate_rows(sm_row_fn fn, sm_points_fn pts, const TableCoord& t, c
     threads = 1;
   const int max_useful = cells < 4096.0 ? 1 : std::max(1, static_cast<int>(cells / 4096.0));
   const int team_all = std::max(1, std::min(threads, max_useful));
-  if (x_batch != nullptr && nk == 1 && nn == 1 && nb >= 4 && nx > 0 && k_map == nullptr) {
-    // Pure covariate function f(x): transpose tiles of up to 64 individuals into
-    // L1-resident SoA blocks and evaluate across individuals with full SIMD width.
+  if (x_batch != nullptr && nk == 1 && nn == 1 && nb >= 4 && k_map == nullptr) {
+    // One value per individual: transpose tiles of up to 64 individuals into L1-resident
+    // SoA blocks and evaluate across individuals with full SIMD width. The time and the
+    // duration are the two columns after the covariates.
     constexpr int kTile = 64;
     const int n_tiles = (nb + kTile - 1) / kTile;
     const int team = std::max(1, std::min(threads, n_tiles));
     smkov::threading::for_static(team, n_tiles, [&](int, int tbeg, int tend) {
-      std::vector<double> x_soa(static_cast<std::size_t>(nx) * kTile);
+      std::vector<double> x_soa((static_cast<std::size_t>(nx) + 2) * kTile);
       alignas(32) double out_tile[kTile];
       for (int tile = tbeg; tile < tend; ++tile) {
         const int b0 = tile * kTile;
         const int cnt = std::min(kTile, nb - b0);
         const int cnt_pad = (cnt + 3) & ~3;
-        for (int c = 0; c < nx; ++c) {
+        for (int c = 0; c < nx + 2; ++c) {
+          const double* src = c < nx ? x + c : c == nx ? t.p : d.p;
+          const double stride = c < nx ? nx : c == nx ? t.sb : d.sb;
           double* dst = x_soa.data() + static_cast<std::size_t>(c) * kTile;
           for (int i = 0; i < cnt; ++i) {
-            dst[i] = x[static_cast<std::size_t>(b0 + i) * nx + c];
+            dst[i] = src[static_cast<std::size_t>(b0 + i) * static_cast<std::size_t>(stride)];
           }
           const double pad = dst[cnt - 1];
           for (int i = cnt; i < cnt_pad; ++i) {

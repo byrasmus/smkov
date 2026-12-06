@@ -57,7 +57,7 @@ inline void solve_point_parallel(SolverT& s, int threads, Interrupt&& interrupt)
 
   // Align block boundaries on recording intervals when streaming/recording,
   // or split evenly across threads when only terminal outputs are needed.
-  int P = std::max(1, std::min(threads, N / 256));
+  int P = std::max(1, std::min(threads, N / threading::kMinStepsPerWorker));
   std::vector<int> bounds(P + 1, 0);
   if (s.n_stream > 0 && R >= P) {
     for (int p = 1; p < P; ++p)

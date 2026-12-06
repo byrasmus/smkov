@@ -1,0 +1,75 @@
+[build-system]
+requires = []
+build-backend = "smkov_build"
+backend-path = ["build_backend"]
+
+[project]
+name = "smkov"
+version = "0.2.0"
+description = "Fast semi-Markov projections and GLM rates for JACT models"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+authors = [{ name = "Rasmus Andersen", email = "byrasmus1995@gmail.com" }]
+# JAX 0.12.1 adds NaN recovery to interp that the native translator cannot lower yet.
+dependencies = ["jact==0.1.17", "jax>=0.12,<0.12.1", "numpy>=1.26", "scipy>=1.13"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Topic :: Scientific/Engineering :: Mathematics",
+  "Typing :: Typed",
+]
+keywords = ["actuarial", "multi-state models", "semi-Markov", "JAX", "GLM"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "xgboost>=2"]
+torch = ["torch"]
+
+[project.urls]
+Homepage = "https://github.com/byrasmus/smkov"
+Documentation = "https://github.com/byrasmus/smkov/blob/main/frontends/python/README.md"
+Changelog = "https://github.com/byrasmus/smkov/blob/main/frontends/python/NEWS.md"
+
+[tool.cibuildwheel]
+# The extension uses the stable ABI, so the CPython 3.12 wheel serves every later version.
+# JAX publishes no wheels for musl, 32-bit or Windows on ARM.
+build = "cp312-*"
+skip = "*-musllinux_* *-manylinux_i686 *-win32 *-win_arm64"
+build-verbosity = 1
+# Published wheels record no compiler path of the build machine.
+config-settings = { record-compiler = "false" }
+test-extras = ["test"]
+test-command = [
+  "python -c \"import smkov._core as c; assert not c.BUILD_COMPILER, c.BUILD_COMPILER\"",
+  "pytest {package}/tests -rs",
+]
+test-environment = { SMKOV_TEST_WHEEL = "1" }
+
+[tool.cibuildwheel.macos]
+# Wheels for macOS 11 and later, the oldest version that Apple silicon runs.
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "N", "UP", "W"]
+
+[tool.pyright]
+include = ["src"]
+pythonVersion = "3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]
