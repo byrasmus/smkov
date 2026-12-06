@@ -1829,6 +1829,63 @@ int main() {
                 "Kr=1 non-table Auto solve bypasses small-table gate into planner");
     std::printf("[PASS] GPU structure_hash differentiation and unified auto gate.\n");
   }
+  {
+    // OpenCL binary disk cache pruning: byte limit, LRU mtime touch on load,
+    // and stale *.tmp cleanup.
+    namespace fs = std::filesystem;
+    const fs::path cl_dir =
+        fs::temp_directory_path() /
+        ("smkov_opencl_cache_test_" + std::to_string(smkov::runtime::detail::cs_pid()));
+    std::error_code ec;
+    fs::remove_all(cl_dir, ec);
+    fs::create_directories(cl_dir, ec);
+    const std::string fp = "test-gpu-fp";
+    const std::vector<unsigned char> payload(4000, 0xAB);
+
+    // Save 5 binaries (~20 KB total) with staggered mtimes (hash 1 oldest, hash 5 newest).
+    for (std::uint64_t h = 1; h <= 5; ++h) {
+      smkov::gpu::detail::save_cached_binary(cl_dir.string(), fp, h, 100, payload, 1e9, 3600.0);
+      const fs::path p =
+          fs::u8path(smkov::gpu::detail::binary_cache_path(cl_dir.string(), fp, h, 100));
+      fs::last_write_time(
+          p,
+          fs::file_time_type::clock::now() - std::chrono::seconds(600 - static_cast<int>(h) * 60),
+          ec);
+    }
+    // Create an orphaned 2-hour-old .tmp file.
+    const fs::path stale_tmp = cl_dir / "cl_deadbeef_0_0.clbin.123.tmp";
+    std::ofstream(stale_tmp, std::ios::binary) << "partial";
+    fs::last_write_time(stale_tmp, fs::file_time_type::clock::now() - std::chrono::hours(2), ec);
+
+    // Touch hash 1 (oldest) via load_cached_binary so LRU keeps it alive.
+    std::vector<unsigned char> loaded;
+    assert_true(smkov::gpu::detail::load_cached_binary(cl_dir.string(), fp, 1, 100, loaded) &&
+                    loaded.size() == payload.size(),
+                "load_cached_binary reads cached binary and updates mtime");
+
+    // Save hash 6 under a 14 KB limit -> prunes oldest unaccessed binaries and sweeps stale .tmp.
+    const auto t0 = std::chrono::steady_clock::now();
+    smkov::gpu::detail::save_cached_binary(cl_dir.string(), fp, 6, 100, payload, 14000.0, 3600.0);
+    const double prune_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    std::size_t total_bytes = 0;
+    for (const auto& entry : fs::directory_iterator(cl_dir, ec)) {
+      if (entry.is_regular_file(ec)) {
+        total_bytes += static_cast<std::size_t>(entry.file_size(ec));
+      }
+    }
+    const auto p1 = fs::u8path(smkov::gpu::detail::binary_cache_path(cl_dir.string(), fp, 1, 100));
+    const auto p2 = fs::u8path(smkov::gpu::detail::binary_cache_path(cl_dir.string(), fp, 2, 100));
+    const auto p6 = fs::u8path(smkov::gpu::detail::binary_cache_path(cl_dir.string(), fp, 6, 100));
+    assert_true(!fs::exists(stale_tmp), "stale OpenCL *.tmp file is swept during prune");
+    assert_true(total_bytes <= 14000u, "OpenCL binary disk cache stays within byte cap");
+    assert_true(fs::exists(p1) && fs::exists(p6) && !fs::exists(p2),
+                "OpenCL disk prune preserves LRU-touched and newly saved binaries");
+    assert_true(prune_ms < 50.0, "OpenCL save+prune completes rapidly");
+    fs::remove_all(cl_dir, ec);
+    std::printf("[PASS] OpenCL disk cache LRU pruning and stale .tmp sweep (%.2f ms).\n", prune_ms);
+  }
   std::printf("[ALL PASS] smkov GPU backend verified.\n");
   return 0;
 }

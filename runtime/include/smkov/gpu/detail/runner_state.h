@@ -14,6 +14,7 @@
 #define SMKOV_GPU_DETAIL_RUNNER_STATE_H
 
 #include <smkov/gpu/kernel_gen.h>
+#include <smkov/runtime/compiled_module_cache.h>
 #include <smkov/solver.h>
 
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -321,12 +323,29 @@ inline bool load_cached_binary(const std::string& dir, const std::string& finger
     return false;
   out_bin.resize(static_cast<std::size_t>(bin_len));
   ifs.read(reinterpret_cast<char*>(out_bin.data()), static_cast<std::streamsize>(bin_len));
-  return static_cast<bool>(ifs);
+  if (!ifs) {
+    return false;
+  }
+  ifs.close();
+  // Best-effort mtime touch for LRU eviction order on disk cache hits.
+  std::error_code ec;
+  std::filesystem::last_write_time(std::filesystem::u8path(path),
+                                   std::filesystem::file_time_type::clock::now(), ec);
+  return true;
+}
+
+inline bool is_opencl_binary_name(std::string_view name) {
+  constexpr std::string_view kPrefix = "cl_";
+  constexpr std::string_view kSuffix = ".clbin";
+  return name.size() > kPrefix.size() + kSuffix.size() &&
+         name.substr(0, kPrefix.size()) == kPrefix &&
+         name.substr(name.size() - kSuffix.size()) == kSuffix;
 }
 
 inline void save_cached_binary(const std::string& dir, const std::string& fingerprint,
                                std::uint64_t source_hash, std::size_t source_len,
-                               const std::vector<unsigned char>& bin) {
+                               const std::vector<unsigned char>& bin,
+                               double cache_limit_bytes = 1e9, double stale_tmp_age_sec = 3600.0) {
   if (dir.empty() || bin.empty() || bin.size() > (16ULL << 20))
     return;
   const std::string path = binary_cache_path(dir, fingerprint, source_hash, source_len);
@@ -358,6 +377,19 @@ inline void save_cached_binary(const std::string& dir, const std::string& finger
   if (std::rename(tmp.c_str(), path.c_str()) != 0) {
     // Another process may have populated the cache concurrently; discard temp file.
     std::remove(tmp.c_str());
+  }
+  if (cache_limit_bytes > 0.0) {
+    const auto keep_path = std::filesystem::u8path(path);
+    std::error_code ec;
+    const auto keep_canon = std::filesystem::weakly_canonical(keep_path, ec);
+    smkov::cache::prune_directory_by_bytes(
+        std::filesystem::u8path(dir), cache_limit_bytes, is_opencl_binary_name,
+        [&](const std::filesystem::path& p) {
+          std::error_code pec;
+          const auto pc = std::filesystem::weakly_canonical(p, pec);
+          return (!ec && !pec) ? (pc == keep_canon) : (p == keep_path);
+        },
+        stale_tmp_age_sec);
   }
 }
 

@@ -6,13 +6,12 @@
 #include <smkov/jit.h>
 
 #include <cstddef>
-#include <list>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "compiled_module_cache.h"
 
 namespace smkov {
 namespace runtime {
@@ -25,55 +24,41 @@ class ModuleLru {
  public:
   static constexpr std::size_t kDefaultCapacity = 256u;
 
-  explicit ModuleLru(std::size_t capacity = kDefaultCapacity) : capacity_(capacity) {}
+  explicit ModuleLru(std::size_t capacity = kDefaultCapacity,
+                     double max_bytes = std::numeric_limits<double>::infinity())
+      : cache_(capacity, max_bytes) {}
 
   std::shared_ptr<Module> get(const std::string& key) {
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = map_.find(key);
-    if (it == map_.end()) {
-      return nullptr;
-    }
-    lru_.splice(lru_.begin(), lru_, it->second);
-    return it->second->second;
+    return cache_.get(key);
   }
 
-  void put(const std::string& key, std::shared_ptr<Module> mod) {
-    if (!mod || !mod->ok() || capacity_ == 0) {
+  void put(const std::string& key, std::shared_ptr<Module> mod, double bytes = 0.0) {
+    if (!mod || !mod->ok()) {
       return;
     }
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = map_.find(key);
-    if (it != map_.end()) {
-      it->second->second = std::move(mod);
-      lru_.splice(lru_.begin(), lru_, it->second);
-      return;
-    }
-    while (lru_.size() >= capacity_) {
-      map_.erase(lru_.back().first);
-      lru_.pop_back();
-    }
-    lru_.emplace_front(key, std::move(mod));
-    map_.emplace(lru_.front().first, lru_.begin());
+    cache_.put(key, std::move(mod), bytes);
+  }
+
+  template <class BuildFn>
+  std::shared_ptr<Module> get_or_compile(const std::string& key, BuildFn&& build_fn) {
+    return cache_.get_or_compile(
+        key, std::forward<BuildFn>(build_fn),
+        [](const std::shared_ptr<Module>& mod) { return mod && mod->ok(); },
+        [](const std::shared_ptr<Module>& mod) {
+          return mod ? static_cast<double>(mod->code_bytes()) : 0.0;
+        });
   }
 
   void clear() {
-    std::lock_guard<std::mutex> lock(mu_);
-    map_.clear();
-    lru_.clear();
+    cache_.clear();
   }
 
   std::size_t size() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return map_.size();
+    return cache_.size();
   }
 
  private:
-  using Entry = std::pair<std::string, std::shared_ptr<Module>>;
-
-  std::size_t capacity_;
-  mutable std::mutex mu_;
-  std::list<Entry> lru_;
-  std::unordered_map<std::string, typename std::list<Entry>::iterator> map_;
+  BoundedLruCache<Module> cache_;
 };
 
 using IrJitCache = ModuleLru<smkov::jit::CompiledIr>;
@@ -116,21 +101,18 @@ inline std::string ir_compile_cache_key(const ir::Graph& graph, int out,
 }
 
 // Look up `cache_key` in the process-wide LRU cache (when non-empty), or
-// compile via smkov::jit::compile() and insert on success.
+// compile via smkov::jit::compile() with per-key single-flight deduplication.
 inline std::shared_ptr<smkov::jit::CompiledIr> compile_ir_cached(
     const smkov::ir::Graph& g, int out, const std::vector<std::string>& data_names,
     const std::vector<std::string>& param_names, bool allow_jit,
     const smkov::jit::StageConfig& stage, const std::string& cache_key) {
-  if (!cache_key.empty()) {
-    if (auto hit = global_ir_jit_cache().get(cache_key)) {
-      return hit;
-    }
+  auto build = [&] {
+    return smkov::jit::compile(g, out, data_names, param_names, allow_jit, stage);
+  };
+  if (cache_key.empty()) {
+    return build();
   }
-  auto mod = smkov::jit::compile(g, out, data_names, param_names, allow_jit, stage);
-  if (mod && mod->ok() && !cache_key.empty()) {
-    global_ir_jit_cache().put(cache_key, mod);
-  }
-  return mod;
+  return global_ir_jit_cache().get_or_compile(cache_key, build);
 }
 
 }  // namespace runtime

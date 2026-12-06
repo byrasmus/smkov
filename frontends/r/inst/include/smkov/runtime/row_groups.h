@@ -200,12 +200,8 @@ inline std::shared_ptr<smkov::jit::CompiledMultiIr> compile_rows(
     const ir::Graph& graph, const std::vector<int>& outs, const std::vector<std::string>& data,
     const std::vector<std::string>& params) {
   const std::string key = ir_compile_cache_key(graph, outs, data, params, true);
-  if (auto hit = global_ir_multi_jit_cache().get(key)) {
-    return hit;
-  }
-  auto module = smkov::jit::compile_multi(graph, outs, data, params, true);
-  global_ir_multi_jit_cache().put(key, module);
-  return module;
+  return global_ir_multi_jit_cache().get_or_compile(
+      key, [&] { return smkov::jit::compile_multi(graph, outs, data, params, true); });
 }
 
 // Groups the rows of one grid that share a costly node; adds them to spec.groups.

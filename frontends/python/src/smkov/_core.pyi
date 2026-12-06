@@ -51,6 +51,7 @@ def load_kernel(
     cache: str,
     version_file: str,
     compile: Callable[[str, str, str], tuple[bool, tuple[str, ...]]] | None,
+    compiler_file: str = "",
     /,
 ) -> str | None: ...
 def parse_link(name: str, /) -> tuple[str, float]: ...

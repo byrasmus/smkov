@@ -85,6 +85,7 @@ inline const char* module_status_name(ModuleStatus status) noexcept {
 struct ModuleBuildConfig {
   std::filesystem::path cache_dir;
   std::filesystem::path version_file;
+  std::filesystem::path compiler_file;
   std::string module_ext = platform_dynlib_ext();
   int plugin_abi = kPluginAbi;
   double cache_limit_bytes = 1e9;
@@ -171,53 +172,14 @@ template <class ProtectedFn>
 inline void prune_cache_directory(const std::filesystem::path& dir, double byte_limit,
                                   const std::filesystem::path& keep_path,
                                   ProtectedFn&& is_protected) {
-  std::error_code ec;
-  if (dir.empty() || !std::filesystem::is_directory(dir, ec)) {
-    return;
-  }
-  std::vector<std::filesystem::path> files;
-  std::vector<double> sizes;
-  std::vector<double> modified;
-  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-    if (ec) {
-      break;
-    }
-    if (!entry.is_regular_file(ec) || ec) {
-      ec.clear();
-      continue;
-    }
-    const std::string fname = entry.path().filename().u8string();
-    if (!detail::is_cache_artifact_name(fname)) {
-      continue;
-    }
-    const auto sz = entry.file_size(ec);
-    if (ec) {
-      ec.clear();
-      continue;
-    }
-    const auto mt = entry.last_write_time(ec);
-    const double mt_sec = ec ? std::numeric_limits<double>::quiet_NaN()
-                             : std::chrono::duration<double>(mt.time_since_epoch()).count();
-    ec.clear();
-    files.push_back(entry.path());
-    sizes.push_back(static_cast<double>(sz));
-    modified.push_back(mt_sec);
-  }
-  if (files.empty()) {
-    return;
-  }
   const auto canonical_keep = keep_path.empty() ? keep_path : canonical_module_path(keep_path);
-  smkov::cache::prune_compiled_modules(
-      sizes.data(), modified.data(), files.size(), byte_limit, [&](std::size_t index) {
-        const auto& path = files[index];
+  smkov::cache::prune_directory_by_bytes(
+      dir, byte_limit, [](std::string_view fname) { return detail::is_cache_artifact_name(fname); },
+      [&](const std::filesystem::path& path) {
         if (!canonical_keep.empty() && canonical_module_path(path) == canonical_keep) {
-          return false;
+          return true;
         }
-        if (is_protected(path)) {
-          return false;
-        }
-        std::error_code rec;
-        return std::filesystem::remove(path, rec) && !rec;
+        return is_protected(path);
       });
 }
 
@@ -241,7 +203,7 @@ inline ModuleArtifactResult build_module_artifact(const std::string& source,
   result.module_path = cfg.cache_dir / (stem + ext);
   const auto failed_path = cfg.cache_dir / (stem + ".failed");
 
-  if (cached_module(result.module_path)) {
+  if (!cfg.rebuild && cached_module(result.module_path)) {
     result.ok = true;
     result.from_cache = true;
     result.status = ModuleStatus::kOk;
@@ -252,7 +214,8 @@ inline ModuleArtifactResult build_module_artifact(const std::string& source,
     result.status = ModuleStatus::kNoToolchain;
     return result;
   }
-  if (auto cached_log = cached_compile_failure(failed_path, cfg.version_file, cfg.rebuild)) {
+  if (auto cached_log =
+          cached_compile_failure(failed_path, cfg.version_file, cfg.rebuild, cfg.compiler_file)) {
     result.ok = false;
     result.status = detail::classify_compile_failure(*cached_log);
     result.log = std::move(*cached_log);
@@ -304,77 +267,66 @@ inline ModuleArtifactResult build_module_artifact(const std::string& source,
   return result;
 }
 
+// Build (or look up) a module artifact and invoke `loader(path)`. If loading a
+// cached file throws and rebuilding is allowed (`from_cache && !cached_only`),
+// remove the corrupt artifact and rebuild+load once before surfacing an error.
+template <class CompilerFn, class ProtectedFn, class LoaderFn>
+inline auto load_or_rebuild_module(const std::string& source, const std::string& flags,
+                                   const ModuleBuildConfig& cfg, CompilerFn&& compile,
+                                   ProtectedFn&& is_protected, LoaderFn&& loader,
+                                   ModuleArtifactResult& built_out) {
+  built_out = build_module_artifact(source, flags, cfg, compile, is_protected);
+  if (!built_out.ok) {
+    return decltype(loader(built_out.module_path)){};
+  }
+  try {
+    return loader(built_out.module_path);
+  } catch (...) {
+    if (!built_out.from_cache || cfg.cached_only) {
+      throw;
+    }
+    std::error_code ec;
+    std::filesystem::remove(built_out.module_path, ec);
+    ModuleBuildConfig retry_cfg = cfg;
+    retry_cfg.rebuild = true;
+    built_out = build_module_artifact(source, flags, retry_cfg, compile, is_protected);
+    if (!built_out.ok) {
+      return decltype(loader(built_out.module_path)){};
+    }
+    return loader(built_out.module_path);
+  }
+}
+
 // Thread-safe bounded session cache keyed by canonical string (source or
-// structure key). Enforces both entry-count and total-byte caps while allowing
-// callers holding a `std::shared_ptr<T>` to keep evicted libraries callable.
+// structure key). Enforces both entry-count and total-byte caps in O(1) while
+// allowing callers holding a `std::shared_ptr<T>` to keep evicted libraries
+// callable.
 template <class T>
 class SessionModuleCache {
  public:
   explicit SessionModuleCache(std::size_t max_entries = smkov::cache::kSessionModuleCount,
                               double max_bytes = smkov::cache::kSessionModuleBytes)
-      : max_entries_(max_entries), max_bytes_(max_bytes) {}
+      : cache_(max_entries, max_bytes) {}
 
   std::shared_ptr<T> get(const std::string& key) {
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = map_.find(key);
-    if (it == map_.end()) {
-      return nullptr;
-    }
-    order_.splice(order_.end(), order_, it->second);
-    return it->second->value;
+    return cache_.get(key);
   }
 
   void put(const std::string& key, std::shared_ptr<T> value, double bytes = 0.0) {
-    if (!value || max_entries_ == 0 || max_bytes_ <= 0.0) {
-      return;
-    }
     const double entry_cost = static_cast<double>(key.size()) + (bytes > 0.0 ? bytes : 0.0);
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = map_.find(key);
-    if (it != map_.end()) {
-      order_.erase(it->second);
-      map_.erase(it);
-    }
-    order_.push_back(Node{key, std::move(value), entry_cost});
-    auto inserted = std::prev(order_.end());
-    map_.emplace(inserted->key, inserted);
-
-    std::vector<double> costs;
-    costs.reserve(order_.size());
-    for (const auto& node : order_) {
-      costs.push_back(node.cost);
-    }
-    const std::size_t keep =
-        smkov::cache::retained_module_count(costs.data(), costs.size(), max_entries_, max_bytes_);
-    while (order_.size() > keep) {
-      map_.erase(order_.front().key);
-      order_.pop_front();
-    }
+    cache_.put(key, std::move(value), entry_cost);
   }
 
   void clear() {
-    std::lock_guard<std::mutex> lock(mu_);
-    map_.clear();
-    order_.clear();
+    cache_.clear();
   }
 
   std::size_t size() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return map_.size();
+    return cache_.size();
   }
 
  private:
-  struct Node {
-    std::string key;
-    std::shared_ptr<T> value;
-    double cost = 0.0;
-  };
-
-  std::size_t max_entries_;
-  double max_bytes_;
-  mutable std::mutex mu_;
-  std::list<Node> order_;
-  std::unordered_map<std::string, typename std::list<Node>::iterator> map_;
+  BoundedLruCache<T> cache_;
 };
 
 // Uniform handle for any compiled user function (in-process IR JIT, portable

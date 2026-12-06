@@ -139,7 +139,7 @@ build_module_direct <- function(src_file, out_dll, inc, flags) {
 # already) and return list(ok, dll, log). With cached_only, skip the build.
 # Delegates hashing, disk cache lookup, negative failure caching, atomic
 # publication, and LRU eviction to smkov::runtime::build_module_artifact().
-build_module <- function(source, flags, verbose = FALSE, cached_only = FALSE) {
+build_module <- function(source, flags, verbose = FALSE, cached_only = FALSE, rebuild = FALSE) {
   dir <- cpp_cache_dir()
   source_text <- paste(as.character(source), collapse = "\n")
   loaded_paths <- function() {
@@ -188,6 +188,11 @@ build_module <- function(source, flags, verbose = FALSE, cached_only = FALSE) {
     ok_build <- (is.null(status) || status == 0L) && file.exists(built)
     list(ok = ok_build, log = as.character(out))
   }
+  compiler_bin <- if (isTRUE(cached_only)) {
+    ""
+  } else {
+    tryCatch(cpp_toolchain_config()$cxx_bin %||% "", error = function(e) "")
+  }
   res <- .sm_build_module_artifact(
     source_text,
     as.character(flags %||% "")[1L],
@@ -195,19 +200,20 @@ build_module <- function(source, flags, verbose = FALSE, cached_only = FALSE) {
     .Platform$dynlib.ext,
     system.file("DESCRIPTION", package = "smkov"),
     .sm_plugin_abi(),
-    isTRUE(getOption("smkov.rebuild", FALSE)),
+    isTRUE(rebuild) || isTRUE(getOption("smkov.rebuild", FALSE)),
     isTRUE(cached_only),
     cpp_cache_limit(),
     compile_cb,
-    loaded_paths
+    loaded_paths,
+    as.character(compiler_bin)[1L]
   )
   if (!isTRUE(res$ok) && identical(res$status, "publish_error")) {
     sm_abort("Cannot write the compiled module to '", dir, "'.")
   }
   if (isTRUE(cached_only) && !isTRUE(res$ok)) {
-    return(list(ok = FALSE, no_toolchain = TRUE))
+    return(list(ok = FALSE, from_cache = FALSE, no_toolchain = TRUE))
   }
-  list(ok = isTRUE(res$ok), dll = res$dll, log = res$log)
+  list(ok = isTRUE(res$ok), from_cache = isTRUE(res$from_cache), dll = res$dll, log = res$log)
 }
 
 # Largest size of the compile cache in bytes; the
@@ -313,9 +319,18 @@ native_module_load <- function(native, simd, verbose) {
     if (!is.null(native$ir_nodes)) {
       entries <- c(entries, control = "sm_user_ir_control")
     }
-    symbols <- tryCatch(runtime_symbols(res$dll, entries), error = function(e) {
-      sm_abort("Loading the compiled sm_cpp() module failed: ", conditionMessage(e))
-    })
+    symbols <- tryCatch(runtime_symbols(res$dll, entries), error = identity)
+    if (inherits(symbols, "error") && isTRUE(res$from_cache)) {
+      try(unlink(res$dll), silent = TRUE)
+      res <- build_module(source, native$flags, verbose, rebuild = TRUE)
+      if (!res$ok) {
+        return(res)
+      }
+      symbols <- tryCatch(runtime_symbols(res$dll, entries), error = identity)
+    }
+    if (inherits(symbols, "error")) {
+      sm_abort("Loading the compiled sm_cpp() module failed: ", conditionMessage(symbols))
+    }
     out <- list(ok = TRUE, ptr = symbols$ptr, simd = use_simd, points = symbols$points)
     if (!is.null(native$ir_nodes)) {
       out$ir_counter <- list(

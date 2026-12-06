@@ -63,7 +63,7 @@ PyObject* kernel_flags(PyObject*, PyObject* args) noexcept {
   });
 }
 
-// (structure, flags, include directory, cache directory, version file, compile or None).
+// (structure, flags, include directory, cache directory, version file, compile or None[, compiler]).
 // Without `compile` only the cache on disk is searched. compile(source, output, flags) returns
 // whether the build succeeded and the compiler's messages as a tuple of lines. Returns the reason
 // that no kernel was loaded, or None.
@@ -78,10 +78,17 @@ PyObject* load_kernel(PyObject*, PyObject* args) noexcept {
     config.version_file = to_path(parts[4]);
     PyObject* compile = parts[5];
     config.cached_only = is_none(compile);
+    if (parts.size() >= 7 && !is_none(parts[6])) {
+      const std::string compiler = to_string(parts[6]);
+      if (!compiler.empty()) {
+        config.compiler_file = std::filesystem::u8path(compiler);
+      }
+    }
 
     const std::string source =
         runtime::emit_fused_module(structure, flags, kernel_headers_hash(include));
-    const auto built = runtime::build_module_artifact(
+    runtime::ModuleArtifactResult built;
+    auto kernel = runtime::load_or_rebuild_module(
         source, flags, config,
         [compile](const std::filesystem::path& from, const std::filesystem::path& to,
                   const std::string& options) {
@@ -100,14 +107,17 @@ PyObject* load_kernel(PyObject*, PyObject* args) noexcept {
           return invocation;
         },
         // Deleting a loaded library fails on Windows and is harmless elsewhere.
-        [](const std::filesystem::path&) { return false; });
-    if (!built.ok) {
+        [](const std::filesystem::path&) { return false; },
+        [](const std::filesystem::path& path) {
+          return std::make_shared<runtime::LoadedFusedKernel>(
+              runtime::LoadedFusedKernel::load_shared(path));
+        },
+        built);
+    if (!built.ok || !kernel) {
       const std::string reason = runtime::extract_compiler_errors(built.log);
       return smkov_python::to_python(reason.empty() ? runtime::module_status_name(built.status)
                                                     : reason);
     }
-    auto kernel = std::make_shared<runtime::LoadedFusedKernel>(
-        runtime::LoadedFusedKernel::load_shared(built.module_path));
     const auto bytes = static_cast<double>(kernel->compiled_bytes);
     loaded_kernels().put(structure, std::move(kernel), bytes);
     return Ref(Py_NewRef(Py_None));

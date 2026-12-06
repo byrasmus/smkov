@@ -1,5 +1,10 @@
 # smkov (development version)
 
+- Compiled-module and OpenCL binary caches now bound on-disk OpenCL binary
+  growth under LRU eviction, sweep orphaned temporary files, automatically
+  rebuild corrupt cached modules once, invalidate toolchain and failure caches
+  when compiler binaries or `Makeconf` change, and respect
+  `options(smkov.cpp_native_isa)` changes within a session.
 - `sm_glm()` now sets `boundary = TRUE` only on domain violations or non-finite
   trial deviances (not on finite deviance overshoots during step-halving),
   zeroes zero-curvature columns under pure L1 penalty from nonzero starting

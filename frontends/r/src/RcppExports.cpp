@@ -1097,8 +1097,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // sm_build_module_artifact
-Rcpp::List sm_build_module_artifact(std::string source, std::string flags, std::string cache_dir, std::string module_ext, std::string version_file, int plugin_abi, bool rebuild, bool cached_only, double cache_limit, Rcpp::Function compile_cb, Rcpp::Function loaded_paths);
-RcppExport SEXP _smkov_sm_build_module_artifact(SEXP sourceSEXP, SEXP flagsSEXP, SEXP cache_dirSEXP, SEXP module_extSEXP, SEXP version_fileSEXP, SEXP plugin_abiSEXP, SEXP rebuildSEXP, SEXP cached_onlySEXP, SEXP cache_limitSEXP, SEXP compile_cbSEXP, SEXP loaded_pathsSEXP) {
+Rcpp::List sm_build_module_artifact(std::string source, std::string flags, std::string cache_dir, std::string module_ext, std::string version_file, int plugin_abi, bool rebuild, bool cached_only, double cache_limit, Rcpp::Function compile_cb, Rcpp::Function loaded_paths, std::string compiler_file);
+RcppExport SEXP _smkov_sm_build_module_artifact(SEXP sourceSEXP, SEXP flagsSEXP, SEXP cache_dirSEXP, SEXP module_extSEXP, SEXP version_fileSEXP, SEXP plugin_abiSEXP, SEXP rebuildSEXP, SEXP cached_onlySEXP, SEXP cache_limitSEXP, SEXP compile_cbSEXP, SEXP loaded_pathsSEXP, SEXP compiler_fileSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::traits::input_parameter< std::string >::type source(sourceSEXP);
@@ -1112,7 +1112,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type cache_limit(cache_limitSEXP);
     Rcpp::traits::input_parameter< Rcpp::Function >::type compile_cb(compile_cbSEXP);
     Rcpp::traits::input_parameter< Rcpp::Function >::type loaded_paths(loaded_pathsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_build_module_artifact(source, flags, cache_dir, module_ext, version_file, plugin_abi, rebuild, cached_only, cache_limit, compile_cb, loaded_paths));
+    Rcpp::traits::input_parameter< std::string >::type compiler_file(compiler_fileSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_build_module_artifact(source, flags, cache_dir, module_ext, version_file, plugin_abi, rebuild, cached_only, cache_limit, compile_cb, loaded_paths, compiler_file));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -2352,7 +2353,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_create_batch_answered", (DL_FUNC) &_smkov_sm_create_batch_answered, 3},
     {"_smkov_sm_prepare_cpp", (DL_FUNC) &_smkov_sm_prepare_cpp, 7},
     {"_smkov_sm_solve_prepared", (DL_FUNC) &_smkov_sm_solve_prepared, 12},
-    {"_smkov_sm_build_module_artifact", (DL_FUNC) &_smkov_sm_build_module_artifact, 11},
+    {"_smkov_sm_build_module_artifact", (DL_FUNC) &_smkov_sm_build_module_artifact, 12},
     {"_smkov_sm_retained_module_count", (DL_FUNC) &_smkov_sm_retained_module_count, 1},
     {"_smkov_sm_load_runtime_symbols", (DL_FUNC) &_smkov_sm_load_runtime_symbols, 2},
     {"_smkov_sm_header_dependencies", (DL_FUNC) &_smkov_sm_header_dependencies, 2},

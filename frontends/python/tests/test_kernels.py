@@ -247,3 +247,69 @@ def test_solves_and_compilations_at_the_same_time(fresh, monkeypatch, same_resul
 def test_kernel_argument_is_checked():
     with pytest.raises(ValueError, match="kernel must be"):
         solve("fast")
+
+
+def test_compile_flags_probe_runs_once_under_concurrent_threads(monkeypatch):
+    import threading
+    import time
+
+    calls = 0
+    real_run = _kernels._run
+
+    def slow_probe(arguments):
+        nonlocal calls
+        calls += 1
+        time.sleep(0.01)
+        return True, ()
+
+    monkeypatch.setattr(_kernels, "_compiler", lambda: ["g++"])
+    monkeypatch.setattr(_kernels, "_run", slow_probe)
+    monkeypatch.setattr(
+        _kernels._core, "kernel_flags", lambda accepts: "-O2" if accepts(("-O2",)) else ""
+    )
+    for _ in range(5):
+        calls = 0
+        monkeypatch.setattr(_kernels, "_flags", None)
+        barrier = threading.Barrier(2)
+        out: list[str] = []
+
+        def worker(b=barrier, results=out):
+            b.wait()
+            results.append(_kernels._compile_flags())
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert calls == 1
+        assert len(out) == 2 and out[0] == out[1]
+    monkeypatch.setattr(_kernels, "_run", real_run)
+
+
+def test_corrupt_cached_kernel_recovers_with_single_rebuild(
+    fresh, monkeypatch, tmp_path, same_result
+):
+    expected = solve("compiled")
+    cache_dir = tmp_path / "cache"
+    cached = [
+        p
+        for p in cache_dir.iterdir()
+        if p.name.startswith("sm_") and p.suffix in {".so", ".dll", ".dylib"}
+    ]
+    assert len(cached) == 1
+    # Place a truncated artifact with the same filename in a fresh cache directory
+    # so the test works cleanly even on platforms that keep loaded DLLs locked.
+    corrupt_dir = tmp_path / "corrupt_cache"
+    corrupt_dir.mkdir()
+    corrupt_artifact = corrupt_dir / cached[0].name
+    corrupt_artifact.write_bytes(b"corrupt")
+    _kernels._core.forget_kernels()
+    with _kernels._lock:
+        _kernels._kernels.clear()
+    monkeypatch.setenv("SMKOV_CACHE_DIR", str(corrupt_dir))
+    rebuilt = solve("compiled")
+    same_result(rebuilt, expected)
+    assert corrupt_artifact.stat().st_size > 100
+    assert [kernel.state for kernel in smkov.kernels()] == ["ready"]
