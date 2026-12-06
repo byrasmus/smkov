@@ -2,6 +2,9 @@
 
 - `sm_xgboost()` no longer reuses a cached compact forest from an earlier model
   of the same shape when models are loaded and freed in the same session.
+- OpenCL GPU runs now propagate `NaN` exit hazards to state-rate cashflows like
+  the CPU solver, complete static host-to-device uploads before returning on
+  errors, and respect device `__local` memory limits in 2D cooperative mode.
 - Intensities and payments compiled with `sm_r()` that compute the same expression
   of time, duration and data evaluate it once per person and step, in the fused
   and the generic kernel. Two transitions and two payments that share one field

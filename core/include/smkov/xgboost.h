@@ -7,22 +7,23 @@
 
 namespace smkov::detail {
 
+inline constexpr double kXgbFloatMax = std::numeric_limits<float>::max();
+inline constexpr double kXgbOverflowLimit = kXgbFloatMax + 0x1p103;
+
 // XGBoost compares features and accumulates scores in single precision.
 inline float xgb_float(double value) {
-  constexpr double kFloatMax = std::numeric_limits<float>::max();
-  constexpr double kOverflowLimit = kFloatMax + 0x1p103;
   constexpr float kInf = std::numeric_limits<float>::infinity();
-  if (value >= kOverflowLimit) {
+  if (value >= kXgbOverflowLimit) {
     return kInf;
   }
-  if (value <= -kOverflowLimit) {
+  if (value <= -kXgbOverflowLimit) {
     return -kInf;
   }
-  if (value > kFloatMax) {
-    return kFloatMax;
+  if (value > kXgbFloatMax) {
+    return static_cast<float>(kXgbFloatMax);
   }
-  if (value < -kFloatMax) {
-    return -kFloatMax;
+  if (value < -kXgbFloatMax) {
+    return static_cast<float>(-kXgbFloatMax);
   }
   return static_cast<float>(value);
 }

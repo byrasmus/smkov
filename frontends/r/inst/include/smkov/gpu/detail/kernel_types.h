@@ -77,6 +77,7 @@ struct GeneratedKernel {
   Precision precision = Precision::Float64;
   int n_dens_states = 0;
   std::size_t local_dens_bytes = 0;
+  std::size_t static_local_bytes = 0;
   int max_red_channels = 1;
   int n_cohort_states = 0;
   int n_down_states = 0;

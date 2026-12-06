@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -122,6 +123,10 @@ inline std::size_t pack_xgboost_forest_ints(const double* par, std::size_t par_l
 }
 
 inline std::string xgboost_opencl_constants() {
+  char fmax_buf[64];
+  char flim_buf[64];
+  std::snprintf(fmax_buf, sizeof(fmax_buf), "%.17g", smkov::detail::kXgbFloatMax);
+  std::snprintf(flim_buf, sizeof(flim_buf), "%.17g", smkov::detail::kXgbOverflowLimit);
   return "#define SM_XGB_CODE_LEAF (" + std::to_string(smkov::xgboost::detail::kCodeLeaf) + ")\n" +
          "#define SM_XGB_CODE_TIME_MISS_LEFT (" +
          std::to_string(smkov::xgboost::detail::kCodeTimeMissLeft) + ")\n" +
@@ -130,7 +135,9 @@ inline std::string xgboost_opencl_constants() {
          "#define SM_XGB_CODE_DUR_MISS_LEFT (" +
          std::to_string(smkov::xgboost::detail::kCodeDurMissLeft) + ")\n" +
          "#define SM_XGB_CODE_DUR_MISS_RIGHT (" +
-         std::to_string(smkov::xgboost::detail::kCodeDurMissRight) + ")\n";
+         std::to_string(smkov::xgboost::detail::kCodeDurMissRight) + ")\n" +
+         "#define SM_XGB_FLOAT_MAX (" + std::string(fmax_buf) + ")\n" +
+         "#define SM_XGB_OVERFLOW_LIMIT (" + std::string(flim_buf) + ")\n";
 }
 
 inline const char* kXgboostOpenclHelpers = R"CL(
@@ -139,8 +146,8 @@ static float sm_xgb_float_cl(sm_real value) {
   return (float)value;
 #else
   const double v = (double)value;
-  const double mx = 3.4028234663852886e+38;
-  const double lim = mx + 1.0141204801825835e+31;
+  const double mx = SM_XGB_FLOAT_MAX;
+  const double lim = SM_XGB_OVERFLOW_LIMIT;
   if (v >= lim) return (float)INFINITY;
   if (v <= -lim) return (float)(-INFINITY);
   if (v > mx) return (float)mx;

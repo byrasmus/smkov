@@ -512,7 +512,9 @@ class Runner {
     if (check_hash && entry.content_bytes == bytes && entry.content_hash == h) {
       return true;  // Identical static read-only input already resident on GPU.
     }
-    const cl::cl_int st = cl::api().EnqueueWriteBuffer(rt.queue.get(), out_buf, 0, 0, bytes, data,
+    // Blocking write (CL_TRUE) ensures host staging buffers stay valid until DMA completes
+    // and content_hash is recorded only after the device buffer holds the uploaded bytes.
+    const cl::cl_int st = cl::api().EnqueueWriteBuffer(rt.queue.get(), out_buf, 1, 0, bytes, data,
                                                        0, nullptr, nullptr);
     if (st != cl::kSuccess) {
       entry.content_hash = 0;

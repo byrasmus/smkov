@@ -48,7 +48,9 @@ inline void emit_neumaier_add(std::ostream& out, const char* indent, const char*
 // Cooperative, or Cohort-Parallel) in strict FP64 or opt-in FP32. Generating
 // only the selected entry point minimizes driver JIT compilation time.
 inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode requested_mode,
-                                              Precision prec, const KernelFactorData& tables) {
+                                              Precision prec, const KernelFactorData& tables,
+                                              std::size_t local_mem_bytes = 65536u,
+                                              std::size_t min_local_sz = 32u) {
   GeneratedKernel gk;
   gk.precision = prec;
 
@@ -985,9 +987,15 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
     const std::size_t dens_local_need = 2u *
                                         static_cast<std::size_t>(std::max(1, gk.n_dens_states)) *
                                         static_cast<std::size_t>(Wt) * elem_bytes;
-    // Keep density ping-pong in __local SRAM whenever it fits within 20 KiB
-    // (eliminates global VRAM traffic and global fences while preserving >= 2 WG/SM).
-    const bool use_local_dens = (gk.n_dens_states > 0 && dens_local_need <= 20480u);
+    gk.static_local_bytes = static_local_mem_2d_bytes(S, NT, has_dur_tasks, elem_bytes);
+    const std::size_t min_red_bytes = std::max<std::size_t>(1u, min_local_sz) *
+                                      static_cast<std::size_t>(std::max(1, gk.max_red_channels)) *
+                                      elem_bytes;
+    const std::size_t dens_cap =
+        local_dens_budget_2d_bytes(local_mem_bytes, gk.static_local_bytes, min_red_bytes);
+    // Keep density ping-pong in __local SRAM whenever it fits within device local
+    // memory (capped at 20 KiB to preserve >= 2 WG/SM).
+    const bool use_local_dens = (gk.n_dens_states > 0 && dens_local_need <= dens_cap);
     if (use_local_dens) {
       gk.local_dens_bytes = dens_local_need;
       os << "  (void)dens;\n"
@@ -1752,12 +1760,15 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
 
 inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode requested_mode,
                                               Precision prec = Precision::Float64,
-                                              const IrRegistry* reg = &global_ir_registry()) {
+                                              const IrRegistry* reg = &global_ir_registry(),
+                                              std::size_t local_mem_bytes = 65536u,
+                                              std::size_t min_local_sz = 32u) {
   detail::KernelFactorData tables;
   std::string reason;
   if (!detail::collect_kernel_factors(s, reg, tables, reason))
     smkov::fail("OpenCL kernel generation failed: %s", reason.c_str());
-  return detail::generate_opencl_kernel(s, requested_mode, prec, tables);
+  return detail::generate_opencl_kernel(s, requested_mode, prec, tables, local_mem_bytes,
+                                        min_local_sz);
 }
 
 }  // namespace gpu
