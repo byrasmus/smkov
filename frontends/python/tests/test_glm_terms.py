@@ -335,3 +335,17 @@ def test_terms_are_checked():
         two.predict({"pair": np.ones((3, 2))}, scale="mean")
     with pytest.raises(ValueError, match="offset is not part"):
         two.predict({"pair": np.ones((3, 2))}, scale="terms", offset=np.ones(3))
+
+
+def test_spline_threads_forwarded_to_core_in_fit_and_predict(monkeypatch):
+    seen: list[int] = []
+    real_spline_basis = smkov._terms._core.spline_basis
+
+    def spy_spline_basis(*args, **kwargs):
+        seen.append(args[-1] if len(args) >= 6 else kwargs["threads"])
+        return real_spline_basis(*args, **kwargs)
+
+    monkeypatch.setattr(smkov._terms._core, "spline_basis", spy_spline_basis)
+    fit = smkov.glm(EVENTS, {"age": smkov.Spline(AGE, df=4)}, threads=1)
+    fit.predict({"age": AGE}, threads=1)
+    assert seen == [1, 1]

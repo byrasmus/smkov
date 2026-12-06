@@ -176,7 +176,9 @@ class GLMFit:
         if standard_errors:
             self._check_unpenalised()
         threads = _core.default_threads() if threads is None else threads
-        known = tuple(term.encode(_design.require(terms, term.name)) for term in self._terms)
+        known = tuple(
+            term.encode(_design.require(terms, term.name), threads=threads) for term in self._terms
+        )
         rows = _design.row_count(known)
         design = _design.build(known, self._interactions, self._intercept, rows, threads)
         estimates = np.asarray(list(self.coefficients.values()), dtype=np.float64)
@@ -254,7 +256,7 @@ def glm(
     intercept: bool = True,
     weights: Any = None,
     offset: Any = None,
-    var_power: float = 1.5,
+    var_power: float | None = None,
     theta: float | None = None,
     alpha: float = 0.0,
     penalty: float = 0.0,
@@ -300,6 +302,11 @@ def glm(
     family = family.lower()
     if family not in DEFAULT_LINKS:
         raise ValueError(f"family must be one of {', '.join(DEFAULT_LINKS)}, got {family!r}.")
+    if var_power is not None and family != "tweedie":
+        raise ValueError(f"var_power is only used with family='tweedie', got family={family!r}.")
+    if theta is not None and family != "negbin":
+        raise ValueError(f"theta is only used with family='negbin', got family={family!r}.")
+    resolved_var_power = 1.5 if var_power is None else float(var_power)
     if device not in ("auto", "cpu", "gpu"):
         raise ValueError(f"device must be 'auto', 'cpu' or 'gpu', got {device!r}.")
     if device == "gpu" and family == "negbin" and theta is None:
@@ -309,7 +316,9 @@ def glm(
         link = f"mu^{power!r}"
     threads = _core.default_threads() if threads is None else threads
     response = numbers(y, "y")
-    known = tuple(make_term(name, values, len(response)) for name, values in terms.items())
+    known = tuple(
+        make_term(name, values, len(response), threads=threads) for name, values in terms.items()
+    )
     products = _design.check_interactions(known, interactions)
     design = _design.build(known, products, intercept, len(response), threads)
     estimate_theta = family == "negbin" and theta is None
@@ -318,7 +327,7 @@ def glm(
         response,
         None if weights is None else numbers(weights, "weights", len(response)),
         None if offset is None else numbers(offset, "offset", len(response)),
-        (family, link, var_power, theta, estimate_theta),
+        (family, link, resolved_var_power, theta, estimate_theta),
         (
             max_iterations,
             tolerance,
@@ -341,7 +350,7 @@ def glm(
         _interactions=products,
         _intercept=intercept,
         _penalised=penalty > 0,
-        _native_family=(family, link, var_power, theta, False),
+        _native_family=(family, link, resolved_var_power, theta, False),
         _decomposition=(
             np.frombuffer(fit["r_matrix"], dtype=np.float64),
             fit["pivot"],

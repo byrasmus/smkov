@@ -95,7 +95,7 @@ class Term:
     basis: np.ndarray = field(repr=False)
     data: tuple[np.ndarray, ...] | None = field(repr=False)
 
-    def encode(self, values: Any) -> Term:
+    def encode(self, values: Any, *, threads: int | None = None) -> Term:
         """This term for other observations."""
         raise NotImplementedError
 
@@ -113,7 +113,7 @@ class Term:
 
 
 class Number(Term):
-    def encode(self, values: Any) -> Term:
+    def encode(self, values: Any, *, threads: int | None = None) -> Term:
         return replace(self, data=(numbers(values, self.name),))
 
     def evaluate(self, value: Any) -> tuple[Any, tuple[Any, ...]]:
@@ -123,7 +123,7 @@ class Number(Term):
 class Columns(Term):
     """Several numbers per observation, in the last axis of the values."""
 
-    def encode(self, values: Any) -> Term:
+    def encode(self, values: Any, *, threads: int | None = None) -> Term:
         array = np.asarray(values)
         if array.ndim != 2 or array.shape[1] != len(self.columns):
             raise ValueError(
@@ -143,9 +143,10 @@ class SplineTerm(Term):
     breaks: np.ndarray = field(repr=False)
     pivots: np.ndarray = field(repr=False)
 
-    def encode(self, values: Any) -> Term:
+    def encode(self, values: Any, *, threads: int | None = None) -> Term:
         x = numbers(values, self.name)
-        basis = np.frombuffer(_core.spline_basis(x, *self.shape, _core.default_threads()))
+        n_threads = _core.default_threads() if threads is None else threads
+        basis = np.frombuffer(_core.spline_basis(x, *self.shape, n_threads))
         return replace(self, data=tuple(basis.reshape(len(self.columns), len(x))))
 
     def evaluate(self, value: Any) -> tuple[Any, tuple[Any, ...]]:
@@ -185,7 +186,7 @@ class FactorTerm(Term):
             )
         return np.asarray([codes[item] for item in items], dtype=np.int32)
 
-    def encode(self, values: Any) -> Term:
+    def encode(self, values: Any, *, threads: int | None = None) -> Term:
         return replace(self, data=(self.codes(values),))
 
     def evaluate(self, value: Any) -> tuple[Any, tuple[Any, ...]]:
@@ -222,10 +223,10 @@ class BinsTerm(FactorTerm):
         return np.concatenate([outside, basis, outside])
 
 
-def make_term(name: str, values: Any, rows: int) -> Term:
+def make_term(name: str, values: Any, rows: int, *, threads: int | None = None) -> Term:
     """A term of the data that the model is fitted to."""
     if isinstance(values, Spline):
-        term = _make_spline(name, values)
+        term = _make_spline(name, values, threads=threads)
     elif isinstance(values, Bins):
         term = _make_bins(name, values)
     else:
@@ -289,7 +290,7 @@ def _make_bins(name: str, bins: Bins) -> Term:
     return replace(term, basis=term._extended(basis)).encode(bins.values)
 
 
-def _make_spline(name: str, spline: Spline) -> Term:
+def _make_spline(name: str, spline: Spline, *, threads: int | None = None) -> Term:
     x = numbers(spline.values, name)
     degree, natural = int(spline.degree), bool(spline.natural)
     if degree < 1 or (natural and degree != 3):
@@ -335,7 +336,7 @@ def _make_spline(name: str, spline: Spline) -> Term:
         shape,
         np.frombuffer(breaks),
         np.asarray([pivot for pivot, _ in pieces]),
-    ).encode(x)
+    ).encode(x, threads=threads)
 
 
 def contribution(terms: Sequence[Term], estimates: np.ndarray, values: Sequence[Any]) -> jax.Array:

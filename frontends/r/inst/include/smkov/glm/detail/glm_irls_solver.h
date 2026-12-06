@@ -786,8 +786,10 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
           break;
         }
       }
+      if (!try_valid || !std::isfinite(try_raw_dev)) {
+        boundary = true;
+      }
       step_scale *= 0.5;
-      boundary = true;
     }
 
     // If iteration 1 from mustart failed to produce a valid iterate (common on
@@ -1555,10 +1557,14 @@ inline FitResult fit_glm(const DesignMatrix& dm, const double* y, const double* 
         detail::fit_glm_fixed_family(rows, pois_spec, init_opt, rows.compression_deviance);
 
     FamilySpec nb_spec = spec;
-    nb_spec.theta =
+    detail::NbThetaEstimate th_est =
         detail::estimate_nb_theta(y, cur.fitted_values.data(), prior_weights, dm.n_rows, 0.0);
+    nb_spec.theta = th_est.theta;
     double prev_theta = nb_spec.theta;
-    for (int outer = 0; outer < 10; ++outer) {
+    bool outer_converged = false;
+    bool theta_converged = th_est.converged;
+
+    auto fit_at_theta = [&](const FamilySpec& fam_spec) {
       FitOptions nb_opt = opt;
       nb_opt.keep_fitted = true;
       nb_opt.compute_aic = false;
@@ -1569,17 +1575,32 @@ inline FitResult fit_glm(const DesignMatrix& dm, const double* y, const double* 
                 ? cur.coefficients[static_cast<std::size_t>(j)]
                 : 0.0;
       }
-      cur = detail::fit_glm_fixed_family(rows, nb_spec, nb_opt, 0.0);
-      const double next_theta = detail::estimate_nb_theta(y, cur.fitted_values.data(),
-                                                          prior_weights, dm.n_rows, nb_spec.theta);
+      return detail::fit_glm_fixed_family(rows, fam_spec, nb_opt, 0.0);
+    };
+
+    for (int outer = 0; outer < 10; ++outer) {
+      cur = fit_at_theta(nb_spec);
+      th_est = detail::estimate_nb_theta(y, cur.fitted_values.data(), prior_weights, dm.n_rows,
+                                         nb_spec.theta);
+      theta_converged = th_est.converged;
+      const double next_theta = th_est.theta;
       const double rel = std::fabs(next_theta - prev_theta) / std::max(1.0, prev_theta);
-      nb_spec.theta = next_theta;
-      prev_theta = next_theta;
       if (rel < 1e-6) {
+        outer_converged = true;
+        if (next_theta != nb_spec.theta) {
+          nb_spec.theta = next_theta;
+          cur = fit_at_theta(nb_spec);
+        }
         break;
       }
+      nb_spec.theta = next_theta;
+      prev_theta = next_theta;
+    }
+    if (!outer_converged) {
+      cur = fit_at_theta(nb_spec);
     }
     cur.theta = nb_spec.theta;
+    cur.converged = cur.converged && outer_converged && theta_converged;
     if (opt.compute_aic) {
       cur.aic = detail::compute_nb_profile_aic(nb_spec.theta, y, cur.fitted_values.data(),
                                                prior_weights, dm.n_rows, cur.rank);

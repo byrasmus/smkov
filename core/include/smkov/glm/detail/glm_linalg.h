@@ -947,10 +947,23 @@ inline void solve_elastic_net_cd(const double* h_mat, const double* g_vec, const
       }
       const double h_jj = h_sym[static_cast<std::size_t>(j) * p + j];
       const double denom = h_jj + l2_pen[j];
+      const double old_b = b[static_cast<std::size_t>(j)];
       if (denom <= 1e-30) {
+        if (l1_pen[j] > 0.0) {
+          const double z = h_jj * old_b - r_vec[static_cast<std::size_t>(j)];
+          if (std::fabs(z) <= l1_pen[j]) {
+            if (old_b != 0.0) {
+              b[static_cast<std::size_t>(j)] = 0.0;
+              const double* col_j = h_sym.data() + static_cast<std::size_t>(j) * p;
+              for (int i = 0; i < p; ++i) {
+                r_vec[static_cast<std::size_t>(i)] -= col_j[i] * old_b;
+              }
+            }
+            active[static_cast<std::size_t>(j)] = 0;
+          }
+        }
         continue;
       }
-      const double old_b = b[static_cast<std::size_t>(j)];
       // Partial derivative w.r.t. b_j excluding diagonal term h_jj * b_j:
       // grad_j = r_vec[j] + l2[j] * old_b => z = h_jj * old_b - r_vec[j]
       const double z = h_jj * old_b - r_vec[static_cast<std::size_t>(j)];

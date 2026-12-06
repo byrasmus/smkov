@@ -310,6 +310,10 @@ def test_input_is_checked():
         smkov.glm(ETA, {"sex": ["male"] * ROWS})
     with pytest.raises(ValueError, match="family must be one of"):
         smkov.glm(ETA, TERMS, "normal")
+    with pytest.raises(ValueError, match="var_power is only valid for family='tweedie'"):
+        smkov.glm(ETA, {"age": AGE}, "gaussian", var_power=2.0)
+    with pytest.raises(ValueError, match="theta is only valid for family='negbin'"):
+        smkov.glm(EXPOSURE.round(), {"age": AGE}, "poisson", theta=2.0)
     with pytest.raises(ValueError, match="two or more different terms"):
         smkov.glm(ETA, TERMS, interactions=["age"])
     with pytest.raises(ValueError, match="'height'"):

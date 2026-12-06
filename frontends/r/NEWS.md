@@ -1,5 +1,12 @@
 # smkov (development version)
 
+- `sm_glm()` now sets `boundary = TRUE` only on domain violations or non-finite
+  trial deviances (not on finite deviance overshoots during step-halving),
+  zeroes zero-curvature columns under pure L1 penalty from nonzero starting
+  values, safeguards negative binomial `theta` estimation with a bounded 1D
+  fallback when Newton encounters non-concave steps, and keeps reported
+  negative binomial `coefficients`, `deviance`, `theta`, `aic`, and `converged`
+  mutually consistent.
 - External C++ code generated for `sm_r()` (such as `sm_precompile()` and
   `options(smkov.ir_jit = "off")`) now preserves R's three-valued `NaN`
   semantics for comparisons, logical operators, and `ifelse()` (including lazy

@@ -967,9 +967,18 @@ inline double trigamma_approx(double x) {
   return result;
 }
 
-// Profile MLE for negative binomial theta given fixed mu (Newton on log(theta)).
-inline double estimate_nb_theta(const double* y, const double* mu, const double* pw, std::size_t n,
-                                double init_theta) {
+struct NbThetaEstimate {
+  double theta = 1.0;
+  bool converged = false;
+};
+
+// Profile MLE for negative binomial theta given fixed mu (safeguarded Newton
+// with bounded 1D log-grid + golden-section fallback on non-concave steps).
+inline NbThetaEstimate estimate_nb_theta(const double* y, const double* mu, const double* pw,
+                                         std::size_t n, double init_theta) {
+  constexpr double kMinTheta = 1e-6;
+  constexpr double kMaxTheta = 1e6;
+
   double sum_w = 0.0;
   double sum_mom = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
@@ -983,14 +992,12 @@ inline double estimate_nb_theta(const double* y, const double* mu, const double*
     sum_mom += w * ((diff * diff) / m - 1.0) / m;
   }
   double theta = init_theta > 0.0 ? init_theta : (sum_mom > 0.0 ? sum_w / sum_mom : 10.0);
-  theta = std::min(1e6, std::max(1e-4, theta));
+  theta = std::min(kMaxTheta, std::max(1e-4, theta));
 
-  for (int iter = 0; iter < 25; ++iter) {
-    double score = 0.0;
-    double info = 0.0;
-    const double dg_th = digamma_approx(theta);
-    const double tg_th = trigamma_approx(theta);
-    const double log_th = std::log(theta);
+  auto profile_ll = [&](double th) -> double {
+    const double log_th = std::log(th);
+    const double lg_th = std::lgamma(th);
+    double total = 0.0;
     for (std::size_t i = 0; i < n; ++i) {
       const double w = pw != nullptr ? pw[i] : 1.0;
       if (w <= 0.0) {
@@ -998,12 +1005,38 @@ inline double estimate_nb_theta(const double* y, const double* mu, const double*
       }
       const double m = std::max(mu[i], kMachEps);
       const double yi = y[i];
-      const double m_th = m + theta;
-      score += w * (digamma_approx(yi + theta) - dg_th + log_th + 1.0 - std::log(m_th) -
-                    (yi + theta) / m_th);
-      info += w * (tg_th - trigamma_approx(yi + theta) - 1.0 / theta + 2.0 / m_th -
-                   (yi + theta) / (m_th * m_th));
+      total += w * (std::lgamma(yi + th) - lg_th + th * log_th - (yi + th) * std::log(m + th));
     }
+    return total;
+  };
+
+  auto score_and_info = [&](double th, double& score, double& info) {
+    score = 0.0;
+    info = 0.0;
+    const double dg_th = digamma_approx(th);
+    const double tg_th = trigamma_approx(th);
+    const double log_th = std::log(th);
+    for (std::size_t i = 0; i < n; ++i) {
+      const double w = pw != nullptr ? pw[i] : 1.0;
+      if (w <= 0.0) {
+        continue;
+      }
+      const double m = std::max(mu[i], kMachEps);
+      const double yi = y[i];
+      const double m_th = m + th;
+      score +=
+          w * (digamma_approx(yi + th) - dg_th + log_th + 1.0 - std::log(m_th) - (yi + th) / m_th);
+      info += w * (tg_th - trigamma_approx(yi + th) - 1.0 / th + 2.0 / m_th -
+                   (yi + th) / (m_th * m_th));
+    }
+  };
+
+  double cur_ll = profile_ll(theta);
+  bool need_fallback = true;
+  for (int iter = 0; iter < 25; ++iter) {
+    double score = 0.0;
+    double info = 0.0;
+    score_and_info(theta, score, info);
     if (!std::isfinite(score) || !std::isfinite(info) || info <= 1e-16) {
       break;
     }
@@ -1011,14 +1044,74 @@ inline double estimate_nb_theta(const double* y, const double* mu, const double*
     if (std::fabs(delta) > 0.5 * theta) {
       delta = (delta > 0.0 ? 0.5 : -0.5) * theta;
     }
-    const double next_theta = std::min(1e6, std::max(1e-6, theta + delta));
+    const double next_theta = std::min(kMaxTheta, std::max(kMinTheta, theta + delta));
+    const double next_ll = profile_ll(next_theta);
+    if (!std::isfinite(next_ll) || next_ll < cur_ll - 1e-10 * (1.0 + std::fabs(cur_ll))) {
+      break;
+    }
     const double rel = std::fabs(next_theta - theta) / std::max(1.0, theta);
     theta = next_theta;
+    cur_ll = next_ll;
     if (rel < 1e-8) {
+      if (theta > kMinTheta * 1.01 && theta < kMaxTheta * 0.99) {
+        need_fallback = false;
+      }
       break;
     }
   }
-  return theta;
+
+  if (!need_fallback) {
+    return {theta, true};
+  }
+
+  // Bounded 1D search on log(theta) in [log(kMinTheta), log(kMaxTheta)].
+  const double u_lo = std::log(kMinTheta);
+  const double u_hi = std::log(kMaxTheta);
+  constexpr int kGrid = 25;
+  double grid_u[kGrid + 1];
+  double grid_ll[kGrid + 1];
+  for (int k = 0; k < kGrid; ++k) {
+    grid_u[k] = u_lo + (u_hi - u_lo) * static_cast<double>(k) / static_cast<double>(kGrid - 1);
+    grid_ll[k] = profile_ll(std::exp(grid_u[k]));
+  }
+  int best_k = 0;
+  double best_ll = grid_ll[0];
+  for (int k = 1; k < kGrid; ++k) {
+    if (std::isfinite(grid_ll[k]) && (!std::isfinite(best_ll) || grid_ll[k] > best_ll)) {
+      best_ll = grid_ll[k];
+      best_k = k;
+    }
+  }
+  double a = grid_u[std::max(0, best_k - 1)];
+  double b = grid_u[std::min(kGrid - 1, best_k + 1)];
+  constexpr double kPhi = 0.6180339887498948482;
+  double c = b - kPhi * (b - a);
+  double d = a + kPhi * (b - a);
+  double fc = profile_ll(std::exp(c));
+  double fd = profile_ll(std::exp(d));
+  for (int iter = 0; iter < 64 && (b - a) > 1e-9; ++iter) {
+    if (fc < fd) {
+      a = c;
+      c = d;
+      fc = fd;
+      d = a + kPhi * (b - a);
+      fd = profile_ll(std::exp(d));
+    } else {
+      b = d;
+      d = c;
+      fd = fc;
+      c = b - kPhi * (b - a);
+      fc = profile_ll(std::exp(c));
+    }
+  }
+  const double u_best = 0.5 * (a + b);
+  double th_best = std::min(kMaxTheta, std::max(kMinTheta, std::exp(u_best)));
+  const double ll_best = profile_ll(th_best);
+  if (std::isfinite(cur_ll) && (!std::isfinite(ll_best) || cur_ll > ll_best)) {
+    th_best = theta;
+  }
+  const bool interior = th_best > kMinTheta * 1.01 && th_best < kMaxTheta * 0.99;
+  return {th_best, interior && std::isfinite(profile_ll(th_best))};
 }
 
 }  // namespace detail
