@@ -52,10 +52,15 @@ struct GlmBufferPool {
 
 inline bool ensure_glm_buffer(cl::cl_handle context, GlmBufferSlot& slot, cl::cl_ulong flags,
                               std::size_t bytes) {
+  constexpr std::size_t kShrinkMinBytes = 32ULL << 20;
   const std::size_t need = std::max<std::size_t>(bytes, sizeof(double));
-  if (slot.buf && slot.flags == flags && slot.bytes >= need) {
+  const bool oversized = (slot.bytes > kShrinkMinBytes && slot.bytes > need * 4u);
+  if (slot.buf && slot.flags == flags && slot.bytes >= need && !oversized) {
     return true;
   }
+  // Release old buffer before allocating so growth or shrink never doubles VRAM.
+  slot.buf.reset();
+  slot.bytes = 0;
   cl::cl_int err = cl::kSuccess;
   cl::ScopedBuffer fresh(cl::api().CreateBuffer(context, flags, need, nullptr, &err));
   if (!fresh || err != cl::kSuccess) {

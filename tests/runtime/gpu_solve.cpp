@@ -2279,6 +2279,29 @@ int main() {
     }
     std::printf("[PASS] GPU GLM shared constants/enums clamp-boundary parity.\n");
   }
+  {
+    // GlmBufferPool shrink rule: oversized (>32 MiB and >4x need) buffers shrink cleanly.
+    const auto& devs = runner.devices();
+    assert_true(!devs.empty(), "At least one GPU device for GLM buffer shrink test");
+    auto* st = smkov::gpu::detail::glm_cl_cache().get_or_init(devs[0]);
+    assert_true(st != nullptr && st->ok, "GLM OpenCL state initialized for shrink test");
+    smkov::gpu::detail::GlmBufferSlot slot;
+    const std::size_t big = 40ULL << 20;
+    const std::size_t small = 1ULL << 20;
+    assert_true(smkov::gpu::detail::ensure_glm_buffer(st->context.get(), slot,
+                                                      smkov::gpu::cl::kMemReadOnly, big) &&
+                    slot.bytes == big,
+                "ensure_glm_buffer allocates 40 MiB buffer");
+    assert_true(smkov::gpu::detail::ensure_glm_buffer(st->context.get(), slot,
+                                                      smkov::gpu::cl::kMemReadOnly, 16ULL << 20) &&
+                    slot.bytes == big,
+                "ensure_glm_buffer keeps 40 MiB buffer when <= 4x need");
+    assert_true(smkov::gpu::detail::ensure_glm_buffer(st->context.get(), slot,
+                                                      smkov::gpu::cl::kMemReadOnly, small) &&
+                    slot.bytes == small,
+                "ensure_glm_buffer shrinks >32 MiB buffer when >4x need");
+    std::printf("[PASS] GPU GLM buffer pool shrink rule.\n");
+  }
   std::printf("[ALL PASS] smkov GPU backend verified.\n");
   return 0;
 }
