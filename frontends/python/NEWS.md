@@ -12,7 +12,9 @@ First release of the Python package.
 - Rates and payments that compute the same expression of time, duration and person
   evaluate it once per person and step, in the compiled and the generic kernel.
 - `smkov.glm()` fits generalised linear models for intensities, with `Factor`, `Bins`
-  and `Spline` terms, weights and offsets.
+  and `Spline` terms, weights and offsets, exact power-of-2 column scaling for extreme
+  predictor magnitudes, left-to-right QR aliasing, and `aic = inf` for non-integer
+  Poisson responses.
 - `smkov.export_rate()` and `smkov.read_rate()` exchange fitted GLMs and single-output
   networks with R, C++ and C. `smkov.export_torch_rate()` writes a PyTorch network.
   `smkov.read_xgboost()` reads the JSON model file of an XGBoost booster.

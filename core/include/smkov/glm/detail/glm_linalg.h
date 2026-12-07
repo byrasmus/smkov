@@ -34,6 +34,7 @@ struct PivotedCholResult {
   std::vector<int> pivot;
   bool needed_damping = false;
   bool used_svd_fallback = false;
+  bool had_nonfinite = false;
   // Equilibrated conditioning diagnostics populated by pivoted_cholesky() at zero cost:
   // used by run_irls_driver() to detect when normal equations H = X^T W X lose digits
   // and switch to streaming Tall-Skinny QR (kappa(X) instead of kappa(X)^2).
@@ -322,10 +323,11 @@ inline int solve_symmetric_svd(const double* h_mat, const double* rhs, int p, do
   if (max_diag <= 0.0 || !std::isfinite(max_diag)) {
     return 0;
   }
-  const double abs_zero_thresh = max_diag * 1e-30;
+  // Equilibrate each positive diagonal column independently so extreme scale
+  // differences across columns never mask valid smaller-scale predictors.
   for (int j = 0; j < p; ++j) {
     const double d = h_mat[static_cast<std::size_t>(j) * pp + j];
-    if (d > abs_zero_thresh && std::isfinite(d)) {
+    if (d > 0.0 && std::isfinite(d)) {
       scale[static_cast<std::size_t>(j)] = std::sqrt(d);
     }
   }
@@ -344,7 +346,7 @@ inline int solve_symmetric_svd(const double* h_mat, const double* rhs, int p, do
       if (sj <= 0.0) {
         continue;
       }
-      const double val = h_mat[static_cast<std::size_t>(i) * pp + j] / (si * sj);
+      const double val = (h_mat[static_cast<std::size_t>(i) * pp + j] / si) / sj;
       a_mat[static_cast<std::size_t>(i) * pp + j] = val;
       a_mat[static_cast<std::size_t>(j) * pp + i] = val;
     }
@@ -521,26 +523,28 @@ inline PivotedCholResult pivoted_cholesky(const double* h_mat, int p, double tol
     return res;
   }
 
-  // Diagonal equilibration scales: s[j] = sqrt(H_jj) when H_jj > 0.
+  // Diagonal equilibration scales: s[j] = sqrt(H_jj) independently per column so
+  // extreme cross-column scales never drop valid predictors. Any non-finite Gram
+  // entry flags `had_nonfinite` so the driver switches to TSQR.
   std::vector<double> scale(static_cast<std::size_t>(p), 0.0);
   double max_diag = 0.0;
-  for (int j = 0; j < p; ++j) {
-    const double d = h_mat[static_cast<std::size_t>(j) * p + j] + ridge_add;
-    if (d > max_diag) {
-      max_diag = d;
-    }
-  }
-  if (max_diag <= 0.0 || !std::isfinite(max_diag)) {
-    return res;
-  }
-  const double abs_zero_thresh = max_diag * 1e-30;
   int n_nonzero = 0;
   for (int j = 0; j < p; ++j) {
     const double d = h_mat[static_cast<std::size_t>(j) * p + j] + ridge_add;
-    if (d > abs_zero_thresh && std::isfinite(d)) {
+    if (!std::isfinite(d)) {
+      res.had_nonfinite = true;
+      return res;
+    }
+    if (d > max_diag) {
+      max_diag = d;
+    }
+    if (d > 0.0) {
       scale[static_cast<std::size_t>(j)] = std::sqrt(d);
       ++n_nonzero;
     }
+  }
+  if (max_diag <= 0.0) {
+    return res;
   }
   res.n_nonzero_cols = n_nonzero;
 
@@ -559,7 +563,12 @@ inline PivotedCholResult pivoted_cholesky(const double* h_mat, int p, double tol
       if (sj <= 0.0) {
         continue;
       }
-      const double val = h_mat[static_cast<std::size_t>(i) * p + j] / (si * sj);
+      const double raw = h_mat[static_cast<std::size_t>(i) * p + j];
+      const double val = (raw / si) / sj;
+      if (!std::isfinite(val)) {
+        res.had_nonfinite = true;
+        return res;
+      }
       a_mat[static_cast<std::size_t>(i) * p + j] = val;
       a_mat[static_cast<std::size_t>(j) * p + i] = val;
     }
@@ -753,54 +762,78 @@ inline void uncentre_r_factor(PivotedCholResult& chol, int intercept_col,
     }
   }
 
-  // Householder QR with column pivoting within the leading r active columns.
-  std::vector<double> col_norm2(rr, 0.0);
-  for (int k = 0; k < r; ++k) {
+  // Overflow-safe column 2-norm helper for Householder QR uncentring.
+  auto col_norm = [&](int row_beg, int col_idx) -> double {
+    double max_a = 0.0;
+    for (int i = row_beg; i < r; ++i) {
+      const double a = std::fabs(m_mat[static_cast<std::size_t>(i) * pp + col_idx]);
+      if (a > max_a) {
+        max_a = a;
+      }
+    }
+    if (!(max_a > 0.0)) {
+      return 0.0;
+    }
+    const double inv_m = 1.0 / max_a;
     double s = 0.0;
-    for (int i = 0; i < r; ++i) {
-      const double v = m_mat[static_cast<std::size_t>(i) * pp + k];
+    for (int i = row_beg; i < r; ++i) {
+      const double v = m_mat[static_cast<std::size_t>(i) * pp + col_idx] * inv_m;
       s += v * v;
     }
-    col_norm2[static_cast<std::size_t>(k)] = s;
+    return max_a * std::sqrt(s);
+  };
+
+  // Householder QR with column pivoting within the leading r active columns.
+  std::vector<double> col_nrm(rr, 0.0);
+  for (int k = 0; k < r; ++k) {
+    col_nrm[static_cast<std::size_t>(k)] = col_norm(0, k);
   }
 
   std::vector<double> house_v(rr, 0.0);
   for (int k = 0; k < r; ++k) {
     int best = k;
-    double best_n2 = col_norm2[static_cast<std::size_t>(k)];
+    double best_n = col_nrm[static_cast<std::size_t>(k)];
     for (int j = k + 1; j < r; ++j) {
-      if (col_norm2[static_cast<std::size_t>(j)] > best_n2) {
-        best_n2 = col_norm2[static_cast<std::size_t>(j)];
+      if (col_nrm[static_cast<std::size_t>(j)] > best_n) {
+        best_n = col_nrm[static_cast<std::size_t>(j)];
         best = j;
       }
     }
     if (best != k) {
       std::swap(chol.pivot[static_cast<std::size_t>(k)],
                 chol.pivot[static_cast<std::size_t>(best)]);
-      std::swap(col_norm2[static_cast<std::size_t>(k)], col_norm2[static_cast<std::size_t>(best)]);
+      std::swap(col_nrm[static_cast<std::size_t>(k)], col_nrm[static_cast<std::size_t>(best)]);
       for (int i = 0; i < r; ++i) {
         std::swap(m_mat[static_cast<std::size_t>(i) * pp + k],
                   m_mat[static_cast<std::size_t>(i) * pp + best]);
       }
     }
 
-    double norm_x2 = 0.0;
+    double max_a = 0.0;
     for (int i = k; i < r; ++i) {
-      const double v = m_mat[static_cast<std::size_t>(i) * pp + k];
-      norm_x2 += v * v;
+      const double a = std::fabs(m_mat[static_cast<std::size_t>(i) * pp + k]);
+      if (a > max_a) {
+        max_a = a;
+      }
     }
-    if (norm_x2 <= 0.0) {
+    if (!(max_a > 0.0)) {
       continue;
     }
-    const double norm_x = std::sqrt(norm_x2);
-    const double x0 = m_mat[static_cast<std::size_t>(k) * pp + k];
+    const double inv_m = 1.0 / max_a;
+    double scaled_n2 = 0.0;
+    for (int i = k; i < r; ++i) {
+      const double v = m_mat[static_cast<std::size_t>(i) * pp + k] * inv_m;
+      scaled_n2 += v * v;
+    }
+    const double norm_x = std::sqrt(scaled_n2);
+    const double x0 = m_mat[static_cast<std::size_t>(k) * pp + k] * inv_m;
     // Choose sign so R[k, k] >= 0 while avoiding cancellation in v0 = x0 - sign * norm_x.
     const double alpha = (x0 >= 0.0) ? -norm_x : norm_x;
     const double v0 = x0 - alpha;
     double v_norm2 = v0 * v0;
     house_v[static_cast<std::size_t>(k)] = v0;
     for (int i = k + 1; i < r; ++i) {
-      const double vi = m_mat[static_cast<std::size_t>(i) * pp + k];
+      const double vi = m_mat[static_cast<std::size_t>(i) * pp + k] * inv_m;
       house_v[static_cast<std::size_t>(i)] = vi;
       v_norm2 += vi * vi;
     }
@@ -829,12 +862,7 @@ inline void uncentre_r_factor(PivotedCholResult& chol, int intercept_col,
     }
     // Recompute trailing column norms cleanly (avoids cancellation drift).
     for (int j = k + 1; j < r; ++j) {
-      double s = 0.0;
-      for (int i = k + 1; i < r; ++i) {
-        const double v = m_mat[static_cast<std::size_t>(i) * pp + j];
-        s += v * v;
-      }
-      col_norm2[static_cast<std::size_t>(j)] = s;
+      col_nrm[static_cast<std::size_t>(j)] = col_norm(k + 1, j);
     }
   }
 
