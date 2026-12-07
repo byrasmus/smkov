@@ -249,37 +249,6 @@ SM_INLINE void row_simd(const Eval& f, double t, const double* d, int n, double*
       out[k + i] = ob[i];
   }
 }
-
-// Same as row_simd, but passes the row's constant clock time `t` as a scalar
-// `double` instead of broadcasting it to a SIMD pack, allowing the compiler to
-// hoist time- and covariate-only subexpressions out of the duration loop.
-template <int W, bool FixedWidth = false, class Eval>
-SM_INLINE void row_simd_t(const Eval& f, double t, const double* d, int n, double* out) {
-  if constexpr (!FixedWidth) {
-    if (n == 1) {
-      out[0] = f(t, d[0]);
-      return;
-    }
-  }
-  int k = 0;
-  if constexpr (!FixedWidth && W <= 4) {
-    typedef simd::dual_pack<W> D;
-    for (; k + 2 * W <= n; k += 2 * W)
-      f(t, D::load(d + k)).store(out + k);
-  }
-  typedef simd::pack<W> P;
-  for (; k + W <= n; k += W)
-    f(t, P::load(d + k)).store(out + k);
-  if (k < n) {
-    double db[W];
-    double ob[W];
-    for (int i = 0; i < W; ++i)
-      db[i] = d[k + i < n ? k + i : n - 1];
-    f(t, P::load(db)).store(ob);
-    for (int i = 0; k + i < n; ++i)
-      out[k + i] = ob[i];
-  }
-}
 #endif
 
 template <class Eval>

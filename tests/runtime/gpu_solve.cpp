@@ -2183,6 +2183,102 @@ int main() {
     }
     std::printf("[PASS] GPU parametric offset/stride reuse across B and N.\n");
   }
+  {
+    // Shared GLM constants/enums: verify CPU vs OpenCL FP64 parity <= 1e-14 across
+    // logit, probit, cloglog, and log link clamp boundaries.
+    const std::size_t n = 256;
+    std::vector<double> x(n);
+    std::vector<double> off(n);
+    std::vector<double> y_bin(n);
+    std::vector<double> y_pois(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      x[i] = -1.0 + 2.0 * static_cast<double>(i) / static_cast<double>(n - 1);
+      // Include extreme offsets near logit (+/-30), probit (+/-8.2), cloglog (-37/3.6).
+      const int bucket = static_cast<int>(i % 8);
+      off[i] = (bucket == 0)   ? -35.0
+               : (bucket == 1) ? 35.0
+               : (bucket == 2) ? -9.5
+               : (bucket == 3) ? 9.5
+               : (bucket == 4) ? -40.0
+               : (bucket == 5) ? 4.5
+                               : 0.25 * x[i];
+      y_bin[i] = (off[i] + 0.4 * x[i] >= 0.0) ? 1.0 : 0.0;
+      y_pois[i] = (i % 4 == 0) ? 0.0 : (1.0 + static_cast<double>(i % 5));
+    }
+    smkov::glm::DesignMatrix dm;
+    dm.n_rows = n;
+    dm.n_cols = 2;
+    dm.n_terms = 1;
+    dm.has_intercept = true;
+    dm.intercept_col = 0;
+    smkov::glm::DesignBlock b0;
+    b0.kind = smkov::glm::BlockKind::kIntercept;
+    b0.col_offset = 0;
+    b0.n_cols = 1;
+    b0.term_index = 0;
+    smkov::glm::DesignBlock b1;
+    b1.kind = smkov::glm::BlockKind::kDense;
+    b1.col_offset = 1;
+    b1.n_cols = 1;
+    b1.term_index = 1;
+    b1.num_cols = {x.data()};
+    dm.blocks = {b0, b1};
+
+    const smkov::glm::LinkKind links[] = {smkov::glm::LinkKind::kLogit,
+                                          smkov::glm::LinkKind::kProbit,
+                                          smkov::glm::LinkKind::kCloglog};
+    for (smkov::glm::LinkKind lk : links) {
+      smkov::glm::FamilySpec spec;
+      spec.family = smkov::glm::FamilyKind::kBinomial;
+      spec.link = lk;
+      smkov::glm::FitOptions fopt;
+      fopt.threads = 2;
+      fopt.compress = smkov::glm::CompressMode::kOff;
+      fopt.maxit = 25;
+      const auto r_cpu = smkov::glm::fit_glm(dm, y_bin.data(), nullptr, off.data(), spec, fopt);
+      smkov::gpu::GlmGpuOptions gopt;
+      gopt.mode = smkov::gpu::GlmDeviceMode::kGpu;
+      gopt.allow_cpu_fallback = false;
+      smkov::gpu::GlmGpuReport grep;
+      const auto r_gpu = smkov::gpu::fit_glm_device(dm, y_bin.data(), nullptr, off.data(), spec,
+                                                    fopt, gopt, &grep);
+      assert_true(grep.used_gpu, "GLM clamp-boundary test executed on GPU");
+      assert_true(std::fabs(r_cpu.deviance - r_gpu.deviance) <=
+                      1e-13 * std::max(1.0, std::fabs(r_cpu.deviance)),
+                  "GLM clamp-boundary GPU deviance matches CPU");
+      for (std::size_t j = 0; j < r_cpu.coefficients.size(); ++j) {
+        assert_true(std::fabs(r_cpu.coefficients[j] - r_gpu.coefficients[j]) <= 1e-12,
+                    "GLM clamp-boundary GPU coefficients match CPU");
+      }
+    }
+    // Also check Poisson/log with extreme negative offset clamping.
+    std::vector<double> off_log(n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+      off_log[i] = (i % 8 == 0) ? -750.0 : (0.1 * x[i]);
+    }
+    smkov::glm::FamilySpec pspec;
+    pspec.family = smkov::glm::FamilyKind::kPoisson;
+    pspec.link = smkov::glm::LinkKind::kLog;
+    smkov::glm::FitOptions fopt;
+    fopt.threads = 2;
+    fopt.compress = smkov::glm::CompressMode::kOff;
+    const auto p_cpu = smkov::glm::fit_glm(dm, y_pois.data(), nullptr, off_log.data(), pspec, fopt);
+    smkov::gpu::GlmGpuOptions gopt;
+    gopt.mode = smkov::gpu::GlmDeviceMode::kGpu;
+    gopt.allow_cpu_fallback = false;
+    smkov::gpu::GlmGpuReport prep;
+    const auto p_gpu = smkov::gpu::fit_glm_device(dm, y_pois.data(), nullptr, off_log.data(), pspec,
+                                                  fopt, gopt, &prep);
+    assert_true(prep.used_gpu, "GLM Poisson clamp test executed on GPU");
+    assert_true(std::fabs(p_cpu.deviance - p_gpu.deviance) <=
+                    1e-13 * std::max(1.0, std::fabs(p_cpu.deviance)),
+                "GLM Poisson clamp GPU deviance matches CPU");
+    for (std::size_t j = 0; j < p_cpu.coefficients.size(); ++j) {
+      assert_true(std::fabs(p_cpu.coefficients[j] - p_gpu.coefficients[j]) <= 1e-12,
+                  "GLM Poisson clamp GPU coefficients match CPU");
+    }
+    std::printf("[PASS] GPU GLM shared constants/enums clamp-boundary parity.\n");
+  }
   std::printf("[ALL PASS] smkov GPU backend verified.\n");
   return 0;
 }

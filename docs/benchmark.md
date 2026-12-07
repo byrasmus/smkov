@@ -37,8 +37,17 @@ The runner builds both with the same R, dependencies, and toolchain. It
 alternates their order, requires at most 15%
 system CPU load before each pass, and forces the float64 CPU solver. Each
 warm pass measures at least two solves over at least half a second. Round
-one compares all named outputs element by element with absolute and relative
-tolerances of `1e-12`.
+one runs with an empty module cache (`cache_state = "cold"`) and compares all
+named outputs element by element with absolute and relative tolerances of
+`1e-12`; rounds two through four reuse the per-build cache
+(`cache_state = "warm"`), keeping compile-cold first solves separated from
+cache-warm first solves in the log.
+
+The README table reports both the 4-round median and the observed min–max
+range for each workload. Treat a paired change as a real speedup or regression
+only when the median ratio exceeds the quiet-host jitter band (at least 5% on
+a 4-round paired run) and the baseline and candidate min–max ranges do not
+overlap.
 
 The runner updates the measurement log and README table. Commit both together.
 Refresh the measurements when packaged R or C++ code, runtime package

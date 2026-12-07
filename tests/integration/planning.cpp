@@ -364,6 +364,19 @@ void check_module_compile_flags() {
   check(has(partial, "-ffp-contract=fast") && has(partial, "-mfma") &&
             !has(partial, "-fno-trapping-math"),
         "an unsupported flag does not cost modules their multiply-adds");
+
+  // Mocked Clang profile (-fvectorize fallback when -ftree-vectorize is rejected)
+  // and minimal compiler profile (rejects all optimization flags).
+  const std::string clang_str = smkov::runtime::resolve_compile_flags_for_isa(
+      "-mavx2 -mfma", true, false,
+      [&has](const Flags& flags) { return !has(flags, "-ftree-vectorize"); });
+  check(clang_str ==
+            "-fvectorize -fopenmp-simd -fno-math-errno -fno-trapping-math -ffp-contract=fast "
+            "-mavx2 -mfma",
+        "mocked Clang profile substitutes -fvectorize and keeps exact flag order");
+  const std::string min_str = smkov::runtime::resolve_compile_flags_for_isa(
+      "-mavx2 -mfma", true, false, [](const Flags&) { return false; });
+  check(min_str.empty(), "minimal compiler profile yields empty flag string");
 }
 
 void check_initial_mass_normalisation() {

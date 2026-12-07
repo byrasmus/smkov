@@ -224,6 +224,16 @@ readme_block <- function(results) {
     function(id) median(candidate$warm_s[candidate$scenario == id]),
     numeric(1)
   )
+  warm_min <- vapply(
+    cases$id,
+    function(id) min(candidate$warm_s[candidate$scenario == id]),
+    numeric(1)
+  )
+  warm_max <- vapply(
+    cases$id,
+    function(id) max(candidate$warm_s[candidate$scenario == id]),
+    numeric(1)
+  )
   format_seconds <- function(sec) {
     format(signif(sec, 3L), scientific = FALSE, trim = TRUE)
   }
@@ -237,17 +247,19 @@ readme_block <- function(results) {
       candidate$date[1L],
       substr(candidate$candidate[1L], 1L, 12L)
     ),
-    "Each time is the median warm solve across four paired rounds. Grid steps are monthly.",
+    "Each time is the median (min-max) warm solve across four paired rounds. Grid steps are monthly.",
     "",
-    "| Workload | Population | Horizon | Outputs | Warm solve |",
+    "| Workload | Population | Horizon | Outputs | Warm solve (min-max) |",
     "|---|---:|---:|---|---:|",
     sprintf(
-      "| %s | %s | %d years | %s | **%s s** |",
+      "| %s | %s | %d years | %s | **%s s** (%s-%s s) |",
       cases$workload,
       format(cases$population, big.mark = ",", trim = TRUE),
       cases$years,
       cases$outputs,
-      unname(vapply(warm, format_seconds, ""))
+      unname(vapply(warm, format_seconds, "")),
+      unname(vapply(warm_min, format_seconds, "")),
+      unname(vapply(warm_max, format_seconds, ""))
     ),
     "",
     end_marker
@@ -291,6 +303,7 @@ check_receipt <- function(results) {
         metadata,
         names(keys),
         "install_s",
+        "cache_state",
         "first_s",
         "warm_s",
         "calls",
@@ -302,6 +315,7 @@ check_receipt <- function(results) {
       anyNA(results) ||
       nrow(results) != nrow(keys) ||
       !setequal(key(results), key(keys)) ||
+      !all(results$cache_state == ifelse(results$round == 1L, "cold", "warm")) ||
       !all(vapply(
         results[metadata],
         function(x) length(unique(x)) == 1L && nzchar(x[1L]),
@@ -505,6 +519,7 @@ benchmark_public_results <- function(baseline, candidate, host, threads) {
                 scenario = id,
                 role = role,
                 round = round,
+                cache_state = if (round == 1L) "cold" else "warm",
                 install_s = installs[[role]]$install_s,
                 load = sample$load,
                 scaled_error = errors[[id]]
