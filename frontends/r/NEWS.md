@@ -1,5 +1,10 @@
 # smkov (development version)
 
+- `predict()` for `sm_glm` models with higher-order (3+ way) interactions now
+  streams those interaction terms on the fly via native `BlockKind::kInteraction`
+  blocks instead of materializing an `N x width` dense expansion buffer, cutting
+  peak memory by 64–97% and speeding up prediction by 2–135x across `eta`, `se`,
+  and `terms` modes.
 - Portfolio initial-state grouping now keeps single-state groups pure even when
   one starting state reaches the full union of reachable states (such as
   Healthy in an illness-death portfolio), and native portfolio solves now honor

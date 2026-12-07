@@ -345,11 +345,11 @@ glm_predict_blocks <- function(block_specs, columns, valid_idx, n_raw, threads =
       )
     } else if (bs$kind == glm_block_kind("interaction")) {
       blocks[[bi]] <- list(
-        kind = kinds[["dense"]],
+        kind = bs$kind,
         col_offset = bs$col_offset,
         n_cols = bs$n_cols,
         term_index = bs$term_index,
-        num = glm_predict_interaction(bs$part_specs, columns, valid_idx, n_raw, threads)
+        parts = glm_predict_interaction_parts(bs$part_specs, columns, valid_idx)
       )
     } else {
       sm_abort("internal: unknown GLM design spec kind ", bs$kind, ".")
@@ -366,21 +366,17 @@ glm_prediction_matrix_columns <- function(values, indices) {
   lapply(indices, function(index) values[, index])
 }
 
-# The term's columns on the kept rows, read in place by the engine.
-glm_predict_interaction <- function(parts, columns, valid_idx, n_raw, threads = 1L) {
-  inputs <- lapply(parts, function(ps) {
+# Unexpanded interaction parts on the kept rows, streamed directly by C++.
+glm_predict_interaction_parts <- function(parts, columns, valid_idx) {
+  lapply(parts, function(ps) {
     if (identical(ps$kind, "factor")) {
       return(glm_factor_part(
-        columns$codes[[ps$var_idx]],
+        glm_take_rows(columns$codes[[ps$var_idx]], valid_idx),
         length(ps$levels),
         ps$ref_level,
         ps$contrasts
       ))
     }
-    list(values = columns$num[[ps$var_idx]])
+    list(values = glm_take_rows(columns$num[[ps$var_idx]], valid_idx))
   })
-  rows <- if (!is.null(valid_idx)) {
-    as.integer(valid_idx)
-  }
-  .sm_glm_expand_interaction(inputs, n_raw, rows, as.integer(threads))
 }

@@ -139,6 +139,25 @@ void read_contrast_matrix(SEXP cm, int n_levels, std::vector<double>& out_row_ma
   }
 }
 
+std::vector<smkov::glm::InteractionPart> read_interaction_parts(
+    const Rcpp::List& parts_r, std::size_t n_rows, std::vector<std::vector<double>>& owned_num) {
+  std::vector<smkov::glm::InteractionPart> parts(static_cast<std::size_t>(parts_r.size()));
+  for (R_xlen_t i = 0; i < parts_r.size(); ++i) {
+    const Rcpp::List part_r(parts_r[i]);
+    smkov::glm::InteractionPart& part = parts[static_cast<std::size_t>(i)];
+    if (part_r.containsElementNamed("codes")) {
+      part.codes = borrow_cat_codes(part_r["codes"], n_rows);
+      part.n_levels = Rcpp::as<int>(part_r["n_levels"]);
+      part.ref_level = Rcpp::as<int>(part_r["ref_level"]);
+      read_contrast_matrix(part_r["contrasts"], part.n_levels, part.contrasts,
+                           part.n_contrast_cols);
+    } else {
+      borrow_num_list(part_r["values"], n_rows, part.columns, owned_num);
+    }
+  }
+  return parts;
+}
+
 DesignMatrix build_design_matrix(const Rcpp::List& blocks_r, std::size_t n_rows, int n_cols,
                                  int n_terms, bool has_intercept, int intercept_col,
                                  std::vector<std::vector<double>>& owned_num) {
@@ -186,6 +205,8 @@ DesignMatrix build_design_matrix(const Rcpp::List& blocks_r, std::size_t n_rows,
     } else if (blk.kind == BlockKind::kNumNum) {
       borrow_num_list(b["num_a"], n_rows, blk.num_cols, owned_num);
       borrow_num_list(b["num_b"], n_rows, blk.num_cols_b, owned_num);
+    } else if (blk.kind == BlockKind::kInteraction) {
+      blk.interaction_parts = read_interaction_parts(b["parts"], n_rows, owned_num);
     }
     dm.blocks.push_back(std::move(blk));
   }
@@ -284,20 +305,8 @@ Rcpp::NumericMatrix sm_glm_expand_interaction(const Rcpp::List& parts_r, double 
                                               SEXP rows_r, int threads) {
   const std::size_t n_source = check_row_count(n_source_d, R_XLEN_T_MAX);
   std::vector<std::vector<double>> owned_num;
-  std::vector<smkov::glm::InteractionPart> parts(static_cast<std::size_t>(parts_r.size()));
-  for (R_xlen_t i = 0; i < parts_r.size(); ++i) {
-    const Rcpp::List part_r(parts_r[i]);
-    smkov::glm::InteractionPart& part = parts[static_cast<std::size_t>(i)];
-    if (part_r.containsElementNamed("codes")) {
-      part.codes = borrow_cat_codes(part_r["codes"], n_source);
-      part.n_levels = Rcpp::as<int>(part_r["n_levels"]);
-      part.ref_level = Rcpp::as<int>(part_r["ref_level"]);
-      read_contrast_matrix(part_r["contrasts"], part.n_levels, part.contrasts,
-                           part.n_contrast_cols);
-    } else {
-      borrow_num_list(part_r["values"], n_source, part.columns, owned_num);
-    }
-  }
+  const std::vector<smkov::glm::InteractionPart> parts =
+      read_interaction_parts(parts_r, n_source, owned_num);
   std::vector<std::int64_t> rows;
   std::size_t n_out = n_source;
   if (rows_r != R_NilValue) {

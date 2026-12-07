@@ -259,6 +259,8 @@ inline void pack_chunk_col_major(const glm::DesignMatrix& dm, std::size_t row_be
           }
         }
         break;
+      case glm::BlockKind::kInteraction:
+        fail("internal: interaction blocks must be expanded before GPU fitting.");
     }
   }
 }

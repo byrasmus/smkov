@@ -357,6 +357,8 @@ inline BlockPlan build_block_plan(const DesignMatrix& dm) {
           }
         }
         break;
+      case BlockKind::kInteraction:
+        fail("internal: interaction blocks must be expanded before fitting.");
     }
   }
 

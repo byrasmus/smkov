@@ -425,6 +425,8 @@ inline std::vector<double> compute_col_means(const DesignMatrix& dm, int team) {
             acc[blk.col_offset + j] += s;
           }
           break;
+        case BlockKind::kInteraction:
+          fail("internal: interaction blocks must be expanded before fitting.");
       }
     }
   });

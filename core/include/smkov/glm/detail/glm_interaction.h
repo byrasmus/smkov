@@ -22,73 +22,9 @@
 namespace smkov {
 namespace glm {
 
-// The persisted design-spec code of a general interaction term. It is not a
-// BlockKind: the engine receives the materialised term as a kDense block.
-inline constexpr int kInteractionSpecKind = 6;
-
-// Variables one interaction term may combine (a fixed per-column workspace).
-inline constexpr int kMaxInteractionParts = 32;
-
-// One variable of an interaction term. A numeric part borrows its columns
-// (each `n_source` long); a factor part borrows 1-based codes in
-// [1, n_levels] and either a row-major n_levels x n_contrast_cols contrast
-// matrix or, when `contrasts` is empty, one-hot coding with `ref_level`
-// dropped (0 keeps every level).
-struct InteractionPart {
-  std::vector<const double*> columns;
-  const std::int32_t* codes = nullptr;
-  int n_levels = 0;
-  int ref_level = 1;
-  std::vector<double> contrasts;
-  int n_contrast_cols = 0;
-
-  bool is_factor() const {
-    return codes != nullptr;
-  }
-
-  int width() const {
-    if (!is_factor()) {
-      return static_cast<int>(columns.size());
-    }
-    return contrasts.empty() ? onehot_width(n_levels, ref_level) : n_contrast_cols;
-  }
-
-  // Value of local column `c` at source row `row`.
-  SM_INLINE double value(std::size_t row, int c) const {
-    if (!is_factor()) {
-      return columns[static_cast<std::size_t>(c)][row];
-    }
-    const std::int32_t code = codes[row];
-    if (contrasts.empty()) {
-      return onehot_col(code, ref_level) == c ? 1.0 : 0.0;
-    }
-    return contrasts[static_cast<std::size_t>(code - 1) *
-                         static_cast<std::size_t>(n_contrast_cols) +
-                     static_cast<std::size_t>(c)];
-  }
-};
-
-// Number of columns of the term: the product of the parts' widths.
-inline int interaction_width(const std::vector<InteractionPart>& parts) {
-  if (parts.empty()) {
-    fail("internal: an interaction term needs at least one part");
-  }
-  if (parts.size() > static_cast<std::size_t>(kMaxInteractionParts)) {
-    fail("An interaction term may combine at most %d variables.", kMaxInteractionParts);
-  }
-  long long width = 1;
-  for (const InteractionPart& part : parts) {
-    const int part_width = part.width();
-    if (part_width < 0) {
-      fail("internal: negative interaction part width");
-    }
-    width *= part_width;
-    if (width > INT_MAX) {
-      fail("An interaction term has more than %d model-matrix columns.", INT_MAX);
-    }
-  }
-  return static_cast<int>(width);
-}
+// The persisted design-spec code of a general interaction term, matching
+// BlockKind::kInteraction for streaming prediction.
+inline constexpr int kInteractionSpecKind = static_cast<int>(BlockKind::kInteraction);
 
 // Writes the term's n_out x interaction_width(parts) columns, column-major,
 // into `out`. Output row i reads source row rows[i] (0-based), or row i when

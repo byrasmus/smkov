@@ -180,7 +180,14 @@ class GLMFit:
             term.encode(_design.require(terms, term.name), threads=threads) for term in self._terms
         )
         rows = _design.row_count(known)
-        design = _design.build(known, self._interactions, self._intercept, rows, threads)
+        design = _design.build(
+            known,
+            self._interactions,
+            self._intercept,
+            rows,
+            threads,
+            stream_interactions=True,
+        )
         estimates = np.asarray(list(self.coefficients.values()), dtype=np.float64)
         uncertainty = (*self._decomposition, self.dispersion) if standard_errors else None
         if scale == "terms":
