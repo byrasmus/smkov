@@ -1,5 +1,10 @@
 # smkov (development version)
 
+- Portfolio initial-state grouping now keeps single-state groups pure even when
+  one starting state reaches the full union of reachable states (such as
+  Healthy in an illness-death portfolio), and native portfolio solves now honor
+  `Execution::batch_size` (default 2000) and scatter each bucket directly into
+  the output arrays instead of retaining all bucket results in memory.
 - OpenCL GPU execution now overlaps multi-chunk device-to-host transfers with
   kernel execution using double-buffered pinned host staging, deduplicates
   static float32 uploads against source doubles with a reused staging buffer,

@@ -128,6 +128,138 @@ inline std::size_t cashflow_assembly_size(int n, int rows,
                                 "a shorter horizon, or a terminal cashflow view.");
 }
 
+// Scatter one bucket's probability array into a pre-initialized (na_sentinel-filled)
+// column-major output buffer [t_max, n, s_all, kr_max]. Returns true if all copied
+// in-horizon values are finite.
+inline bool scatter_probability_bucket(const ProbabilityBucketView& bk, const int* recorded_rows,
+                                       int n, int t_max, int s_all, int kr_max, double* out) {
+  if (bk.count == 0)
+    return true;
+  const std::size_t t_u = static_cast<std::size_t>(t_max);
+  const std::size_t n_u = static_cast<std::size_t>(n);
+  const std::size_t s_u = static_cast<std::size_t>(s_all);
+  const bool has_data = (bk.data != nullptr);
+  std::vector<char> state_present(s_u, 0);
+  if (has_data) {
+    for (int ls = 0; ls < bk.s_bk; ++ls) {
+      const int gs = bk.state_map != nullptr ? bk.state_map[ls] : ls;
+      state_present[static_cast<std::size_t>(gs)] = 1;
+    }
+  }
+  const std::size_t r_bk_u = static_cast<std::size_t>(bk.r_bk);
+  const std::size_t cnt_u = static_cast<std::size_t>(bk.count);
+  const std::size_t s_bk_u = static_cast<std::size_t>(bk.s_bk);
+  bool local_ok = true;
+
+  if (has_data) {
+    for (int lk = 0; lk < bk.kr_bk; ++lk) {
+      const std::size_t dst_k_base = static_cast<std::size_t>(lk) * s_u * n_u * t_u;
+      const std::size_t src_k_base = static_cast<std::size_t>(lk) * s_bk_u * cnt_u * r_bk_u;
+      for (int ls = 0; ls < bk.s_bk; ++ls) {
+        const int gs = bk.state_map != nullptr ? bk.state_map[ls] : ls;
+        const std::size_t dst_s_base = dst_k_base + static_cast<std::size_t>(gs) * n_u * t_u;
+        const std::size_t src_s_base = src_k_base + static_cast<std::size_t>(ls) * cnt_u * r_bk_u;
+        for (int m = 0; m < bk.count; ++m) {
+          const int gi = bk.indices[m];
+          const int mv = recorded_rows[gi];
+          const int copy_rows = std::min(bk.r_bk, mv);
+          double* dst = out + dst_s_base + static_cast<std::size_t>(gi) * t_u;
+          const double* src = bk.data + src_s_base + static_cast<std::size_t>(m) * r_bk_u;
+          double sum = 0.0;
+          for (int r = 0; r < copy_rows; ++r) {
+            const double v = src[r];
+            dst[r] = v;
+            sum += v;
+          }
+          if (!std::isfinite(sum)) {
+            for (int r = 0; r < copy_rows; ++r) {
+              if (!std::isfinite(dst[r])) {
+                local_ok = false;
+                break;
+              }
+            }
+          }
+          if (copy_rows < mv) {
+            local_ok = false;
+          }
+        }
+      }
+    }
+  }
+
+  const int covered_k = has_data ? bk.kr_bk : 0;
+  for (int lk = 0; lk < kr_max; ++lk) {
+    const bool cell_uncovered = (lk >= covered_k);
+    const std::size_t dst_k_base = static_cast<std::size_t>(lk) * s_u * n_u * t_u;
+    for (int gs = 0; gs < s_all; ++gs) {
+      if (!cell_uncovered && state_present[static_cast<std::size_t>(gs)])
+        continue;
+      const std::size_t dst_s_base = dst_k_base + static_cast<std::size_t>(gs) * n_u * t_u;
+      for (int m = 0; m < bk.count; ++m) {
+        const int gi = bk.indices[m];
+        const int mv = recorded_rows[gi];
+        double* dst = out + dst_s_base + static_cast<std::size_t>(gi) * t_u;
+        std::fill(dst, dst + mv, 0.0);
+      }
+    }
+  }
+  return local_ok;
+}
+
+// Scatter one bucket's streamed cashflow matrix [r_bk, count] into zero-initialized
+// column-major [r_max, n]. Returns true if all copied values are finite.
+inline bool scatter_cashflow_2d_bucket(const CashflowBucketView& bk, int r_max, double* out) {
+  if (bk.count == 0 || bk.data == nullptr)
+    return true;
+  const std::size_t r_u = static_cast<std::size_t>(r_max);
+  const std::size_t r_bk_u = static_cast<std::size_t>(bk.r_bk);
+  bool local_ok = true;
+  for (int m = 0; m < bk.count; ++m) {
+    const int gi = bk.indices[m];
+    double* dst = out + static_cast<std::size_t>(gi) * r_u;
+    const double* src = bk.data + static_cast<std::size_t>(m) * r_bk_u;
+    double sum = 0.0;
+    for (int r = 0; r < bk.r_bk; ++r) {
+      const double v = src[r];
+      dst[r] = v;
+      sum += v;
+    }
+    if (!std::isfinite(sum)) {
+      for (int r = 0; r < bk.r_bk; ++r) {
+        if (!std::isfinite(dst[r])) {
+          local_ok = false;
+          break;
+        }
+      }
+    }
+  }
+  return local_ok;
+}
+
+// Scatter one bucket's terminal cashflow vector [count] into zero-initialized [n].
+// Returns true if all copied values are finite.
+inline bool scatter_cashflow_1d_bucket(const CashflowBucketView& bk, double* out) {
+  if (bk.count == 0 || bk.data == nullptr)
+    return true;
+  bool local_ok = true;
+  double sum = 0.0;
+  for (int m = 0; m < bk.count; ++m) {
+    const int gi = bk.indices[m];
+    const double v = bk.data[m];
+    out[gi] = v;
+    sum += v;
+  }
+  if (!std::isfinite(sum)) {
+    for (int m = 0; m < bk.count; ++m) {
+      if (!std::isfinite(bk.data[m])) {
+        local_ok = false;
+        break;
+      }
+    }
+  }
+  return local_ok;
+}
+
 // Assemble bucket probability arrays into column-major `out` of shape
 // [t_max, n, s_all, kr_max], zero-filling unreachable states and cells >= kr_bk
 // within each individual's horizon `mv = min(t_max, n_steps[i] / rec_every + 1)`,
@@ -145,7 +277,6 @@ inline bool assemble_probability_cm(const std::vector<ProbabilityBucketView>& bu
   if (rec_every < 1 || (total != 0 && out == nullptr)) {
     fail("internal: invalid portfolio probability recording interval or output buffer");
   }
-  const std::size_t t_u = static_cast<std::size_t>(t_max);
   const std::size_t n_u = static_cast<std::size_t>(n);
   const std::size_t s_u = static_cast<std::size_t>(s_all);
 
@@ -191,74 +322,7 @@ inline bool assemble_probability_cm(const std::vector<ProbabilityBucketView>& bu
   detail::fill_output(out, total, na_sentinel, max_t);
   std::atomic<bool> all_ok{true};
   auto process_bucket = [&](const ProbabilityBucketView& bk) {
-    if (bk.count == 0)
-      return;
-    const bool has_data = (bk.data != nullptr);
-    std::vector<char> state_present(s_u, 0);
-    if (has_data) {
-      for (int ls = 0; ls < bk.s_bk; ++ls) {
-        const int gs = bk.state_map != nullptr ? bk.state_map[ls] : ls;
-        state_present[static_cast<std::size_t>(gs)] = 1;
-      }
-    }
-    const std::size_t r_bk_u = static_cast<std::size_t>(bk.r_bk);
-    const std::size_t cnt_u = static_cast<std::size_t>(bk.count);
-    const std::size_t s_bk_u = static_cast<std::size_t>(bk.s_bk);
-    bool local_ok = true;
-
-    if (has_data) {
-      for (int lk = 0; lk < bk.kr_bk; ++lk) {
-        const std::size_t dst_k_base = static_cast<std::size_t>(lk) * s_u * n_u * t_u;
-        const std::size_t src_k_base = static_cast<std::size_t>(lk) * s_bk_u * cnt_u * r_bk_u;
-        for (int ls = 0; ls < bk.s_bk; ++ls) {
-          const int gs = bk.state_map != nullptr ? bk.state_map[ls] : ls;
-          const std::size_t dst_s_base = dst_k_base + static_cast<std::size_t>(gs) * n_u * t_u;
-          const std::size_t src_s_base = src_k_base + static_cast<std::size_t>(ls) * cnt_u * r_bk_u;
-          for (int m = 0; m < bk.count; ++m) {
-            const int gi = bk.indices[m];
-            const int mv = recorded_rows[gi];
-            const int copy_rows = std::min(bk.r_bk, mv);
-            double* dst = out + dst_s_base + static_cast<std::size_t>(gi) * t_u;
-            const double* src = bk.data + src_s_base + static_cast<std::size_t>(m) * r_bk_u;
-            double sum = 0.0;
-            for (int r = 0; r < copy_rows; ++r) {
-              const double v = src[r];
-              dst[r] = v;
-              sum += v;
-            }
-            if (!std::isfinite(sum)) {
-              for (int r = 0; r < copy_rows; ++r) {
-                if (!std::isfinite(dst[r])) {
-                  local_ok = false;
-                  break;
-                }
-              }
-            }
-            if (copy_rows < mv) {
-              local_ok = false;
-            }
-          }
-        }
-      }
-    }
-
-    const int covered_k = has_data ? bk.kr_bk : 0;
-    for (int lk = 0; lk < kr_max; ++lk) {
-      const bool cell_uncovered = (lk >= covered_k);
-      const std::size_t dst_k_base = static_cast<std::size_t>(lk) * s_u * n_u * t_u;
-      for (int gs = 0; gs < s_all; ++gs) {
-        if (!cell_uncovered && state_present[static_cast<std::size_t>(gs)])
-          continue;
-        const std::size_t dst_s_base = dst_k_base + static_cast<std::size_t>(gs) * n_u * t_u;
-        for (int m = 0; m < bk.count; ++m) {
-          const int gi = bk.indices[m];
-          const int mv = recorded_rows[gi];
-          double* dst = out + dst_s_base + static_cast<std::size_t>(gi) * t_u;
-          std::fill(dst, dst + mv, 0.0);
-        }
-      }
-    }
-    if (!local_ok) {
+    if (!scatter_probability_bucket(bk, recorded_rows.data(), n, t_max, s_all, kr_max, out)) {
       all_ok.store(false, std::memory_order_relaxed);
     }
   };
@@ -287,7 +351,6 @@ inline bool assemble_cashflow_2d_cm(const std::vector<CashflowBucketView>& bucke
   if (total != 0 && out == nullptr) {
     fail("internal: missing portfolio cashflow output buffer");
   }
-  const std::size_t r_u = static_cast<std::size_t>(r_max);
   detail::validate_cashflow_buckets(buckets, n, r_max, true);
   if (total == 0) {
     return true;
@@ -296,31 +359,9 @@ inline bool assemble_cashflow_2d_cm(const std::vector<CashflowBucketView>& bucke
   detail::fill_output(out, total, 0.0, max_t);
   std::atomic<bool> all_ok{true};
   auto process_bk = [&](const CashflowBucketView& bk) {
-    if (bk.count == 0 || bk.data == nullptr)
-      return;
-    const std::size_t r_bk_u = static_cast<std::size_t>(bk.r_bk);
-    bool local_ok = true;
-    for (int m = 0; m < bk.count; ++m) {
-      const int gi = bk.indices[m];
-      double* dst = out + static_cast<std::size_t>(gi) * r_u;
-      const double* src = bk.data + static_cast<std::size_t>(m) * r_bk_u;
-      double sum = 0.0;
-      for (int r = 0; r < bk.r_bk; ++r) {
-        const double v = src[r];
-        dst[r] = v;
-        sum += v;
-      }
-      if (!std::isfinite(sum)) {
-        for (int r = 0; r < bk.r_bk; ++r) {
-          if (!std::isfinite(dst[r])) {
-            local_ok = false;
-            break;
-          }
-        }
-      }
-    }
-    if (!local_ok)
+    if (!scatter_cashflow_2d_bucket(bk, r_max, out)) {
       all_ok.store(false, std::memory_order_relaxed);
+    }
   };
   if (max_t > 1 && buckets.size() >= 2u && total >= detail::kParallelOutputValues) {
     const int team = static_cast<int>(std::min<std::size_t>(max_t, buckets.size()));
@@ -348,22 +389,8 @@ inline bool assemble_cashflow_1d_cm(const std::vector<CashflowBucketView>& bucke
   detail::fill_output(out, total, 0.0, 1);
   bool all_ok = true;
   for (const auto& bk : buckets) {
-    if (bk.count == 0 || bk.data == nullptr)
-      continue;
-    double sum = 0.0;
-    for (int m = 0; m < bk.count; ++m) {
-      const int gi = bk.indices[m];
-      const double v = bk.data[m];
-      out[gi] = v;
-      sum += v;
-    }
-    if (!std::isfinite(sum)) {
-      for (int m = 0; m < bk.count; ++m) {
-        if (!std::isfinite(bk.data[m])) {
-          all_ok = false;
-          break;
-        }
-      }
+    if (!scatter_cashflow_1d_bucket(bk, out)) {
+      all_ok = false;
     }
   }
   return all_ok;

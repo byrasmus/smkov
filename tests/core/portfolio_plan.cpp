@@ -134,6 +134,24 @@ void check_portfolio_initial_groups() {
             groups == std::vector<int>(5, 0) && !equal.can_prune,
         "the mixture merges with a pure reach set when it already covers the union");
 
+  // 3-state illness-death: Healthy (0) reaches the union {0,1,2}, Disabled (1)
+  // reaches {1,2}. Pure Healthy individuals must keep a pure single-state group
+  // rather than being overwritten by the {0,1} mixture group.
+  const std::vector<int> id_from{0, 0, 1};
+  const std::vector<int> id_to{1, 2, 2};
+  const int id_idx[] = {0, 1, 0, 1, 0};
+  std::vector<int> id_groups(5, -1);
+  const auto id_cls = smkov::portfolio::classify_indexed_initial_groups(
+      3, id_from, id_to, {0, 1}, id_idx, id_groups.data(), id_groups.size());
+  check(id_cls.can_prune && id_cls.groups.size() == 3 &&
+            id_cls.groups[0].states == std::vector<int>{0} && id_cls.groups[0].pure &&
+            id_cls.groups[0].reachable_count == 3 &&
+            id_cls.groups[1].states == std::vector<int>{1} && id_cls.groups[1].pure &&
+            id_cls.groups[1].reachable_count == 2 &&
+            id_cls.groups[2].states == std::vector<int>{0, 1} && !id_cls.groups[2].pure &&
+            id_groups == std::vector<int>{0, 1, 0, 1, 0},
+        "illness-death preserves pure single-state groups even when one state reaches the union");
+
   const double infinite = std::numeric_limits<double>::infinity();
   check(throws([&] {
           smkov::portfolio::classify_initial_groups(

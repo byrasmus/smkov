@@ -186,8 +186,13 @@ inline Division divide(const Problem& problem, const plan::GridInput& grid, int 
   input.record_every = grid.record_every;
   input.max_kr = plan::portfolio_max_kr(max_steps, grid.steps_per_unit, grid.probability);
   input.has_duration_states = !space.from.empty();
-  input.max_batch = std::numeric_limits<int>::max();
+  input.max_batch = problem.execution.batch_size;
   input.prefer_gpu = static_cast<bool>(problem.execution.device);
+  // Full duration density without a fixed probability_limit folds cell N into N-1,
+  // so keep buckets horizon-uniform to match single-individual density bit-for-bit.
+  input.exact_horizons_only =
+      (problem.probability == plan::OUTPUT_DENSITY || problem.probability == plan::OUTPUT_FULL) &&
+      !grid.probability.set;
   out.plan = portfolio::plan_portfolio(input);
   return out;
 }
@@ -200,114 +205,75 @@ inline const ResultArray* find_array(const OutputResult& output, const std::stri
   return nullptr;
 }
 
-// Puts the results of the buckets together. Probabilities are zero for states that a person
-// cannot reach and NaN after the horizon of the person. Payments after it are zero.
-inline Result assemble(const Problem& problem, const Division& division,
-                       const std::vector<Result>& parts, const plan::Grid& grid) {
+// Allocate the combined portfolio result once so each bucket can scatter its
+// outputs directly into place and release its own buffers immediately.
+inline Result allocate_portfolio_result(const Problem& problem, const plan::Grid& grid,
+                                        std::vector<int>& out_rec_types) {
   const int individuals = problem.request.individuals;
   const int threads = problem.execution.threads;
-  const auto& buckets = division.plan.buckets;
   const int intervals = plan::recording_intervals(grid.N, grid.record_every);
   const Planned whole = plan_model(problem.description);
   Result out;
   for (int state : whole.states) {
-    out.states.push_back(problem.description.ss.states[state]);
+    out.states.push_back(problem.description.ss.states[static_cast<std::size_t>(state)]);
   }
   for (int i = 0; i <= intervals; ++i) {
     out.times.push_back(i * grid.record_every * grid.h);
   }
   const int states = static_cast<int>(out.states.size());
-  std::vector<std::vector<int>> state_maps;
-  for (const Result& part : parts) {
-    state_maps.emplace_back();
-    for (const std::string& state : part.states) {
-      const auto at = std::find(out.states.begin(), out.states.end(), state);
-      state_maps.back().push_back(static_cast<int>(at - out.states.begin()));
-    }
-  }
-
-  const auto probabilities = [&](std::size_t output, const ResultArray& sample) {
-    ResultArray array{sample.name, sample.axes, {intervals + 1, individuals, states}, {}};
-    const bool by_duration = sample.dimensions.size() > 3;
-    const int cells = by_duration ? grid.Kr : 1;
-    if (by_duration) {
-      array.dimensions.push_back(cells);
-      for (int k = 0; k < cells; ++k) {
-        out.durations.push_back((k + 0.5) * grid.h);
-      }
-    }
-    const std::size_t size =
-        portfolio::probability_assembly_size(individuals, intervals + 1, states, cells);
-    if (sample.name == "tail_duration") {
-      array.values.assign(size, grid.probability.value);
-      return array;
-    }
-    std::vector<portfolio::ProbabilityBucketView> views;
-    for (std::size_t b = 0; b < parts.size(); ++b) {
-      const ResultArray* part = find_array(parts[b].outputs[output], sample.name);
-      portfolio::ProbabilityBucketView view;
-      view.indices = buckets[b].indices.data();
-      view.count = static_cast<int>(buckets[b].indices.size());
-      if (part != nullptr) {
-        view.data = part->values.data();
-        view.r_bk = part->dimensions[0];
-        view.state_map = state_maps[b].data();
-        view.s_bk = part->dimensions[2];
-        view.kr_bk = by_duration ? part->dimensions[3] : 1;
-      }
-      views.push_back(view);
-    }
-    array.values = threading::make_zeros(size, threads);
-    if (!portfolio::assemble_probability_cm(
-            views, division.steps.data(), individuals, grid.record_every, intervals + 1, states,
-            cells, std::numeric_limits<double>::quiet_NaN(), array.values.data(), threads)) {
-      fail("Output '%s' contains a non-finite value.", parts[0].outputs[output].name.c_str());
-    }
-    return array;
-  };
-
-  const auto payments = [&](std::size_t output, const std::string& name, bool terminal) {
-    std::vector<portfolio::CashflowBucketView> views;
-    for (std::size_t b = 0; b < parts.size(); ++b) {
-      const ResultArray* part = find_array(parts[b].outputs[output], name);
-      portfolio::CashflowBucketView view;
-      view.indices = buckets[b].indices.data();
-      view.count = static_cast<int>(buckets[b].indices.size());
-      if (part != nullptr) {
-        view.data = part->values.data();
-        view.r_bk = terminal ? 1 : part->dimensions[0];
-      }
-      views.push_back(view);
-    }
-    ResultArray array{name, {"individual"}, {individuals}, {}};
-    if (!terminal) {
-      array.axes.insert(array.axes.begin(), "interval");
-      array.dimensions.insert(array.dimensions.begin(), intervals);
-    }
-    const int rows = terminal ? 1 : intervals;
-    array.values =
-        threading::make_zeros(portfolio::cashflow_assembly_size(individuals, rows), threads);
-    double* values = array.values.data();
-    const bool finite = terminal ? portfolio::assemble_cashflow_1d_cm(views, individuals, values)
-                                 : portfolio::assemble_cashflow_2d_cm(views, intervals, individuals,
-                                                                      values, threads);
-    if (!finite) {
-      fail("Output '%s' contains a non-finite value.", parts[0].outputs[output].name.c_str());
-    }
-    return array;
-  };
-
+  const double na_val = std::numeric_limits<double>::quiet_NaN();
+  const char* prob_names[] = {"occupancy", "density_marginal", "point_mass", "tail_mass",
+                              "density"};
   std::size_t view_index = 0;
-  for (std::size_t output = 0; output < problem.request.outputs.size(); ++output) {
-    OutputResult values{parts[0].outputs[output].name, {}};
-    if (std::holds_alternative<ProbabilityOutput>(problem.request.outputs[output])) {
-      for (const ResultArray& sample : parts[0].outputs[output].arrays) {
-        values.arrays.push_back(probabilities(output, sample));
+  out.outputs.reserve(problem.request.outputs.size());
+  out_rec_types.clear();
+  for (const Output& output : problem.request.outputs) {
+    if (const auto* p = std::get_if<ProbabilityOutput>(&output)) {
+      OutputResult values{p->name, {}};
+      const int mask = plan::record_mask(p->type, grid.probability.set);
+      for (int type = 0; type < 5; ++type) {
+        if (!(mask & (1 << type)))
+          continue;
+        const bool by_duration = (type == 4);
+        const int cells = by_duration ? grid.Kr : 1;
+        std::vector<std::string> axes{"time", "individual", "state"};
+        std::vector<int> dims{intervals + 1, individuals, states};
+        if (by_duration) {
+          axes.push_back("duration");
+          dims.push_back(cells);
+          for (int k = 0; k < cells; ++k) {
+            out.durations.push_back((k + 0.5) * grid.h);
+          }
+        }
+        const std::size_t size =
+            portfolio::probability_assembly_size(individuals, intervals + 1, states, cells);
+        if (type == 3) {
+          values.arrays.push_back(
+              {"tail_duration", axes, dims, std::vector<double>(size, grid.probability.value)});
+        }
+        std::vector<double> buf(size);
+        portfolio::detail::fill_output(buf.data(), size, na_val, threads);
+        values.arrays.push_back(
+            {prob_names[type], std::move(axes), std::move(dims), std::move(buf)});
+        out_rec_types.push_back(type);
       }
-    } else {
-      const PlannedView& view = whole.views[view_index++];
-      for (const std::string& leaf : view.leaves) {
-        values.arrays.push_back(payments(output, leaf, view.terminal));
+      out.outputs.push_back(std::move(values));
+      continue;
+    }
+    const PlannedView& view = whole.views[view_index++];
+    OutputResult values{view.name, {}};
+    values.arrays.reserve(view.leaves.size());
+    const int rows = view.terminal ? 1 : intervals;
+    const std::size_t leaf_size = portfolio::cashflow_assembly_size(individuals, rows);
+    for (const std::string& leaf : view.leaves) {
+      if (view.terminal) {
+        values.arrays.push_back(
+            {leaf, {"individual"}, {individuals}, threading::make_zeros(leaf_size, threads)});
+      } else {
+        values.arrays.push_back({leaf,
+                                 {"interval", "individual"},
+                                 {intervals, individuals},
+                                 threading::make_zeros(leaf_size, threads)});
       }
     }
     out.outputs.push_back(std::move(values));
@@ -315,10 +281,12 @@ inline Result assemble(const Problem& problem, const Division& division,
   return out;
 }
 
-inline Result solve_division(const Problem& problem, const Division& division,
-                             const plan::GridInput& grid) {
+// Execute planned buckets in descending max-horizon order, passing each bucket
+// and its sliced People descriptor to `on_bucket` without retaining prior buckets.
+template <class OnBucket>
+inline void for_each_bucket_in_order(const Problem& problem, const Division& division,
+                                     const plan::GridInput& grid, OnBucket&& on_bucket) {
   const auto& buckets = division.plan.buckets;
-  std::vector<Result> parts(buckets.size());
   for (int position : division.plan.solve_order) {
     const portfolio::Bucket& bucket = buckets[static_cast<std::size_t>(position)];
     People people;
@@ -342,12 +310,94 @@ inline Result solve_division(const Problem& problem, const Division& division,
         people.stop_steps.push_back(division.steps[static_cast<std::size_t>(row)]);
       }
     }
-    parts[static_cast<std::size_t>(position)] = solve_people(problem, people);
+    on_bucket(bucket, people);
   }
+}
+
+// Solves each bucket in descending horizon order and scatters its outputs
+// directly into the pre-allocated portfolio result so peak memory stays bounded
+// by one bucket rather than holding every bucket simultaneously.
+inline Result solve_division(const Problem& problem, const Division& division,
+                             const plan::GridInput& grid) {
   plan::GridInput longest = grid;
   longest.steps = division.plan.max_steps;
   longest.allow_partial_record = true;
-  return assemble(problem, division, parts, plan::make_grid(longest));
+  const plan::Grid longest_grid = plan::make_grid(longest);
+
+  const int individuals = problem.request.individuals;
+  const int intervals = plan::recording_intervals(longest_grid.N, longest_grid.record_every);
+  const int t_max = intervals + 1;
+  std::vector<int> recorded_rows(static_cast<std::size_t>(individuals));
+  for (int i = 0; i < individuals; ++i) {
+    recorded_rows[static_cast<std::size_t>(i)] =
+        std::min(division.steps[static_cast<std::size_t>(i)] / longest_grid.record_every,
+                 intervals) +
+        1;
+  }
+
+  std::vector<int> prob_types;
+  Result out = allocate_portfolio_result(problem, longest_grid, prob_types);
+  const int states = static_cast<int>(out.states.size());
+
+  for_each_bucket_in_order(
+      problem, division, grid, [&](const portfolio::Bucket& bucket, const People& people) {
+        const Result part = solve_people(problem, people);
+        std::vector<int> state_map;
+        state_map.reserve(part.states.size());
+        for (const std::string& state : part.states) {
+          const auto at = std::find(out.states.begin(), out.states.end(), state);
+          state_map.push_back(static_cast<int>(at - out.states.begin()));
+        }
+
+        for (std::size_t oi = 0; oi < out.outputs.size(); ++oi) {
+          OutputResult& dst_out = out.outputs[oi];
+          const OutputResult& src_out = part.outputs[oi];
+          if (std::holds_alternative<ProbabilityOutput>(problem.request.outputs[oi])) {
+            for (ResultArray& dst_arr : dst_out.arrays) {
+              if (dst_arr.name == "tail_duration")
+                continue;
+              const bool by_duration = dst_arr.dimensions.size() > 3;
+              const int cells = by_duration ? longest_grid.Kr : 1;
+              const ResultArray* src_arr = find_array(src_out, dst_arr.name);
+              portfolio::ProbabilityBucketView view;
+              view.indices = bucket.indices.data();
+              view.count = static_cast<int>(bucket.indices.size());
+              if (src_arr != nullptr) {
+                view.data = src_arr->values.data();
+                view.r_bk = src_arr->dimensions[0];
+                view.state_map = state_map.data();
+                view.s_bk = src_arr->dimensions[2];
+                view.kr_bk = by_duration ? src_arr->dimensions[3] : 1;
+              }
+              if (!portfolio::scatter_probability_bucket(view, recorded_rows.data(), individuals,
+                                                         t_max, states, cells,
+                                                         dst_arr.values.data())) {
+                fail("Output '%s' contains a non-finite value.", dst_out.name.c_str());
+              }
+            }
+          } else {
+            for (ResultArray& dst_arr : dst_out.arrays) {
+              const bool terminal = (dst_arr.dimensions.size() == 1);
+              const ResultArray* src_arr = find_array(src_out, dst_arr.name);
+              portfolio::CashflowBucketView view;
+              view.indices = bucket.indices.data();
+              view.count = static_cast<int>(bucket.indices.size());
+              if (src_arr != nullptr) {
+                view.data = src_arr->values.data();
+                view.r_bk = terminal ? 1 : src_arr->dimensions[0];
+              }
+              const bool ok =
+                  terminal ? portfolio::scatter_cashflow_1d_bucket(view, dst_arr.values.data())
+                           : portfolio::scatter_cashflow_2d_bucket(view, intervals,
+                                                                   dst_arr.values.data());
+              if (!ok) {
+                fail("Output '%s' contains a non-finite value.", dst_out.name.c_str());
+              }
+            }
+          }
+        }
+      });
+  return out;
 }
 
 }  // namespace detail

@@ -70,9 +70,16 @@ inline std::vector<int> canonical_groups(const plan::detail::StateGraph& graph,
     group.states.push_back(state);
     group.pure = group.states.size() == 1;
   }
-  auto& mixture = register_group(std::move(all_seen));
-  mixture.states = start;
-  mixture.pure = false;
+  const auto existing = signatures.find(all_seen);
+  if (existing != signatures.end() &&
+      result.groups[existing->second].states.size() == start.size()) {
+    canonical.push_back(existing->second);
+  } else {
+    const auto group_id = static_cast<int>(result.groups.size());
+    canonical.push_back(group_id);
+    const auto count = static_cast<int>(std::count(all_seen.begin(), all_seen.end(), 1));
+    result.groups.push_back({start, count, false});
+  }
   return canonical;
 }
 

@@ -25,6 +25,9 @@ inline Result solve(const Model& model, const SolveRequest& request,
   if (execution.threads < 1) {
     fail("`threads` must be at least 1 (got %d).", execution.threads);
   }
+  if (execution.batch_size < 1) {
+    fail("`batch_size` must be at least 1 (got %d).", execution.batch_size);
+  }
   if (request.outputs.empty())
     fail("Request at least one output.");
   detail::check_initial(request.initial, request.individuals);
@@ -66,7 +69,8 @@ inline Result solve(const Model& model, const SolveRequest& request,
     everybody.grid.steps = *std::max_element(steps.begin(), steps.end());
     everybody.grid.allow_partial_record = true;
   }
-  if (steps.empty() && (request.initial.size() < 2 || request.individuals < 2))
+  if (steps.empty() && request.individuals <= execution.batch_size &&
+      (request.initial.size() < 2 || request.individuals < 2))
     return detail::solve_people(problem, everybody);
   plan_model(description);  // reports unknown and repeated states
   const plan::Grid grid = plan::make_grid(everybody.grid);
