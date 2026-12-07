@@ -2098,6 +2098,91 @@ int main() {
     std::printf(
         "[PASS] GPU f32 switch, view-weight reuse, overlapped D2H, and GLM binary cache.\n");
   }
+  {
+    // Parametric buffer offsets/strides in __constant meta[]: varying B and N at
+    // fixed Kr reuses a single compiled OpenCL program across 1D, 2D, and Cohort.
+    const int Kr = 12;
+    const int Bs[] = {32, 96, 160};
+    const int Ns[] = {24, 48};
+    smkov::gpu::SolveOptions o_cpu;
+    o_cpu.preference = smkov::gpu::DevicePreference::Cpu;
+
+    for (int mode = 0; mode < 3; ++mode) {
+      smkov::gpu::SolveOptions o_gpu;
+      o_gpu.preference = smkov::gpu::DevicePreference::Gpu;
+      o_gpu.allow_cpu_fallback = false;
+      o_gpu.force_1d = (mode == 0);
+      o_gpu.force_2d = (mode == 1);
+      o_gpu.force_cohort = (mode == 2);
+
+      const auto builds_before = runner.source_build_attempts();
+      for (int B : Bs) {
+        for (int N : Ns) {
+          std::vector<double> r01(static_cast<std::size_t>(B) * N);
+          for (int b = 0; b < B; ++b) {
+            for (int n = 0; n < N; ++n)
+              r01[static_cast<std::size_t>(b) * N + n] = 0.08 + 0.001 * (b % 13) + 0.0005 * n;
+          }
+          std::vector<double> r12(static_cast<std::size_t>(N) * (Kr + 1), 0.05);
+          for (int n = 0; n < N; ++n) {
+            for (int k = 0; k <= Kr; ++k)
+              r12[static_cast<std::size_t>(n) * (Kr + 1) + k] = 0.04 + 0.002 * k + 0.0003 * n;
+          }
+          std::vector<double> pay(static_cast<std::size_t>(Kr + 1), 1.5);
+          std::vector<double> init0(static_cast<std::size_t>(B) * 3u, 0.0);
+          for (int b = 0; b < B; ++b)
+            init0[static_cast<std::size_t>(b) * 3u] = 1.0;
+
+          smkov::ModelSpec spec;
+          spec.B = B;
+          spec.S = 3;
+          spec.Wt = Kr + 1;
+          spec.Kr = Kr;
+          spec.N = N;
+          spec.has_tail = true;
+          spec.h = 0.25;
+          spec.whole = true;
+          spec.record_every = 4;
+          spec.rec_mask = 1;
+          spec.need_density = true;
+          spec.point_init = init0.data();
+          spec.point_init_len = init0.size();
+          spec.init_sb = 3;
+          spec.init_ss = 1;
+          spec.states.resize(3);
+          spec.states[0].has_point = true;
+          spec.states[0].exits.push_back(
+              {1, single_table(r01, N, 1, 0), single_table(r01, N, 1, 0)});
+          spec.states[1].incoming = true;
+          spec.states[1].exits.push_back({2, single_table(r12, 0, Kr + 1, 1), smkov::ExprSpec{}});
+          spec.states[2].incoming = true;
+
+          smkov::TaskSpec tk;
+          tk.kind = 0;
+          tk.state = 1;
+          tk.grid = single_table(pay, 0, 0, 1);
+          tk.inflow = single_table(pay, 0, 0, 0);
+          spec.tasks = {tk};
+          spec.atts = {{0, false, smkov::ExprSpec{}}};
+          smkov::ViewSpec v;
+          v.terminal = true;
+          v.sources = {{0}};
+          spec.views = {v};
+
+          smkov::Solver sc(spec), sg(spec);
+          runner.solve(sc, o_cpu);
+          const auto rep = runner.solve(sg, o_gpu);
+          assert_true(rep.executed_mode != smkov::gpu::LaunchMode::Cpu,
+                      "Parametric offset/stride test ran on GPU");
+          assert_true(compare_solvers(sc, sg) < 1e-12,
+                      "Parametric offset/stride GPU solve matches CPU within 1e-12");
+        }
+      }
+      assert_true(runner.source_build_attempts() <= builds_before + 1u,
+                  "Varying B and N at fixed Kr compiles at most once per launch mode");
+    }
+    std::printf("[PASS] GPU parametric offset/stride reuse across B and N.\n");
+  }
   std::printf("[ALL PASS] smkov GPU backend verified.\n");
   return 0;
 }

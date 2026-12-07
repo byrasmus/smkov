@@ -67,16 +67,19 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
                      a.EnqueueMapBuffer != nullptr && a.EnqueueUnmapMemObject != nullptr;
   const std::size_t T = static_cast<std::size_t>(s.R) + 1u;
 
-  // Upload static read-only tables, event ints, and init0 once across all chunks.
+  // Upload static read-only tables, event ints, offset metadata, and init0 once across all chunks.
   const auto t_h2d = std::chrono::steady_clock::now();
   const std::size_t ints_bytes = gk.packed.ints.size() * sizeof(int);
+  const std::size_t meta_bytes = gk.packed.meta.size() * sizeof(std::uint64_t);
   cl::cl_handle b_tables = nullptr;
   cl::cl_handle b_ints = nullptr;
+  cl::cl_handle b_meta = nullptr;
   cl::cl_handle b_init = nullptr;
   cl::cl_int st = cl::kSuccess;
   if (!upload_static_reals(*rt, "tables", gk.packed.tables.data(), gk.packed.tables.size(), is_f32,
                            b_tables, err) ||
       !upload_static_buffer(*rt, "ints", ints_bytes, gk.packed.ints.data(), b_ints, err) ||
+      !upload_static_buffer(*rt, "meta", meta_bytes, gk.packed.meta.data(), b_meta, err) ||
       !upload_static_reals(*rt, "init0", s.init0.data(), s.init0.size(), is_f32, b_init, err)) {
     return false;
   }
@@ -296,8 +299,8 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
       {
         cl::cl_handle k = cp->k_steps.get();
         cl::cl_uint arg = 0;
-        if (!set_buf(k, arg, b_tables) || !set_buf(k, arg, b_ints) || !set_buf(k, arg, b_init) ||
-            !set_buf(k, arg, b_next0) || !set_buf(k, arg, b_next1) ||
+        if (!set_buf(k, arg, b_tables) || !set_buf(k, arg, b_ints) || !set_buf(k, arg, b_meta) ||
+            !set_buf(k, arg, b_init) || !set_buf(k, arg, b_next0) || !set_buf(k, arg, b_next1) ||
             !set_buf(k, arg, b_rec[sl][0]) || !set_buf(k, arg, b_rec[sl][1]) ||
             !set_buf(k, arg, b_rec[sl][2]) || !set_buf(k, arg, b_rec[sl][3]) ||
             !set_buf(k, arg, b_rec[sl][4]) || !set_buf(k, arg, b_stream[sl]) ||
@@ -316,11 +319,11 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
       {
         cl::cl_handle k = cp->k_evolve.get();
         cl::cl_uint arg = 0;
-        if (!set_buf(k, arg, b_tables) || !set_buf(k, arg, b_ints) || !set_buf(k, arg, b_next0) ||
-            !set_buf(k, arg, b_next1) || !set_buf(k, arg, b_cmass) || !set_buf(k, arg, b_cdown) ||
-            !set_buf(k, arg, b_cstrm) || !set_buf(k, arg, b_cterm) || !set_i32(k, arg, b0) ||
-            !set_i32(k, arg, chunk_B) || !set_i32(k, arg, stride) || !set_i32(k, arg, s.N) ||
-            !set_i32(k, arg, s.rec_every) || !set_real(k, arg, s.h)) {
+        if (!set_buf(k, arg, b_tables) || !set_buf(k, arg, b_ints) || !set_buf(k, arg, b_meta) ||
+            !set_buf(k, arg, b_next0) || !set_buf(k, arg, b_next1) || !set_buf(k, arg, b_cmass) ||
+            !set_buf(k, arg, b_cdown) || !set_buf(k, arg, b_cstrm) || !set_buf(k, arg, b_cterm) ||
+            !set_i32(k, arg, b0) || !set_i32(k, arg, chunk_B) || !set_i32(k, arg, stride) ||
+            !set_i32(k, arg, s.N) || !set_i32(k, arg, s.rec_every) || !set_real(k, arg, s.h)) {
           return false;
         }
         st = a.EnqueueNDRangeKernel(rt->queue.get(), k, 1, nullptr, &g_coh, &local_sz, 0, nullptr,
@@ -335,13 +338,14 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
             static_cast<std::size_t>(stride) * static_cast<std::size_t>(std::max(1, s.R));
         cl::cl_handle k = cp->k_collect.get();
         cl::cl_uint arg = 0;
-        if (!set_buf(k, arg, b_ints) || !set_buf(k, arg, b_next0) || !set_buf(k, arg, b_cmass) ||
-            !set_buf(k, arg, b_cdown) || !set_buf(k, arg, b_cstrm) || !set_buf(k, arg, b_cterm) ||
-            !set_buf(k, arg, b_rec[sl][0]) || !set_buf(k, arg, b_rec[sl][1]) ||
-            !set_buf(k, arg, b_rec[sl][2]) || !set_buf(k, arg, b_rec[sl][3]) ||
-            !set_buf(k, arg, b_rec[sl][4]) || !set_buf(k, arg, b_stream[sl]) ||
-            !set_buf(k, arg, b_term[sl]) || !set_i32(k, arg, b0) || !set_i32(k, arg, chunk_B) ||
-            !set_i32(k, arg, stride) || !set_i32(k, arg, s.N) || !set_i32(k, arg, s.rec_every)) {
+        if (!set_buf(k, arg, b_ints) || !set_buf(k, arg, b_meta) || !set_buf(k, arg, b_next0) ||
+            !set_buf(k, arg, b_cmass) || !set_buf(k, arg, b_cdown) || !set_buf(k, arg, b_cstrm) ||
+            !set_buf(k, arg, b_cterm) || !set_buf(k, arg, b_rec[sl][0]) ||
+            !set_buf(k, arg, b_rec[sl][1]) || !set_buf(k, arg, b_rec[sl][2]) ||
+            !set_buf(k, arg, b_rec[sl][3]) || !set_buf(k, arg, b_rec[sl][4]) ||
+            !set_buf(k, arg, b_stream[sl]) || !set_buf(k, arg, b_term[sl]) ||
+            !set_i32(k, arg, b0) || !set_i32(k, arg, chunk_B) || !set_i32(k, arg, stride) ||
+            !set_i32(k, arg, s.N) || !set_i32(k, arg, s.rec_every)) {
           return false;
         }
         st = a.EnqueueNDRangeKernel(rt->queue.get(), k, 1, nullptr, &g_col, &local_sz, 0, nullptr,
@@ -357,7 +361,7 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
     cl::cl_handle kern = cp->kernel.get();
     cl::cl_uint arg = 0;
     if (!set_buf(kern, arg, b_tables) || !set_buf(kern, arg, b_ints) ||
-        !set_buf(kern, arg, b_init) || !set_buf(kern, arg, b_dens) ||
+        !set_buf(kern, arg, b_meta) || !set_buf(kern, arg, b_init) || !set_buf(kern, arg, b_dens) ||
         !set_buf(kern, arg, b_rec[sl][0]) || !set_buf(kern, arg, b_rec[sl][1]) ||
         !set_buf(kern, arg, b_rec[sl][2]) || !set_buf(kern, arg, b_rec[sl][3]) ||
         !set_buf(kern, arg, b_rec[sl][4]) || !set_buf(kern, arg, b_stream[sl]) ||

@@ -43,8 +43,9 @@ struct SoaTableEntry {
 };
 
 struct PackedModelData {
-  std::vector<double> tables;  // packed read-only factor/coord/covariate/param tables
-  std::vector<int> ints;       // packed per-individual event indices (at least 1 int)
+  std::vector<double> tables;       // packed read-only factor/coord/covariate/param tables
+  std::vector<int> ints;            // packed per-individual event indices (at least 1 int)
+  std::vector<std::uint64_t> meta;  // runtime offsets and strides indexed via meta[IDX]
   std::map<const double*, std::size_t> table_offset;
   std::map<SoaTableKey, SoaTableEntry> soa_tables;
   std::map<std::pair<const double*, int>, std::size_t> soa_ir_x;
@@ -58,6 +59,16 @@ struct PackedModelData {
   std::size_t view_coeffs_offset = 0;
   std::size_t stop_step_offset = 0;
   bool has_stop_step = false;
+  // Deterministic meta[] slot indices so OpenCL source stays invariant across B, N, Wt, Kr.
+  std::map<const double*, std::size_t> table_meta_id;
+  std::map<SoaTableKey, std::size_t> factor_meta_id;
+  std::map<std::pair<const double*, int>, std::size_t> ir_x_meta_id;
+  std::map<const double*, std::size_t> xgb_par_meta_id;
+  std::map<const double*, std::size_t> xgb_x_meta_id;
+  std::vector<std::size_t> ev_meta_id;
+  std::vector<std::size_t> dur_cell_meta_id;
+  std::vector<std::size_t> dur_trig_meta_id;
+  std::size_t stop_step_meta_id = 0;
 };
 
 struct CohortTopology {

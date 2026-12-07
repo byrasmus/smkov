@@ -15,15 +15,21 @@ namespace detail {
 
 inline std::string emit_coord(const smkov::engine::Coord& c, const PackedModelData& pd,
                               const char* b_var, const char* n_var, const char* k_var) {
-  const std::size_t off = pd.table_offset.at(c.p);
+  const std::size_t id = pd.factor_meta_id.at(SoaTableKey{c.p, c.sb, c.sn, c.sk});
   std::ostringstream os;
-  os << "tables[" << off << "UL";
-  if (c.sb != 0)
-    os << " + (size_t)(" << b_var << ") * " << c.sb << "UL";
-  if (c.sn != 0)
-    os << " + (size_t)(" << n_var << ") * " << c.sn << "UL";
-  if (c.sk != 0)
-    os << " + (size_t)(" << k_var << ") * " << c.sk << "UL";
+  os << "tables[meta[" << id << "]";
+  if (c.sb == 1)
+    os << " + (size_t)(" << b_var << ")";
+  else if (c.sb != 0)
+    os << " + (size_t)(" << b_var << ") * meta[" << (id + 1u) << "]";
+  if (c.sn == 1)
+    os << " + (size_t)(" << n_var << ")";
+  else if (c.sn != 0)
+    os << " + (size_t)(" << n_var << ") * meta[" << (id + 2u) << "]";
+  if (c.sk == 1)
+    os << " + (size_t)(" << k_var << ")";
+  else if (c.sk != 0)
+    os << " + (size_t)(" << k_var << ") * meta[" << (id + 3u) << "]";
   os << "]";
   return os.str();
 }
@@ -33,61 +39,52 @@ inline std::string emit_factor(const smkov::engine::Factor& f, const PackedModel
   if (f.fn != nullptr) {
     std::ostringstream os;
     if (is_xgboost_forest_fn(f.fn)) {
-      const std::size_t xp_off = pd.xgb_par_int_offset.at(f.par);
-      const std::size_t xx_off = pd.xgb_x_int_offset.at(f.x);
+      const std::size_t xp_id = pd.xgb_par_meta_id.at(f.par);
+      const std::size_t xx_id = pd.xgb_x_meta_id.at(f.x);
       os << "sm_xgb_eval_cl(" << emit_coord(f.t, pd, b_var, n_var, k_var) << ", "
-         << emit_coord(f.d, pd, b_var, n_var, k_var) << ", ints + " << xx_off << "UL, (size_t)("
-         << b_var << "), ints + " << xp_off << "UL)";
+         << emit_coord(f.d, pd, b_var, n_var, k_var) << ", ints + meta[" << xx_id << "], (size_t)("
+         << b_var << "), ints + meta[" << xp_id << "])";
       return os.str();
     }
-    const std::size_t par_off = pd.table_offset.at(f.par);
+    const std::size_t par_id = pd.table_meta_id.at(f.par);
     if (is_interp_table_fn(f.fn)) {
-      const std::size_t x_off = pd.table_offset.at(f.x);
+      const std::size_t x_id = pd.table_meta_id.at(f.x);
       os << "sm_table_eval_cl(" << emit_coord(f.t, pd, b_var, n_var, k_var) << ", "
-         << emit_coord(f.d, pd, b_var, n_var, k_var) << ", tables + " << x_off << "UL";
+         << emit_coord(f.d, pd, b_var, n_var, k_var) << ", tables + meta[" << x_id << "]";
       if (f.nx != 0)
         os << " + (size_t)(" << b_var << ") * " << f.nx << "UL";
-      os << ", tables + " << par_off << "UL)";
+      os << ", tables + meta[" << par_id << "])";
       return os.str();
     }
     auto it = pd.fn_id.find(IrKey{f.fn, f.par});
     const int fid = (it != pd.fn_id.end()) ? it->second : pd.fn_id.at(IrKey{f.fn, nullptr});
-    auto xsoa = pd.soa_ir_x.find({f.x, f.nx});
+    const std::size_t ir_x_id = pd.ir_x_meta_id.at({f.x, f.nx});
     os << "sm_ir_fn_" << fid << "(" << emit_coord(f.t, pd, b_var, n_var, k_var) << ", "
-       << emit_coord(f.d, pd, b_var, n_var, k_var) << ", ";
-    if (xsoa != pd.soa_ir_x.end()) {
-      os << "tables + " << xsoa->second << "UL + (size_t)(" << b_var << "), " << pd.soa_B;
-    } else {
-      const std::size_t x_off = pd.table_offset.at(f.x);
-      os << "tables + " << x_off << "UL";
-      if (f.nx != 0)
-        os << " + (size_t)(" << b_var << ") * " << f.nx << "UL";
-      os << ", 1";
+       << emit_coord(f.d, pd, b_var, n_var, k_var) << ", tables + meta[" << ir_x_id << "]";
+    if (f.nx != 0) {
+      os << " + (size_t)(" << b_var << ") * meta[" << (ir_x_id + 1u) << "]";
     }
-    os << ", tables + " << par_off << "UL)";
+    os << ", (int)meta[" << (ir_x_id + 2u) << "], tables + meta[" << par_id << "])";
     return os.str();
   }
-  const auto sit = pd.soa_tables.find({f.p, f.sb, f.sn, f.sk});
-  if (sit != pd.soa_tables.end()) {
-    const SoaTableEntry& e = sit->second;
-    std::ostringstream os;
-    os << "tables[" << e.off << "UL + (size_t)(" << b_var << ")";
-    if (e.sn != 0)
-      os << " + (size_t)(" << n_var << ") * " << e.sn << "UL";
-    if (e.sk != 0)
-      os << " + (size_t)(" << k_var << ") * " << e.sk << "UL";
-    os << "]";
-    return os.str();
-  }
-  const std::size_t off = pd.table_offset.at(f.p);
+  const std::size_t id = pd.factor_meta_id.at(SoaTableKey{f.p, f.sb, f.sn, f.sk});
+  // Only non-B-varying tables (f.sb == 0) have invariant unit sn/sk strides;
+  // B-varying tables may be transposed to SoA where sn_soa = B and sk_soa = B * N.
+  const bool fixed_layout = (f.sb == 0);
   std::ostringstream os;
-  os << "tables[" << off << "UL";
-  if (f.sb != 0)
-    os << " + (size_t)(" << b_var << ") * " << f.sb << "UL";
-  if (f.sn != 0)
-    os << " + (size_t)(" << n_var << ") * " << f.sn << "UL";
-  if (f.sk != 0)
-    os << " + (size_t)(" << k_var << ") * " << f.sk << "UL";
+  os << "tables[meta[" << id << "]";
+  if (f.sb == 1)
+    os << " + (size_t)(" << b_var << ")";
+  else if (f.sb != 0)
+    os << " + (size_t)(" << b_var << ") * meta[" << (id + 1u) << "]";
+  if (fixed_layout && f.sn == 1)
+    os << " + (size_t)(" << n_var << ")";
+  else if (f.sn != 0)
+    os << " + (size_t)(" << n_var << ") * meta[" << (id + 2u) << "]";
+  if (fixed_layout && f.sk == 1)
+    os << " + (size_t)(" << k_var << ")";
+  else if (f.sk != 0)
+    os << " + (size_t)(" << k_var << ") * meta[" << (id + 3u) << "]";
   os << "]";
   return os.str();
 }
