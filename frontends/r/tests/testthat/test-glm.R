@@ -709,3 +709,130 @@ test_that("sm_glm boundary flag, NB convergence/AIC, and lasso zero-curvature be
     expect_equal(fit_nb$aic, ref_nb$aic, tolerance = 1e-4)
   }
 })
+
+test_that("sm_glm matches stats::glm on extreme scales, fractional Poisson, and aliasing", {
+  set.seed(20261207L)
+  example_data <- data.frame(
+    large_value = seq(5e4, 15e5, length.out = 200L),
+    predictor = stats::runif(200L, -1, 1)
+  )
+  example_data$response <- stats::rpois(
+    nrow(example_data),
+    lambda = exp(0.5 + 0.4 * example_data$predictor)
+  )
+  fractional_data <- example_data
+  fractional_data$occ <- fractional_data$response / 2
+
+  example_formula <- response ~ I(large_value^9) + predictor
+  fractional_formula <- occ ~ I(large_value^9) + predictor
+
+  # 1. Extreme predictor (~3.8e55) without reparameterisation matches stats::glm exactly.
+  ref_ext <- stats::glm(
+    example_formula,
+    family = stats::poisson(),
+    data = example_data,
+    control = stats::glm.control(epsilon = 1e-12)
+  )
+  fit_ext <- sm_glm(example_formula, family = stats::poisson(), data = example_data, threads = 2L)
+  expect_true(fit_ext$converged)
+  expect_identical(fit_ext$rank, ref_ext$rank)
+  expect_false(anyNA(coef(fit_ext)))
+  expect_equal(coef(fit_ext), coef(ref_ext), tolerance = 1e-9)
+  expect_equal(fit_ext$deviance, ref_ext$deviance, tolerance = 1e-10)
+  expect_equal(fit_ext$null.deviance, ref_ext$null.deviance, tolerance = 1e-10)
+  expect_equal(fit_ext$aic, ref_ext$aic, tolerance = 1e-10)
+  expect_equal(vcov(fit_ext), vcov(ref_ext), tolerance = 1e-8)
+  p_ext_sm <- predict(fit_ext, newdata = example_data, type = "response", se.fit = TRUE)
+  p_ext_ref <- stats::predict(ref_ext, newdata = example_data, type = "response", se.fit = TRUE)
+  expect_equal(p_ext_sm$fit, p_ext_ref$fit, tolerance = 1e-10)
+  expect_equal(p_ext_sm$se.fit, p_ext_ref$se.fit, tolerance = 1e-9)
+
+  # Direct matrix interface sm_glm.fit() matches stats::glm.fit() on raw extreme design matrix.
+  x_ext <- stats::model.matrix(example_formula, data = example_data)
+  ref_mat <- stats::glm.fit(x_ext, example_data$response, family = stats::poisson())
+  fit_mat <- sm_glm.fit(x_ext, example_data$response, family = stats::poisson(), threads = 1L)
+  expect_true(fit_mat$converged)
+  expect_identical(fit_mat$rank, ref_mat$rank)
+  expect_equal(fit_mat$coefficients, ref_mat$coefficients, tolerance = 1e-9)
+  expect_equal(fit_mat$deviance, ref_mat$deviance, tolerance = 1e-10)
+
+  # 2. Fractional Poisson counts match stats::glm on coefficients, deviance, and AIC = Inf.
+  ref_frac <- suppressWarnings(
+    stats::glm(fractional_formula, family = stats::poisson(), data = fractional_data)
+  )
+  fit_frac <- sm_glm(
+    fractional_formula,
+    family = stats::poisson(),
+    data = fractional_data,
+    threads = 2L
+  )
+  expect_true(fit_frac$converged)
+  expect_identical(fit_frac$rank, ref_frac$rank)
+  expect_equal(coef(fit_frac), coef(ref_frac), tolerance = 1e-9)
+  expect_equal(fit_frac$deviance, ref_frac$deviance, tolerance = 1e-10)
+  expect_identical(fit_frac$aic, ref_frac$aic)
+  fit_frac_compact <- sm_glm(
+    fractional_formula,
+    family = stats::poisson(),
+    data = fractional_data,
+    keep_fitted = FALSE,
+    threads = 1L
+  )
+  expect_identical(fit_frac_compact$aic, Inf)
+
+  # 3. Raw cubic polynomial + factor interactions + empty + duplicate matches stats::glm
+  #    on exact NA aliasing, deviance, fitted values, and standard errors across seeds.
+  polish_formula <- response ~
+    (I(age) + I(age^2) + I(age^3)) * (group + segment) +
+    group:segment +
+    empty +
+    duplicate
+
+  for (sd in c(20261207L, 4L, 5L, 6L)) {
+    set.seed(sd)
+    polish_data <- data.frame(
+      age = stats::runif(1500L, 20, 75),
+      group = factor(sample(letters[1:10], 1500L, replace = TRUE)),
+      segment = factor(sample(LETTERS[1:3], 1500L, replace = TRUE)),
+      empty = 0
+    )
+    polish_data$response <- stats::rpois(
+      nrow(polish_data),
+      lambda = exp(-0.5 + 0.01 * polish_data$age)
+    )
+    polish_data$duplicate <- polish_data$age
+
+    ref_pol <- stats::glm(
+      polish_formula,
+      family = stats::poisson(),
+      data = polish_data,
+      control = stats::glm.control(epsilon = 1e-12)
+    )
+    fit_pol <- sm_glm(
+      polish_formula,
+      family = stats::poisson(),
+      data = polish_data,
+      threads = 2L
+    )
+    expect_true(fit_pol$converged)
+    expect_identical(fit_pol$rank, ref_pol$rank)
+    expect_identical(is.na(coef(fit_pol)), is.na(coef(ref_pol)))
+    expect_equal(coef(fit_pol), coef(ref_pol), tolerance = 1e-6)
+    expect_equal(fit_pol$deviance, ref_pol$deviance, tolerance = 1e-8)
+    expect_equal(fit_pol$null.deviance, ref_pol$null.deviance, tolerance = 1e-10)
+    expect_equal(fit_pol$aic, ref_pol$aic, tolerance = 1e-8)
+    expect_equal(
+      unname(fit_pol$linear.predictors),
+      unname(ref_pol$linear.predictors),
+      tolerance = 1e-7
+    )
+    p_pol_sm <- suppressWarnings(
+      predict(fit_pol, newdata = polish_data[1:30, ], type = "response", se.fit = TRUE)
+    )
+    p_pol_ref <- suppressWarnings(
+      stats::predict(ref_pol, newdata = polish_data[1:30, ], type = "response", se.fit = TRUE)
+    )
+    expect_equal(p_pol_sm$fit, p_pol_ref$fit, tolerance = 1e-7)
+    expect_equal(p_pol_sm$se.fit, p_pol_ref$se.fit, tolerance = 1e-5)
+  }
+})

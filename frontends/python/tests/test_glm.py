@@ -329,3 +329,129 @@ def test_input_is_checked():
         fit.predict({"age": [1.0]})
     with pytest.raises(ValueError, match="same number of values"):
         fit.predict({"age": [1.0, 2.0], "sex": ["male"]})
+
+
+def test_extreme_scales_fractional_poisson_and_rank_deficient_polynomials():
+    rng = np.random.default_rng(20261207)
+    n = 200
+    large_value = np.linspace(5e4, 15e5, n)
+    large_pow9 = large_value**9
+    predictor = rng.uniform(-1.0, 1.0, n)
+    response = rng.poisson(np.exp(0.5 + 0.4 * predictor))
+
+    # 1. Extreme predictor scale (~3.8e55) without reparameterisation matches unit-scaled fit.
+    unit_scale = 1e55
+    ref_ext = smkov.glm(
+        response,
+        {"scaled": large_pow9 / unit_scale, "predictor": predictor},
+        "poisson",
+        threads=2,
+        device="cpu",
+    )
+    fit_ext = smkov.glm(
+        response,
+        {"large_pow9": large_pow9, "predictor": predictor},
+        "poisson",
+        threads=2,
+        device="cpu",
+    )
+    assert fit_ext.converged
+    assert all(math.isfinite(v) for v in fit_ext.coefficients.values())
+    np.testing.assert_allclose(
+        fit_ext.coefficients["(Intercept)"], ref_ext.coefficients["(Intercept)"], rtol=1e-11
+    )
+    np.testing.assert_allclose(
+        fit_ext.coefficients["large_pow9"] * unit_scale,
+        ref_ext.coefficients["scaled"],
+        rtol=1e-10,
+    )
+    np.testing.assert_allclose(
+        fit_ext.coefficients["predictor"], ref_ext.coefficients["predictor"], rtol=1e-11
+    )
+    np.testing.assert_allclose(fit_ext.deviance, ref_ext.deviance, rtol=1e-11)
+    np.testing.assert_allclose(fit_ext.aic, ref_ext.aic, rtol=1e-11)
+    pred_ext, se_ext = fit_ext.predict(
+        {"large_pow9": large_pow9, "predictor": predictor}, standard_errors=True
+    )
+    pred_ref, se_ref = ref_ext.predict(
+        {"scaled": large_pow9 / unit_scale, "predictor": predictor}, standard_errors=True
+    )
+    np.testing.assert_allclose(pred_ext, pred_ref, rtol=1e-10)
+    np.testing.assert_allclose(se_ext, se_ref, rtol=1e-9)
+
+    # 2. Fractional Poisson counts match shifted intercept, halved deviance, and AIC = +inf.
+    fit_frac = smkov.glm(
+        response / 2.0,
+        {"large_pow9": large_pow9, "predictor": predictor},
+        "poisson",
+        threads=2,
+        device="cpu",
+    )
+    assert fit_frac.converged
+    assert all(math.isfinite(v) for v in fit_frac.coefficients.values())
+    np.testing.assert_allclose(
+        fit_frac.coefficients["(Intercept)"],
+        ref_ext.coefficients["(Intercept)"] - math.log(2.0),
+        rtol=1e-10,
+    )
+    np.testing.assert_allclose(
+        fit_frac.coefficients["large_pow9"] * unit_scale,
+        ref_ext.coefficients["scaled"],
+        rtol=1e-9,
+    )
+    np.testing.assert_allclose(
+        fit_frac.coefficients["predictor"], ref_ext.coefficients["predictor"], rtol=1e-9
+    )
+    np.testing.assert_allclose(fit_frac.deviance, ref_ext.deviance / 2.0, rtol=1e-10)
+    assert math.isinf(fit_frac.aic) and fit_frac.aic > 0.0
+
+    # 3. Raw cubic polynomial + factor interactions + empty=0 + duplicate=age across seeds:
+    #    exact left-to-right aliasing (empty & duplicate NaN, age kept) and no deviance blow-up.
+    interactions = [
+        ("age", "group"),
+        ("age", "segment"),
+        ("age2", "group"),
+        ("age2", "segment"),
+        ("age3", "group"),
+        ("age3", "segment"),
+        ("group", "segment"),
+    ]
+    for seed in (20261207, 4, 5, 6):
+        prng = np.random.default_rng(seed)
+        m = 1500
+        age = prng.uniform(20.0, 75.0, m)
+        group = prng.choice(list("abcdefghij"), m)
+        segment = prng.choice(["A", "B", "C"], m)
+        y_pol = prng.poisson(np.exp(-0.5 + 0.01 * age))
+        base_terms = {
+            "age": age,
+            "age2": age**2,
+            "age3": age**3,
+            "group": group,
+            "segment": segment,
+        }
+        full_terms = {
+            **base_terms,
+            "empty": np.zeros(m),
+            "duplicate": age.copy(),
+        }
+        ref_pol = smkov.glm(
+            y_pol, base_terms, "poisson", interactions=interactions, threads=2, device="cpu"
+        )
+        fit_pol = smkov.glm(
+            y_pol, full_terms, "poisson", interactions=interactions, threads=2, device="cpu"
+        )
+        assert ref_pol.converged and fit_pol.converged
+        assert [name for name, val in fit_pol.coefficients.items() if math.isnan(val)] == [
+            "empty",
+            "duplicate",
+        ]
+        np.testing.assert_allclose(fit_pol.deviance, ref_pol.deviance, rtol=1e-10)
+        np.testing.assert_allclose(fit_pol.aic, ref_pol.aic, rtol=1e-10)
+        for name, ref_val in ref_pol.coefficients.items():
+            np.testing.assert_allclose(fit_pol.coefficients[name], ref_val, rtol=1e-7, atol=1e-9)
+        np.testing.assert_allclose(
+            fit_pol.predict(full_terms, scale="link"),
+            ref_pol.predict(base_terms, scale="link"),
+            rtol=1e-8,
+        )
