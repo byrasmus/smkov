@@ -6,6 +6,7 @@
 static int project(const char* bytes, size_t count, const exchange_reference* reference) {
   char message[256] = "Projection differs from the training predictions and exact survival.";
   smkov_v1_ir* fitted = NULL;
+  smkov_v1_xgboost* xgb = NULL;
   smkov_v1_bound_fn* intensity = NULL;
   smkov_v1_model* projection = NULL;
   smkov_v1_result* result = NULL;
@@ -23,10 +24,18 @@ static int project(const char* bytes, size_t count, const exchange_reference* re
   request.initial = &start;
   request.initial_count = 1;
 
-  int ok = smkov_v1_ir_decode_rate(bytes, count, &fitted, &output_node, message, sizeof(message)) ==
-               SMKOV_V1_OK &&
-           smkov_v1_bind_ir(fitted, output_node, names, columns, 1, EXCHANGE_PEOPLE, NULL, NULL,
-                            NULL, 0, 1, &intensity, message, sizeof(message)) == SMKOV_V1_OK;
+  int ok = 0;
+  if (is_json_model(bytes, count)) {
+    ok = smkov_v1_xgboost_read(bytes, count, NULL, 0, &xgb, message, sizeof(message)) ==
+             SMKOV_V1_OK &&
+         smkov_v1_bind_xgboost(xgb, columns, 1, EXCHANGE_PEOPLE, 1.0, 1, &intensity, message,
+                               sizeof(message)) == SMKOV_V1_OK;
+  } else {
+    ok = smkov_v1_ir_decode_rate(bytes, count, &fitted, &output_node, message, sizeof(message)) ==
+             SMKOV_V1_OK &&
+         smkov_v1_bind_ir(fitted, output_node, names, columns, 1, EXCHANGE_PEOPLE, NULL, NULL, NULL,
+                          0, 1, &intensity, message, sizeof(message)) == SMKOV_V1_OK;
+  }
   if (ok) {
     const smkov_v1_transition mortality = {"alive", "dead", smkov_v1_bound_function(intensity)};
     ok = smkov_v1_prepare(states, 2, &mortality, 1, &projection, message, sizeof(message)) ==
@@ -48,6 +57,7 @@ static int project(const char* bytes, size_t count, const exchange_reference* re
   smkov_v1_free_result(result);
   smkov_v1_free_model(projection);
   smkov_v1_bound_fn_free(intensity);
+  smkov_v1_xgboost_free(xgb);
   smkov_v1_ir_free(fitted);
   return ok;
 }
@@ -55,7 +65,7 @@ static int project(const char* bytes, size_t count, const exchange_reference* re
 int main(int argc, char** argv) {
   setlocale(LC_NUMERIC, "C");
   if (argc != 3) {
-    fprintf(stderr, "Use %s model.smrate reference.csv.\n", argv[0]);
+    fprintf(stderr, "Use %s model.{smrate|json} reference.csv.\n", argv[0]);
     return 1;
   }
   size_t count = 0;

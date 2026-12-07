@@ -208,6 +208,9 @@ SMKOV_C_API int32_t smkov_v1_ir_leaf(smkov_v1_ir* ir, const char* name);
 SMKOV_C_API int32_t smkov_v1_ir_ext(smkov_v1_ir* ir, const char* name);
 SMKOV_C_API int32_t smkov_v1_ir_op(smkov_v1_ir* ir, const char* op, const int32_t* args,
                                    size_t arg_count);
+/* Diagnostic from the most recent IR builder call on this handle, or "" after
+ * a successful call. Valid until the next builder call or smkov_v1_ir_free(). */
+SMKOV_C_API const char* smkov_v1_ir_last_error(const smkov_v1_ir* ir);
 
 /* Compile an IR node in process (AVX2+FMA machine code when available and
  * allow_jit != 0, else portable SIMD bytecode). Cached in the core LRU cache. */

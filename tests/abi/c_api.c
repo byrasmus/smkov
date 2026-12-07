@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int32_t constant(void* user, double time, double duration, int32_t individual, double* out) {
@@ -290,6 +291,177 @@ static int check_saved_xgboost(void) {
   return ok;
 }
 
+static int check_ir_last_error(void) {
+  char message[128] = "";
+  smkov_v1_ir* ir = NULL;
+  int ok = smkov_v1_ir_create(&ir, message, sizeof(message)) == SMKOV_V1_OK && ir != NULL &&
+           strcmp(smkov_v1_ir_last_error(ir), "") == 0 &&
+           strstr(smkov_v1_ir_last_error(NULL), "handle") != NULL;
+  if (ok) {
+    /* Out-of-range node index */
+    const int32_t bad_args[2] = {0, 5};
+    ok = smkov_v1_ir_op(ir, "+", bad_args, 2) == -1 &&
+         strstr(smkov_v1_ir_last_error(ir), "out of range") != NULL;
+  }
+  if (ok) {
+    /* NULL operator name */
+    ok = smkov_v1_ir_op(ir, NULL, NULL, 0) == -1 &&
+         strstr(smkov_v1_ir_last_error(ir), "operator") != NULL;
+  }
+  if (ok) {
+    /* Empty leaf name */
+    ok = smkov_v1_ir_leaf(ir, "") == -1 && strstr(smkov_v1_ir_last_error(ir), "leaf") != NULL;
+  }
+  if (ok) {
+    /* Empty ext name */
+    ok = smkov_v1_ir_ext(ir, "") == -1 && strstr(smkov_v1_ir_last_error(ir), "parameter") != NULL;
+  }
+  if (ok) {
+    /* Cleared on next successful builder call */
+    ok = smkov_v1_ir_const(ir, 1.5) == 0 && strcmp(smkov_v1_ir_last_error(ir), "") == 0;
+  }
+  smkov_v1_ir_free(ir);
+  if (!ok)
+    fprintf(stderr, "C ABI IR last_error check failed.\n");
+  return ok;
+}
+
+typedef struct {
+  int calls;
+  int cancel_on;
+} mid_cancel_state;
+
+static int32_t cancel_after_calls(void* user) {
+  mid_cancel_state* st = (mid_cancel_state*)user;
+  st->calls += 1;
+  return (st->cancel_on > 0 && st->calls >= st->cancel_on) ? 1 : 0;
+}
+
+static int check_mid_solve_cancel(void) {
+  /* Cyclic 2-state duration-density model with B*N*(Kr+1) = 1000*200*201 = 4.02e7 > 2e7
+   * so solver_run executes multiple blocks and checks interrupt() mid-solve. */
+  const int32_t B = 1000;
+  double* age = (double*)malloc((size_t)B * sizeof(double));
+  if (!age)
+    return 0;
+  for (int32_t i = 0; i < B; ++i)
+    age[i] = 0.001 * (double)i;
+
+  char message[256] = "";
+  smkov_v1_ir* ir_ab = NULL;
+  smkov_v1_ir* ir_ba = NULL;
+  smkov_v1_bound_fn* fn_ab = NULL;
+  smkov_v1_bound_fn* fn_ba = NULL;
+  smkov_v1_model* model = NULL;
+  smkov_v1_result* cancelled_res = NULL;
+  smkov_v1_result* res_no_cb = NULL;
+  smkov_v1_result* res_zero_cb = NULL;
+
+  int ok = smkov_v1_ir_create(&ir_ab, message, sizeof(message)) == SMKOV_V1_OK &&
+           smkov_v1_ir_create(&ir_ba, message, sizeof(message)) == SMKOV_V1_OK;
+  if (ok) {
+    const int32_t n_base = smkov_v1_ir_const(ir_ab, 0.05);
+    const int32_t n_age = smkov_v1_ir_leaf(ir_ab, "age");
+    const int32_t n_d = smkov_v1_ir_leaf(ir_ab, "d");
+    const int32_t n_cd = smkov_v1_ir_const(ir_ab, 0.01);
+    const int32_t mul_args[2] = {n_cd, n_d};
+    const int32_t n_term = smkov_v1_ir_op(ir_ab, "*", mul_args, 2);
+    const int32_t add1[2] = {n_base, n_age};
+    const int32_t n_s1 = smkov_v1_ir_op(ir_ab, "+", add1, 2);
+    const int32_t add2[2] = {n_s1, n_term};
+    const int32_t n_out_ab = smkov_v1_ir_op(ir_ab, "+", add2, 2);
+
+    const int32_t m_base = smkov_v1_ir_const(ir_ba, 0.02);
+    const int32_t m_d = smkov_v1_ir_leaf(ir_ba, "d");
+    const int32_t m_cd = smkov_v1_ir_const(ir_ba, 0.005);
+    const int32_t mmul[2] = {m_cd, m_d};
+    const int32_t m_term = smkov_v1_ir_op(ir_ba, "*", mmul, 2);
+    const int32_t madd[2] = {m_base, m_term};
+    const int32_t n_out_ba = smkov_v1_ir_op(ir_ba, "+", madd, 2);
+
+    const char* dnames[1] = {"age"};
+    const double* dcols[1] = {age};
+    ok = n_out_ab >= 0 && n_out_ba >= 0 &&
+         smkov_v1_bind_ir(ir_ab, n_out_ab, dnames, dcols, 1, B, NULL, NULL, NULL, 0, 0, &fn_ab,
+                          message, sizeof(message)) == SMKOV_V1_OK &&
+         smkov_v1_bind_ir(ir_ba, n_out_ba, NULL, NULL, 0, B, NULL, NULL, NULL, 0, 0, &fn_ba,
+                          message, sizeof(message)) == SMKOV_V1_OK;
+  }
+
+  const char* states[2] = {"a", "b"};
+  if (ok) {
+    const smkov_v1_transition edges[2] = {
+        {"a", "b", smkov_v1_bound_function(fn_ab)},
+        {"b", "a", smkov_v1_bound_function(fn_ba)},
+    };
+    ok = smkov_v1_prepare(states, 2, edges, 2, &model, message, sizeof(message)) == SMKOV_V1_OK;
+  }
+
+  const double unit = 1.0;
+  const smkov_v1_initial start = {"a", {&unit, 1}, {NULL, 0}};
+  const smkov_v1_output out_occ = {
+      "probabilities", SMKOV_V1_PROBABILITY, SMKOV_V1_OCCUPANCY, NULL, 0, 0, NULL};
+  smkov_v1_request req = {0};
+  req.horizon = 10;
+  req.steps_per_unit = 20;
+  req.record_every = 200;
+  req.individuals = B;
+  req.threads = 2;
+  req.initial = &start;
+  req.initial_count = 1;
+  req.outputs = &out_occ;
+  req.output_count = 1;
+
+  mid_cancel_state st = {0, 2};
+  req.cancel = cancel_after_calls;
+  req.cancel_user = &st;
+  if (ok) {
+    ok = smkov_v1_solve(model, &req, &cancelled_res, message, sizeof(message)) ==
+             SMKOV_V1_CANCELLED &&
+         cancelled_res == NULL && st.calls >= 2 && strstr(message, "cancelled") != NULL;
+  }
+
+  /* Verify model remains valid and gives bit-identical output after cancellation. */
+  if (ok) {
+    req.horizon = 2;
+    req.steps_per_unit = 4;
+    req.record_every = 8;
+    req.individuals = 8;
+    req.cancel = NULL;
+    req.cancel_user = NULL;
+    ok = smkov_v1_solve(model, &req, &res_no_cb, message, sizeof(message)) == SMKOV_V1_OK;
+  }
+  if (ok) {
+    mid_cancel_state never = {0, 0};
+    req.cancel = cancel_after_calls;
+    req.cancel_user = &never;
+    ok = smkov_v1_solve(model, &req, &res_zero_cb, message, sizeof(message)) == SMKOV_V1_OK &&
+         never.calls >= 1;
+  }
+  if (ok) {
+    smkov_v1_array a1;
+    smkov_v1_array a2;
+    ok = smkov_v1_get_array(res_no_cb, 0, 0, &a1) && smkov_v1_get_array(res_zero_cb, 0, 0, &a2) &&
+         a1.data.count == a2.data.count;
+    for (size_t i = 0; ok && i < a1.data.count; ++i)
+      ok = a1.data.values[i] == a2.data.values[i];
+  }
+
+  smkov_v1_free_result(cancelled_res);
+  smkov_v1_free_result(res_no_cb);
+  smkov_v1_free_result(res_zero_cb);
+  smkov_v1_free_model(model);
+  smkov_v1_bound_fn_free(fn_ab);
+  smkov_v1_bound_fn_free(fn_ba);
+  smkov_v1_ir_free(ir_ab);
+  smkov_v1_ir_free(ir_ba);
+  free(age);
+  if (!ok)
+    fprintf(stderr, "Mid-solve C ABI cancellation check failed (calls=%d, msg=%s).\n", st.calls,
+            message);
+  return ok;
+}
+
 int main(void) {
   const char* states[] = {"alive", "dead"};
   double mortality = 0.1;
@@ -375,7 +547,8 @@ int main(void) {
   smkov_v1_free_result(result);
   smkov_v1_free_model(model);
   if (ok) {
-    ok = check_c_abi_ir_and_native() && check_rate_file() && check_saved_xgboost();
+    ok = check_c_abi_ir_and_native() && check_rate_file() && check_saved_xgboost() &&
+         check_ir_last_error() && check_mid_solve_cancel();
   }
   if (!ok)
     fprintf(stderr, "C ABI check failed (%s).\n", message);

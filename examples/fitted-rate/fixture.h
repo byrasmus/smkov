@@ -21,7 +21,7 @@ typedef struct {
 
 static inline char* read_model_bytes(const char* path, size_t* count) {
   // Limit this example's small artifacts before allocating or decoding the file.
-  const size_t limit = 64 * 1024;
+  const size_t limit = 256 * 1024;
   FILE* file = fopen(path, "rb");
   if (!file)
     return NULL;
@@ -35,6 +35,16 @@ static inline char* read_model_bytes(const char* path, size_t* count) {
   }
   fclose(file);
   return bytes;
+}
+
+static inline int is_json_model(const char* bytes, size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    const unsigned char c = (unsigned char)bytes[i];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+      continue;
+    return c == '{';
+  }
+  return 0;
 }
 
 static inline int read_reference(const char* path, exchange_reference* reference) {
