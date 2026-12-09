@@ -75,10 +75,15 @@ class CompiledIr {
                                            bool allow_jit = true,
                                            const StageConfig& stage = StageConfig{}) {
     auto mod = std::make_shared<CompiledIr>();
+    if (out < 0 || out >= g.size())
+      return mod;
+    if (stage.active && stage.cuts.size() != stage.cut_varies_d.size())
+      return mod;
+    const smkov::ir::StagedGraph staged = smkov::ir::staged_graph(g, {out}, stage);
     const IrProgram row_prog =
-        lower_ir(g, out, data_names, param_names, /*points_mode=*/false, stage);
+        lower_staged_ir(staged, data_names, param_names, /*points_mode=*/false, stage);
     const IrProgram pts_prog =
-        lower_ir(g, out, data_names, param_names, /*points_mode=*/true, stage);
+        lower_staged_ir(staged, data_names, param_names, /*points_mode=*/true, stage);
     if (!row_prog.ok || !pts_prog.ok)
       return mod;
 
@@ -93,7 +98,8 @@ class CompiledIr {
       std::size_t xbatch_off = 0;
       bool has_xbatch = false;
       if (ok_pts && !stage.active) {
-        const IrProgram xb_prog = lower_ir(g, out, data_names, param_names, false, stage, true);
+        const IrProgram xb_prog =
+            lower_staged_ir(staged, data_names, param_names, false, stage, true);
         if (xb_prog.ok && !xb_prog.loop.empty()) {
           const std::size_t saved_pos = a.pos();
           a.align(16, 0xCC);

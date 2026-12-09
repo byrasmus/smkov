@@ -8,27 +8,19 @@
 namespace smkov {
 namespace jit {
 
-// Lower `g` (one or more roots `outs`, 0-based) with `data_names` (columns in
-// `x`), `param_names` (entries in `par` offset table; environment captures use
-// the "ext:" prefix), and optional `stage` cuts. Returns `ok = false` if an
-// unsupported node or unbound input is encountered.
-inline IrProgram lower_ir_multi(const smkov::ir::Graph& g_in, const std::vector<int>& outs_in,
-                                const std::vector<std::string>& data_names,
-                                const std::vector<std::string>& param_names,
-                                bool points_mode = false, const StageConfig& stage = StageConfig{},
-                                bool x_batch_mode = false) {
+// Lower a pre-staged graph (`smkov::ir::staged_graph`) into row, point, or
+// x-batch instructions. Sharing the staged graph across lowering modes avoids
+// repeating IR optimization during JIT compilation.
+inline IrProgram lower_staged_ir(const smkov::ir::StagedGraph& staged,
+                                 const std::vector<std::string>& data_names,
+                                 const std::vector<std::string>& param_names,
+                                 bool points_mode = false, const StageConfig& stage = StageConfig{},
+                                 bool x_batch_mode = false) {
   IrProgram prog;
-  if (outs_in.empty())
-    return prog;
   if (x_batch_mode && (points_mode || stage.active))
     return prog;
-  for (int o : outs_in) {
-    if (o < 0 || o >= g_in.size())
-      return prog;
-  }
   if (stage.active && stage.cuts.size() != stage.cut_varies_d.size())
     return prog;
-  const smkov::ir::StagedGraph staged = smkov::ir::staged_graph(g_in, outs_in, stage);
   const smkov::ir::Graph& g = staged.g;
   const std::vector<int>& outs = staged.outs;
   if (outs.empty())
@@ -519,6 +511,29 @@ inline IrProgram lower_ir_multi(const smkov::ir::Graph& g_in, const std::vector<
   detail::assign_vec_slots(prog);
   prog.ok = true;
   return prog;
+}
+
+// Lower `g` (one or more roots `outs`, 0-based) with `data_names` (columns in
+// `x`), `param_names` (entries in `par` offset table; environment captures use
+// the "ext:" prefix), and optional `stage` cuts. Returns `ok = false` if an
+// unsupported node or unbound input is encountered.
+inline IrProgram lower_ir_multi(const smkov::ir::Graph& g_in, const std::vector<int>& outs_in,
+                                const std::vector<std::string>& data_names,
+                                const std::vector<std::string>& param_names,
+                                bool points_mode = false, const StageConfig& stage = StageConfig{},
+                                bool x_batch_mode = false) {
+  if (outs_in.empty())
+    return IrProgram{};
+  if (x_batch_mode && (points_mode || stage.active))
+    return IrProgram{};
+  for (int o : outs_in) {
+    if (o < 0 || o >= g_in.size())
+      return IrProgram{};
+  }
+  if (stage.active && stage.cuts.size() != stage.cut_varies_d.size())
+    return IrProgram{};
+  const smkov::ir::StagedGraph staged = smkov::ir::staged_graph(g_in, outs_in, stage);
+  return lower_staged_ir(staged, data_names, param_names, points_mode, stage, x_batch_mode);
 }
 
 inline IrProgram lower_ir(const smkov::ir::Graph& g, int out,

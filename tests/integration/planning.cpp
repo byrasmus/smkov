@@ -1200,7 +1200,7 @@ void simd_and_math() {
         if (std::isnan(ref[i])) {
           if (!std::isnan(a[i]))
             fft_ok = false;
-        } else if (std::fabs(a[i] - ref[i]) > 1e-11 * std::max(1.0, std::fabs(ref[i]))) {
+        } else if (std::fabs(a[i] - ref[i]) > 1e-12 * std::max(1.0, std::fabs(ref[i]))) {
           fft_ok = false;
         }
       }

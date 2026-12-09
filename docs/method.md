@@ -266,7 +266,9 @@ either a periodic cashflow stream or a single cumulative present value.
 ## 5. Exact specializations and optional approximations
 
 Without changing the numerical contract (IEEE-754 float64 parity up to FMA
-rounding), the engine automatically applies structural optimizations:
+rounding, and $O(\varepsilon_{\text{mach}} \log N)$ / $\le 10^{-13} \max|\text{ref}|$
+for the FFT Volterra solver), the engine automatically applies structural
+optimizations:
 
 - **Reachability and cashflow pruning:** Unreachable states and intensities
   that cannot influence any requested output are removed before solving.
