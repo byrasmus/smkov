@@ -21,20 +21,18 @@ option(SMKOV_BUILD_EXAMPLES "Build the standalone C and C++ examples" ${smkov_bu
 option(SMKOV_BUILD_C_API "Build the optional versioned C ABI shared library" OFF)
 option(SMKOV_BUILD_GPU_EXAMPLES "Build the OpenCL verification program" OFF)
 
-add_subdirectory(core)
-add_subdirectory(compiler)
-add_subdirectory(runtime)
+add_subdirectory(smkov)
 
 if(SMKOV_BUILD_C_API)
-  add_subdirectory(abi)
   if(smkov_build_tests OR SMKOV_BUILD_EXAMPLES)
     enable_language(C)
   endif()
+  add_subdirectory(frontends/c)
 endif()
 
 if(smkov_build_tests)
   add_subdirectory(tests)
 endif()
 if(SMKOV_BUILD_EXAMPLES)
-  add_subdirectory(examples)
+  add_subdirectory(frontends/cpp/examples)
 endif()

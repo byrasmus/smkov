@@ -15,8 +15,8 @@
 // thousand programs an answer can still hang on the last digit of two sums that
 // are compared with each other: look at the program before you search for a bug.
 
-#include <smkov/ir.h>
-#include <smkov/jit.h>
+#include <smkov/ir/ir.h>
+#include <smkov/jit/jit.h>
 
 #include <algorithm>
 #include <cmath>

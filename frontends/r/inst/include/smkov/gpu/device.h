@@ -9,7 +9,7 @@
 #ifndef SMKOV_GPU_DEVICE_H
 #define SMKOV_GPU_DEVICE_H
 
-#include <smkov/gpu/detail/kernel_contract.h>
+#include <smkov/gpu/kernel_contract.h>
 
 #include <algorithm>
 #include <cctype>
@@ -20,7 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "opencl_loader.h"
+#include <smkov/gpu/opencl_loader.h>
 
 namespace smkov {
 namespace gpu {

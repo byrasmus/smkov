@@ -287,7 +287,7 @@ precompile_write <- function(pkg, rec) {
         .precompile_mark,
         "// A kernel compiled for one model structure (see R/kernel_cache.R in smkov).",
         "#define SMKOV_FUSED_DISPATCH 1",
-        "#include <smkov/fused.h>",
+        "#include <smkov/cpu/fused.h>",
         sprintf(
           "SM_FUSED_KERNEL_AS(%s, \"%s\", %s)",
           name,
@@ -389,7 +389,7 @@ precompile_table_source <- function(native, kernel) {
     "// The table of this package's precompiled modules, read by smkov when a model is",
     "// solved (sm_precompile()). Keys are hashes of the code smkov would compile.",
     "#include <smkov_plugin.h>",
-    "#include <smkov/kernel.h>",
+    "#include <smkov/cpu/kernel.h>",
     "#include <initializer_list>",
     "",
     "extern \"C\" {",

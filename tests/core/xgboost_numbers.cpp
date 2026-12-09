@@ -7,8 +7,8 @@
 #include <random>
 #include <stdexcept>
 
-#include "smkov/xgboost.h"
-#include "smkov/xgboost_json.h"
+#include <smkov/xgboost/forest.h>
+#include <smkov/xgboost/json.h>
 
 namespace {
 

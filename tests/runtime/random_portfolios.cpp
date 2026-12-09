@@ -28,7 +28,7 @@
 #include <string>
 #include <vector>
 
-#include "smkov/solve.h"
+#include <smkov/solve/solve.h>
 
 namespace {
 

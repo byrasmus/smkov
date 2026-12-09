@@ -1,7 +1,7 @@
 // Verify shared fused SIMD results against ordinary lanes with the same model.
 
-#include <smkov/fused.h>
-#include <smkov/solver.h>
+#include <smkov/cpu/fused.h>
+#include <smkov/cpu/solver.h>
 
 #include <cmath>
 #include <cstdio>

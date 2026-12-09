@@ -5,9 +5,9 @@
 #include <limits>
 #include <vector>
 
-#include "smkov/plugin.h"
-#include "smkov/gpu/detail/xgboost_opencl.h"
-#include "smkov/xgboost_forest.h"
+#include <smkov/cpu/plugin.h>
+#include <smkov/xgboost/opencl.h>
+#include <smkov/xgboost/codegen.h>
 
 namespace xgb = smkov::xgboost;
 namespace gpu = smkov::gpu::detail;

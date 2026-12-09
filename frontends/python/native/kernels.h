@@ -7,7 +7,7 @@
 #include <string>
 
 #include "python_support.h"
-#include "smkov/runtime/module_runtime.h"
+#include <smkov/module/module_runtime.h>
 
 namespace smkov_python {
 

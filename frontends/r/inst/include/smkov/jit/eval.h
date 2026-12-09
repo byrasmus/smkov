@@ -9,7 +9,7 @@
 #ifndef SMKOV_JIT_EVAL_H
 #define SMKOV_JIT_EVAL_H
 
-#include "detail/eval_dispatch.h"
+#include <smkov/jit/eval_dispatch.h>
 
 namespace smkov {
 namespace jit {

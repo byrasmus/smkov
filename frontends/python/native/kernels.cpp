@@ -7,9 +7,9 @@
 #include <mutex>
 #include <utility>
 
-#include "smkov/runtime/header_dependencies.h"
-#include "smkov/runtime/module_runtime.h"
-#include "smkov/runtime/module_source.h"
+#include <smkov/module/header_dependencies.h>
+#include <smkov/module/module_runtime.h>
+#include <smkov/module/module_source.h>
 
 namespace smkov_python {
 namespace {

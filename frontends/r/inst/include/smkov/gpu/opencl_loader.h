@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#include "../runtime/shared_library.h"
+#include <smkov/module/shared_library.h>
 
 namespace smkov {
 namespace gpu {

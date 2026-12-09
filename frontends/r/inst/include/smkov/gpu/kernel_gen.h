@@ -14,7 +14,7 @@
 #ifndef SMKOV_GPU_KERNEL_GEN_H
 #define SMKOV_GPU_KERNEL_GEN_H
 
-#include "detail/kernel_source.h"
+#include <smkov/gpu/kernel_source.h>
 
 namespace smkov {
 namespace gpu {

@@ -24,17 +24,20 @@ test_that("the sm_cpp() cache key follows the contents of the installed headers"
   inc <- system.file("include", package = "smkov")
   native_deps <- smkov:::header_deps(
     inc,
-    c("smkov_plugin.h", "smkov/r_ops.h", "smkov/xgboost.h")
+    c("smkov_plugin.h", "smkov/ir/r_ops.h", "smkov/xgboost/forest.h")
   )
   expect_true(all(
-    c("smkov_plugin.h", "smkov/plugin.h", "smkov/fastmath.h", "smkov/simd.h") %in% native_deps
+    c("smkov_plugin.h", "smkov/cpu/plugin.h", "smkov/base/fastmath.h", "smkov/base/simd.h") %in%
+      native_deps
   ))
-  expect_false(any(c("smkov/solver.h", "smkov/plan.h", "smkov/fused.h") %in% native_deps))
-  fused_deps <- smkov:::header_deps(inc, "smkov/fused.h")
+  expect_false(any(c("smkov/cpu/solver.h", "smkov/model/plan.h", "smkov/cpu/fused.h") %in%
+    native_deps))
+  fused_deps <- smkov:::header_deps(inc, "smkov/cpu/fused.h")
   expect_true(all(
-    c("smkov/fused.h", "smkov/kernel.h", "smkov/fastmath.h", "smkov/simd.h") %in% fused_deps
+    c("smkov/cpu/fused.h", "smkov/cpu/kernel.h", "smkov/base/fastmath.h", "smkov/base/simd.h") %in%
+      fused_deps
   ))
-  expect_false(any(c("smkov/solver.h", "smkov/plan.h") %in% fused_deps))
+  expect_false(any(c("smkov/cpu/solver.h", "smkov/model/plan.h") %in% fused_deps))
   skip_on_cran()
   skip_if_not(has_compiler(), "no C++ toolchain")
   dir <- withr::local_tempdir()

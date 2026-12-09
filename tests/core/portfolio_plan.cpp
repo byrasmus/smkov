@@ -1,7 +1,7 @@
 // The standalone portfolio planner and output assembly, without a solver backend.
 
-#include <smkov/aggregate.h>
-#include <smkov/portfolio_plan.h>
+#include <smkov/cpu/aggregate.h>
+#include <smkov/model/portfolio.h>
 
 #include <algorithm>
 #include <cmath>

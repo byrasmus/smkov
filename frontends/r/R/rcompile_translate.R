@@ -512,4 +512,4 @@ r_ir_arith <- function(f, a, st, unnamed) {
 
 # Helpers for core-emitted C++ modules (R's pmin(), pmax(), %%, %/% and whole
 # powers), included before it in the module from the engine's headers.
-.r_preamble <- "#include <smkov/r_ops.h>"
+.r_preamble <- "#include <smkov/ir/r_ops.h>"

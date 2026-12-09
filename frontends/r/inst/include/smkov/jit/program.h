@@ -18,7 +18,7 @@
 #ifndef SMKOV_JIT_PROGRAM_H
 #define SMKOV_JIT_PROGRAM_H
 
-#include "detail/program_bytecode.h"
-#include "detail/program_lowering.h"
+#include <smkov/jit/program_bytecode.h>
+#include <smkov/jit/lowering.h>
 
 #endif  // SMKOV_JIT_PROGRAM_H

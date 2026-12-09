@@ -4,8 +4,8 @@
 #include <stdexcept>
 #include <vector>
 
-#include "smkov/parallel.h"
-#include "smkov/row_major.h"
+#include <smkov/base/parallel.h>
+#include <smkov/base/row_major.h>
 
 namespace {
 

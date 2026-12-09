@@ -11,6 +11,6 @@
 #ifndef SMKOV_JIT_X86_64_H
 #define SMKOV_JIT_X86_64_H
 
-#include "detail/x86_64_emit.h"
+#include <smkov/jit/x86_64_emit.h>
 
 #endif  // SMKOV_JIT_X86_64_H

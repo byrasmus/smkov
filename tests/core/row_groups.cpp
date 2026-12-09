@@ -1,8 +1,8 @@
 // Rows that several functions share: a row group gives the numbers of its rows evaluated one by
 // one, and is evaluated once per individual and step, in the generic and the fused kernel.
 
-#include <smkov/fused.h>
-#include <smkov/solver.h>
+#include <smkov/cpu/fused.h>
+#include <smkov/cpu/solver.h>
 
 #include <atomic>
 #include <cmath>

@@ -1,5 +1,5 @@
 // Solves of smkov/solve.h on an OpenCL GPU against the same solves on the CPU.
-#include <smkov/gpu/model.h>
+#include <smkov/solve/gpu.h>
 
 #include <cmath>
 #include <cstdio>

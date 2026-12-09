@@ -13,7 +13,7 @@
 #ifndef SMKOV_GPU_PLANNER_H
 #define SMKOV_GPU_PLANNER_H
 
-#include "detail/planner_types.h"
+#include <smkov/gpu/planner_types.h>
 
 namespace smkov {
 namespace gpu {

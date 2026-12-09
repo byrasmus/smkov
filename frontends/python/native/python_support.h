@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#include "smkov/error.h"
+#include <smkov/base/error.h>
 
 namespace smkov::model {
 struct Function;

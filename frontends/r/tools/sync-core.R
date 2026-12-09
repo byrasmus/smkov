@@ -1,10 +1,10 @@
-# Merge the native layers into this package's installed header tree.
+# Mirror the native engine headers into the R package's installed header tree.
 #
-# The core is written once and used by every language binding. An R source
+# The engine is written once and shared by every language binding. An R source
 # package can only contain files below its own folder, and the installed
 # headers are also what run-time compiled modules and plugin packages
 # (LinkingTo: smkov) include, so the R package carries a byte-identical
-# copy. Edit the core, never the copy, then run from the repository root:
+# copy. Edit smkov/, never the copy, then run from the repository root:
 #
 #   Rscript frontends/r/tools/sync-core.R           # update the copy
 #   Rscript frontends/r/tools/sync-core.R --check   # fail if the copy differs
@@ -21,24 +21,18 @@ if (length(args) && !check) {
 script <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
 pkg <- normalizePath(file.path(dirname(script), ".."), winslash = "/")
 root <- file.path(pkg, "..", "..")
-layers <- c("core", "compiler", "runtime", "abi")
-roots <- file.path(root, layers, "include", "smkov")
+src_root <- file.path(root, "smkov")
 to <- file.path(pkg, "inst", "include", "smkov")
-missing <- roots[!dir.exists(roots)]
-if (length(missing)) {
-  stop("cannot find the native headers in ", paste(missing, collapse = ", "), call. = FALSE)
+if (!dir.exists(src_root)) {
+  stop("cannot find the native headers in ", src_root, call. = FALSE)
 }
 
-headers <- lapply(roots, list.files, recursive = TRUE)
-names_in_tree <- unlist(headers, use.names = FALSE)
+names_in_tree <- list.files(src_root, pattern = "\\.h$", recursive = TRUE)
 duplicates <- unique(names_in_tree[duplicated(tolower(names_in_tree))])
 if (length(duplicates)) {
-  stop("native layers share header paths: ", paste(duplicates, collapse = ", "), call. = FALSE)
+  stop("native headers share case-insensitive paths: ", paste(duplicates, collapse = ", "), call. = FALSE)
 }
-files <- unlist(
-  Map(function(root, paths) file.path(root, paths), roots, headers),
-  use.names = FALSE
-)
+files <- file.path(src_root, names_in_tree)
 source_files <- stats::setNames(files, names_in_tree)
 src <- sort(names_in_tree)
 dst <- if (dir.exists(to)) sort(list.files(to, recursive = TRUE)) else character()
@@ -65,6 +59,13 @@ if (check) {
     stopifnot(file.copy(source_files[[f]], file.path(to, f), overwrite = TRUE))
   }
   unlink(file.path(to, stale))
+  # Prune now-empty directories left behind by removed headers.
+  dirs <- sort(list.dirs(to, recursive = TRUE, full.names = TRUE), decreasing = TRUE)
+  for (d in dirs) {
+    if (!identical(d, to) && !length(list.files(d, all.files = TRUE, no.. = TRUE))) {
+      unlink(d, recursive = TRUE)
+    }
+  }
   cat(
     "copied ",
     length(changed),
