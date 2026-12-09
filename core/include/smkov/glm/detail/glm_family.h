@@ -71,6 +71,7 @@ constexpr double kInvSqrtTwo = 0.70710678118654752440;
 constexpr double kMachEps = 2.2204460492503131e-16;
 constexpr double kProbEps = 2.2204460492503131e-16;
 constexpr double kLogitBound = 30.0;
+constexpr double kProbitBound = 8.2;
 constexpr double kCloglogMin = -37.0;
 constexpr double kCloglogMax = 3.6;
 constexpr double kExpMax = 700.0;
@@ -242,7 +243,7 @@ SM_INLINE double link_inv(const FamilySpec& spec, double eta) {
       return std::min(1.0 - kProbEps, std::max(kProbEps, m));
     }
     case LinkKind::kProbit: {
-      const double e = std::min(8.2, std::max(-8.2, eta));
+      const double e = std::min(kProbitBound, std::max(-kProbitBound, eta));
       const double m = normal_cdf(e);
       return std::min(1.0 - kProbEps, std::max(kProbEps, m));
     }

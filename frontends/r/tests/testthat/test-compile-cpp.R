@@ -133,3 +133,84 @@ test_that("dual-pack SIMD matches scalar across single-point, dual, single-pack 
   r_scal <- run(f_scal)
   expect_equal(r_simd$probability, r_scal$probability, tolerance = 1e-12)
 })
+
+test_that("toolchain disk cache invalidates on stamp change and whole_kernel respects cpp_native_isa", {
+  skip_on_cran()
+  skip_if_not(has_compiler(), "no C++ toolchain")
+  local_test_cache()
+  withr::local_options(smkov.hints = FALSE)
+
+  # Toolchain cache invalidates when stored compiler stamp does not match binary.
+  env <- smkov:::.sm_env
+  old_cfg <- env$toolchain_cfg
+  withr::defer(env$toolchain_cfg <- old_cfg)
+  env$toolchain_cfg <- NULL
+  cfg <- smkov:::cpp_toolchain_config()
+  expect_true(nzchar(cfg$cxx_bin))
+  disk <- smkov:::cpp_toolchain_read_disk()
+  expect_false(is.null(disk))
+  disk$cxx_stamp$size <- -1
+  smkov:::cpp_toolchain_write_disk(disk)
+  expect_null(smkov:::cpp_toolchain_read_disk())
+
+  # Corrupt cached sm_cpp() shared library self-heals in a single rebuild.
+  iso_cache <- tempfile("smkov-iso-cache-")
+  dir.create(iso_cache, recursive = TRUE)
+  withr::defer(unlink(iso_cache, recursive = TRUE, force = TRUE))
+  old_native <- env$native_src
+  old_fused <- env$fused
+  old_split <- env$cpp_split
+  old_plans <- env$plans
+  withr::defer({
+    env$native_src <- old_native
+    env$fused <- old_fused
+    env$cpp_split <- old_split
+    env$plans <- old_plans
+  })
+  env$native_src <- NULL
+  env$fused <- NULL
+  env$cpp_split <- NULL
+  env$plans <- NULL
+  ss <- state_space(c("a", "b"), "a -> b")
+  ref_prob <- withr::with_options(list(smkov.cpp_cache = iso_cache), {
+    f <- sm_cpp("double r = 0.02 + 0.001 * d; return r;", simd = FALSE)
+    m <- build_model(ss, transitions = list("a -> b" = f))
+    solve_model(m, "a", 2L, 4L, threads = 1L)$probability
+  })
+  dlls <- list.files(iso_cache, pattern = "^sm_.*\\.(dll|so|dylib)$", full.names = TRUE)
+  expect_gte(length(dlls), 1L)
+  corrupt_dir <- tempfile("smkov-corrupt-cache-")
+  dir.create(corrupt_dir, recursive = TRUE)
+  withr::defer(unlink(corrupt_dir, recursive = TRUE, force = TRUE))
+  for (dll in dlls) {
+    writeBin(charToRaw("corrupt"), file.path(corrupt_dir, basename(dll)))
+  }
+  env$native_src <- NULL
+  env$fused <- NULL
+  env$cpp_split <- NULL
+  env$plans <- NULL
+  healed <- withr::with_options(list(smkov.cpp_cache = corrupt_dir), {
+    f2 <- sm_cpp("double r = 0.02 + 0.001 * d; return r;", simd = FALSE)
+    m2 <- build_model(ss, transitions = list("a -> b" = f2))
+    solve_model(m2, "a", 2L, 4L, threads = 1L)
+  })
+  expect_equal(healed$probability, ref_prob, tolerance = 0)
+  rebuilt_dlls <- list.files(corrupt_dir, pattern = "^sm_.*\\.(dll|so|dylib)$", full.names = TRUE)
+  expect_gte(length(rebuilt_dlls), 1L)
+  expect_true(all(file.size(rebuilt_dlls) > 100L))
+
+  # whole_kernel() keys by smkov.cpp_native_isa and produces matching results.
+  m_isa <- build_model(
+    ss,
+    transitions = list("a -> b" = sm_cpp("0.02 + 0.001 * d"))
+  )
+  r_nat <- withr::with_options(
+    list(smkov.cpp_native_isa = TRUE),
+    solve_model(m_isa, "a", 2L, 4L, threads = 1L)
+  )
+  r_base <- withr::with_options(
+    list(smkov.cpp_native_isa = FALSE),
+    solve_model(m_isa, "a", 2L, 4L, threads = 1L)
+  )
+  expect_equal(r_nat$probability, r_base$probability, tolerance = 1e-12)
+})

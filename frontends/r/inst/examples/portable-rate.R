@@ -7,7 +7,7 @@ train_rate <- function(family, observations, output) {
   train <- data[data$split == "train", ]
   held_out <- data[data$split == "validation", ]
   dir.create(output, recursive = TRUE, showWarnings = FALSE)
-  file <- file.path(output, "mortality.smrate")
+  file <- file.path(output, if (family == "xgboost") "mortality.json" else "mortality.smrate")
   if (family == "glm") {
     fit <- sm_glm(
       deaths ~ age_score + offset(log(exposure)),
@@ -19,6 +19,24 @@ train_rate <- function(family, observations, output) {
     unit_exposure <- transform(held_out, exposure = 1)
     rate <- predict(fit, unit_exposure, type = "response")
     sm_export_rate(fit, file, constants = list(exposure = 1))
+  } else if (family == "xgboost") {
+    dtrain <- xgboost::xgb.DMatrix(
+      matrix(train$age_score, ncol = 1L, dimnames = list(NULL, "age_score")),
+      label = train$deaths / train$exposure,
+      weight = train$exposure,
+      nthread = 1L
+    )
+    fit <- xgboost::xgb.train(
+      params = list(objective = "count:poisson", max_depth = 2L, eta = 0.3, nthread = 1L),
+      data = dtrain,
+      nrounds = 16L
+    )
+    dtest <- xgboost::xgb.DMatrix(
+      matrix(held_out$age_score, ncol = 1L, dimnames = list(NULL, "age_score")),
+      nthread = 1L
+    )
+    rate <- exp(as.double(predict(fit, dtest, outputmargin = TRUE)))
+    sm_export_rate(fit, file)
   } else {
     set.seed(42)
     train$log_rate <- log(train$deaths / train$exposure)
@@ -44,7 +62,9 @@ train_rate <- function(family, observations, output) {
 project_rate <- function(file, reference, device = "cpu") {
   inputs <- read.csv(reference)
   rate <- sm_read_rate(file)
-  stopifnot(all(abs(rate(age_score = inputs$age_score) / inputs$rate - 1) < 1e-12))
+  if (is.function(rate)) {
+    stopifnot(all(abs(rate(age_score = inputs$age_score) / inputs$rate - 1) < 1e-12))
+  }
   space <- state_space(c("alive", "dead"), "alive -> dead")
   model <- build_model(space, transitions = list("alive -> dead" = rate))
   previous <- options(
@@ -84,15 +104,15 @@ project_rate <- function(file, reference, device = "cpu") {
 
 if (sys.nframe() == 0L) {
   args <- commandArgs(trailingOnly = TRUE)
-  if (length(args) == 4L && args[1] == "train" && args[2] %in% c("glm", "nnet")) {
+  if (length(args) == 4L && args[1] == "train" && args[2] %in% c("glm", "nnet", "xgboost")) {
     train_rate(args[2], args[3], args[4])
   } else if (length(args) %in% c(3L, 4L) && args[1] == "project") {
     device <- if (length(args) == 4L) match.arg(args[4], c("cpu", "gpu")) else "cpu"
     project_rate(args[2], args[3], device)
   } else {
     stop(
-      "Use train {glm|nnet} observations.csv output-dir, ",
-      "or project model.smrate reference.csv [cpu|gpu]."
+      "Use train {glm|nnet|xgboost} observations.csv output-dir, ",
+      "or project model.{smrate|json} reference.csv [cpu|gpu]."
     )
   }
 }

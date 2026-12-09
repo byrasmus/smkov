@@ -12,15 +12,12 @@ namespace gpu {
 namespace detail {
 
 inline void emit_view_term(std::ostream& out, const char* accumulator, const char* prefix,
-                           int attachment, double coefficient) {
-  if (coefficient == 1.0) {
+                           int attachment, bool has_coeff, std::size_t coeff_table_idx) {
+  if (!has_coeff) {
     out << " " << accumulator << " += " << prefix << attachment << ";";
-  } else if (coefficient == -1.0) {
-    out << " " << accumulator << " -= " << prefix << attachment << ";";
   } else {
-    char value[64];
-    std::snprintf(value, sizeof(value), "%.17g", coefficient);
-    out << " " << accumulator << " += SM_C(" << value << ") * " << prefix << attachment << ";";
+    out << " " << accumulator << " += tables[" << coeff_table_idx << "UL] * " << prefix
+        << attachment << ";";
   }
 }
 
@@ -59,7 +56,13 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
   for (std::size_t fi = 0; fi < tables.ir_functions.size(); ++fi) {
     gk.packed.fn_id.emplace(tables.ir_functions[fi].key, static_cast<int>(fi));
   }
-  gk.packed.tables.reserve(std::max<std::size_t>(1, tables.double_count()));
+  gk.packed.tables.reserve(std::max<std::size_t>(1, tables.double_count() + s.view_coeffs.size()));
+  // Pack view weights first at fixed offset 0 so changing weights never alters
+  // OpenCL kernel source or forces recompilation.
+  gk.packed.view_coeffs_offset = gk.packed.tables.size();
+  if (!s.view_coeffs.empty()) {
+    gk.packed.tables.insert(gk.packed.tables.end(), s.view_coeffs.begin(), s.view_coeffs.end());
+  }
   // Identify B-varying strided tables (sb > 1) and multi-column IR covariates
   // (nx > 1) eligible for b-major SoA transposition (coalesced warp loads).
   // Skip original packing for pointers whose only uses are transposed so H2D
@@ -205,6 +208,106 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
   }
   if (gk.packed.ints.empty())
     gk.packed.ints.push_back(0);
+
+  // Assign deterministic meta[] slots for all packed buffer offsets and strides
+  // so generated OpenCL C source stays invariant across B, N, Wt, Kr changes.
+  auto push_meta = [&](std::size_t val) -> std::size_t {
+    const std::size_t idx = gk.packed.meta.size();
+    gk.packed.meta.push_back(static_cast<std::uint64_t>(val));
+    return idx;
+  };
+  auto ensure_table_meta = [&](const double* ptr) {
+    if (gk.packed.table_meta_id.find(ptr) == gk.packed.table_meta_id.end()) {
+      gk.packed.table_meta_id.emplace(ptr, push_meta(gk.packed.table_offset.at(ptr)));
+    }
+  };
+  auto register_coord_meta = [&](const smkov::engine::Coord& c) {
+    if (c.p == nullptr)
+      return;
+    const SoaTableKey key{c.p, c.sb, c.sn, c.sk};
+    if (gk.packed.factor_meta_id.find(key) != gk.packed.factor_meta_id.end())
+      return;
+    const std::size_t id = push_meta(gk.packed.table_offset.at(c.p));
+    push_meta(static_cast<std::size_t>(c.sb));
+    push_meta(static_cast<std::size_t>(c.sn));
+    push_meta(static_cast<std::size_t>(c.sk));
+    gk.packed.factor_meta_id.emplace(key, id);
+  };
+  detail::visit_model_expressions(s, [&](const smkov::engine::Expr& ex) {
+    for (const auto& term : ex.terms) {
+      for (const auto& f : term) {
+        if (f.fn != nullptr) {
+          register_coord_meta(f.t);
+          register_coord_meta(f.d);
+          if (detail::is_xgboost_forest_fn(f.fn)) {
+            if (gk.packed.xgb_par_meta_id.find(f.par) == gk.packed.xgb_par_meta_id.end()) {
+              gk.packed.xgb_par_meta_id.emplace(f.par,
+                                                push_meta(gk.packed.xgb_par_int_offset.at(f.par)));
+            }
+            if (gk.packed.xgb_x_meta_id.find(f.x) == gk.packed.xgb_x_meta_id.end()) {
+              gk.packed.xgb_x_meta_id.emplace(f.x, push_meta(gk.packed.xgb_x_int_offset.at(f.x)));
+            }
+          } else if (detail::is_interp_table_fn(f.fn)) {
+            ensure_table_meta(f.par);
+            ensure_table_meta(f.x);
+          } else {
+            ensure_table_meta(f.par);
+            const std::pair<const double*, int> xkey{f.x, f.nx};
+            if (gk.packed.ir_x_meta_id.find(xkey) == gk.packed.ir_x_meta_id.end()) {
+              auto xsoa = gk.packed.soa_ir_x.find(xkey);
+              if (xsoa != gk.packed.soa_ir_x.end()) {
+                const std::size_t id = push_meta(xsoa->second);
+                push_meta(1u);
+                push_meta(static_cast<std::size_t>(gk.packed.soa_B));
+                gk.packed.ir_x_meta_id.emplace(xkey, id);
+              } else {
+                const std::size_t id = push_meta(gk.packed.table_offset.at(f.x));
+                push_meta(static_cast<std::size_t>(f.nx));
+                push_meta(1u);
+                gk.packed.ir_x_meta_id.emplace(xkey, id);
+              }
+            }
+          }
+        } else if (f.p != nullptr) {
+          const SoaTableKey key{f.p, f.sb, f.sn, f.sk};
+          if (gk.packed.factor_meta_id.find(key) == gk.packed.factor_meta_id.end()) {
+            auto sit = gk.packed.soa_tables.find(key);
+            if (sit != gk.packed.soa_tables.end()) {
+              const std::size_t id = push_meta(sit->second.off);
+              push_meta(1u);
+              push_meta(sit->second.sn);
+              push_meta(sit->second.sk);
+              gk.packed.factor_meta_id.emplace(key, id);
+            } else {
+              const std::size_t id = push_meta(gk.packed.table_offset.at(f.p));
+              push_meta(static_cast<std::size_t>(f.sb));
+              push_meta(static_cast<std::size_t>(f.sn));
+              push_meta(static_cast<std::size_t>(f.sk));
+              gk.packed.factor_meta_id.emplace(key, id);
+            }
+          }
+        }
+      }
+    }
+    return true;
+  });
+  gk.packed.ev_meta_id.assign(s.tasks.size(), 0);
+  gk.packed.dur_cell_meta_id.assign(s.tasks.size(), 0);
+  gk.packed.dur_trig_meta_id.assign(s.tasks.size(), 0);
+  for (std::size_t ti = 0; ti < s.tasks.size(); ++ti) {
+    const auto& tk = s.tasks[ti];
+    if (tk.kind == smkov::engine::SCHEDULED) {
+      gk.packed.ev_meta_id[ti] = push_meta(gk.packed.ev_offset[ti]);
+    } else if (tk.kind == smkov::engine::DURATION) {
+      gk.packed.dur_cell_meta_id[ti] = push_meta(gk.packed.dur_cell_offset[ti]);
+      gk.packed.dur_trig_meta_id[ti] = push_meta(gk.packed.dur_trig_offset[ti]);
+    }
+  }
+  if (gk.packed.has_stop_step) {
+    gk.packed.stop_step_meta_id = push_meta(gk.packed.stop_step_offset);
+  }
+  if (gk.packed.meta.empty())
+    gk.packed.meta.push_back(0u);
 
   std::vector<int> dens_slot(s.S, -1);
   for (int i = 0; i < s.S; ++i) {
@@ -367,14 +470,14 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
           }
         } else if (tk.kind == smkov::engine::SCHEDULED) {
           if (sd.has_point) {
-            out << ind << "if (ints[" << gk.packed.ev_offset[i] << "UL + (size_t)b] == n) task_c_"
-                << i << " += pv_" << st_i << " * "
+            out << ind << "if (ints[meta[" << gk.packed.ev_meta_id[i]
+                << "] + (size_t)b] == n) task_c_" << i << " += pv_" << st_i << " * "
                 << detail::emit_expr(tk.point, gk.packed, "b", "n", "0") << ";\n";
           }
         } else {  // DURATION
           out << ind << "{\n";
-          out << ind << "  const int dtrig = ints[" << gk.packed.dur_trig_offset[i]
-              << "UL + (size_t)b];\n";
+          out << ind << "  const int dtrig = ints[meta[" << gk.packed.dur_trig_meta_id[i]
+              << "] + (size_t)b];\n";
           out << ind << "  const int pon = " << (sd.has_point ? "(dtrig == n)" : "0") << ";\n";
           if (skip_grid) {
             out << ind << "  if (pon) task_c_" << i << " += pv_" << st_i << " * "
@@ -408,12 +511,14 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
             << (vw.w_left.present() ? detail::emit_expr(vw.w_left, gk.packed, "b", "n", "0")
                                     : std::string("SM_C(1.0)"))
             << ";\n";
+        std::size_t coeff_cursor =
+            gk.packed.view_coeffs_offset + static_cast<std::size_t>(vw.coeff_offset);
         for (std::size_t j = 0; j < vw.sources.size(); ++j) {
           out << ind << "  { sm_real mid = SM_C(0.0), ev = SM_C(0.0);";
           for (std::size_t k = 0; k < vw.sources[j].size(); ++k) {
             const int ai = vw.sources[j][k];
-            const double coeff = vw.has_coeffs ? vw.coeffs[j][k] : 1.0;
-            emit_view_term(out, s.atts[ai].event ? "ev" : "mid", "att_c_", ai, coeff);
+            const std::size_t cidx = vw.has_coeffs ? coeff_cursor++ : 0u;
+            emit_view_term(out, s.atts[ai].event ? "ev" : "mid", "att_c_", ai, vw.has_coeffs, cidx);
           }
           const int slot = vw.offset + static_cast<int>(j);
           out << (vw.terminal ? " term_" : " strm_") << slot << " += mid * wm + ev * wl; }\n";
@@ -456,9 +561,10 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
   auto emit_kernel_head = [&](const char* name, std::initializer_list<const char*> state_bufs,
                               bool coop, bool with_stride) {
     os << "__kernel void " << name << "(\n"
-       << "    __global const sm_real* tables,\n"
-       << "    __global const int* ints,\n"
-       << "    __global const sm_real* init0,\n";
+       << "    __global const sm_real* restrict tables,\n"
+       << "    __global const int* restrict ints,\n"
+       << "    __constant ulong* meta,\n"
+       << "    __global const sm_real* restrict init0,\n";
     for (const char* buf : state_bufs)
       os << "    __global sm_real* " << buf << ",\n";
     os << "    __global sm_real* rec0,\n"
@@ -472,6 +578,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
       os << "    __local sm_real* s_red,\n";
     os << "    const int b0, const int chunk_B, " << (with_stride ? "const int stride, " : "")
        << "const int N, const int rec_every, const sm_real h) {\n"
+       << "  (void)meta;\n"
        << "  const int lb = (int)" << (coop ? "get_group_id(0)" : "get_global_id(0)") << ";\n"
        << "  if (lb >= chunk_B) return;\n";
     if (coop) {
@@ -482,7 +589,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
        << "  const int R = 1 + (N - 1) / rec_every;\n"
        << "  const int n_stop = "
        << (gk.packed.has_stop_step
-               ? ("ints[" + std::to_string(gk.packed.stop_step_offset) + "UL + (size_t)b]")
+               ? ("ints[meta[" + std::to_string(gk.packed.stop_step_meta_id) + "] + (size_t)b]")
                : "N")
        << ";\n"
        << "  const size_t T = (size_t)R + 1UL;\n"
@@ -607,8 +714,8 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
         os << "      task_c_" << ti << " += exit_sum_" << tk.exit << " * "
            << detail::emit_expr(tk.grid, gk.packed, "b", "n", "0") << ";\n";
       } else if (tk.kind == smkov::engine::SCHEDULED) {
-        os << "      if (ints[" << gk.packed.ev_offset[ti] << "UL + (size_t)b] == n) task_c_" << ti
-           << " += d * " << detail::emit_expr(tk.grid, gk.packed, "b", "n", "0") << ";\n";
+        os << "      if (ints[meta[" << gk.packed.ev_meta_id[ti] << "] + (size_t)b] == n) task_c_"
+           << ti << " += d * " << detail::emit_expr(tk.grid, gk.packed, "b", "n", "0") << ";\n";
       }
     }
     os << "    }\n";
@@ -842,11 +949,11 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
       for (int ti : state_tasks[i]) {
         const auto& tk = s.tasks[ti];
         if (tk.kind == smkov::engine::SCHEDULED) {
-          os << "      const int ev_on_" << ti << " = (ints[" << gk.packed.ev_offset[ti]
-             << "UL + (size_t)b] == n);\n";
+          os << "      const int ev_on_" << ti << " = (ints[meta[" << gk.packed.ev_meta_id[ti]
+             << "] + (size_t)b] == n);\n";
         } else if (tk.kind == smkov::engine::DURATION) {
-          os << "      const int dc_" << ti << " = ints[" << gk.packed.dur_cell_offset[ti]
-             << "UL + (size_t)b];\n";
+          os << "      const int dc_" << ti << " = ints[meta[" << gk.packed.dur_cell_meta_id[ti]
+             << "] + (size_t)b];\n";
         }
       }
       os << "      const int lo_s = act_lo_" << i << ", hi_s = act_hi_" << i
@@ -982,7 +1089,6 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
        << "  return res;\n"
        << "}\n\n";
 
-    emit_kernel_head("smkov_solve_2d", {"dens"}, /*coop=*/true, /*with_stride=*/false);
     const std::size_t elem_bytes = (prec == Precision::Float32) ? sizeof(float) : sizeof(double);
     const std::size_t dens_local_need = 2u *
                                         static_cast<std::size_t>(std::max(1, gk.n_dens_states)) *
@@ -993,9 +1099,10 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
                                       elem_bytes;
     const std::size_t dens_cap =
         local_dens_budget_2d_bytes(local_mem_bytes, gk.static_local_bytes, min_red_bytes);
-    // Keep density ping-pong in __local SRAM whenever it fits within device local
-    // memory (capped at 20 KiB to preserve >= 2 WG/SM).
+    // Keep density ping-pong in dynamic __local SRAM whenever it fits within
+    // device local memory (capped at 20 KiB to preserve >= 2 WG/SM).
     const bool use_local_dens = (gk.n_dens_states > 0 && dens_local_need <= dens_cap);
+    emit_kernel_head("smkov_solve_2d", {"dens"}, /*coop=*/true, /*with_stride=*/false);
     if (use_local_dens) {
       gk.local_dens_bytes = dens_local_need;
       os << "  (void)dens;\n"
@@ -1136,11 +1243,11 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
         if (tk.kind != smkov::engine::DURATION)
           os << "        sm_real p_tc_" << ti << " = SM_C(0.0);\n";
         if (tk.kind == smkov::engine::SCHEDULED) {
-          os << "        const int ev_on_" << ti << " = (ints[" << gk.packed.ev_offset[ti]
-             << "UL + (size_t)b] == n);\n";
+          os << "        const int ev_on_" << ti << " = (ints[meta[" << gk.packed.ev_meta_id[ti]
+             << "] + (size_t)b] == n);\n";
         } else if (tk.kind == smkov::engine::DURATION) {
-          os << "        const int dc_" << ti << " = ints[" << gk.packed.dur_cell_offset[ti]
-             << "UL + (size_t)b];\n";
+          os << "        const int dc_" << ti << " = ints[meta[" << gk.packed.dur_cell_meta_id[ti]
+             << "] + (size_t)b];\n";
         }
       }
       os << hoist2d.decls.str();
@@ -1380,8 +1487,9 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
 
     // ---- Pass 2: smkov_cohort_evolve (1 work-item per (individual, entry cohort)) ----
     os << "__kernel void smkov_cohort_evolve(\n"
-       << "    __global const sm_real* tables,\n"
-       << "    __global const int* ints,\n"
+       << "    __global const sm_real* restrict tables,\n"
+       << "    __global const int* restrict ints,\n"
+       << "    __constant ulong* meta,\n"
        << "    __global const sm_real* next0_buf,\n"
        << "    __global const sm_real* next1_buf,\n"
        << "    __global sm_real* c_mass,\n"
@@ -1390,6 +1498,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
        << "    __global sm_real* c_term,\n"
        << "    const int b0, const int chunk_B, const int stride, const int N, const int "
           "rec_every, const sm_real h) {\n"
+       << "  (void)meta;\n"
        << "  const size_t gid = get_global_id(0);\n"
        << "  const int j = (int)(gid / (size_t)stride);\n"
        << "  const int lb = (int)(gid % (size_t)stride);\n"
@@ -1397,7 +1506,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
        << "  const int b = b0 + lb;\n"
        << "  const int n_stop = "
        << (gk.packed.has_stop_step
-               ? ("ints[" + std::to_string(gk.packed.stop_step_offset) + "UL + (size_t)b]")
+               ? ("ints[meta[" + std::to_string(gk.packed.stop_step_meta_id) + "] + (size_t)b]")
                : "N")
        << ";\n"
        << "  if (j >= n_stop) return;\n"
@@ -1422,11 +1531,11 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
         continue;
       const auto& tk = s.tasks[ti];
       if (tk.kind == smkov::engine::SCHEDULED) {
-        os << "  const int ev_step_" << ti << " = ints[" << gk.packed.ev_offset[ti]
-           << "UL + (size_t)b];\n";
+        os << "  const int ev_step_" << ti << " = ints[meta[" << gk.packed.ev_meta_id[ti]
+           << "] + (size_t)b];\n";
       } else if (tk.kind == smkov::engine::DURATION) {
-        os << "  const int dc_" << ti << " = ints[" << gk.packed.dur_cell_offset[ti]
-           << "UL + (size_t)b];\n";
+        os << "  const int dc_" << ti << " = ints[meta[" << gk.packed.dur_cell_meta_id[ti]
+           << "] + (size_t)b];\n";
       }
     }
 
@@ -1518,18 +1627,24 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
              << (vw.w_left.present() ? detail::emit_expr(vw.w_left, gk.packed, "b", n_var, "0")
                                      : std::string("SM_C(1.0)"))
              << ";\n";
+          std::size_t coeff_cursor =
+              gk.packed.view_coeffs_offset + static_cast<std::size_t>(vw.coeff_offset);
           for (std::size_t jj = 0; jj < vw.sources.size(); ++jj) {
             const int slot = vw.offset + static_cast<int>(jj);
             const int cslot = vw.terminal ? term_to_cslot[slot] : stream_to_cslot[slot];
-            if (cslot < 0)
+            if (cslot < 0) {
+              if (vw.has_coeffs) {
+                coeff_cursor += vw.sources[jj].size();
+              }
               continue;
+            }
             os << ind << "    { sm_real mid = SM_C(0.0), ev = SM_C(0.0);";
             for (std::size_t kk = 0; kk < vw.sources[jj].size(); ++kk) {
               const int ai = vw.sources[jj][kk];
+              const std::size_t cidx = vw.has_coeffs ? coeff_cursor++ : 0u;
               if (!is_cohort_att[ai])
                 continue;
-              const double coeff = vw.has_coeffs ? vw.coeffs[jj][kk] : 1.0;
-              emit_view_term(os, s.atts[ai].event ? "ev" : "mid", "ac_", ai, coeff);
+              emit_view_term(os, s.atts[ai].event ? "ev" : "mid", "ac_", ai, vw.has_coeffs, cidx);
             }
             if (vw.terminal) {
               os << " acc_term_" << cslot << " += mid * wm + ev * wl; }\n";
@@ -1599,7 +1714,8 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
 
     // ---- Pass 3: smkov_cohort_collect (parallel over (lb, r)) ----
     os << "__kernel void smkov_cohort_collect(\n"
-       << "    __global const int* ints,\n"
+       << "    __global const int* restrict ints,\n"
+       << "    __constant ulong* meta,\n"
        << "    __global const sm_real* next0_buf,\n"
        << "    __global const sm_real* c_mass,\n"
        << "    __global const sm_real* c_down,\n"
@@ -1614,6 +1730,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
        << "    __global sm_real* terminal_out,\n"
        << "    const int b0, const int chunk_B, const int stride, const int N, const int "
           "rec_every) {\n"
+       << "  (void)meta;\n"
        << "  const size_t gid = get_global_id(0);\n"
        << "  const int lb = (int)(gid % (size_t)stride);\n"
        << "  const int r = (int)(gid / (size_t)stride);\n"
@@ -1623,7 +1740,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
        << "  (void)ints; (void)b;\n"
        << "  const int n_stop = "
        << (gk.packed.has_stop_step
-               ? ("ints[" + std::to_string(gk.packed.stop_step_offset) + "UL + (size_t)b]")
+               ? ("ints[meta[" + std::to_string(gk.packed.stop_step_meta_id) + "] + (size_t)b]")
                : "N")
        << ";\n"
        << "  const int r_full = n_stop / rec_every;\n"

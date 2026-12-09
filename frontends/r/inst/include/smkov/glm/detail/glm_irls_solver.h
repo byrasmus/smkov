@@ -425,6 +425,8 @@ inline std::vector<double> compute_col_means(const DesignMatrix& dm, int team) {
             acc[blk.col_offset + j] += s;
           }
           break;
+        case BlockKind::kInteraction:
+          fail("internal: interaction blocks must be expanded before fitting.");
       }
     }
   });
@@ -893,10 +895,9 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
       for (int j = 0; j < p; ++j) {
         const double actual_step =
             std::fabs(beta_try[static_cast<std::size_t>(j)] - beta[static_cast<std::size_t>(j)]);
-        const double full_step =
-            std::isfinite(delta[static_cast<std::size_t>(j)])
-                ? std::fabs(delta[static_cast<std::size_t>(j)])
-                : std::numeric_limits<double>::infinity();
+        const double full_step = std::isfinite(delta[static_cast<std::size_t>(j)])
+                                     ? std::fabs(delta[static_cast<std::size_t>(j)])
+                                     : std::numeric_limits<double>::infinity();
         const double denom = 1.0 + std::fabs(beta_try[static_cast<std::size_t>(j)]);
         const double rel_step_j = actual_step / denom;
         const double full_rel_j = full_step / denom;
@@ -1062,11 +1063,11 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
       double pol_dev = (pol_valid && std::isfinite(pol_raw_dev))
                            ? (pol_raw_dev + dev_const)
                            : std::numeric_limits<double>::infinity();
-      double pol_obj = std::isfinite(pol_dev)
-                           ? (0.5 * pol_dev +
-                              (has_penalty ? compute_penalty_value(beta.data(), l1_pen, l2_pen, p)
-                                           : 0.0))
-                           : std::numeric_limits<double>::infinity();
+      double pol_obj =
+          std::isfinite(pol_dev)
+              ? (0.5 * pol_dev +
+                 (has_penalty ? compute_penalty_value(beta.data(), l1_pen, l2_pen, p) : 0.0))
+              : std::numeric_limits<double>::infinity();
       if (std::isfinite(pol_dev)) {
         dev = pol_dev;
       }
@@ -1144,8 +1145,8 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
           if (!fixed_zero[static_cast<std::size_t>(j)]) {
             const double step_j = std::fabs(beta_try[static_cast<std::size_t>(j)] -
                                             beta[static_cast<std::size_t>(j)]);
-            max_d = std::max(
-                max_d, step_j / (1.0 + std::fabs(beta_try[static_cast<std::size_t>(j)])));
+            max_d =
+                std::max(max_d, step_j / (1.0 + std::fabs(beta_try[static_cast<std::size_t>(j)])));
           }
         }
         beta.swap(beta_try);

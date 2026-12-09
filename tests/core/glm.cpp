@@ -1602,6 +1602,174 @@ void test_parallel_predict_validation_deterministic() {
         "parallel predict_glm offset validation reports deterministic first bad row");
 }
 
+void test_streaming_interaction_prediction() {
+  using namespace smkov::glm;
+  const std::size_t n = 240;
+  std::vector<std::int32_t> fa(n);
+  std::vector<std::int32_t> fb(n);
+  std::vector<std::int32_t> fc(n);
+  std::vector<double> x1(n);
+  std::vector<double> x2(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    fa[i] = static_cast<std::int32_t>((i * 5 + 1) % 4) + 1;
+    fb[i] = static_cast<std::int32_t>((i * 7 + 2) % 3) + 1;
+    fc[i] = static_cast<std::int32_t>((i * 11 + 3) % 3) + 1;
+    x1[i] = -0.8 + 0.01 * static_cast<double>(i % 161);
+    x2[i] = 0.25 * std::cos(0.1 * static_cast<double>(i));
+  }
+
+  // (1) 3-way one-hot A:B:x + 3-way one-hot A:B:C.
+  InteractionPart p_fa;
+  p_fa.codes = fa.data();
+  p_fa.n_levels = 4;
+  p_fa.ref_level = 1;
+  InteractionPart p_fb;
+  p_fb.codes = fb.data();
+  p_fb.n_levels = 3;
+  p_fb.ref_level = 1;
+  InteractionPart p_fc;
+  p_fc.codes = fc.data();
+  p_fc.n_levels = 3;
+  p_fc.ref_level = 1;
+  InteractionPart p_x1;
+  p_x1.columns = {x1.data()};
+
+  // (2) General contrast (sum-to-zero) factor x 2-column numeric block.
+  InteractionPart p_fb_sum;
+  p_fb_sum.codes = fb.data();
+  p_fb_sum.n_levels = 3;
+  p_fb_sum.ref_level = 0;
+  // Column-major 3 x 2 contr.sum(3): col0 = [1, 0, -1], col1 = [0, 1, -1].
+  p_fb_sum.contrasts = {1.0, 0.0, -1.0, 0.0, 1.0, -1.0};
+  p_fb_sum.n_contrast_cols = 2;
+  InteractionPart p_x12;
+  p_x12.columns = {x1.data(), x2.data()};
+
+  const std::vector<InteractionPart> parts1 = {p_fa, p_fb, p_x1};
+  const std::vector<InteractionPart> parts2 = {p_fa, p_fb, p_fc};
+  const std::vector<InteractionPart> parts3 = {p_fb_sum, p_x12};
+  const int w1 = interaction_width(parts1);
+  const int w2 = interaction_width(parts2);
+  const int w3 = interaction_width(parts3);
+  const int p = 1 + w1 + w2 + w3;
+
+  std::vector<double> exp1(n * static_cast<std::size_t>(w1));
+  std::vector<double> exp2(n * static_cast<std::size_t>(w2));
+  std::vector<double> exp3(n * static_cast<std::size_t>(w3));
+  expand_interaction(parts1, n, nullptr, n, exp1.data(), 2);
+  expand_interaction(parts2, n, nullptr, n, exp2.data(), 2);
+  expand_interaction(parts3, n, nullptr, n, exp3.data(), 2);
+
+  auto make_dense_block = [&](int offset, int width, int term_id, const std::vector<double>& buf) {
+    DesignBlock b;
+    b.kind = BlockKind::kDense;
+    b.col_offset = offset;
+    b.n_cols = width;
+    b.term_index = term_id;
+    b.num_cols.resize(static_cast<std::size_t>(width));
+    for (int j = 0; j < width; ++j) {
+      b.num_cols[static_cast<std::size_t>(j)] = buf.data() + static_cast<std::size_t>(j) * n;
+    }
+    return b;
+  };
+  auto make_stream_block = [&](int offset, int width, int term_id,
+                               const std::vector<InteractionPart>& parts) {
+    DesignBlock b;
+    b.kind = BlockKind::kInteraction;
+    b.col_offset = offset;
+    b.n_cols = width;
+    b.term_index = term_id;
+    b.interaction_parts = parts;
+    return b;
+  };
+
+  DesignBlock b0;
+  b0.kind = BlockKind::kIntercept;
+  b0.col_offset = 0;
+  b0.n_cols = 1;
+  b0.term_index = 0;
+
+  DesignMatrix dm_dense;
+  dm_dense.n_rows = n;
+  dm_dense.n_cols = p;
+  dm_dense.n_terms = 3;
+  dm_dense.has_intercept = true;
+  dm_dense.intercept_col = 0;
+  dm_dense.blocks = {b0, make_dense_block(1, w1, 1, exp1), make_dense_block(1 + w1, w2, 2, exp2),
+                     make_dense_block(1 + w1 + w2, w3, 3, exp3)};
+
+  DesignMatrix dm_stream = dm_dense;
+  dm_stream.blocks = {b0, make_stream_block(1, w1, 1, parts1),
+                      make_stream_block(1 + w1, w2, 2, parts2),
+                      make_stream_block(1 + w1 + w2, w3, 3, parts3)};
+
+  std::vector<double> beta(static_cast<std::size_t>(p));
+  std::vector<double> means(static_cast<std::size_t>(p));
+  std::vector<double> r_mat(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
+  std::vector<int> pivot(static_cast<std::size_t>(p));
+  for (int j = 0; j < p; ++j) {
+    beta[static_cast<std::size_t>(j)] = 0.12 * std::sin(0.37 * static_cast<double>(j + 1));
+    means[static_cast<std::size_t>(j)] = 0.05 * std::cos(0.21 * static_cast<double>(j + 1));
+    pivot[static_cast<std::size_t>(j)] = j;
+    r_mat[static_cast<std::size_t>(j) * static_cast<std::size_t>(p) + static_cast<std::size_t>(j)] =
+        8.0 + 0.15 * static_cast<double>(j);
+    if (j + 1 < p) {
+      r_mat[static_cast<std::size_t>(j) * static_cast<std::size_t>(p) +
+            static_cast<std::size_t>(j + 1)] = 0.2;
+    }
+  }
+
+  FamilySpec fam;
+  fam.family = FamilyKind::kPoisson;
+  fam.link = LinkKind::kLog;
+
+  std::vector<double> fit_d(n), se_d(n), fit_s(n), se_s(n);
+  predict_glm(dm_dense, beta.data(), nullptr, fam, true, r_mat.data(), pivot.data(), p, 1.3, 2,
+              fit_d.data(), se_d.data());
+  predict_glm(dm_stream, beta.data(), nullptr, fam, true, r_mat.data(), pivot.data(), p, 1.3, 2,
+              fit_s.data(), se_s.data());
+  for (std::size_t i = 0; i < n; ++i) {
+    check(near(fit_d[i], fit_s[i], 1e-12), "streaming kInteraction response fit matches dense");
+    check(near(se_d[i], se_s[i], 1e-12), "streaming kInteraction response se matches dense");
+  }
+
+  const int tids[3] = {1, 2, 3};
+  std::vector<double> tf_d(n * 3), ts_d(n * 3), tf_s(n * 3), ts_s(n * 3);
+  predict_terms_glm(dm_dense, beta.data(), means.data(), tids, 3, r_mat.data(), pivot.data(), p,
+                    1.3, 2, tf_d.data(), ts_d.data());
+  predict_terms_glm(dm_stream, beta.data(), means.data(), tids, 3, r_mat.data(), pivot.data(), p,
+                    1.3, 2, tf_s.data(), ts_s.data());
+  for (std::size_t i = 0; i < n * 3; ++i) {
+    check(near(tf_d[i], tf_s[i], 1e-12), "streaming kInteraction terms fit matches dense");
+    check(near(ts_d[i], ts_s[i], 1e-12), "streaming kInteraction terms se matches dense");
+  }
+
+  // Validation: invalid factor code and width mismatch are rejected before writing.
+  std::vector<std::int32_t> fa_bad = fa;
+  fa_bad[55] = 9;
+  DesignMatrix dm_bad = dm_stream;
+  dm_bad.blocks[1].interaction_parts[0].codes = fa_bad.data();
+  bool threw_bad_code = false;
+  try {
+    predict_glm(dm_bad, beta.data(), nullptr, fam, false, nullptr, nullptr, 0, 1.0, 2, fit_s.data(),
+                nullptr);
+  } catch (const std::exception&) {
+    threw_bad_code = true;
+  }
+  check(threw_bad_code, "streaming kInteraction rejects out-of-range factor code");
+
+  DesignMatrix dm_bad_w = dm_stream;
+  dm_bad_w.blocks[1].n_cols = w1 + 1;
+  bool threw_bad_w = false;
+  try {
+    predict_glm(dm_bad_w, beta.data(), nullptr, fam, false, nullptr, nullptr, 0, 1.0, 2,
+                fit_s.data(), nullptr);
+  } catch (const std::exception&) {
+    threw_bad_w = true;
+  }
+  check(threw_bad_w, "streaming kInteraction rejects n_cols mismatch");
+}
+
 void test_extreme_scales_fractional_poisson_and_rank_polishing() {
   using namespace smkov::glm;
 
@@ -1840,6 +2008,7 @@ int main() {
   test_quasi_response_validation();
   test_boundary_flag_and_lasso_zero_curvature_and_nb();
   test_parallel_predict_validation_deterministic();
+  test_streaming_interaction_prediction();
   test_full_indicator_factor_prediction();
   test_family_parser_and_contrast_classifier();
   test_fit_rejects_invalid_options();

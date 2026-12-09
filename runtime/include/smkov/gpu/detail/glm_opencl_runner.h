@@ -21,6 +21,7 @@
 
 #include "../device.h"
 #include "../opencl_loader.h"
+#include "binary_cache.h"
 
 namespace smkov {
 namespace gpu {
@@ -51,10 +52,15 @@ struct GlmBufferPool {
 
 inline bool ensure_glm_buffer(cl::cl_handle context, GlmBufferSlot& slot, cl::cl_ulong flags,
                               std::size_t bytes) {
+  constexpr std::size_t kShrinkMinBytes = 32ULL << 20;
   const std::size_t need = std::max<std::size_t>(bytes, sizeof(double));
-  if (slot.buf && slot.flags == flags && slot.bytes >= need) {
+  const bool oversized = (slot.bytes > kShrinkMinBytes && slot.bytes > need * 4u);
+  if (slot.buf && slot.flags == flags && slot.bytes >= need && !oversized) {
     return true;
   }
+  // Release old buffer before allocating so growth or shrink never doubles VRAM.
+  slot.buf.reset();
+  slot.bytes = 0;
   cl::cl_int err = cl::kSuccess;
   cl::ScopedBuffer fresh(cl::api().CreateBuffer(context, flags, need, nullptr, &err));
   if (!fresh || err != cl::kSuccess) {
@@ -90,7 +96,7 @@ struct GlmClCache {
   std::mutex mu;
   std::unordered_map<cl::cl_handle, std::unique_ptr<GlmClState>> by_device;
 
-  GlmClState* get_or_init(const DeviceInfo& dev) {
+  GlmClState* get_or_init(const DeviceInfo& dev, const std::string& cache_dir = {}) {
     std::lock_guard<std::mutex> lk(mu);
     auto it = by_device.find(dev.device_id);
     if (it != by_device.end()) {
@@ -106,8 +112,13 @@ struct GlmClCache {
     if (!cl::create_context_and_queue(dev.device_id, st->context, st->queue, st->err)) {
       return store(std::move(st));
     }
-    st->program = cl::build_program_from_source(st->context.get(), dev.device_id,
-                                                glm_opencl_source(), st->err, "OpenCL GLM", 300);
+    const std::string resolved_dir = cache_dir.empty() ? shared_binary_cache_dir() : cache_dir;
+    const std::string_view src(glm_opencl_source());
+    const std::uint64_t src_hash = binary_cache_fnv1a(src);
+    bool from_bin = false;
+    st->program =
+        build_program_cached(st->context.get(), dev.device_id, dev.fingerprint(), resolved_dir, src,
+                             src_hash, from_bin, st->err, "OpenCL GLM", 300);
     if (!st->program) {
       return store(std::move(st));
     }
@@ -253,6 +264,8 @@ inline void pack_chunk_col_major(const glm::DesignMatrix& dm, std::size_t row_be
           }
         }
         break;
+      case glm::BlockKind::kInteraction:
+        fail("internal: interaction blocks must be expanded before GPU fitting.");
     }
   }
 }
@@ -456,11 +469,10 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
   std::vector<double> init_beta;
   std::vector<double> init_eta;
   bool use_init_eta_first = false;
-  glm::detail::init_beta_and_eta(dm_solve, y_act, pw_act, spec, opt, rows.compressed,
-                                 centred.has_shifts,
-                                 centred.has_shifts ? &centred.col_shifts : nullptr,
-                                 centred.has_scales ? &centred.col_scales : nullptr, init_beta,
-                                 init_eta, use_init_eta_first);
+  glm::detail::init_beta_and_eta(
+      dm_solve, y_act, pw_act, spec, opt, rows.compressed, centred.has_shifts,
+      centred.has_shifts ? &centred.col_shifts : nullptr,
+      centred.has_scales ? &centred.col_scales : nullptr, init_beta, init_eta, use_init_eta_first);
 
   auto upload_chunk = [&](std::size_t row_beg, std::size_t cnt) -> bool {
     const double* x_src = nullptr;

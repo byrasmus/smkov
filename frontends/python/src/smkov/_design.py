@@ -13,7 +13,7 @@ from . import _core
 from ._terms import FactorTerm, Term, contribution
 
 # Values of smkov::glm::BlockKind.
-INTERCEPT, DENSE, CATEGORICAL, CAT_NUM, CAT_CAT, NUM_NUM = range(6)
+INTERCEPT, DENSE, CATEGORICAL, CAT_NUM, CAT_CAT, NUM_NUM, INTERACTION = range(7)
 
 
 @dataclass(frozen=True)
@@ -99,9 +99,9 @@ def _column_names(order: Sequence[str], parts: Sequence[Term]) -> list[str]:
 
 
 def _native_block(
-    parts: Sequence[Term], rows: int, threads: int
+    parts: Sequence[Term], rows: int, threads: int, *, stream_interactions: bool = False
 ) -> tuple[int, tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]]:
-    """(kind, numbers, second numbers, factors)"""
+    """(kind, numbers, second numbers, factors_or_interaction_parts)"""
     factors = tuple(term.native for term in parts if isinstance(term, FactorTerm))
     numbers = [term.data or () for term in parts if not isinstance(term, FactorTerm)]
     if len(parts) == 1:
@@ -112,11 +112,12 @@ def _native_block(
             pairs = [(x, y) for y in second for x in first]
             return NUM_NUM, tuple(x for x, _ in pairs), tuple(y for _, y in pairs), ()
         return (CAT_CAT, (), (), factors) if not numbers else (CAT_NUM, numbers[0], (), factors)
-    expanded = _core.expand_interaction(
-        tuple((term.native if isinstance(term, FactorTerm) else None, term.data) for term in parts),
-        rows,
-        threads,
+    interaction_parts = tuple(
+        (term.native if isinstance(term, FactorTerm) else None, term.data) for term in parts
     )
+    if stream_interactions:
+        return INTERACTION, (), (), interaction_parts
+    expanded = _core.expand_interaction(interaction_parts, rows, threads)
     width = math.prod(len(term.columns) for term in parts)
     return DENSE, tuple(np.frombuffer(expanded).reshape(width, rows)), (), ()
 
@@ -127,12 +128,14 @@ def build(
     intercept: bool,
     rows: int,
     threads: int,
+    *,
+    stream_interactions: bool = False,
 ) -> Design:
     names = ["(Intercept)"] if intercept else []
     native: list[tuple[Any, ...]] = [(INTERCEPT, 0, 1, 0, (), (), ())] if intercept else []
     blocks = _blocks(terms, interactions, intercept)
     for number, (order, parts) in enumerate(blocks, start=1):
-        kind, *arrays = _native_block(parts, rows, threads)
+        kind, *arrays = _native_block(parts, rows, threads, stream_interactions=stream_interactions)
         columns = _column_names(order, parts)
         native.append((kind, len(names), len(columns), number, *arrays))
         names.extend(columns)

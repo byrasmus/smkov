@@ -303,6 +303,7 @@ struct Execution {
   const KernelEntry* kernel = nullptr;
   std::function<const KernelEntry*(const char* structure)> kernel_provider;
   bool group = true;
+  int batch_size = 2000;  // maximum individuals per solve bucket on CPU
   // Solves the prepared solver in place of solve_whole(), for example on a GPU
   // (smkov/gpu/model.h).
   std::function<void(Solver&, const std::vector<RowFunction>&, const RunOnCpu&)> device;

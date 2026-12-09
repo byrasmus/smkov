@@ -22,6 +22,7 @@ struct GlmGpuOptions {
   GlmDeviceMode mode = GlmDeviceMode::kAuto;
   int device_index = -1;  // -1 = strongest FP64 GPU
   bool allow_cpu_fallback = true;
+  std::string binary_cache_dir;  // empty uses shared_binary_cache_dir()
 };
 
 struct GlmGpuReport {
@@ -81,7 +82,7 @@ inline glm::FitResult fit_glm_device(const glm::DesignMatrix& dm, const double* 
   const auto rows =
       glm::detail::prepare_fit_rows({dm, y, prior_weights, offset}, spec, opt, comp_data);
 
-  detail::GlmClState* st = detail::glm_cl_cache().get_or_init(dev);
+  detail::GlmClState* st = detail::glm_cl_cache().get_or_init(dev, gpu_opt.binary_cache_dir);
   if (!st || !st->ok) {
     const std::string err_msg = st ? st->err : "OpenCL init failed";
     if (gpu_opt.mode == GlmDeviceMode::kGpu && !gpu_opt.allow_cpu_fallback) {

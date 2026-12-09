@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.special
 
-from . import _core, _design
+from . import _core, _design, _kernels
 from ._terms import FactorTerm, Term, check_device, make_term, numbers
 
 DEFAULT_LINKS = {
@@ -180,7 +180,14 @@ class GLMFit:
             term.encode(_design.require(terms, term.name), threads=threads) for term in self._terms
         )
         rows = _design.row_count(known)
-        design = _design.build(known, self._interactions, self._intercept, rows, threads)
+        design = _design.build(
+            known,
+            self._interactions,
+            self._intercept,
+            rows,
+            threads,
+            stream_interactions=True,
+        )
         estimates = np.asarray(list(self.coefficients.values()), dtype=np.float64)
         uncertainty = (*self._decomposition, self.dispersion) if standard_errors else None
         if scale == "terms":
@@ -335,7 +342,12 @@ def glm(
             penalty,
             None,
         ),
-        (device, None, device == "auto"),
+        (
+            device,
+            None,
+            device == "auto",
+            "" if device == "cpu" else _kernels.program_directory(None),
+        ),
     )
     theta = fit["theta"] if family == "negbin" else None
     estimates = np.frombuffer(fit["coefficients"], dtype=np.float64).tolist()

@@ -36,6 +36,7 @@ struct smkov_v1_result {
 };
 struct smkov_v1_ir {
   smkov::ir::Graph graph;
+  std::string last_error;
 };
 struct smkov_v1_compiled_fn {
   std::shared_ptr<smkov::jit::CompiledIr> mod;
@@ -351,41 +352,89 @@ void smkov_v1_ir_free(smkov_v1_ir* ir) {
   std::unique_ptr<smkov_v1_ir> owner(ir);
 }
 
+static void set_ir_error(smkov_v1_ir* ir, const char* text) noexcept {
+  if (!ir) {
+    return;
+  }
+  try {
+    ir->last_error = text ? text : "Unknown native IR error.";
+  } catch (...) {
+  }
+}
+
+const char* smkov_v1_ir_last_error(const smkov_v1_ir* ir) {
+  return ir ? ir->last_error.c_str() : "An IR graph handle is required.";
+}
+
 int32_t smkov_v1_ir_const(smkov_v1_ir* ir, double value) {
   if (!ir) {
     return -1;
   }
   try {
-    return ir->graph.add("const", {}, value);
+    const int32_t id = ir->graph.add("const", {}, value);
+    ir->last_error.clear();
+    return id;
+  } catch (const std::exception& e) {
+    set_ir_error(ir, e.what());
+    return -1;
   } catch (...) {
+    set_ir_error(ir, "Unknown native IR error.");
     return -1;
   }
 }
 
 int32_t smkov_v1_ir_leaf(smkov_v1_ir* ir, const char* nm) {
-  if (!ir || !nm || !*nm) {
+  if (!ir) {
+    return -1;
+  }
+  if (!nm || !*nm) {
+    set_ir_error(ir, "Missing IR leaf name.");
     return -1;
   }
   try {
-    return ir->graph.add("leaf", {}, smkov::ir::missing_value(), nm);
+    const int32_t id = ir->graph.add("leaf", {}, smkov::ir::missing_value(), nm);
+    ir->last_error.clear();
+    return id;
+  } catch (const std::exception& e) {
+    set_ir_error(ir, e.what());
+    return -1;
   } catch (...) {
+    set_ir_error(ir, "Unknown native IR error.");
     return -1;
   }
 }
 
 int32_t smkov_v1_ir_ext(smkov_v1_ir* ir, const char* nm) {
-  if (!ir || !nm || !*nm) {
+  if (!ir) {
+    return -1;
+  }
+  if (!nm || !*nm) {
+    set_ir_error(ir, "Missing IR external parameter name.");
     return -1;
   }
   try {
-    return ir->graph.add("ext", {}, smkov::ir::missing_value(), nm);
+    const int32_t id = ir->graph.add("ext", {}, smkov::ir::missing_value(), nm);
+    ir->last_error.clear();
+    return id;
+  } catch (const std::exception& e) {
+    set_ir_error(ir, e.what());
+    return -1;
   } catch (...) {
+    set_ir_error(ir, "Unknown native IR error.");
     return -1;
   }
 }
 
 int32_t smkov_v1_ir_op(smkov_v1_ir* ir, const char* op, const int32_t* args, size_t arg_count) {
-  if (!ir || !op || !*op || (arg_count > 0 && !args)) {
+  if (!ir) {
+    return -1;
+  }
+  if (!op || !*op) {
+    set_ir_error(ir, "Missing IR operator name.");
+    return -1;
+  }
+  if (arg_count > 0 && !args) {
+    set_ir_error(ir, "Missing IR operator argument array.");
     return -1;
   }
   try {
@@ -394,8 +443,14 @@ int32_t smkov_v1_ir_op(smkov_v1_ir* ir, const char* op, const int32_t* args, siz
     for (size_t i = 0; i < arg_count; ++i) {
       a.push_back(args[i]);
     }
-    return ir->graph.add(op, a);
+    const int32_t id = ir->graph.add(op, a);
+    ir->last_error.clear();
+    return id;
+  } catch (const std::exception& e) {
+    set_ir_error(ir, e.what());
+    return -1;
   } catch (...) {
+    set_ir_error(ir, "Unknown native IR error.");
     return -1;
   }
 }

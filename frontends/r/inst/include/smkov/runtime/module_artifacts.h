@@ -49,7 +49,8 @@ inline bool cached_module(const std::filesystem::path& module) {
 }
 
 inline std::optional<std::vector<std::string>> cached_compile_failure(
-    const std::filesystem::path& marker, const std::filesystem::path& version_file, bool rebuild) {
+    const std::filesystem::path& marker, const std::filesystem::path& version_file, bool rebuild,
+    const std::filesystem::path& compiler_file = {}) {
   std::error_code ec;
   const auto marker_time = std::filesystem::last_write_time(marker, ec);
   if (ec) {
@@ -59,6 +60,10 @@ inline std::optional<std::vector<std::string>> cached_compile_failure(
   if (!stale && !version_file.empty()) {
     const auto version_time = std::filesystem::last_write_time(version_file, ec);
     stale = !ec && marker_time < version_time;
+  }
+  if (!stale && !compiler_file.empty()) {
+    const auto compiler_time = std::filesystem::last_write_time(compiler_file, ec);
+    stale = !ec && marker_time < compiler_time;
   }
   if (stale) {
     std::filesystem::remove(marker, ec);

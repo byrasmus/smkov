@@ -3,28 +3,69 @@
 #ifndef SMKOV_GPU_DETAIL_GLM_OPENCL_SOURCE_H
 #define SMKOV_GPU_DETAIL_GLM_OPENCL_SOURCE_H
 
+#include <smkov/glm/detail/glm_family.h>
+
+#include <cstdio>
+#include <string>
+
 namespace smkov {
 namespace gpu {
 namespace detail {
 
-// OpenCL C source for strict IEEE-754 FP64 GLM IRLS & prediction kernels.
-// Compiled once per OpenCL device and cached in memory.
-inline const char* glm_opencl_source() {
-  return R"SMCL(
-#pragma OPENCL EXTENSION cl_khr_fp64 : enable
-
-#define GLM_K_MACH_EPS   2.2204460492503131e-16
-#define GLM_K_PROB_EPS   2.2204460492503131e-16
-#define GLM_K_LOGIT_BND  30.0
-#define GLM_K_CLOG_MIN   -37.0
-#define GLM_K_CLOG_MAX   3.6
-#define GLM_K_EXP_MAX    700.0
-#define GLM_K_EXP_MIN    -700.0
-#define GLM_K_MIN_VAR    1e-30
-#define GLM_K_MIN_WT     1e-30
-#define GLM_K_PI         3.14159265358979323846
-#define GLM_K_INV_SQRT2  0.70710678118654752440
-#define GLM_K_INV_SQRT2P 0.39894228040143267794
+inline std::string build_glm_opencl_source() {
+  namespace gd = smkov::glm::detail;
+  using FK = smkov::glm::FamilyKind;
+  using LK = smkov::glm::LinkKind;
+  char defs[2048];
+  const int n = std::snprintf(
+      defs, sizeof(defs),
+      "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n"
+      "#define GLM_K_MACH_EPS   %.17e\n"
+      "#define GLM_K_PROB_EPS   %.17e\n"
+      "#define GLM_K_LOGIT_BND  %.17e\n"
+      "#define GLM_K_PROBIT_BND %.17e\n"
+      "#define GLM_K_CLOG_MIN   %.17e\n"
+      "#define GLM_K_CLOG_MAX   %.17e\n"
+      "#define GLM_K_EXP_MAX    %.17e\n"
+      "#define GLM_K_EXP_MIN    %.17e\n"
+      "#define GLM_K_MIN_VAR    %.17e\n"
+      "#define GLM_K_MIN_WT     %.17e\n"
+      "#define GLM_K_PI         %.17e\n"
+      "#define GLM_K_INV_SQRT2  %.17e\n"
+      "#define GLM_K_INV_SQRT2P %.17e\n"
+      "#define GLM_FAM_GAUSSIAN     %d\n"
+      "#define GLM_FAM_BINOMIAL     %d\n"
+      "#define GLM_FAM_POISSON      %d\n"
+      "#define GLM_FAM_GAMMA        %d\n"
+      "#define GLM_FAM_INV_GAUSSIAN %d\n"
+      "#define GLM_FAM_TWEEDIE      %d\n"
+      "#define GLM_FAM_NEGBINOMIAL  %d\n"
+      "#define GLM_FAM_QUASI        %d\n"
+      "#define GLM_FAM_QUASIBIN     %d\n"
+      "#define GLM_FAM_QUASIPOIS    %d\n"
+      "#define GLM_LINK_IDENTITY    %d\n"
+      "#define GLM_LINK_LOG         %d\n"
+      "#define GLM_LINK_LOGIT       %d\n"
+      "#define GLM_LINK_PROBIT      %d\n"
+      "#define GLM_LINK_CAUCHIT     %d\n"
+      "#define GLM_LINK_CLOGLOG     %d\n"
+      "#define GLM_LINK_INVERSE     %d\n"
+      "#define GLM_LINK_SQRT        %d\n"
+      "#define GLM_LINK_INVMUSQ     %d\n"
+      "#define GLM_LINK_POWER       %d\n",
+      gd::kMachEps, gd::kProbEps, gd::kLogitBound, gd::kProbitBound, gd::kCloglogMin,
+      gd::kCloglogMax, gd::kExpMax, gd::kExpMin, gd::kMinVar, gd::kMinWeight, gd::kPi,
+      gd::kInvSqrtTwo, gd::kInvSqrtTwoPi, static_cast<int>(FK::kGaussian),
+      static_cast<int>(FK::kBinomial), static_cast<int>(FK::kPoisson), static_cast<int>(FK::kGamma),
+      static_cast<int>(FK::kInverseGaussian), static_cast<int>(FK::kTweedie),
+      static_cast<int>(FK::kNegBinomial), static_cast<int>(FK::kQuasi),
+      static_cast<int>(FK::kQuasiBinomial), static_cast<int>(FK::kQuasiPoisson),
+      static_cast<int>(LK::kIdentity), static_cast<int>(LK::kLog), static_cast<int>(LK::kLogit),
+      static_cast<int>(LK::kProbit), static_cast<int>(LK::kCauchit), static_cast<int>(LK::kCloglog),
+      static_cast<int>(LK::kInverse), static_cast<int>(LK::kSqrt), static_cast<int>(LK::kInvMuSq),
+      static_cast<int>(LK::kPower));
+  std::string out(defs, n > 0 ? static_cast<std::size_t>(n) : 0u);
+  out += R"SMCL(
 
 inline double glm_sigmoid(double x) {
   if (x >= 0.0) {
@@ -37,41 +78,41 @@ inline double glm_sigmoid(double x) {
 
 inline int glm_valid_eta(int link_id, double link_power, double eta) {
   if (!isfinite(eta)) return 0;
-  if (link_id == 6) return eta != 0.0;
-  if (link_id == 8) return eta > 0.0;
-  if (link_id == 9 && link_power != 0.0) return eta > 0.0;
+  if (link_id == GLM_LINK_INVERSE) return eta != 0.0;
+  if (link_id == GLM_LINK_INVMUSQ) return eta > 0.0;
+  if (link_id == GLM_LINK_POWER && link_power != 0.0) return eta > 0.0;
   return 1;
 }
 
 inline double glm_link_inv(int link_id, double link_power, double eta) {
   switch (link_id) {
-    case 0: return eta;
-    case 1: {
+    case GLM_LINK_IDENTITY: return eta;
+    case GLM_LINK_LOG: {
       double e = fmin(GLM_K_EXP_MAX, fmax(GLM_K_EXP_MIN, eta));
       return fmax(exp(e), GLM_K_MACH_EPS);
     }
-    case 2: {
+    case GLM_LINK_LOGIT: {
       double e = fmin(GLM_K_LOGIT_BND, fmax(-GLM_K_LOGIT_BND, eta));
       return fmin(1.0 - GLM_K_PROB_EPS, fmax(GLM_K_PROB_EPS, glm_sigmoid(e)));
     }
-    case 3: {
-      double e = fmin(8.2, fmax(-8.2, eta));
+    case GLM_LINK_PROBIT: {
+      double e = fmin(GLM_K_PROBIT_BND, fmax(-GLM_K_PROBIT_BND, eta));
       double m = 0.5 * erfc(-e * GLM_K_INV_SQRT2);
       return fmin(1.0 - GLM_K_PROB_EPS, fmax(GLM_K_PROB_EPS, m));
     }
-    case 4: {
+    case GLM_LINK_CAUCHIT: {
       double m = 0.5 + atan(eta) / GLM_K_PI;
       return fmin(1.0 - GLM_K_PROB_EPS, fmax(GLM_K_PROB_EPS, m));
     }
-    case 5: {
+    case GLM_LINK_CLOGLOG: {
       double e = fmin(GLM_K_CLOG_MAX, fmax(GLM_K_CLOG_MIN, eta));
       double m = -expm1(-exp(e));
       return fmin(1.0 - GLM_K_PROB_EPS, fmax(GLM_K_PROB_EPS, m));
     }
-    case 6: return 1.0 / eta;
-    case 7: return eta * eta;
-    case 8: return 1.0 / sqrt(eta);
-    case 9:
+    case GLM_LINK_INVERSE: return 1.0 / eta;
+    case GLM_LINK_SQRT: return eta * eta;
+    case GLM_LINK_INVMUSQ: return 1.0 / sqrt(eta);
+    case GLM_LINK_POWER:
       if (link_power == 0.0) {
         double e = fmin(GLM_K_EXP_MAX, fmax(GLM_K_EXP_MIN, eta));
         return fmax(exp(e), GLM_K_MACH_EPS);
@@ -83,22 +124,22 @@ inline double glm_link_inv(int link_id, double link_power, double eta) {
 
 inline double glm_mu_eta(int link_id, double link_power, double eta, double mu) {
   switch (link_id) {
-    case 0: return 1.0;
-    case 1: return fmax(mu, GLM_K_MACH_EPS);
-    case 2:
+    case GLM_LINK_IDENTITY: return 1.0;
+    case GLM_LINK_LOG: return fmax(mu, GLM_K_MACH_EPS);
+    case GLM_LINK_LOGIT:
       if (fabs(eta) > GLM_K_LOGIT_BND) return GLM_K_MACH_EPS;
       return fmax(mu * (1.0 - mu), GLM_K_MACH_EPS);
-    case 3: return fmax(GLM_K_INV_SQRT2P * exp(-0.5 * eta * eta), GLM_K_MACH_EPS);
-    case 4: return fmax(1.0 / (GLM_K_PI * (1.0 + eta * eta)), GLM_K_MACH_EPS);
-    case 5: {
+    case GLM_LINK_PROBIT: return fmax(GLM_K_INV_SQRT2P * exp(-0.5 * eta * eta), GLM_K_MACH_EPS);
+    case GLM_LINK_CAUCHIT: return fmax(1.0 / (GLM_K_PI * (1.0 + eta * eta)), GLM_K_MACH_EPS);
+    case GLM_LINK_CLOGLOG: {
       double e = fmin(GLM_K_CLOG_MAX, fmax(GLM_K_CLOG_MIN, eta));
       double ex = exp(e);
       return fmax(ex * exp(-ex), GLM_K_MACH_EPS);
     }
-    case 6: return -1.0 / (eta * eta);
-    case 7: return 2.0 * eta;
-    case 8: return -1.0 / (2.0 * eta * sqrt(eta));
-    case 9:
+    case GLM_LINK_INVERSE: return -1.0 / (eta * eta);
+    case GLM_LINK_SQRT: return 2.0 * eta;
+    case GLM_LINK_INVMUSQ: return -1.0 / (2.0 * eta * sqrt(eta));
+    case GLM_LINK_POWER:
       if (link_power == 0.0) return fmax(mu, GLM_K_MACH_EPS);
       return (1.0 / link_power) * pow(eta, (1.0 / link_power) - 1.0);
     default: return 1.0;
@@ -107,10 +148,10 @@ inline double glm_mu_eta(int link_id, double link_power, double eta, double mu) 
 
 inline int glm_valid_mu(int fam_id, double var_power, int quasi_vk, double mu) {
   if (!isfinite(mu)) return 0;
-  if (fam_id == 0) return 1;
-  if (fam_id == 1 || fam_id == 8) return (mu > 0.0 && mu < 1.0);
-  if (fam_id == 5) return (var_power == 0.0) ? 1 : (mu > 0.0);
-  if (fam_id == 7) {
+  if (fam_id == GLM_FAM_GAUSSIAN) return 1;
+  if (fam_id == GLM_FAM_BINOMIAL || fam_id == GLM_FAM_QUASIBIN) return (mu > 0.0 && mu < 1.0);
+  if (fam_id == GLM_FAM_TWEEDIE) return (var_power == 0.0) ? 1 : (mu > 0.0);
+  if (fam_id == GLM_FAM_QUASI) {
     if (quasi_vk == 0) return 1;
     if (quasi_vk == 1) return (mu > 0.0 && mu < 1.0);
     return mu > 0.0;
@@ -118,29 +159,29 @@ inline int glm_valid_mu(int fam_id, double var_power, int quasi_vk, double mu) {
   return mu > 0.0;
 }
 
-// A quasi family (7) has the variance and deviance of the family its variance
-// kind names (0-4), or of the power family (5).
+// A quasi family (GLM_FAM_QUASI) has the variance and deviance of the family
+// its variance kind names (0-4), or of the power family (GLM_FAM_TWEEDIE).
 inline int glm_effective_family(int fam_id, int quasi_vk) {
-  if (fam_id != 7) return fam_id;
-  return (quasi_vk >= 0 && quasi_vk <= 4) ? quasi_vk : 5;
+  if (fam_id != GLM_FAM_QUASI) return fam_id;
+  return (quasi_vk >= 0 && quasi_vk <= 4) ? quasi_vk : GLM_FAM_TWEEDIE;
 }
 
 inline double glm_variance(int fam_id, double var_power, double theta, int quasi_vk, double mu) {
   const int eff = glm_effective_family(fam_id, quasi_vk);
   switch (eff) {
-    case 0: return 1.0;
-    case 1:
-    case 8: return fmax(mu * (1.0 - mu), GLM_K_MIN_VAR);
-    case 2:
-    case 9: return fmax(mu, GLM_K_MIN_VAR);
-    case 3: return fmax(mu * mu, GLM_K_MIN_VAR);
-    case 4: return fmax(mu * mu * mu, GLM_K_MIN_VAR);
-    case 5:
+    case GLM_FAM_GAUSSIAN: return 1.0;
+    case GLM_FAM_BINOMIAL:
+    case GLM_FAM_QUASIBIN: return fmax(mu * (1.0 - mu), GLM_K_MIN_VAR);
+    case GLM_FAM_POISSON:
+    case GLM_FAM_QUASIPOIS: return fmax(mu, GLM_K_MIN_VAR);
+    case GLM_FAM_GAMMA: return fmax(mu * mu, GLM_K_MIN_VAR);
+    case GLM_FAM_INV_GAUSSIAN: return fmax(mu * mu * mu, GLM_K_MIN_VAR);
+    case GLM_FAM_TWEEDIE:
       if (var_power == 0.0) return 1.0;
       if (var_power == 1.0) return fmax(mu, GLM_K_MIN_VAR);
       if (var_power == 2.0) return fmax(mu * mu, GLM_K_MIN_VAR);
       return fmax(pow(mu, var_power), GLM_K_MIN_VAR);
-    case 6: return fmax(mu + (mu * mu) / theta, GLM_K_MIN_VAR);
+    case GLM_FAM_NEGBINOMIAL: return fmax(mu + (mu * mu) / theta, GLM_K_MIN_VAR);
     default: return 1.0;
   }
 }
@@ -149,34 +190,34 @@ inline double glm_unit_dev(int fam_id, double var_power, double theta, int quasi
                            double y, double mu) {
   const int eff = glm_effective_family(fam_id, quasi_vk);
   switch (eff) {
-    case 0: {
+    case GLM_FAM_GAUSSIAN: {
       double d = y - mu;
       return d * d;
     }
-    case 1:
-    case 8: {
+    case GLM_FAM_BINOMIAL:
+    case GLM_FAM_QUASIBIN: {
       double m = fmin(1.0 - GLM_K_PROB_EPS, fmax(GLM_K_PROB_EPS, mu));
       double d = 0.0;
       if (y > 0.0) d += y * log(y / m);
       if (y < 1.0) d += (1.0 - y) * log((1.0 - y) / (1.0 - m));
       return 2.0 * d;
     }
-    case 2:
-    case 9: {
+    case GLM_FAM_POISSON:
+    case GLM_FAM_QUASIPOIS: {
       double m = fmax(mu, GLM_K_MACH_EPS);
       return y > 0.0 ? 2.0 * (y * log(y / m) - (y - m)) : 2.0 * m;
     }
-    case 3: {
+    case GLM_FAM_GAMMA: {
       double m = fmax(mu, GLM_K_MACH_EPS);
       double r = (y > 0.0 ? y : GLM_K_MACH_EPS) / m;
       return -2.0 * (log(r) - (y - m) / m);
     }
-    case 4: {
+    case GLM_FAM_INV_GAUSSIAN: {
       double m = fmax(mu, GLM_K_MACH_EPS);
       double d = y - m;
       return (d * d) / (y * m * m);
     }
-    case 5: {
+    case GLM_FAM_TWEEDIE: {
       if (var_power == 0.0) { double d = y - mu; return d * d; }
       if (var_power == 1.0) {
         double m = fmax(mu, GLM_K_MACH_EPS);
@@ -195,7 +236,7 @@ inline double glm_unit_dev(int fam_id, double var_power, double theta, int quasi
       double t3 = pow(m, tmp) / tmp;
       return fmax(0.0, 2.0 * (t1 - t2 + t3));
     }
-    case 6: {
+    case GLM_FAM_NEGBINOMIAL: {
       double m = fmax(mu, GLM_K_MACH_EPS);
       double d = 0.0;
       if (y > 0.0) d += y * log(y / m);
@@ -277,7 +318,7 @@ __kernel void glm_row_eval_kernel(
     double yi = d_y[i];
     double wi = 0.0;
     double gi = 0.0;
-    if (canonical && fam_id != 3 && fam_id != 4) {
+    if (canonical && fam_id != GLM_FAM_GAMMA && fam_id != GLM_FAM_INV_GAUSSIAN) {
       wi = pv * fmax(me, GLM_K_MIN_WT);
       gi = pv * (yi - mu);
     } else {
@@ -524,6 +565,14 @@ __kernel void glm_gram_reduce_kernel(
   }
 }
 )SMCL";
+  return out;
+}
+
+// OpenCL C source for strict IEEE-754 FP64 GLM IRLS & prediction kernels.
+// Built once from smkov::glm constants/enums and cached in memory.
+inline const char* glm_opencl_source() {
+  static const std::string src = build_glm_opencl_source();
+  return src.c_str();
 }
 
 }  // namespace detail

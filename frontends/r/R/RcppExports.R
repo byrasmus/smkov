@@ -349,8 +349,8 @@
     .Call(`_smkov_sm_solve_prepared`, prep_ptr, data, params, init_masses, init_durations, B, threads, kernel, device, tnames, states, stream_rows)
 }
 
-.sm_build_module_artifact <- function(source, flags, cache_dir, module_ext, version_file, plugin_abi, rebuild, cached_only, cache_limit, compile_cb, loaded_paths) {
-    .Call(`_smkov_sm_build_module_artifact`, source, flags, cache_dir, module_ext, version_file, plugin_abi, rebuild, cached_only, cache_limit, compile_cb, loaded_paths)
+.sm_build_module_artifact <- function(source, flags, cache_dir, module_ext, version_file, plugin_abi, rebuild, cached_only, cache_limit, compile_cb, loaded_paths, compiler_file = "") {
+    .Call(`_smkov_sm_build_module_artifact`, source, flags, cache_dir, module_ext, version_file, plugin_abi, rebuild, cached_only, cache_limit, compile_cb, loaded_paths, compiler_file)
 }
 
 .sm_retained_module_count <- function(costs) {

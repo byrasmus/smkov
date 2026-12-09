@@ -8,13 +8,15 @@
 
 #include "fixture.h"
 #include "smkov/rate_file.h"
+#include "smkov/runtime/xgboost_model.h"
 #include "smkov/solve.h"
+#include "smkov/xgboost_json.h"
 
 int main(int argc, char** argv) {
   namespace model = smkov::model;
   std::setlocale(LC_NUMERIC, "C");
   if (argc != 3) {
-    std::fprintf(stderr, "Use %s model.smrate reference.csv.\n", argv[0]);
+    std::fprintf(stderr, "Use %s model.{smrate|json} reference.csv.\n", argv[0]);
     return 1;
   }
   try {
@@ -24,9 +26,18 @@ int main(int argc, char** argv) {
                                                             std::free);
     if (!bytes || !read_reference(argv[2], &reference))
       throw std::runtime_error("Read a small model file and its three-row reference.csv.");
-    auto fitted = smkov::ir::decode_rate({bytes.get(), count});
-    const auto intensity = model::Function::from_ir(
-        std::move(fitted.g), fitted.out.at(0), {"age_score"}, {reference.score}, EXCHANGE_PEOPLE);
+    model::Function intensity;
+    if (is_json_model(bytes.get(), count)) {
+      const auto saved = smkov::xgboost::read_saved_json({bytes.get(), count}, {});
+      const auto forest =
+          std::make_shared<const smkov::xgboost::BuiltForest>(smkov::xgboost::build_forest(
+              saved.packed, saved.features, saved.base_score, saved.log_link, false));
+      intensity = model::bind_xgboost(forest, {reference.score}, EXCHANGE_PEOPLE, 1.0, 1);
+    } else {
+      auto fitted = smkov::ir::decode_rate({bytes.get(), count});
+      intensity = model::Function::from_ir(std::move(fitted.g), fitted.out.at(0), {"age_score"},
+                                           {reference.score}, EXCHANGE_PEOPLE);
+    }
     const model::Transition mortality{"alive", "dead"};
     const model::Model projection({"alive", "dead"}, {mortality}, {{mortality, intensity}});
     model::SolveRequest request;

@@ -32,12 +32,39 @@
 # Version of the toolchain file below. Raise it when
 # resolve_compile_flags() can choose other flags: an older file would keep
 # serving the previous ones.
-.cpp_toolchain_version <- 3L
+.cpp_toolchain_version <- 4L
+
+cpp_file_stamp <- function(path) {
+  if (!is.character(path) || length(path) != 1L || !nzchar(path) || !file.exists(path)) {
+    return(list(path = "", size = NA_real_, mtime = NA_real_))
+  }
+  info <- tryCatch(file.info(path), error = function(e) NULL)
+  if (is.null(info) || nrow(info) != 1L) {
+    return(list(path = path, size = NA_real_, mtime = NA_real_))
+  }
+  list(
+    path = path,
+    size = as.numeric(info$size[1L]),
+    mtime = as.numeric(info$mtime[1L])
+  )
+}
+
+cpp_makeconf_stamps <- function() {
+  etc_dir <- file.path(R.home("etc"), Sys.getenv("R_ARCH"))
+  makeconf <- file.path(etc_dir, "Makeconf")
+  user_mv <- Sys.getenv("R_MAKEVARS_USER", path.expand("~/.R/Makevars"))
+  list(
+    makeconf = cpp_file_stamp(makeconf),
+    makevars = cpp_file_stamp(user_mv),
+    env_cxx17 = Sys.getenv("CXX17", ""),
+    env_cxx = Sys.getenv("CXX", "")
+  )
+}
 
 # Disk-cached toolchain configuration + probed optimization flags. Avoids
 # spawning R CMD config / compiler probes on every new R session (~0.8 s saved
-# per session) while invalidating automatically if R.home(), R version, or CPU
-# ISA changes.
+# per session) while invalidating automatically if R.home(), R version, CPU
+# ISA, Makeconf/Makevars, or the resolved compiler binary changes.
 cpp_toolchain_cache_file <- function() {
   dir <- tryCatch(cpp_cache_dir(), error = function(e) "")
   if (!nzchar(dir)) {
@@ -58,9 +85,16 @@ cpp_toolchain_read_disk <- function() {
       !identical(dat$version, .cpp_toolchain_version) ||
       !identical(dat$r_home, R.home()) ||
       !identical(dat$r_version, R.version.string) ||
-      !identical(dat$cpu_isa, .sm_cpu_flags())
+      !identical(dat$cpu_isa, .sm_cpu_flags()) ||
+      !identical(dat$makeconf_stamps, cpp_makeconf_stamps())
   ) {
     return(NULL)
+  }
+  if (!is.null(dat$cxx_stamp)) {
+    bin <- cpp_resolve_bin(dat$cfg$cxx_bin %||% "")
+    if (!nzchar(bin) || !identical(cpp_file_stamp(bin), dat$cxx_stamp)) {
+      return(NULL)
+    }
   }
   dat
 }
@@ -70,7 +104,8 @@ cpp_toolchain_new <- function() {
     version = .cpp_toolchain_version,
     r_home = R.home(),
     r_version = R.version.string,
-    cpu_isa = .sm_cpu_flags()
+    cpu_isa = .sm_cpu_flags(),
+    makeconf_stamps = cpp_makeconf_stamps()
   )
 }
 
@@ -257,6 +292,7 @@ cpp_toolchain_config <- function() {
   if (nzchar(cfg$cxx_bin)) {
     dat <- cpp_toolchain_read_disk() %||% cpp_toolchain_new()
     dat$cfg <- cfg
+    dat$cxx_stamp <- cpp_file_stamp(cfg$cxx_bin)
     cpp_toolchain_write_disk(dat)
   }
   cfg

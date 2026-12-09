@@ -32,7 +32,11 @@ whole_kernel <- function(ptr, counters = FALSE) {
   # precompiled one
   force <- fused_outline_option()
   plain <- !counters && is.null(force)
+  native_isa <- isTRUE(getOption("smkov.cpp_native_isa", TRUE))
   key <- paste0(
+    if (!native_isa) {
+      "no_native_isa:"
+    },
     if (counters) {
       "counters:"
     },
@@ -55,14 +59,16 @@ whole_kernel <- function(ptr, counters = FALSE) {
         precompiled_kernel(structure)
       }
     out <- out %||% fused_build(structure, counters)
-    fused_store(
-      key,
-      if (is.null(out)) {
-        FALSE
-      } else {
-        out
-      }
-    )
+    if (!is.list(out) || !isFALSE(out$cacheable)) {
+      fused_store(
+        key,
+        if (is.null(out)) {
+          FALSE
+        } else {
+          out
+        }
+      )
+    }
   }
   if (is.null(out) || isFALSE(out)) {
     return(NULL)
@@ -181,31 +187,45 @@ fused_build <- function(structure, counters = FALSE) {
       reason = report_kernel_failure(
         "Compiling a kernel for this model failed",
         conditionMessage(res)
-      )
+      ),
+      cacheable = FALSE
     ))
   }
   if (!isTRUE(res$ok)) {
     if (isTRUE(res$no_toolchain) || cpp_toolchain_missing(res$log)) {
       .sm_env$fused_no_toolchain <- TRUE
-      return(list(reason = report_no_toolchain()))
+      return(list(reason = report_no_toolchain(), cacheable = TRUE))
     }
     if (compiler_out_of_memory(res$log)) {
-      return(list(reason = report_kernel_memory(compiler_errors(res$log))))
+      return(list(reason = report_kernel_memory(compiler_errors(res$log)), cacheable = TRUE))
     }
+    err_text <- compiler_errors(res$log)
     return(list(
       reason = report_kernel_failure(
         "Compiling a kernel for this model failed",
-        compiler_errors(res$log)
-      )
+        err_text
+      ),
+      cacheable = nzchar(err_text)
     ))
   }
   out <- tryCatch(fused_load(res$dll, counters), error = identity)
+  if (inherits(out, "error") && isTRUE(res$from_cache) && !isTRUE(.sm_env$fused_no_toolchain)) {
+    try(unlink(res$dll), silent = TRUE)
+    res <- tryCatch(
+      build_module(fused_source(structure, flags), flags, rebuild = TRUE),
+      error = identity
+    )
+    if (is.list(res) && isTRUE(res$ok)) {
+      out <- tryCatch(fused_load(res$dll, counters), error = identity)
+    }
+  }
   if (inherits(out, "error")) {
     return(list(
       reason = report_kernel_failure(
         "Loading the kernel compiled for this model failed",
         conditionMessage(out)
-      )
+      ),
+      cacheable = TRUE
     ))
   }
   dt <- as.numeric(Sys.time()) - as.numeric(t0)

@@ -247,9 +247,11 @@ All expected payments are accumulated during the same forward sweep, so
 requesting probabilities and multiple valuation bases never re-solves the
 state equations. Four payment primitives are supported:
 
-- **State payment rates** $b_i(t, d; x)$ are integrated against
-  $q_{ik}^{(n)} h \varphi(\Lambda)$, with the analogous calculation for initial
-  point masses and fresh inflow.
+- **State payment rates** $b_i(t, d; x)$ are integrated against midpoint survival
+  weights $q_{ik}^{(n)} h \exp(-\Lambda/2)$, with the analogous calculation for
+  initial point masses and fresh inflow (evaluated at midpoint duration
+  $d = h/2$, whereas chained transitions out of fresh inflow within the same step
+  are evaluated at $d = 0$).
 - **Transition lump sums** $b_{ij}(t, d; x)$ are multiplied by the step transfer
   mass along $i \to j$.
 - **Scheduled events** use the pre-step state distribution at the grid step
@@ -264,7 +266,9 @@ either a periodic cashflow stream or a single cumulative present value.
 ## 5. Exact specializations and optional approximations
 
 Without changing the numerical contract (IEEE-754 float64 parity up to FMA
-rounding), the engine automatically applies structural optimizations:
+rounding, and $O(\varepsilon_{\text{mach}} \log N)$ / $\le 10^{-13} \max|\text{ref}|$
+for the FFT Volterra solver), the engine automatically applies structural
+optimizations:
 
 - **Reachability and cashflow pruning:** Unreachable states and intensities
   that cannot influence any requested output are removed before solving.

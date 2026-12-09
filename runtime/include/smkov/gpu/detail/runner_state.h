@@ -14,6 +14,7 @@
 #define SMKOV_GPU_DETAIL_RUNNER_STATE_H
 
 #include <smkov/gpu/kernel_gen.h>
+#include <smkov/runtime/compiled_module_cache.h>
 #include <smkov/solver.h>
 
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -37,6 +39,7 @@
 #include "../device.h"
 #include "../opencl_loader.h"
 #include "../planner.h"
+#include "binary_cache.h"
 
 namespace smkov {
 namespace gpu {
@@ -251,6 +254,7 @@ struct PooledBuffer {
   std::uint64_t epoch = 0;
   std::uint64_t content_hash = 0;
   std::size_t content_bytes = 0;
+  bool content_is_f32 = false;
 };
 
 struct FailedProgramEntry {
@@ -269,97 +273,16 @@ struct DeviceRuntime {
   DeviceInfo info;
   cl::ScopedContext context;
   cl::ScopedQueue queue;
+  cl::ScopedQueue d2h_queue;
   std::unordered_map<std::uint64_t, std::vector<std::unique_ptr<CachedProgram>>> programs;
   std::size_t program_count = 0;
   std::uint64_t program_clock = 0;
   std::vector<FailedProgramEntry> failed_programs;
   std::uint64_t source_build_attempts = 0;
   std::unordered_map<std::string, PooledBuffer> buffers;
+  std::vector<float> f32_stage;
   std::uint64_t buffer_epoch = 0;
 };
-
-inline std::string binary_cache_path(const std::string& dir, const std::string& fingerprint,
-                                     std::uint64_t source_hash, std::size_t source_len) {
-  char name[96];
-  const std::uint64_t fp_hash = fnv1a_64(fingerprint);
-  std::snprintf(
-      name, sizeof(name), "cl_%016llx_%016llx_%llu.clbin", static_cast<unsigned long long>(fp_hash),
-      static_cast<unsigned long long>(source_hash), static_cast<unsigned long long>(source_len));
-  if (!dir.empty() && (dir.back() == '/' || dir.back() == '\\'))
-    return dir + name;
-  return dir + "/" + name;
-}
-
-inline bool load_cached_binary(const std::string& dir, const std::string& fingerprint,
-                               std::uint64_t source_hash, std::size_t source_len,
-                               std::vector<unsigned char>& out_bin) {
-  if (dir.empty())
-    return false;
-  const std::string path = binary_cache_path(dir, fingerprint, source_hash, source_len);
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs.is_open())
-    return false;
-  char magic[8] = {};
-  std::uint32_t fp_len = 0;
-  std::uint64_t file_hash = 0;
-  std::uint64_t file_src_len = 0;
-  std::uint64_t bin_len = 0;
-  ifs.read(magic, 8);
-  ifs.read(reinterpret_cast<char*>(&fp_len), sizeof(fp_len));
-  ifs.read(reinterpret_cast<char*>(&file_hash), sizeof(file_hash));
-  ifs.read(reinterpret_cast<char*>(&file_src_len), sizeof(file_src_len));
-  ifs.read(reinterpret_cast<char*>(&bin_len), sizeof(bin_len));
-  if (!ifs || std::memcmp(magic, "SMCLBIN1", 8) != 0 || fp_len != fingerprint.size() ||
-      file_hash != source_hash || file_src_len != static_cast<std::uint64_t>(source_len) ||
-      bin_len == 0 || bin_len > (16ULL << 20)) {
-    return false;
-  }
-  std::string fp_buf(fp_len, '\0');
-  if (fp_len > 0)
-    ifs.read(fp_buf.data(), static_cast<std::streamsize>(fp_len));
-  if (!ifs || fp_buf != fingerprint)
-    return false;
-  out_bin.resize(static_cast<std::size_t>(bin_len));
-  ifs.read(reinterpret_cast<char*>(out_bin.data()), static_cast<std::streamsize>(bin_len));
-  return static_cast<bool>(ifs);
-}
-
-inline void save_cached_binary(const std::string& dir, const std::string& fingerprint,
-                               std::uint64_t source_hash, std::size_t source_len,
-                               const std::vector<unsigned char>& bin) {
-  if (dir.empty() || bin.empty() || bin.size() > (16ULL << 20))
-    return;
-  const std::string path = binary_cache_path(dir, fingerprint, source_hash, source_len);
-  const auto tick =
-      static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
-  const std::string tmp = path + "." + std::to_string(tick) + ".tmp";
-  {
-    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open())
-      return;
-    const std::uint32_t fp_len = static_cast<std::uint32_t>(fingerprint.size());
-    const std::uint64_t src_len64 = static_cast<std::uint64_t>(source_len);
-    const std::uint64_t bin_len64 = static_cast<std::uint64_t>(bin.size());
-    ofs.write("SMCLBIN1", 8);
-    ofs.write(reinterpret_cast<const char*>(&fp_len), sizeof(fp_len));
-    ofs.write(reinterpret_cast<const char*>(&source_hash), sizeof(source_hash));
-    ofs.write(reinterpret_cast<const char*>(&src_len64), sizeof(src_len64));
-    ofs.write(reinterpret_cast<const char*>(&bin_len64), sizeof(bin_len64));
-    if (fp_len > 0)
-      ofs.write(fingerprint.data(), static_cast<std::streamsize>(fp_len));
-    ofs.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
-    ofs.flush();
-    if (!ofs) {
-      ofs.close();
-      std::remove(tmp.c_str());
-      return;
-    }
-  }
-  if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-    // Another process may have populated the cache concurrently; discard temp file.
-    std::remove(tmp.c_str());
-  }
-}
 
 }  // namespace detail
 
@@ -402,6 +325,7 @@ class Runner {
   void set_binary_cache_dir(const std::string& dir) {
     std::lock_guard<std::mutex> lock(mu_);
     binary_cache_dir_ = dir;
+    detail::set_shared_binary_cache_dir(dir);
   }
 
   void clear_program_cache() {
@@ -458,6 +382,14 @@ class Runner {
     rt->info = dev;
     rt->context = std::move(ctx);
     rt->queue = std::move(q);
+    const cl::Api& a = cl::api();
+    if (a.Flush != nullptr && a.WaitForEvents != nullptr && a.ReleaseEvent != nullptr) {
+      cl::cl_int qst = cl::kSuccess;
+      cl::ScopedQueue dq(a.CreateCommandQueue(rt->context.get(), dev.device_id, 0, &qst));
+      if (dq && qst == cl::kSuccess) {
+        rt->d2h_queue = std::move(dq);
+      }
+    }
     detail::DeviceRuntime* raw = rt.get();
     runtimes_.emplace(dev.device_id, std::move(rt));
     return raw;
@@ -502,6 +434,7 @@ class Runner {
     entry.epoch = rt.buffer_epoch;
     entry.content_hash = 0;
     entry.content_bytes = 0;
+    entry.content_is_f32 = false;
     return entry.buf.get();
   }
 
@@ -532,7 +465,8 @@ class Runner {
     // is sub-millisecond and repeated prepared solves skip PCIe writes cleanly.
     const bool check_hash = (bytes <= (2u << 20));
     const std::uint64_t h = check_hash ? hash_bytes(data, bytes) : 0ULL;
-    if (check_hash && entry.content_bytes == bytes && entry.content_hash == h) {
+    if (check_hash && !entry.content_is_f32 && entry.content_bytes == bytes &&
+        entry.content_hash == h) {
       return true;  // Identical static read-only input already resident on GPU.
     }
     // Blocking write (CL_TRUE) ensures host staging buffers stay valid until DMA completes
@@ -542,11 +476,58 @@ class Runner {
     if (st != cl::kSuccess) {
       entry.content_hash = 0;
       entry.content_bytes = 0;
+      entry.content_is_f32 = false;
       err = std::string("clEnqueueWriteBuffer(") + name + ") failed (" + std::to_string(st) + ")";
       return false;
     }
     entry.content_hash = h;
     entry.content_bytes = check_hash ? bytes : 0u;
+    entry.content_is_f32 = false;
+    return true;
+  }
+
+  // Upload a static read-only double array in FP64 or FP32. Hashes the source
+  // double bytes before any FP32 downcast so repeated solves skip both float
+  // conversion and PCIe DMA while distinguishing f64 vs f32 resident content.
+  bool upload_static_reals(detail::DeviceRuntime& rt, const char* name, const double* src,
+                           std::size_t count, bool is_f32, cl::cl_handle& out_buf,
+                           std::string& err) {
+    const std::size_t src_bytes = count * sizeof(double);
+    const std::size_t dev_bytes = count * (is_f32 ? sizeof(float) : sizeof(double));
+    out_buf = ensure_buffer(rt, name, cl::kMemReadOnly, dev_bytes, err);
+    if (!out_buf)
+      return false;
+    auto& entry = rt.buffers[name];
+    const bool check_hash = (src_bytes <= (2u << 20));
+    const std::uint64_t h = check_hash ? hash_bytes(src, src_bytes) : 0ULL;
+    if (check_hash && entry.content_is_f32 == is_f32 && entry.content_bytes == src_bytes &&
+        entry.content_hash == h) {
+      return true;
+    }
+    const void* upload_ptr = src;
+    if (is_f32) {
+      constexpr std::size_t kStageShrinkFloats = (32ULL << 20) / sizeof(float);
+      if (rt.f32_stage.capacity() > kStageShrinkFloats && rt.f32_stage.capacity() > count * 4u) {
+        std::vector<float>().swap(rt.f32_stage);
+      }
+      rt.f32_stage.resize(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        rt.f32_stage[i] = static_cast<float>(src[i]);
+      }
+      upload_ptr = rt.f32_stage.data();
+    }
+    const cl::cl_int st = cl::api().EnqueueWriteBuffer(rt.queue.get(), out_buf, 1, 0, dev_bytes,
+                                                       upload_ptr, 0, nullptr, nullptr);
+    if (st != cl::kSuccess) {
+      entry.content_hash = 0;
+      entry.content_bytes = 0;
+      entry.content_is_f32 = false;
+      err = std::string("clEnqueueWriteBuffer(") + name + ") failed (" + std::to_string(st) + ")";
+      return false;
+    }
+    entry.content_hash = h;
+    entry.content_bytes = check_hash ? src_bytes : 0u;
+    entry.content_is_f32 = is_f32;
     return true;
   }
 
@@ -577,63 +558,27 @@ class Runner {
     const cl::Api& a = cl::api();
     cl::cl_handle dev_id = rt.info.device_id;
     cl::cl_int st = cl::kSuccess;
-    cl::ScopedProgram prog;
     bool built_from_binary = false;
-
-    // Try persistent on-disk OpenCL binary cache first (falls through cleanly on any mismatch).
-    if (!binary_cache_dir_.empty() && a.CreateProgramWithBinary != nullptr &&
-        a.GetProgramInfo != nullptr) {
-      std::vector<unsigned char> cached_bin;
-      if (detail::load_cached_binary(binary_cache_dir_, rt.info.fingerprint(), gk.source_hash,
-                                     gk.source.size(), cached_bin)) {
-        const std::size_t bin_len = cached_bin.size();
-        const unsigned char* bin_ptr = cached_bin.data();
-        cl::cl_int bin_st = cl::kSuccess;
-        cl::ScopedProgram bin_prog(a.CreateProgramWithBinary(rt.context.get(), 1, &dev_id, &bin_len,
-                                                             &bin_ptr, &bin_st, &st));
-        if (bin_prog && st == cl::kSuccess && bin_st == cl::kSuccess) {
-          if (a.BuildProgram(bin_prog.get(), 1, &dev_id, "", nullptr, nullptr) == cl::kSuccess) {
-            prog = std::move(bin_prog);
-            built_from_binary = true;
-          }
-        }
-      }
-    }
-
+    cl::ScopedProgram prog = detail::build_program_cached(
+        rt.context.get(), dev_id, rt.info.fingerprint(), binary_cache_dir_, gk.source,
+        gk.source_hash, built_from_binary, err);
     if (!built_from_binary) {
       ++rt.source_build_attempts;
-      prog = cl::build_program_from_source(rt.context.get(), dev_id, gk.source, err);
-      if (!prog) {
-        if (rt.failed_programs.size() >= detail::DeviceRuntime::kMaxFailedPrograms) {
-          auto oldest = std::min_element(
-              rt.failed_programs.begin(), rt.failed_programs.end(),
-              [](const detail::FailedProgramEntry& a, const detail::FailedProgramEntry& b) {
-                return a.last_used < b.last_used;
-              });
-          if (oldest != rt.failed_programs.end()) {
-            rt.failed_programs.erase(oldest);
-          }
-        }
-        rt.failed_programs.push_back(
-            {gk.source_hash, gk.source.size(), gk.mode, prec, err, ++rt.program_clock});
-        return nullptr;
-      }
-
-      // Persist compiled binary for subsequent sessions.
-      if (!binary_cache_dir_.empty() && a.GetProgramInfo != nullptr) {
-        std::size_t bin_size = 0;
-        if (a.GetProgramInfo(prog.get(), cl::kProgramBinarySizes, sizeof(bin_size), &bin_size,
-                             nullptr) == cl::kSuccess &&
-            bin_size > 0 && bin_size <= (16ULL << 20)) {
-          std::vector<unsigned char> bin(bin_size);
-          unsigned char* bin_ptr = bin.data();
-          if (a.GetProgramInfo(prog.get(), cl::kProgramBinaries, sizeof(bin_ptr), &bin_ptr,
-                               nullptr) == cl::kSuccess) {
-            detail::save_cached_binary(binary_cache_dir_, rt.info.fingerprint(), gk.source_hash,
-                                       gk.source.size(), bin);
-          }
+    }
+    if (!prog) {
+      if (rt.failed_programs.size() >= detail::DeviceRuntime::kMaxFailedPrograms) {
+        auto oldest = std::min_element(
+            rt.failed_programs.begin(), rt.failed_programs.end(),
+            [](const detail::FailedProgramEntry& a, const detail::FailedProgramEntry& b) {
+              return a.last_used < b.last_used;
+            });
+        if (oldest != rt.failed_programs.end()) {
+          rt.failed_programs.erase(oldest);
         }
       }
+      rt.failed_programs.push_back(
+          {gk.source_hash, gk.source.size(), gk.mode, prec, err, ++rt.program_clock});
+      return nullptr;
     }
 
     auto cp = std::make_unique<detail::CachedProgram>();

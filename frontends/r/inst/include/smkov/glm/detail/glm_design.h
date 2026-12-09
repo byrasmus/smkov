@@ -31,8 +31,12 @@ enum class BlockKind : int {
   kCategorical = 2,
   kCatNum = 3,
   kCatCat = 4,
-  kNumNum = 5
+  kNumNum = 5,
+  kInteraction = 6
 };
+
+// Variables one interaction term may combine (a fixed per-column workspace).
+inline constexpr int kMaxInteractionParts = 32;
 
 // One-hot coding of a 1-based factor level: the 0-based active column, or -1
 // for the dropped reference level. ref_level == 0 keeps every level (a factor
@@ -50,6 +54,68 @@ SM_INLINE int onehot_col(std::int32_t code, int ref_level) {
 // Number of one-hot columns for a factor with n_levels levels.
 SM_INLINE int onehot_width(int n_levels, int ref_level) {
   return ref_level == 0 ? n_levels : (n_levels - 1);
+}
+
+// One variable of a general 3+-way interaction term. A numeric part borrows
+// its columns (each `n_rows` long); a factor part borrows 1-based codes in
+// [1, n_levels] and either a row-major n_levels x n_contrast_cols contrast
+// matrix or, when `contrasts` is empty, one-hot coding with `ref_level`
+// dropped (0 keeps every level).
+struct InteractionPart {
+  std::vector<const double*> columns;
+  const std::int32_t* codes = nullptr;
+  int n_levels = 0;
+  int ref_level = 1;
+  std::vector<double> contrasts;
+  int n_contrast_cols = 0;
+
+  bool is_factor() const {
+    return codes != nullptr;
+  }
+
+  int width() const {
+    if (!is_factor()) {
+      return static_cast<int>(columns.size());
+    }
+    return contrasts.empty() ? onehot_width(n_levels, ref_level) : n_contrast_cols;
+  }
+
+  // Value of local column `c` at source row `row`.
+  SM_INLINE double value(std::size_t row, int c) const {
+    if (!is_factor()) {
+      return columns[static_cast<std::size_t>(c)][row];
+    }
+    const std::int32_t code = codes[row];
+    if (contrasts.empty()) {
+      return onehot_col(code, ref_level) == c ? 1.0 : 0.0;
+    }
+    return contrasts[static_cast<std::size_t>(code - 1) *
+                         static_cast<std::size_t>(n_contrast_cols) +
+                     static_cast<std::size_t>(c)];
+  }
+};
+
+// Number of columns of a general interaction term: the product of parts' widths.
+inline int interaction_width(const std::vector<InteractionPart>& parts) {
+  if (parts.empty()) {
+    fail("internal: an interaction term needs at least one part");
+  }
+  if (parts.size() > static_cast<std::size_t>(kMaxInteractionParts)) {
+    fail("An interaction term may combine at most %d variables.", kMaxInteractionParts);
+  }
+  long long width = 1;
+  for (const InteractionPart& part : parts) {
+    const int part_width = part.width();
+    if (part_width < 0) {
+      fail("internal: negative interaction part width");
+    }
+    width *= part_width;
+    if (width > std::numeric_limits<int>::max()) {
+      fail("An interaction term has more than %d model-matrix columns.",
+           std::numeric_limits<int>::max());
+    }
+  }
+  return static_cast<int>(width);
 }
 
 // One structured block of design-matrix columns. All pointers are borrowed
@@ -84,6 +150,9 @@ struct DesignBlock {
   // Column layout for kCatNum: true => factor varies fastest (nj * c_width + c),
   // false => numeric columns vary fastest (c * n_num + nj), matching R's M:f order.
   bool cat_fastest = true;
+
+  // Unexpanded parts for streaming kInteraction blocks (first part varies fastest).
+  std::vector<InteractionPart> interaction_parts;
 
   bool is_fast_onehot() const {
     return contrasts.empty();
@@ -131,6 +200,99 @@ SM_INLINE int onehot_level_code(int col, int ref_level) {
 }
 
 enum class DesignRowUse { kMaterialize, kDotProduct, kStandardError };
+
+template <DesignRowUse Use, class Scaled>
+inline void visit_interaction_general(const std::vector<InteractionPart>& parts, std::size_t row,
+                                      std::size_t p, int col_acc, int stride, double prod_acc,
+                                      const Scaled& scaled) {
+  const InteractionPart& part = parts[p];
+  const int w = part.width();
+  const bool last = (p + 1 == parts.size());
+  if (part.is_factor() && part.contrasts.empty()) {
+    if constexpr (Use != DesignRowUse::kMaterialize) {
+      const int active = onehot_col(part.codes[row], part.ref_level);
+      if (active < 0) {
+        return;
+      }
+      const double next_val = (p == 0) ? 1.0 : prod_acc;
+      const int next_col = col_acc + active * stride;
+      if (last) {
+        scaled(next_col, next_val);
+      } else {
+        visit_interaction_general<Use>(parts, row, p + 1, next_col, stride * w, next_val, scaled);
+      }
+      return;
+    }
+  }
+  for (int c = 0; c < w; ++c) {
+    const double v = part.value(row, c);
+    if constexpr (Use != DesignRowUse::kMaterialize) {
+      if (v == 0.0) {
+        continue;
+      }
+    }
+    const double next_val = (p == 0) ? v : (prod_acc * v);
+    const int next_col = col_acc + c * stride;
+    if (last) {
+      scaled(next_col, next_val);
+    } else {
+      visit_interaction_general<Use>(parts, row, p + 1, next_col, stride * w, next_val, scaled);
+    }
+  }
+}
+
+template <DesignRowUse Use, class Unit, class Scaled>
+SM_INLINE void visit_interaction_row(const std::vector<InteractionPart>& parts, std::size_t row,
+                                     const Unit& unit, const Scaled& scaled) {
+  if (parts.empty()) {
+    return;
+  }
+  if constexpr (Use != DesignRowUse::kMaterialize) {
+    bool all_onehot = true;
+    int num_idx = -1;
+    int num_count = 0;
+    int num_stride = 1;
+    int base_col = 0;
+    int stride = 1;
+    for (std::size_t p = 0; p < parts.size(); ++p) {
+      const InteractionPart& part = parts[p];
+      const int w = part.width();
+      if (part.is_factor()) {
+        if (!part.contrasts.empty()) {
+          all_onehot = false;
+          break;
+        }
+        const int active = onehot_col(part.codes[row], part.ref_level);
+        if (active < 0) {
+          return;
+        }
+        base_col += active * stride;
+      } else {
+        ++num_count;
+        if (num_count > 1) {
+          all_onehot = false;
+          break;
+        }
+        num_idx = static_cast<int>(p);
+        num_stride = stride;
+      }
+      stride *= w;
+    }
+    if (all_onehot) {
+      if (num_count == 0) {
+        unit(base_col);
+      } else {
+        const auto& cols = parts[static_cast<std::size_t>(num_idx)].columns;
+        const int nw = static_cast<int>(cols.size());
+        for (int j = 0; j < nw; ++j) {
+          scaled(base_col + j * num_stride, cols[static_cast<std::size_t>(j)][row]);
+        }
+      }
+      return;
+    }
+  }
+  visit_interaction_general<Use>(parts, row, 0, 0, 1, 1.0, scaled);
+}
 
 // Visit columns in arithmetic order, distinguishing structural ones from
 // scaled entries. Materialization preserves explicit zeros, including signs.
@@ -245,6 +407,10 @@ SM_INLINE void visit_design_block_row(const DesignBlock& blk, std::size_t row, c
         scaled(col, blk.num_cols[static_cast<std::size_t>(col)][row] *
                         blk.num_cols_b[static_cast<std::size_t>(col)][row]);
       }
+      break;
+    }
+    case BlockKind::kInteraction: {
+      visit_interaction_row<Use>(blk.interaction_parts, row, unit, scaled);
       break;
     }
   }
@@ -432,6 +598,27 @@ inline void validate_design(const DesignMatrix& dm, int threads = 1) {
         }
         break;
       }
+      case BlockKind::kInteraction: {
+        const int iwidth = interaction_width(block.interaction_parts);
+        if (iwidth != block.n_cols) {
+          fail("internal: GLM interaction block width mismatch.");
+        }
+        for (const InteractionPart& part : block.interaction_parts) {
+          if (part.is_factor()) {
+            validate_factor_meta(part.codes, part.n_levels, part.ref_level, part.contrasts,
+                                 part.n_contrast_cols);
+            add_cat(part.codes, part.n_levels);
+          } else {
+            if (part.columns.empty()) {
+              fail("internal: GLM interaction numeric part must have at least one column.");
+            }
+            for (const double* ptr : part.columns) {
+              add_num(ptr, block.col_offset + 1);
+            }
+          }
+        }
+        break;
+      }
       default:
         fail("internal: unknown GLM design block kind.");
     }
@@ -532,6 +719,7 @@ struct EtaPlan {
   std::vector<CatCatLut> catcat_luts;
   std::vector<CatNumGroup> catnum_groups;
   std::vector<std::size_t> large_catcat_blocks;
+  std::vector<std::size_t> interaction_blocks;
 };
 
 inline EtaPlan build_eta_plan(const DesignMatrix& dm, const double* beta) {
@@ -707,6 +895,19 @@ inline EtaPlan build_eta_plan(const DesignMatrix& dm, const double* beta) {
         if (any_nz) {
           ep.catcat_luts.push_back(EtaPlan::CatCatLut{blk.cat_codes, blk.cat_codes_b, blk.n_levels,
                                                       blk.n_levels_b, std::move(lut)});
+        }
+        break;
+      }
+      case BlockKind::kInteraction: {
+        bool any_nz = false;
+        for (int j = 0; j < blk.n_cols; ++j) {
+          if (bptr[j] != 0.0) {
+            any_nz = true;
+            break;
+          }
+        }
+        if (any_nz) {
+          ep.interaction_blocks.push_back(bi);
         }
         break;
       }
@@ -929,6 +1130,111 @@ SM_INLINE void compute_eta_planned(const DesignMatrix& dm, const EtaPlan& ep,
             acc += va * vb * bptr[kb * wa + ka];
           }
         }
+        eta[i] += acc;
+      }
+    }
+  }
+
+  for (std::size_t bi : ep.interaction_blocks) {
+    const DesignBlock& blk = dm.blocks[bi];
+    const double* __restrict__ bptr = beta + blk.col_offset;
+    const auto& parts = blk.interaction_parts;
+    bool all_onehot = true;
+    int n_fac = 0;
+    const std::int32_t* f_codes[kMaxInteractionParts];
+    int f_ref[kMaxInteractionParts];
+    int f_stride[kMaxInteractionParts];
+    int num_idx = -1;
+    int num_count = 0;
+    int num_stride = 1;
+    int stride = 1;
+    for (std::size_t p = 0; p < parts.size(); ++p) {
+      const InteractionPart& part = parts[p];
+      const int w = part.width();
+      if (part.is_factor()) {
+        if (!part.contrasts.empty()) {
+          all_onehot = false;
+          break;
+        }
+        f_codes[n_fac] = part.codes + row_beg;
+        f_ref[n_fac] = part.ref_level;
+        f_stride[n_fac] = stride;
+        ++n_fac;
+      } else {
+        ++num_count;
+        if (num_count > 1) {
+          all_onehot = false;
+          break;
+        }
+        num_idx = static_cast<int>(p);
+        num_stride = stride;
+      }
+      stride *= w;
+    }
+    if (all_onehot && num_count == 0) {
+      for (int i = 0; i < count; ++i) {
+        int col = 0;
+        bool active = true;
+        for (int f = 0; f < n_fac; ++f) {
+          const int c = onehot_col(f_codes[f][i], f_ref[f]);
+          if (c < 0) {
+            active = false;
+            break;
+          }
+          col += c * f_stride[f];
+        }
+        if (active) {
+          eta[i] += bptr[col];
+        }
+      }
+    } else if (all_onehot && num_count == 1) {
+      const auto& cols = parts[static_cast<std::size_t>(num_idx)].columns;
+      const int nw = static_cast<int>(cols.size());
+      if (nw == 1) {
+        const double* __restrict__ x0 = cols[0] + row_beg;
+        for (int i = 0; i < count; ++i) {
+          int col = 0;
+          bool active = true;
+          for (int f = 0; f < n_fac; ++f) {
+            const int c = onehot_col(f_codes[f][i], f_ref[f]);
+            if (c < 0) {
+              active = false;
+              break;
+            }
+            col += c * f_stride[f];
+          }
+          if (active) {
+            eta[i] += x0[i] * bptr[col];
+          }
+        }
+      } else {
+        for (int i = 0; i < count; ++i) {
+          int col = 0;
+          bool active = true;
+          for (int f = 0; f < n_fac; ++f) {
+            const int c = onehot_col(f_codes[f][i], f_ref[f]);
+            if (c < 0) {
+              active = false;
+              break;
+            }
+            col += c * f_stride[f];
+          }
+          if (active) {
+            double acc = 0.0;
+            const std::size_t r = row_beg + static_cast<std::size_t>(i);
+            for (int j = 0; j < nw; ++j) {
+              acc += cols[static_cast<std::size_t>(j)][r] * bptr[col + j * num_stride];
+            }
+            eta[i] += acc;
+          }
+        }
+      }
+    } else {
+      for (int i = 0; i < count; ++i) {
+        double acc = 0.0;
+        visit_interaction_row<DesignRowUse::kDotProduct>(
+            parts, row_beg + static_cast<std::size_t>(i), [&](int col) { acc += bptr[col]; },
+            [&](int col, double x) { acc += x * bptr[col]; });
         eta[i] += acc;
       }
     }

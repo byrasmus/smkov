@@ -655,7 +655,7 @@ SEXP sm_assemble_portfolio_prob(List bucket_arrays, List bucket_indices, List st
       zero_based_indices(smap, smap_hold[bi]);
       view.state_map = smap_hold[bi].data();
     }
-    view.data = REAL(arr);
+    view.data = REAL_RO(arr);
   }
 
   NumericVector out(no_init(static_cast<R_xlen_t>(total)));
@@ -708,7 +708,7 @@ SEXP sm_assemble_portfolio_cf(List bucket_leaves, List bucket_indices, int r_max
     } else if (XLENGTH(leaf) != view.count) {
       stop("internal: terminal cashflow length does not match the bucket individuals");
     }
-    view.data = REAL(leaf);
+    view.data = REAL_RO(leaf);
   }
 
   NumericVector out(no_init(static_cast<R_xlen_t>(total)));

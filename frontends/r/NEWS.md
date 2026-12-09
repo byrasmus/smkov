@@ -1,5 +1,27 @@
 # smkov (development version)
 
+- `predict()` for `sm_glm` models with higher-order (3+ way) interactions now
+  streams those interaction terms on the fly via native `BlockKind::kInteraction`
+  blocks instead of materializing an `N x width` dense expansion buffer, cutting
+  peak memory by 64–97% and speeding up prediction by 2–135x across `eta`, `se`,
+  and `terms` modes.
+- Portfolio initial-state grouping now keeps single-state groups pure even when
+  one starting state reaches the full union of reachable states (such as
+  Healthy in an illness-death portfolio), and native portfolio solves now honor
+  `Execution::batch_size` (default 2000) and scatter each bucket directly into
+  the output arrays instead of retaining all bucket results in memory.
+- OpenCL GPU execution now overlaps multi-chunk device-to-host transfers with
+  kernel execution using double-buffered pinned host staging, deduplicates
+  static float32 uploads against source doubles with a reused staging buffer,
+  packs view weights into table memory and passes packed buffer offsets and
+  strides via `__constant` metadata so changing weights, portfolio size `B`, or
+  horizon `N` reuses the compiled kernel, and shares the bounded on-disk OpenCL
+  binary cache with GPU `sm_glm()`.
+- Compiled-module and OpenCL binary caches now bound on-disk OpenCL binary
+  growth under LRU eviction, sweep orphaned temporary files, automatically
+  rebuild corrupt cached modules once, invalidate toolchain and failure caches
+  when compiler binaries or `Makeconf` change, and respect
+  `options(smkov.cpp_native_isa)` changes within a session.
 - `sm_glm()` and `sm_glm.fit()` now equilibrate each design column independently
   and apply exact power-of-2 internal column scaling for extreme predictor
   magnitudes, use LINPACK `dqrdc2` left-to-right QR column pivoting so aliased

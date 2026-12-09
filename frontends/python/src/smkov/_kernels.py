@@ -54,6 +54,7 @@ class KernelError(RuntimeError):
 
 
 _lock = threading.Condition()
+_flags_lock = threading.Lock()
 _kernels: dict[str, KernelStatus] = {}
 _jobs: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
 _worker: threading.Thread | None = None
@@ -138,6 +139,9 @@ def _make(structure: str, *, build: bool) -> KernelStatus:
     reason: str | None = ""
     interrupted = True
     try:
+        compiler_path = ""
+        if build:
+            compiler_path = shutil.which(_compiler()[0]) or _compiler()[0]
         reason = _core.load_kernel(
             structure,
             _compile_flags(),
@@ -145,6 +149,7 @@ def _make(structure: str, *, build: bool) -> KernelStatus:
             str(_cache_directory()),
             str(Path(_core.__file__)),
             _compile if build else None,
+            compiler_path,
         )
         interrupted = False
     except Exception as error:  # a kernel is optional, so no failure may reach a solve
@@ -246,18 +251,21 @@ def _run(arguments: list[str]) -> tuple[bool, tuple[str, ...]]:
 def _compile_flags() -> str:
     """The optimisation flags that the compiler accepts for this computer."""
     global _flags
-    if _flags is None:
-        with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory, "probe.cpp")
-            source.write_text("double probe(double x) { return 2.0 * x; }\n", encoding="utf-8")
+    if _flags is not None:
+        return _flags
+    with _flags_lock:
+        if _flags is None:
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory, "probe.cpp")
+                source.write_text("double probe(double x) { return 2.0 * x; }\n", encoding="utf-8")
 
-            def accepts(flags: tuple[str, ...]) -> bool:
-                target = str(Path(directory, "probe.o"))
-                return _run([*flags, "-Werror", "-c", str(source), "-o", target])[0]
+                def accepts(flags: tuple[str, ...]) -> bool:
+                    target = str(Path(directory, "probe.o"))
+                    return _run([*flags, "-Werror", "-c", str(source), "-o", target])[0]
 
-            _compiler()  # raises if there is none
-            _flags = "-O2 " + _core.kernel_flags(accepts)
-    return _flags
+                _compiler()  # raises if there is none
+                _flags = "-O2 " + _core.kernel_flags(accepts)
+        return _flags
 
 
 def _compile(source: str, output: str, flags: str) -> tuple[bool, tuple[str, ...]]:

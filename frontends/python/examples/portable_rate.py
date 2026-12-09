@@ -40,6 +40,29 @@ def train_torch(score, exposure, deaths, target, file):
     return rate
 
 
+def train_xgboost(score, exposure, deaths, target, file):
+    import xgboost as xgb
+
+    dtrain = xgb.DMatrix(
+        score[:, None],
+        label=deaths / exposure,
+        weight=exposure,
+        feature_names=["age_score"],
+        nthread=1,
+    )
+    booster = xgb.train(
+        {"objective": "count:poisson", "max_depth": 2, "eta": 0.3, "nthread": 1, "seed": 42},
+        dtrain,
+        num_boost_round=16,
+    )
+    margin = booster.predict(
+        xgb.DMatrix(target[:, None], feature_names=["age_score"], nthread=1),
+        output_margin=True,
+    )
+    smkov.export_rate(booster, file)
+    return np.exp(margin.astype(float))
+
+
 def train(family, observations, output):
     data = np.genfromtxt(observations, delimiter=",", names=True, dtype=None, encoding="utf-8")
     training = data[data["split"] == "train"]
@@ -48,7 +71,7 @@ def train(family, observations, output):
     target = (held_out["age"] - 55) / 15
     exposure, deaths = training["exposure"], training["deaths"]
     output.mkdir(parents=True, exist_ok=True)
-    file = output / "mortality.smrate"
+    file = output / ("mortality.json" if family == "xgboost" else "mortality.smrate")
     if family == "glm":
         fit = smkov.glm(
             deaths,
@@ -60,6 +83,8 @@ def train(family, observations, output):
         )
         rate = fit.predict({"age_score": target}, threads=1)
         smkov.export_rate(fit, file)
+    elif family == "xgboost":
+        rate = train_xgboost(score, exposure, deaths, target, file)
     else:
         rate = train_torch(score, exposure, deaths, target, file)
 
@@ -80,10 +105,14 @@ def project(file, reference, device):
     score, expected_rate = np.loadtxt(reference, delimiter=",", skiprows=1, unpack=True)
     rate = smkov.read_rate(file)
     space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
-    intensity = rate.intensity(lambda t, d, *, age_score: {"age_score": age_score[:, None]})
+    if isinstance(rate, smkov.XGBoostModel):
+        intensity = rate.intensity()
+    else:
+        intensity = rate.intensity(lambda t, d, *, age_score: {"age_score": age_score[:, None]})
     model = space.build(transitions={("alive", "dead"): intensity})
     with jax.enable_x64(True):
-        np.testing.assert_allclose(rate.predict(age_score=score), expected_rate, rtol=1e-12)
+        if isinstance(rate, smkov.FittedRate):
+            np.testing.assert_allclose(rate.predict(age_score=score), expected_rate, rtol=1e-12)
         result = smkov.solve(
             model,
             "alive",
@@ -111,7 +140,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     fit_command = commands.add_parser("train")
-    fit_command.add_argument("family", choices=("glm", "torch"))
+    fit_command.add_argument("family", choices=("glm", "torch", "xgboost"))
     fit_command.add_argument("observations", type=Path)
     fit_command.add_argument("output", type=Path)
     solve_command = commands.add_parser("project")

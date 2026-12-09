@@ -592,6 +592,65 @@ int main() {
     expect_msg(bad_ind, model::Execution(1), "individuals",
                "zero individuals error names individuals");
     expect_msg(parity_req, model::Execution(0), "threads", "zero threads error names threads");
+    model::Execution bad_batch(1);
+    bad_batch.batch_size = 0;
+    expect_msg(parity_req, bad_batch, "batch_size", "zero batch_size error names batch_size");
+
+    // Streaming portfolio scatter is bit-identical across batch_size = 3, 17, 2000, INT_MAX
+    // on both heterogeneous multi-group portfolios and homogeneous batched portfolios.
+    const model::Transition id01{"H", "D"}, id02{"H", "X"}, id12{"D", "X"};
+    const model::Model id_model(
+        {"H", "D", "X"}, {id01, id02, id12},
+        {{id01, 0.04},
+         {id02, 0.01},
+         {id12, model::Function([](double t, double d, int) { return 0.05 + 0.01 * d + 0.002 * t; },
+                                model::Function::time | model::Function::duration)}});
+    model::Cashflows id_cf;
+    model::CashflowPayment id_pay;
+    id_pay.where = std::string("D");
+    id_pay.amount = model::Function(50.0);
+    id_cf.components.push_back({"ben", model::STATE_RATE, {id_pay}});
+    const int nb = 41;
+    std::vector<double> mH(nb), mD(nb), horiz(nb);
+    for (int i = 0; i < nb; ++i) {
+      mH[i] = (i % 3 == 0) ? 0.0 : 1.0;
+      mD[i] = (i % 3 == 0) ? 1.0 : 0.0;
+      horiz[i] = (i % 2 == 0) ? 2.0 : 3.0;
+    }
+    model::SolveRequest id_req;
+    id_req.individuals = nb;
+    id_req.initial = {{"H", mH, {0.0}}, {"D", mD, {0.0}}};
+    id_req.grid.steps_per_unit = 4;
+    id_req.grid.record_every = 4;
+    id_req.horizons = horiz;
+    id_req.outputs = {
+        model::ProbabilityOutput{"prob", smkov::plan::OUTPUT_FULL},
+        model::CashflowOutput{"stream", model::VIEW_TOTAL, {}, false, model::Function(1.0)},
+        model::CashflowOutput{"pv", model::VIEW_TOTAL, {}, true, model::Function(1.0)},
+    };
+    model::Execution ex_ref(2);
+    ex_ref.batch_size = std::numeric_limits<int>::max();
+    const auto res_ref = model::solve(id_model, id_req, id_cf, ex_ref);
+    for (int bs : {3, 17, 2000}) {
+      model::Execution ex_b(2);
+      ex_b.batch_size = bs;
+      const auto res_b = model::solve(id_model, id_req, id_cf, ex_b);
+      check(res_b.outputs.size() == res_ref.outputs.size(), "batched output count matches");
+      for (std::size_t oi = 0; oi < res_ref.outputs.size(); ++oi) {
+        const auto& a_ref = res_ref.outputs[oi].arrays;
+        const auto& a_b = res_b.outputs[oi].arrays;
+        check(a_b.size() == a_ref.size(), "batched array count matches");
+        for (std::size_t ai = 0; ai < a_ref.size(); ++ai) {
+          check(a_b[ai].values.size() == a_ref[ai].values.size(), "batched array size matches");
+          for (std::size_t k = 0; k < a_ref[ai].values.size(); ++k) {
+            const double x = a_ref[ai].values[k];
+            const double y = a_b[ai].values[k];
+            const bool eq = (std::isnan(x) && std::isnan(y)) || (x == y);
+            check(eq, "streaming scatter matches INT_MAX bit-for-bit across batch sizes");
+          }
+        }
+      }
+    }
   }
   std::puts("Checked survival, named portfolio outputs and interruption.");
 }

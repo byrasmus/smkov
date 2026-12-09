@@ -1382,7 +1382,7 @@ int main() {
   test_model4_3axis_ir_neural_net(runner);
   test_model5_cohort_illness_death(runner);
   {
-    // F-14-1 regression: NaN exit hazard must propagate NaN to STATE_RATE cashflows on GPU
+    // Regression: NaN exit hazard must propagate NaN to STATE_RATE cashflows on GPU
     // 1D/2D/Cohort just like CPU, while negative exit hazards remain clamped to 0.
     const int B = 16;
     const int N = 16;
@@ -1505,7 +1505,7 @@ int main() {
     std::printf("[PASS] GPU NaN survival propagation & negative hazard clamp parity.\n");
   }
   {
-    // F-14-6: emitted OpenCL constants match core definitions.
+    // Emitted OpenCL constants match core definitions.
     const std::string preamble = smkov::gpu::detail::math_preamble(smkov::gpu::Precision::Float64);
     assert_true(preamble.find("#define SM_POLY_MAX 0.125\n") != std::string::npos,
                 "math_preamble emits SM_POLY_MAX from smkov::scheme::kPolyMax");
@@ -1514,7 +1514,7 @@ int main() {
                     xgb_defs.find("#define SM_XGB_OVERFLOW_LIMIT (") != std::string::npos,
                 "xgboost_opencl_constants emits SM_XGB_FLOAT_MAX and SM_XGB_OVERFLOW_LIMIT");
 
-    // F-10-1: 2D __local memory budget on mocked 4/16/32/64 KiB devices.
+    // 2D __local memory budget on mocked 4/16/32/64 KiB devices.
     auto make_mock_dev = [](std::size_t local_mem) {
       smkov::gpu::DeviceInfo d;
       d.index = 0;
@@ -1584,7 +1584,7 @@ int main() {
       assert_true(cap == 20480u, "64 KiB control device keeps full 20 KiB local-dens cap");
     }
 
-    // F-11-1 & F-11-3: post-upload failure preserves cache; phase timings stay bounded.
+    // Post-upload failure preserves cache; phase timings stay bounded.
     {
       const int B = 64;
       const int N = 32;
@@ -1828,6 +1828,479 @@ int main() {
     assert_true(rep_row.plan_reason != "cpu: small solve",
                 "Kr=1 non-table Auto solve bypasses small-table gate into planner");
     std::printf("[PASS] GPU structure_hash differentiation and unified auto gate.\n");
+  }
+  {
+    // OpenCL binary disk cache pruning: byte limit, LRU mtime touch on load,
+    // and stale *.tmp cleanup.
+    namespace fs = std::filesystem;
+    const fs::path cl_dir =
+        fs::temp_directory_path() /
+        ("smkov_opencl_cache_test_" + std::to_string(smkov::runtime::detail::cs_pid()));
+    std::error_code ec;
+    fs::remove_all(cl_dir, ec);
+    fs::create_directories(cl_dir, ec);
+    const std::string fp = "test-gpu-fp";
+    const std::vector<unsigned char> payload(4000, 0xAB);
+
+    // Save 5 binaries (~20 KB total) with staggered mtimes (hash 1 oldest, hash 5 newest).
+    for (std::uint64_t h = 1; h <= 5; ++h) {
+      smkov::gpu::detail::save_cached_binary(cl_dir.string(), fp, h, 100, payload, 1e9, 3600.0);
+      const fs::path p =
+          fs::u8path(smkov::gpu::detail::binary_cache_path(cl_dir.string(), fp, h, 100));
+      fs::last_write_time(
+          p,
+          fs::file_time_type::clock::now() - std::chrono::seconds(600 - static_cast<int>(h) * 60),
+          ec);
+    }
+    // Create an orphaned 2-hour-old .tmp file.
+    const fs::path stale_tmp = cl_dir / "cl_deadbeef_0_0.clbin.123.tmp";
+    std::ofstream(stale_tmp, std::ios::binary) << "partial";
+    fs::last_write_time(stale_tmp, fs::file_time_type::clock::now() - std::chrono::hours(2), ec);
+
+    // Touch hash 1 (oldest) via load_cached_binary so LRU keeps it alive.
+    std::vector<unsigned char> loaded;
+    assert_true(smkov::gpu::detail::load_cached_binary(cl_dir.string(), fp, 1, 100, loaded) &&
+                    loaded.size() == payload.size(),
+                "load_cached_binary reads cached binary and updates mtime");
+
+    // Save hash 6 under a 14 KB limit -> prunes oldest unaccessed binaries and sweeps stale .tmp.
+    const auto t0 = std::chrono::steady_clock::now();
+    smkov::gpu::detail::save_cached_binary(cl_dir.string(), fp, 6, 100, payload, 14000.0, 3600.0);
+    const double prune_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    std::size_t total_bytes = 0;
+    for (const auto& entry : fs::directory_iterator(cl_dir, ec)) {
+      if (entry.is_regular_file(ec)) {
+        total_bytes += static_cast<std::size_t>(entry.file_size(ec));
+      }
+    }
+    const auto p1 = fs::u8path(smkov::gpu::detail::binary_cache_path(cl_dir.string(), fp, 1, 100));
+    const auto p2 = fs::u8path(smkov::gpu::detail::binary_cache_path(cl_dir.string(), fp, 2, 100));
+    const auto p6 = fs::u8path(smkov::gpu::detail::binary_cache_path(cl_dir.string(), fp, 6, 100));
+    assert_true(!fs::exists(stale_tmp), "stale OpenCL *.tmp file is swept during prune");
+    assert_true(total_bytes <= 14000u, "OpenCL binary disk cache stays within byte cap");
+    assert_true(fs::exists(p1) && fs::exists(p6) && !fs::exists(p2),
+                "OpenCL disk prune preserves LRU-touched and newly saved binaries");
+    assert_true(prune_ms < 50.0, "OpenCL save+prune completes rapidly");
+    fs::remove_all(cl_dir, ec);
+    std::printf("[PASS] OpenCL disk cache LRU pruning and stale .tmp sweep (%.2f ms).\n", prune_ms);
+  }
+  {
+    // Precision switching f64 -> f32 -> f64 must not reuse mismatched static buffers,
+    // view weights packed in tables must compile once across 10 weight sets, and
+    // multi-chunk overlapped D2H must match single-chunk bit-for-bit and survive interrupts.
+    const int B = 64;
+    const int N = 24;
+    const int Kr = 12;
+    std::vector<double> r01(static_cast<std::size_t>(B) * N, 0.14);
+    std::vector<double> r12(Kr, 0.09);
+    std::vector<double> pay(Kr, 1.75);
+    std::vector<double> init0(static_cast<std::size_t>(B) * 3u, 0.0);
+    for (int b = 0; b < B; ++b)
+      init0[static_cast<std::size_t>(b) * 3u] = 1.0;
+
+    auto make_spec = [&](double weight) {
+      smkov::ModelSpec spec;
+      spec.B = B;
+      spec.S = 3;
+      spec.Wt = Kr;
+      spec.Kr = Kr;
+      spec.N = N;
+      spec.h = 0.25;
+      spec.whole = true;
+      spec.record_every = 2;
+      spec.rec_mask = 1;
+      spec.need_density = true;
+      spec.point_init = init0.data();
+      spec.point_init_len = init0.size();
+      spec.init_sb = 3;
+      spec.init_ss = 1;
+      spec.states.resize(3);
+      spec.states[0].has_point = true;
+      spec.states[0].exits.push_back({1, single_table(r01, N, 1, 0), single_table(r01, N, 1, 0)});
+      spec.states[1].incoming = true;
+      spec.states[1].exits.push_back({2, single_table(r12, 0, 0, 1), smkov::ExprSpec{}});
+      spec.states[2].incoming = true;
+
+      smkov::TaskSpec tk;
+      tk.kind = 0;
+      tk.state = 1;
+      tk.grid = single_table(pay, 0, 0, 1);
+      tk.inflow = single_table(pay, 0, 0, 0);
+      spec.tasks = {tk};
+      smkov::AttachmentSpec att;
+      att.task = 0;
+      att.event = false;
+      spec.atts.push_back(att);
+      smkov::ViewSpec v_stream;
+      v_stream.terminal = false;
+      v_stream.sources = {{0}};
+      v_stream.coeffs = {{weight}};
+      smkov::ViewSpec v_term;
+      v_term.terminal = true;
+      v_term.sources = {{0}};
+      v_term.coeffs = {{weight}};
+      spec.views = {v_stream, v_term};
+      return spec;
+    };
+
+    const auto base_spec = make_spec(1.0);
+    smkov::Solver s_cpu(base_spec);
+    smkov::gpu::SolveOptions o_cpu;
+    o_cpu.preference = smkov::gpu::DevicePreference::Cpu;
+    runner.solve(s_cpu, o_cpu);
+
+    // 1) Precision switching f64 -> f32 -> f64 with identical source pointers/contents.
+    smkov::gpu::SolveOptions o_f64;
+    o_f64.preference = smkov::gpu::DevicePreference::Gpu;
+    o_f64.allow_cpu_fallback = false;
+    o_f64.force_1d = true;
+    o_f64.precision = smkov::gpu::Precision::Float64;
+    smkov::gpu::SolveOptions o_f32 = o_f64;
+    o_f32.precision = smkov::gpu::Precision::Float32;
+
+    smkov::Solver s_g64_a(base_spec), s_g32(base_spec), s_g64_b(base_spec);
+    runner.solve(s_g64_a, o_f64);
+    runner.solve(s_g32, o_f32);
+    runner.solve(s_g64_b, o_f64);
+    assert_true(compare_solvers(s_cpu, s_g64_a) < 1e-12, "Initial f64 GPU solve matches CPU");
+    assert_true(compare_solvers(s_cpu, s_g32) < 1e-4, "Intermediate f32 GPU solve stays accurate");
+    assert_true(compare_solvers(s_g64_a, s_g64_b) == 0.0,
+                "f64 -> f32 -> f64 switching preserves bit-identical f64 outputs");
+
+    // 2) Ten distinct non-unit view-weight sets compile once (after unit-weight base) and match CPU.
+    const auto builds_before = runner.source_build_attempts();
+    for (int w = 0; w < 10; ++w) {
+      const double weight = 0.5 + 0.17 * static_cast<double>(w);
+      const auto wspec = make_spec(weight);
+      smkov::Solver sw_cpu(wspec), sw_gpu(wspec);
+      runner.solve(sw_cpu, o_cpu);
+      runner.solve(sw_gpu, o_f64);
+      assert_true(compare_solvers(sw_cpu, sw_gpu) < 1e-12,
+                  "Table-packed view weight matches CPU within 1e-12");
+    }
+    assert_true(runner.source_build_attempts() == builds_before + 1u,
+                "Ten distinct view-weight sets trigger exactly one OpenCL compilation");
+
+    // 3) Multi-chunk overlapped D2H matches single-chunk bit-for-bit, keeps bounded
+    // phase timings, and cleanly resets outputs on mid-solve interrupt.
+    smkov::gpu::SolveOptions o_mc = o_f64;
+    o_mc.max_chunk_B = 16;
+    smkov::Solver s_mc(base_spec);
+    const auto rep_mc = runner.solve(s_mc, o_mc);
+    assert_true(rep_mc.chunks == 4, "Multi-chunk solve ran in 4 chunks");
+    assert_true(compare_solvers(s_g64_a, s_mc) == 0.0,
+                "Overlapped multi-chunk D2H matches single-chunk bit-for-bit");
+    assert_true(rep_mc.h2d_ms + rep_mc.kernel_ms + rep_mc.d2h_ms <= rep_mc.total_ms + 0.5,
+                "Overlapped multi-chunk phase timings sum within total_ms");
+
+    smkov::Solver s_int(base_spec);
+    int cb_calls = 0;
+    bool interrupted = false;
+    try {
+      runner.solve(
+          s_int, o_mc, [&](int) { return 0.0; },
+          [&]() {
+            if (++cb_calls == 2)
+              throw std::runtime_error("test_gpu_interrupt");
+          });
+    } catch (const std::runtime_error&) {
+      interrupted = true;
+    }
+    assert_true(interrupted && cb_calls == 2, "Overlapped multi-chunk solve honors interrupt");
+    bool all_zero = true;
+    for (double v : s_int.stream_rec)
+      all_zero = all_zero && (v == 0.0);
+    for (double v : s_int.terminal)
+      all_zero = all_zero && (v == 0.0);
+    assert_true(all_zero, "Interrupted overlapped GPU solve clears partial outputs");
+    smkov::Solver s_after(base_spec);
+    runner.solve(s_after, o_mc);
+    assert_true(compare_solvers(s_g64_a, s_after) == 0.0,
+                "Subsequent overlapped GPU solve succeeds cleanly after interrupt");
+
+    // 4) GLM OpenCL binary cache writes a .clbin artifact into the shared OpenCL cache dir.
+    namespace fs = std::filesystem;
+    const fs::path glm_cl_dir =
+        fs::temp_directory_path() /
+        ("smkov_glm_clbin_test_" + std::to_string(smkov::runtime::detail::cs_pid()));
+    std::error_code ec;
+    fs::remove_all(glm_cl_dir, ec);
+    fs::create_directories(glm_cl_dir, ec);
+    smkov::gpu::detail::set_shared_binary_cache_dir(glm_cl_dir.string());
+    const std::size_t n_glm = 256;
+    std::vector<double> gx0(n_glm, 1.0), gx1(n_glm), gy(n_glm);
+    for (std::size_t i = 0; i < n_glm; ++i) {
+      gx1[i] = static_cast<double>(i) / static_cast<double>(n_glm);
+      gy[i] = 2.0 + 1.5 * gx1[i];
+    }
+    smkov::glm::DesignBlock gblk;
+    gblk.kind = smkov::glm::BlockKind::kDense;
+    gblk.n_cols = 2;
+    gblk.num_cols = {gx0.data(), gx1.data()};
+    smkov::glm::DesignMatrix gdm;
+    gdm.n_rows = n_glm;
+    gdm.n_cols = 2;
+    gdm.blocks.push_back(gblk);
+    smkov::glm::FamilySpec gfspec;
+    smkov::glm::FitOptions gfopt;
+    smkov::gpu::GlmGpuOptions ggopt;
+    ggopt.mode = smkov::gpu::GlmDeviceMode::kGpu;
+    ggopt.allow_cpu_fallback = false;
+    smkov::gpu::GlmGpuReport ggrep;
+    const auto gfit =
+        smkov::gpu::fit_glm_device(gdm, gy.data(), nullptr, nullptr, gfspec, gfopt, ggopt, &ggrep);
+    assert_true(ggrep.used_gpu && std::fabs(gfit.coefficients[0] - 2.0) < 1e-10 &&
+                    std::fabs(gfit.coefficients[1] - 1.5) < 1e-10,
+                "GLM OpenCL fit succeeds with shared binary cache");
+    int clbin_count = 0;
+    for (const auto& entry : fs::directory_iterator(glm_cl_dir, ec)) {
+      if (entry.is_regular_file(ec) && entry.path().extension() == ".clbin") {
+        ++clbin_count;
+      }
+    }
+    // Note: if the GLM OpenCL program was already cached in-process earlier in main(),
+    // clbin_count may be 0; exercise build_program_cached directly to verify .clbin write+load.
+    if (clbin_count == 0) {
+      const char* trivial_src =
+          "__kernel void sm_noop(__global int* x) { if (get_global_id(0)==0) x[0]=1; }";
+      const auto& devs = runner.devices();
+      assert_true(!devs.empty(), "At least one GPU device available for binary cache check");
+      const auto& a = smkov::gpu::cl::api();
+      smkov::gpu::cl::cl_int cst = smkov::gpu::cl::kSuccess;
+      smkov::gpu::cl::ScopedContext ctx(
+          a.CreateContext(nullptr, 1, &devs[0].device_id, nullptr, nullptr, &cst));
+      std::string berr;
+      bool loaded1 = false;
+      bool loaded2 = false;
+      const std::string trivial_str(trivial_src);
+      const std::uint64_t shash = 0x51a7f00dcafe1234ULL;
+      const std::string fp = devs[0].fingerprint();
+      auto p1 = smkov::gpu::detail::build_program_cached(ctx.get(), devs[0].device_id, fp,
+                                                         glm_cl_dir.string(), trivial_str, shash,
+                                                         loaded1, berr, "-cl-std=CL1.2");
+      assert_true(static_cast<bool>(p1) && !loaded1,
+                  "build_program_cached compiles and saves .clbin");
+      auto p2 = smkov::gpu::detail::build_program_cached(ctx.get(), devs[0].device_id, fp,
+                                                         glm_cl_dir.string(), trivial_str, shash,
+                                                         loaded2, berr, "-cl-std=CL1.2");
+      assert_true(static_cast<bool>(p2) && loaded2, "build_program_cached loads saved .clbin");
+      for (const auto& entry : fs::directory_iterator(glm_cl_dir, ec)) {
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".clbin") {
+          ++clbin_count;
+        }
+      }
+    }
+    assert_true(clbin_count >= 1, "Shared OpenCL binary cache creates .clbin artifact on disk");
+    smkov::gpu::detail::set_shared_binary_cache_dir("");
+    fs::remove_all(glm_cl_dir, ec);
+    std::printf(
+        "[PASS] GPU f32 switch, view-weight reuse, overlapped D2H, and GLM binary cache.\n");
+  }
+  {
+    // Parametric buffer offsets/strides in __constant meta[]: varying B and N at
+    // fixed Kr reuses a single compiled OpenCL program across 1D, 2D, and Cohort.
+    const int Kr = 12;
+    const int Bs[] = {32, 96, 160};
+    const int Ns[] = {24, 48};
+    smkov::gpu::SolveOptions o_cpu;
+    o_cpu.preference = smkov::gpu::DevicePreference::Cpu;
+
+    for (int mode = 0; mode < 3; ++mode) {
+      smkov::gpu::SolveOptions o_gpu;
+      o_gpu.preference = smkov::gpu::DevicePreference::Gpu;
+      o_gpu.allow_cpu_fallback = false;
+      o_gpu.force_1d = (mode == 0);
+      o_gpu.force_2d = (mode == 1);
+      o_gpu.force_cohort = (mode == 2);
+
+      const auto builds_before = runner.source_build_attempts();
+      for (int B : Bs) {
+        for (int N : Ns) {
+          std::vector<double> r01(static_cast<std::size_t>(B) * N);
+          for (int b = 0; b < B; ++b) {
+            for (int n = 0; n < N; ++n)
+              r01[static_cast<std::size_t>(b) * N + n] = 0.08 + 0.001 * (b % 13) + 0.0005 * n;
+          }
+          std::vector<double> r12(static_cast<std::size_t>(N) * (Kr + 1), 0.05);
+          for (int n = 0; n < N; ++n) {
+            for (int k = 0; k <= Kr; ++k)
+              r12[static_cast<std::size_t>(n) * (Kr + 1) + k] = 0.04 + 0.002 * k + 0.0003 * n;
+          }
+          std::vector<double> pay(static_cast<std::size_t>(Kr + 1), 1.5);
+          std::vector<double> init0(static_cast<std::size_t>(B) * 3u, 0.0);
+          for (int b = 0; b < B; ++b)
+            init0[static_cast<std::size_t>(b) * 3u] = 1.0;
+
+          smkov::ModelSpec spec;
+          spec.B = B;
+          spec.S = 3;
+          spec.Wt = Kr + 1;
+          spec.Kr = Kr;
+          spec.N = N;
+          spec.has_tail = true;
+          spec.h = 0.25;
+          spec.whole = true;
+          spec.record_every = 4;
+          spec.rec_mask = 1;
+          spec.need_density = true;
+          spec.point_init = init0.data();
+          spec.point_init_len = init0.size();
+          spec.init_sb = 3;
+          spec.init_ss = 1;
+          spec.states.resize(3);
+          spec.states[0].has_point = true;
+          spec.states[0].exits.push_back(
+              {1, single_table(r01, N, 1, 0), single_table(r01, N, 1, 0)});
+          spec.states[1].incoming = true;
+          spec.states[1].exits.push_back({2, single_table(r12, 0, Kr + 1, 1), smkov::ExprSpec{}});
+          spec.states[2].incoming = true;
+
+          smkov::TaskSpec tk;
+          tk.kind = 0;
+          tk.state = 1;
+          tk.grid = single_table(pay, 0, 0, 1);
+          tk.inflow = single_table(pay, 0, 0, 0);
+          spec.tasks = {tk};
+          spec.atts = {{0, false, smkov::ExprSpec{}}};
+          smkov::ViewSpec v;
+          v.terminal = true;
+          v.sources = {{0}};
+          spec.views = {v};
+
+          smkov::Solver sc(spec), sg(spec);
+          runner.solve(sc, o_cpu);
+          const auto rep = runner.solve(sg, o_gpu);
+          assert_true(rep.executed_mode != smkov::gpu::LaunchMode::Cpu,
+                      "Parametric offset/stride test ran on GPU");
+          assert_true(compare_solvers(sc, sg) < 1e-12,
+                      "Parametric offset/stride GPU solve matches CPU within 1e-12");
+        }
+      }
+      assert_true(runner.source_build_attempts() <= builds_before + 1u,
+                  "Varying B and N at fixed Kr compiles at most once per launch mode");
+    }
+    std::printf("[PASS] GPU parametric offset/stride reuse across B and N.\n");
+  }
+  {
+    // Shared GLM constants/enums: verify CPU vs OpenCL FP64 parity <= 1e-14 across
+    // logit, probit, cloglog, and log link clamp boundaries.
+    const std::size_t n = 256;
+    std::vector<double> x(n);
+    std::vector<double> off(n);
+    std::vector<double> y_bin(n);
+    std::vector<double> y_pois(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      x[i] = -1.0 + 2.0 * static_cast<double>(i) / static_cast<double>(n - 1);
+      // Include extreme offsets near logit (+/-30), probit (+/-8.2), cloglog (-37/3.6).
+      const int bucket = static_cast<int>(i % 8);
+      off[i] = (bucket == 0)   ? -35.0
+               : (bucket == 1) ? 35.0
+               : (bucket == 2) ? -9.5
+               : (bucket == 3) ? 9.5
+               : (bucket == 4) ? -40.0
+               : (bucket == 5) ? 4.5
+                               : 0.25 * x[i];
+      y_bin[i] = (off[i] + 0.4 * x[i] >= 0.0) ? 1.0 : 0.0;
+      y_pois[i] = (i % 4 == 0) ? 0.0 : (1.0 + static_cast<double>(i % 5));
+    }
+    smkov::glm::DesignMatrix dm;
+    dm.n_rows = n;
+    dm.n_cols = 2;
+    dm.n_terms = 1;
+    dm.has_intercept = true;
+    dm.intercept_col = 0;
+    smkov::glm::DesignBlock b0;
+    b0.kind = smkov::glm::BlockKind::kIntercept;
+    b0.col_offset = 0;
+    b0.n_cols = 1;
+    b0.term_index = 0;
+    smkov::glm::DesignBlock b1;
+    b1.kind = smkov::glm::BlockKind::kDense;
+    b1.col_offset = 1;
+    b1.n_cols = 1;
+    b1.term_index = 1;
+    b1.num_cols = {x.data()};
+    dm.blocks = {b0, b1};
+
+    const smkov::glm::LinkKind links[] = {smkov::glm::LinkKind::kLogit,
+                                          smkov::glm::LinkKind::kProbit,
+                                          smkov::glm::LinkKind::kCloglog};
+    for (smkov::glm::LinkKind lk : links) {
+      smkov::glm::FamilySpec spec;
+      spec.family = smkov::glm::FamilyKind::kBinomial;
+      spec.link = lk;
+      smkov::glm::FitOptions fopt;
+      fopt.threads = 2;
+      fopt.compress = smkov::glm::CompressMode::kOff;
+      fopt.maxit = 25;
+      const auto r_cpu = smkov::glm::fit_glm(dm, y_bin.data(), nullptr, off.data(), spec, fopt);
+      smkov::gpu::GlmGpuOptions gopt;
+      gopt.mode = smkov::gpu::GlmDeviceMode::kGpu;
+      gopt.allow_cpu_fallback = false;
+      smkov::gpu::GlmGpuReport grep;
+      const auto r_gpu = smkov::gpu::fit_glm_device(dm, y_bin.data(), nullptr, off.data(), spec,
+                                                    fopt, gopt, &grep);
+      assert_true(grep.used_gpu, "GLM clamp-boundary test executed on GPU");
+      assert_true(std::fabs(r_cpu.deviance - r_gpu.deviance) <=
+                      1e-13 * std::max(1.0, std::fabs(r_cpu.deviance)),
+                  "GLM clamp-boundary GPU deviance matches CPU");
+      for (std::size_t j = 0; j < r_cpu.coefficients.size(); ++j) {
+        assert_true(std::fabs(r_cpu.coefficients[j] - r_gpu.coefficients[j]) <= 1e-12,
+                    "GLM clamp-boundary GPU coefficients match CPU");
+      }
+    }
+    // Also check Poisson/log with extreme negative offset clamping.
+    std::vector<double> off_log(n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+      off_log[i] = (i % 8 == 0) ? -750.0 : (0.1 * x[i]);
+    }
+    smkov::glm::FamilySpec pspec;
+    pspec.family = smkov::glm::FamilyKind::kPoisson;
+    pspec.link = smkov::glm::LinkKind::kLog;
+    smkov::glm::FitOptions fopt;
+    fopt.threads = 2;
+    fopt.compress = smkov::glm::CompressMode::kOff;
+    const auto p_cpu = smkov::glm::fit_glm(dm, y_pois.data(), nullptr, off_log.data(), pspec, fopt);
+    smkov::gpu::GlmGpuOptions gopt;
+    gopt.mode = smkov::gpu::GlmDeviceMode::kGpu;
+    gopt.allow_cpu_fallback = false;
+    smkov::gpu::GlmGpuReport prep;
+    const auto p_gpu = smkov::gpu::fit_glm_device(dm, y_pois.data(), nullptr, off_log.data(), pspec,
+                                                  fopt, gopt, &prep);
+    assert_true(prep.used_gpu, "GLM Poisson clamp test executed on GPU");
+    assert_true(std::fabs(p_cpu.deviance - p_gpu.deviance) <=
+                    1e-13 * std::max(1.0, std::fabs(p_cpu.deviance)),
+                "GLM Poisson clamp GPU deviance matches CPU");
+    for (std::size_t j = 0; j < p_cpu.coefficients.size(); ++j) {
+      assert_true(std::fabs(p_cpu.coefficients[j] - p_gpu.coefficients[j]) <= 1e-12,
+                  "GLM Poisson clamp GPU coefficients match CPU");
+    }
+    std::printf("[PASS] GPU GLM shared constants/enums clamp-boundary parity.\n");
+  }
+  {
+    // GlmBufferPool shrink rule: oversized (>32 MiB and >4x need) buffers shrink cleanly.
+    const auto& devs = runner.devices();
+    assert_true(!devs.empty(), "At least one GPU device for GLM buffer shrink test");
+    auto* st = smkov::gpu::detail::glm_cl_cache().get_or_init(devs[0]);
+    assert_true(st != nullptr && st->ok, "GLM OpenCL state initialized for shrink test");
+    smkov::gpu::detail::GlmBufferSlot slot;
+    const std::size_t big = 40ULL << 20;
+    const std::size_t small = 1ULL << 20;
+    assert_true(smkov::gpu::detail::ensure_glm_buffer(st->context.get(), slot,
+                                                      smkov::gpu::cl::kMemReadOnly, big) &&
+                    slot.bytes == big,
+                "ensure_glm_buffer allocates 40 MiB buffer");
+    assert_true(smkov::gpu::detail::ensure_glm_buffer(st->context.get(), slot,
+                                                      smkov::gpu::cl::kMemReadOnly, 16ULL << 20) &&
+                    slot.bytes == big,
+                "ensure_glm_buffer keeps 40 MiB buffer when <= 4x need");
+    assert_true(smkov::gpu::detail::ensure_glm_buffer(st->context.get(), slot,
+                                                      smkov::gpu::cl::kMemReadOnly, small) &&
+                    slot.bytes == small,
+                "ensure_glm_buffer shrinks >32 MiB buffer when >4x need");
+    std::printf("[PASS] GPU GLM buffer pool shrink rule.\n");
   }
   std::printf("[ALL PASS] smkov GPU backend verified.\n");
   return 0;

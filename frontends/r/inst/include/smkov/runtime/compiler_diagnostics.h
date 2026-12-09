@@ -371,28 +371,26 @@ inline std::string resolve_compile_flags_for_isa(std::string_view isa, bool nati
 
   // Clang fuses a * b + c only within one source expression by default, so the SIMD types'
   // operators never give a fused multiply-add. `fast` is GCC's default and changes nothing there.
-  std::vector<std::string> bundle = {"-ftree-vectorize", "-fopenmp-simd", "-fno-math-errno",
-                                     "-fno-trapping-math", "-ffp-contract=fast"};
+  static constexpr const char* kBaseFlags[] = {"-ftree-vectorize", "-fopenmp-simd",
+                                               "-fno-math-errno", "-fno-trapping-math",
+                                               "-ffp-contract=fast"};
+  std::vector<std::string> bundle;
+  bundle.reserve(std::size(kBaseFlags) + isa_tokens.size());
+  for (const char* fl : kBaseFlags) {
+    bundle.emplace_back(fl);
+  }
   bundle.insert(bundle.end(), isa_tokens.begin(), isa_tokens.end());
   if (probe(bundle)) {
     return detail::join_space(bundle);
   }
 
-  static constexpr const char* kBaseCandidates[] = {"-ftree-vectorize",   "-fvectorize",
-                                                    "-fopenmp-simd",      "-fno-math-errno",
-                                                    "-fno-trapping-math", "-ffp-contract=fast"};
   std::vector<std::string> kept;
-  bool has_tree_vec = false;
-  for (const char* fl : kBaseCandidates) {
+  for (const char* fl : kBaseFlags) {
     const std::string flag(fl);
-    if (flag == "-fvectorize" && has_tree_vec) {
-      continue;
-    }
     if (probe(std::vector<std::string>{flag})) {
-      if (flag == "-ftree-vectorize") {
-        has_tree_vec = true;
-      }
       kept.push_back(flag);
+    } else if (flag == "-ftree-vectorize" && probe(std::vector<std::string>{"-fvectorize"})) {
+      kept.emplace_back("-fvectorize");
     }
   }
   if (!isa_tokens.empty()) {

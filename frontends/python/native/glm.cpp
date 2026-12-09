@@ -38,16 +38,38 @@ std::vector<const double*> borrow_columns(PyObject* object, Design& design) {
   return out;
 }
 
-// (kind, first column, column count, term, columns, second columns, factors),
-// where factors holds zero, one or two (codes, levels, reference level).
+std::vector<glm::InteractionPart> read_interaction_parts(PyObject* object, Design& design) {
+  const TupleView items(object);
+  std::vector<glm::InteractionPart> parts(items.size());
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    const TupleView item(items[i]);
+    if (is_none(item[0])) {
+      parts[i].columns = borrow_columns(item[1], design);
+      continue;
+    }
+    const TupleView factor(item[0]);
+    parts[i].codes = borrow(factor[0], design.matrix.n_rows, design.codes);
+    parts[i].n_levels = to_int(factor[1]);
+    parts[i].ref_level = to_int(factor[2]);
+  }
+  return parts;
+}
+
+// (kind, first column, column count, term, columns, second columns, factors_or_parts),
+// where factors holds zero, one or two (codes, levels, reference level), or for
+// kInteraction holds unexpanded (factor or None, columns) parts.
 glm::DesignBlock read_block(PyObject* object, Design& design) {
   const TupleView parts(object);
-  const TupleView factors(parts[6]);
   glm::DesignBlock block;
   block.kind = static_cast<glm::BlockKind>(to_int(parts[0]));
   block.col_offset = to_int(parts[1]);
   block.n_cols = to_int(parts[2]);
   block.term_index = to_int(parts[3]);
+  if (block.kind == glm::BlockKind::kInteraction) {
+    block.interaction_parts = read_interaction_parts(parts[6], design);
+    return block;
+  }
+  const TupleView factors(parts[6]);
   block.num_cols = borrow_columns(parts[4], design);
   block.num_cols_b = borrow_columns(parts[5], design);
   if (factors.size() > 0) {
@@ -114,7 +136,7 @@ glm::FitOptions read_options(PyObject* object) {
   return options;
 }
 
-// (device mode, device index or None, allow CPU fallback)
+// (device mode, device index or None, allow CPU fallback[, binary cache dir])
 smkov::gpu::GlmGpuOptions read_device(PyObject* object) {
   const TupleView parts(object);
   smkov::gpu::GlmGpuOptions options;
@@ -126,6 +148,9 @@ smkov::gpu::GlmGpuOptions read_device(PyObject* object) {
     options.device_index = to_int(parts[1]);
   }
   options.allow_cpu_fallback = to_bool(parts[2]);
+  if (parts.size() >= 4 && !is_none(parts[3])) {
+    options.binary_cache_dir = to_string(parts[3]);
+  }
   return options;
 }
 
@@ -345,21 +370,9 @@ PyObject* spline_polynomial(PyObject*, PyObject* args) noexcept {
 PyObject* expand_interaction(PyObject*, PyObject* args) noexcept {
   return translate_errors([args] {
     const TupleView arguments(args);
-    const TupleView items(arguments[0]);
     Design held;
     held.matrix.n_rows = read_rows(arguments[1]);
-    std::vector<glm::InteractionPart> parts(items.size());
-    for (std::size_t i = 0; i < items.size(); ++i) {
-      const TupleView item(items[i]);
-      if (is_none(item[0])) {
-        parts[i].columns = borrow_columns(item[1], held);
-        continue;
-      }
-      const TupleView factor(item[0]);
-      parts[i].codes = borrow(factor[0], held.matrix.n_rows, held.codes);
-      parts[i].n_levels = to_int(factor[1]);
-      parts[i].ref_level = to_int(factor[2]);
-    }
+    const std::vector<glm::InteractionPart> parts = read_interaction_parts(arguments[0], held);
     const auto width = static_cast<std::size_t>(glm::interaction_width(parts));
     std::vector<double> out(held.matrix.n_rows * width);
     glm::expand_interaction(parts, held.matrix.n_rows, nullptr, held.matrix.n_rows, out.data(),

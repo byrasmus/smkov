@@ -41,11 +41,13 @@ Rcpp::List sm_build_module_artifact(std::string source, std::string flags, std::
                                     std::string module_ext, std::string version_file,
                                     int plugin_abi, bool rebuild, bool cached_only,
                                     double cache_limit, Rcpp::Function compile_cb,
-                                    Rcpp::Function loaded_paths) {
+                                    Rcpp::Function loaded_paths, std::string compiler_file = "") {
   smkov::runtime::ModuleBuildConfig cfg;
   cfg.cache_dir = std::filesystem::u8path(cache_dir);
   cfg.version_file =
       version_file.empty() ? std::filesystem::path{} : std::filesystem::u8path(version_file);
+  cfg.compiler_file =
+      compiler_file.empty() ? std::filesystem::path{} : std::filesystem::u8path(compiler_file);
   cfg.module_ext = std::move(module_ext);
   cfg.plugin_abi = plugin_abi;
   cfg.cache_limit_bytes = cache_limit;

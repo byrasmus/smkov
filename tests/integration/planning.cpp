@@ -44,6 +44,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -363,6 +364,19 @@ void check_module_compile_flags() {
   check(has(partial, "-ffp-contract=fast") && has(partial, "-mfma") &&
             !has(partial, "-fno-trapping-math"),
         "an unsupported flag does not cost modules their multiply-adds");
+
+  // Mocked Clang profile (-fvectorize fallback when -ftree-vectorize is rejected)
+  // and minimal compiler profile (rejects all optimization flags).
+  const std::string clang_str = smkov::runtime::resolve_compile_flags_for_isa(
+      "-mavx2 -mfma", true, false,
+      [&has](const Flags& flags) { return !has(flags, "-ftree-vectorize"); });
+  check(clang_str ==
+            "-fvectorize -fopenmp-simd -fno-math-errno -fno-trapping-math -ffp-contract=fast "
+            "-mavx2 -mfma",
+        "mocked Clang profile substitutes -fvectorize and keeps exact flag order");
+  const std::string min_str = smkov::runtime::resolve_compile_flags_for_isa(
+      "-mavx2 -mfma", true, false, [](const Flags&) { return false; });
+  check(min_str.empty(), "minimal compiler profile yields empty flag string");
 }
 
 void check_initial_mass_normalisation() {
@@ -1186,7 +1200,7 @@ void simd_and_math() {
         if (std::isnan(ref[i])) {
           if (!std::isnan(a[i]))
             fft_ok = false;
-        } else if (std::fabs(a[i] - ref[i]) > 1e-11 * std::max(1.0, std::fabs(ref[i]))) {
+        } else if (std::fabs(a[i] - ref[i]) > 1e-12 * std::max(1.0, std::fabs(ref[i]))) {
           fft_ok = false;
         }
       }
@@ -2142,7 +2156,208 @@ void check_answers_batch_ownership_and_leaf_lru() {
   }
 }
 
+void check_bounded_lru_single_flight_and_recovery() {
+  namespace rt = smkov::runtime;
+
+  // Count + byte budgets, LRU promotion, overwrite cost update, and oversized rejection.
+  {
+    rt::BoundedLruCache<int> cache(3, 100.0);
+    cache.put("a", std::make_shared<int>(1), 40.0);
+    cache.put("b", std::make_shared<int>(2), 40.0);
+    check(cache.size() == 2 && close(cache.total_bytes(), 80.0),
+          "BoundedLruCache tracks running byte total in O(1)");
+    check(cache.get("a") != nullptr, "BoundedLruCache promotes accessed key to MRU");
+    cache.put("c", std::make_shared<int>(3), 40.0);
+    check(cache.get("b") == nullptr && cache.get("a") != nullptr && cache.get("c") != nullptr,
+          "BoundedLruCache evicts least-recently-used entry under byte budget");
+    cache.put("a", std::make_shared<int>(10), 60.0);
+    check(*cache.get("a") == 10 && close(cache.total_bytes(), 100.0),
+          "BoundedLruCache updates running byte total on overwrite");
+    cache.put("huge", std::make_shared<int>(99), 150.0);
+    check(cache.get("huge") == nullptr && cache.size() == 2,
+          "BoundedLruCache rejects oversized entries without evicting valid ones");
+  }
+
+  // Single-flight deduplication across 8 concurrent threads on identical key,
+  // parallel execution across distinct keys, and clean exception wakeup.
+  {
+    rt::BoundedLruCache<int> cache(32, 1e6);
+    std::atomic<int> build_calls{0};
+    std::promise<void> go;
+    auto ready = go.get_future().share();
+    std::vector<std::thread> threads;
+    std::vector<std::shared_ptr<int>> results(8);
+    for (int t = 0; t < 8; ++t) {
+      threads.emplace_back([&, t] {
+        ready.wait();
+        results[static_cast<std::size_t>(t)] = cache.get_or_compile(
+            "shared_key",
+            [&] {
+              build_calls.fetch_add(1);
+              std::this_thread::sleep_for(std::chrono::milliseconds(15));
+              return std::make_shared<int>(42);
+            },
+            [](const std::shared_ptr<int>& v) { return v != nullptr; },
+            [](const std::shared_ptr<int>&) { return 8.0; });
+      });
+    }
+    go.set_value();
+    for (auto& th : threads) {
+      th.join();
+    }
+    bool all_same = (build_calls.load() == 1);
+    for (const auto& r : results) {
+      all_same = all_same && (r == results[0]) && (r != nullptr && *r == 42);
+    }
+    check(all_same, "BoundedLruCache::get_or_compile deduplicates concurrent cold compiles");
+
+    // Distinct keys compile concurrently without blocking each other.
+    std::atomic<int> in_flight{0};
+    std::atomic<int> max_in_flight{0};
+    std::promise<void> go_distinct;
+    auto ready_distinct = go_distinct.get_future().share();
+    std::vector<std::thread> distinct_threads;
+    for (int t = 0; t < 4; ++t) {
+      distinct_threads.emplace_back([&, t] {
+        ready_distinct.wait();
+        cache.get_or_compile(
+            "distinct_" + std::to_string(t),
+            [&] {
+              const int cur = in_flight.fetch_add(1) + 1;
+              int prev = max_in_flight.load();
+              while (cur > prev && !max_in_flight.compare_exchange_weak(prev, cur)) {
+              }
+              std::this_thread::sleep_for(std::chrono::milliseconds(20));
+              in_flight.fetch_sub(1);
+              return std::make_shared<int>(t);
+            },
+            [](const std::shared_ptr<int>& v) { return v != nullptr; },
+            [](const std::shared_ptr<int>&) { return 8.0; });
+      });
+    }
+    go_distinct.set_value();
+    for (auto& th : distinct_threads) {
+      th.join();
+    }
+    check(max_in_flight.load() >= 2,
+          "BoundedLruCache::get_or_compile compiles distinct keys concurrently");
+
+    // Exception wakeup: waiters receive the exception and subsequent retries succeed.
+    std::atomic<int> caught{0};
+    std::promise<void> go_fail;
+    auto ready_fail = go_fail.get_future().share();
+    std::vector<std::thread> fail_threads;
+    for (int t = 0; t < 4; ++t) {
+      fail_threads.emplace_back([&] {
+        ready_fail.wait();
+        try {
+          cache.get_or_compile(
+              "fail_key",
+              []() -> std::shared_ptr<int> {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                throw std::runtime_error("compile boom");
+              },
+              [](const std::shared_ptr<int>& v) { return v != nullptr; },
+              [](const std::shared_ptr<int>&) { return 8.0; });
+        } catch (const std::runtime_error&) {
+          caught.fetch_add(1);
+        }
+      });
+    }
+    go_fail.set_value();
+    for (auto& th : fail_threads) {
+      th.join();
+    }
+    auto recovered = cache.get_or_compile(
+        "fail_key", [] { return std::make_shared<int>(7); },
+        [](const std::shared_ptr<int>& v) { return v != nullptr; },
+        [](const std::shared_ptr<int>&) { return 8.0; });
+    check(caught.load() == 4 && recovered != nullptr && *recovered == 7,
+          "BoundedLruCache::get_or_compile wakes all waiters on exception and allows retry");
+  }
+
+  // Compiler-mtime invalidation for .failed markers and single-rebuild recovery on corrupt modules.
+  {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("smkov_recov_test_" + std::to_string(rt::detail::cs_pid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+
+    const auto marker = dir / "mod.failed";
+    const auto compiler_bin = dir / "fake_cxx";
+    const auto pkg_ver = dir / "DESCRIPTION";
+    std::ofstream(pkg_ver, std::ios::binary) << "v1";
+    std::ofstream(compiler_bin, std::ios::binary) << "cxx1";
+    const auto old_t = std::filesystem::file_time_type::clock::now() - std::chrono::seconds(120);
+    std::filesystem::last_write_time(pkg_ver, old_t, ec);
+    std::filesystem::last_write_time(compiler_bin, old_t, ec);
+    rt::remember_compile_failure(marker, {"mod.cpp:1:1: error: bad flag"});
+    check(rt::cached_compile_failure(marker, pkg_ver, false, compiler_bin).has_value(),
+          "fresh .failed marker is honored when compiler is unchanged");
+    std::filesystem::last_write_time(
+        compiler_bin, std::filesystem::file_time_type::clock::now() + std::chrono::seconds(10), ec);
+    check(!rt::cached_compile_failure(marker, pkg_ver, false, compiler_bin).has_value() &&
+              !std::filesystem::exists(marker),
+          "newer compiler binary invalidates stale .failed marker");
+
+    // Corrupt cached artifact self-heals in 1 rebuild; persistent load error fails without looping.
+    rt::ModuleBuildConfig cfg;
+    cfg.cache_dir = dir / "cache";
+    cfg.module_ext = ".bin";
+    int compile_calls = 0;
+    const auto compiler = [&](const std::filesystem::path&, const std::filesystem::path& built,
+                              const std::string&) {
+      ++compile_calls;
+      std::ofstream(built, std::ios::binary) << "GOOD_BINARY";
+      return rt::CompileInvocationResult{true, {}};
+    };
+    const auto loader = [](const std::filesystem::path& p) {
+      std::ifstream in(p, std::ios::binary);
+      std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      if (content != "GOOD_BINARY") {
+        smkov::fail("corrupt binary");
+      }
+      return std::make_shared<std::string>(std::move(content));
+    };
+    rt::ModuleArtifactResult first_res;
+    auto first = rt::load_or_rebuild_module(
+        "src1", "-O2", cfg, compiler, [](const auto&) { return false; }, loader, first_res);
+    check(first && *first == "GOOD_BINARY" && compile_calls == 1,
+          "initial load_or_rebuild_module compiles and loads artifact");
+    // Truncate cached artifact on disk to simulate corruption.
+    std::ofstream(first_res.module_path, std::ios::binary | std::ios::trunc) << "BAD";
+    rt::ModuleArtifactResult healed_res;
+    auto healed = rt::load_or_rebuild_module(
+        "src1", "-O2", cfg, compiler, [](const auto&) { return false; }, loader, healed_res);
+    check(healed && *healed == "GOOD_BINARY" && compile_calls == 2,
+          "corrupt cached artifact self-heals via single rebuild");
+    // Fresh-build load failure must not retry in a loop.
+    std::ofstream(first_res.module_path, std::ios::binary | std::ios::trunc) << "BAD";
+    int bad_compiles = 0;
+    bool threw = false;
+    try {
+      rt::ModuleArtifactResult bad_res;
+      (void)rt::load_or_rebuild_module(
+          "src1", "-O2", cfg,
+          [&](const std::filesystem::path&, const std::filesystem::path& built,
+              const std::string&) {
+            ++bad_compiles;
+            std::ofstream(built, std::ios::binary) << "STILL_BAD";
+            return rt::CompileInvocationResult{true, {}};
+          },
+          [](const auto&) { return false; }, loader, bad_res);
+    } catch (const smkov::error&) {
+      threw = true;
+    }
+    check(threw && bad_compiles == 1,
+          "load_or_rebuild_module caps recovery at one rebuild when fresh build still fails");
+    std::filesystem::remove_all(dir, ec);
+  }
+}
+
 int main() {
+  check_bounded_lru_single_flight_and_recovery();
   check_answers_batch_ownership_and_leaf_lru();
   check_module_runtime();
   check_extracted_core_services();
