@@ -1,13 +1,13 @@
 // Standalone verification of the named C++ model API.
+#include <smkov/model/prob_frame.h>
+#include <smkov/model/view_frame.h>
+#include <smkov/solve/solve.h>
+
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <thread>
 #include <vector>
-
-#include "smkov/prob_frame.h"
-#include "smkov/solve.h"
-#include "smkov/view_frame.h"
 
 namespace model = smkov::model;
 

@@ -31,7 +31,7 @@ The C ABI provides `smkov_v1_ir_decode_rate()` and the
 
 ## Project one fit in every frontend
 
-The [synthetic observations](../examples/fitted-rate/mortality.csv) contain
+The [synthetic observations](../frontends/cpp/examples/fitted-rate/mortality.csv) contain
 deaths and person-years at risk by age. Python and R both hold out ages 43,
 55, and 67. The predictor uses the age at entry, with `age_score` given by
 $(\text{age} - 55) / 15$. Keep that score fixed over the two-year projection.
@@ -45,7 +45,7 @@ Python/JACT. Use `train glm` for the Python GLM. Install PyTorch in the
 training environment for `train torch`.
 
 ```sh
-python frontends/python/examples/portable_rate.py train torch examples/fitted-rate/mortality.csv build-exchange/demo
+python frontends/python/examples/portable_rate.py train torch frontends/cpp/examples/fitted-rate/mortality.csv build-exchange/demo
 Rscript --vanilla frontends/r/inst/examples/portable-rate.R project build-exchange/demo/mortality.smrate build-exchange/demo/reference.csv
 python frontends/python/examples/portable_rate.py project build-exchange/demo/mortality.smrate build-exchange/demo/reference.csv
 ```
@@ -55,10 +55,10 @@ the imported rate directly to the shared solver. Use the same `project`
 commands on either producer's files.
 
 ```sh
-Rscript --vanilla frontends/r/inst/examples/portable-rate.R train glm examples/fitted-rate/mortality.csv build-exchange/r-glm
+Rscript --vanilla frontends/r/inst/examples/portable-rate.R train glm frontends/cpp/examples/fitted-rate/mortality.csv build-exchange/r-glm
 cmake -S . -B build-exchange -DBUILD_TESTING=OFF -DSMKOV_BUILD_C_API=ON
 cmake --build build-exchange --target smkov_project_rate smkov_project_rate_c
-build-exchange/examples/smkov_project_rate build-exchange/r-glm/mortality.smrate build-exchange/r-glm/reference.csv
+build-exchange/smkov_project_rate build-exchange/r-glm/mortality.smrate build-exchange/r-glm/reference.csv
 build-exchange/smkov_project_rate_c build-exchange/r-glm/mortality.smrate build-exchange/r-glm/reference.csv
 ```
 
@@ -75,4 +75,4 @@ runs the four training paths and their consumers and checks format rejection.
 
 [Python exchange examples](../frontends/python/README.md#exchange-fitted-rates) ·
 [R exchange reference](https://byrasmus.github.io/smkov/r/reference/sm_export_rate.html) ·
-[Native examples](../examples/README.md)
+[Native examples](../frontends/cpp/examples/README.md)

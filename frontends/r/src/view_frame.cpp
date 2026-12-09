@@ -2,9 +2,8 @@
 // windows and individual subsets directly from column-major leaf arrays in C++
 // without materializing intermediate R tables.
 
-#include "../inst/include/smkov/view_frame.h"
-
 #include <Rcpp.h>
+#include <smkov/model/view_frame.h>
 
 #include <cstring>
 #include <limits>

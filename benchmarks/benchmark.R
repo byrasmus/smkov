@@ -5,10 +5,8 @@ results_path <- "benchmarks/benchmark-results.csv"
 suite_files <- c("benchmarks/benchmark.R", "benchmarks/benchmark-cases.R")
 r_package <- "frontends/r"
 source_paths <- c(
-  "core/include",
-  "compiler/include",
-  "runtime/include",
-  "abi/include",
+  "smkov",
+  "frontends/c/smkov",
   file.path(r_package, c("R", "src", "inst/include", "NAMESPACE"))
 )
 start_marker <- "<!-- benchmark-results:start -->"

@@ -1,11 +1,11 @@
 // Large arrays that several threads create or copy.
+#include <smkov/base/parallel.h>
+#include <smkov/base/row_major.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
-
-#include "smkov/parallel.h"
-#include "smkov/row_major.h"
 
 namespace {
 

@@ -1,6 +1,6 @@
-#include <cstdio>
+#include <smkov/xgboost/codegen.h>
 
-#include "smkov/xgboost_forest.h"
+#include <cstdio>
 
 namespace xgb = smkov::xgboost;
 

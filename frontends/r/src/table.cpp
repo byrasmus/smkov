@@ -2,9 +2,8 @@
 // packing, pointer access, fast multi-column group matching, direct
 // evaluation (predict.sm_table), and group-deduplicated tabulation.
 
-#include "../inst/include/smkov/table.h"
-
 #include <Rcpp.h>
+#include <smkov/table/table.h>
 
 #include <cstddef>
 #include <string>

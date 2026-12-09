@@ -4,7 +4,7 @@
 // Negative Binomial (fixed & estimated theta), rank-deficiency aliasing,
 // L2/L1 Elastic Net, and low-memory predict with standard errors.
 
-#include <smkov/glm.h>
+#include <smkov/glm/glm.h>
 
 #include <cmath>
 #include <cstdint>

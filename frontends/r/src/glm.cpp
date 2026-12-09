@@ -5,9 +5,9 @@
 // wires R_CheckUserInterrupt() between IRLS iterations on the main thread,
 // and translates smkov::error to Rcpp::stop().
 
-#include "../inst/include/smkov/glm.h"
-
 #include <Rcpp.h>
+#include <smkov/glm/glm.h>
+#include <smkov/glm/opencl.h>
 
 #include <algorithm>
 #include <climits>
@@ -19,7 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include "../inst/include/smkov/gpu/glm_opencl.h"
 #include "r_errors.h"
 
 namespace {

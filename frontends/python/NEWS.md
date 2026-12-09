@@ -18,6 +18,12 @@ First release of the Python package.
 - `smkov.export_rate()` and `smkov.read_rate()` exchange fitted GLMs and single-output
   networks with R, C++ and C. `smkov.export_torch_rate()` writes a PyTorch network.
   `smkov.read_xgboost()` reads the JSON model file of an XGBoost booster.
+- The shared C++17 engine now uses a flat `smkov/` header layout and a single
+  `smkov` CMake target (replacing `smkov::core`, `smkov::compiler`,
+  `smkov::runtime`, and `smkov::gpu`), with C and C++ frontends under
+  `frontends/c/` and `frontends/cpp/`. Upgrading invalidates existing on-disk
+  compiled-kernel and OpenCL binary caches once because the header fingerprint
+  includes the new paths.
 - Wheels for Linux (x86-64 and ARM64), macOS 11 and later, and Windows x86-64 serve
   CPython 3.12 and later and install without a compiler. Without one, solves use the
   generic kernel. The package ships type information for its public API.

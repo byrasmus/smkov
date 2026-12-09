@@ -1,4 +1,7 @@
 // XGBoost compares features in single precision. The double threshold decides alike.
+#include <smkov/xgboost/forest.h>
+#include <smkov/xgboost/json.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -6,9 +9,6 @@
 #include <limits>
 #include <random>
 #include <stdexcept>
-
-#include "smkov/xgboost.h"
-#include "smkov/xgboost_json.h"
 
 namespace {
 

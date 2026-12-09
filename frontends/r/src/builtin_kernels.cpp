@@ -1,7 +1,7 @@
 // R adapter for built-in fused kernels (runtime/include/smkov/runtime/builtin_kernels.h).
 
 #include <Rcpp.h>
-#include <smkov/runtime/builtin_kernels.h>
+#include <smkov/cpu/builtin_kernels.h>
 
 #include <string>
 

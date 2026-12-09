@@ -287,10 +287,10 @@ def _include_directory() -> Path:
     candidates = (
         PACKAGE / "include",
         PACKAGE.parents[1] / "include",
-        PACKAGE.parents[3] / "core" / "include",
+        PACKAGE.parents[3],
     )
     for directory in candidates:
-        if (directory / "smkov" / "fused.h").is_file():
+        if (directory / "smkov" / "cpu" / "fused.h").is_file():
             return directory
     raise KernelError("The smkov headers are missing. Reinstall the package.")
 

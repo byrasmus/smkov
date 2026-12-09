@@ -18,6 +18,8 @@
 //
 // A failure prints the seed; run `1 <seed>` to repeat it.
 
+#include <smkov/solve/solve.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -27,8 +29,6 @@
 #include <random>
 #include <string>
 #include <vector>
-
-#include "smkov/solve.h"
 
 namespace {
 

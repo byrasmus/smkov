@@ -8,28 +8,28 @@
 //   cmake -S . -B build
 //   cmake --build build && ctest --test-dir build
 
-#include <smkov/aggregate.h>
-#include <smkov/answer.h>
-#include <smkov/batch.h>
+#include <smkov/cpu/aggregate.h>
+#include <smkov/cpu/kernel.h>
+#include <smkov/gpu/gpu.h>
 #include <smkov/gpu/planner.h>
-#include <smkov/gpu/runner.h>
-#include <smkov/ir.h>
-#include <smkov/kernel.h>
-#include <smkov/model.h>
-#include <smkov/plan.h>
-#include <smkov/runtime/calibration_store.h>
-#include <smkov/runtime/compiled_module_cache.h>
-#include <smkov/runtime/compiler_diagnostics.h>
-#include <smkov/runtime/cpp_split.h>
-#include <smkov/runtime/header_dependencies.h>
-#include <smkov/runtime/ir_cache.h>
-#include <smkov/runtime/module_artifacts.h>
-#include <smkov/runtime/module_runtime.h>
-#include <smkov/runtime/module_source.h>
-#include <smkov/runtime/native_block.h>
-#include <smkov/runtime/thread_calibration.h>
-#include <smkov/tabulate.h>
-#include <smkov/xgboost_forest.h>
+#include <smkov/ir/cpp_split.h>
+#include <smkov/ir/lowering.h>
+#include <smkov/model/model.h>
+#include <smkov/model/plan.h>
+#include <smkov/module/calibration.h>
+#include <smkov/module/compiled_module_cache.h>
+#include <smkov/module/compiler_diagnostics.h>
+#include <smkov/module/header_dependencies.h>
+#include <smkov/module/ir_cache.h>
+#include <smkov/module/module_artifacts.h>
+#include <smkov/module/module_runtime.h>
+#include <smkov/module/module_source.h>
+#include <smkov/module/thread_calibration.h>
+#include <smkov/solve/answer.h>
+#include <smkov/solve/batch.h>
+#include <smkov/solve/native_block.h>
+#include <smkov/table/tabulate.h>
+#include <smkov/xgboost/codegen.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1908,12 +1908,12 @@ void check_module_runtime() {
 
   // Language-neutral header scopes never require R's smkov_plugin.h unless requested.
   const auto core_roots = rt::header_scope_roots("native");
-  check(std::find(core_roots.begin(), core_roots.end(), "smkov/plugin.h") != core_roots.end() &&
+  check(std::find(core_roots.begin(), core_roots.end(), "smkov/cpu/plugin.h") != core_roots.end() &&
             std::find(core_roots.begin(), core_roots.end(), "smkov_plugin.h") == core_roots.end(),
         "core native header scope is language-agnostic");
   const auto r_roots = rt::header_scope_roots("native", "smkov_plugin.h");
   check(std::find(r_roots.begin(), r_roots.end(), "smkov_plugin.h") != r_roots.end() &&
-            std::find(r_roots.begin(), r_roots.end(), "smkov/plugin.h") != r_roots.end(),
+            std::find(r_roots.begin(), r_roots.end(), "smkov/cpu/plugin.h") != r_roots.end(),
         "binding native header scope appends adapter header");
 
   // SessionModuleCache enforces count and byte caps with LRU promotion.

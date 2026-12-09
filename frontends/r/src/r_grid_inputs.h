@@ -2,11 +2,10 @@
 #define SMKOV_R_GRID_INPUTS_H
 
 #include <Rcpp.h>
+#include <smkov/model/plan.h>
+#include <smkov/table/tabulate.h>
 
 #include <cstddef>
-
-#include "../inst/include/smkov/plan.h"
-#include "../inst/include/smkov/tabulate.h"
 
 namespace smkov_r {
 

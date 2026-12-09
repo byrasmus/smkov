@@ -1,5 +1,5 @@
 # Heterogeneous portfolio solving: per-individual horizons and initial states
-# planned by smkov::portfolio::plan_portfolio() (core/include/smkov/portfolio_plan.h).
+# planned by smkov::portfolio::plan_portfolio() (smkov/model/portfolio.h).
 #
 # Output contract for vector horizons:
 #   * probability arrays cover 0 .. R_max * record_interval; entries at times

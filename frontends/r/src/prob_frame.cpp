@@ -4,9 +4,8 @@
 // and state-level tables (prob_state, prob_density_marginal, prob_components,
 // and as.data.frame.sm_result()).
 
-#include "../inst/include/smkov/prob_frame.h"
-
 #include <Rcpp.h>
+#include <smkov/model/prob_frame.h>
 
 #include <limits>
 #include <vector>

@@ -2,12 +2,12 @@
 #define SMKOV_R_IR_INPUT_H
 
 #include <Rcpp.h>
+#include <smkov/ir/opt.h>
 
 #include <limits>
 #include <string>
 #include <vector>
 
-#include "../inst/include/smkov/ir_opt.h"
 #include "r_errors.h"
 
 namespace smkov_r {

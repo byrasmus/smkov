@@ -3,7 +3,7 @@
 // extrapolation rules, grouped deduplicated tabulation, and multi-column
 // group tuple matching.
 
-#include <smkov/table.h>
+#include <smkov/table/table.h>
 
 #include <cmath>
 #include <cstdio>

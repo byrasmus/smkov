@@ -1,5 +1,12 @@
 # smkov (development version)
 
+- The shared C++17 engine headers now live in flat topic directories under
+  `smkov/` (mirrored into `inst/include/smkov/`), with a single `smkov` CMake
+  target replacing `smkov::core`, `smkov::compiler`, `smkov::runtime`, and
+  `smkov::gpu`, and with C and C++ frontends under `frontends/c/` and
+  `frontends/cpp/`. Upgrading invalidates existing on-disk compiled-module and
+  OpenCL binary caches once because the header fingerprint reflects the new
+  paths.
 - `predict()` for `sm_glm` models with higher-order (3+ way) interactions now
   streams those interaction terms on the fly via native `BlockKind::kInteraction`
   blocks instead of materializing an `N x width` dense expansion buffer, cutting

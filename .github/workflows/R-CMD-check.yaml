@@ -54,6 +54,8 @@ jobs:
         run: Rscript --vanilla tests/release/check-version.R
       - name: the R package carries the current native headers
         run: Rscript frontends/r/tools/sync-core.R --check
+      - name: C++ headers obey the flat layout and layer order
+        run: Rscript tests/release/check-layers.R
       - name: Install R dependencies
         run: Rscript tests/release/install-r-deps.R
       - name: standalone C++17 tests and C ABI examples

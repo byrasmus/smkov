@@ -3,7 +3,7 @@
 // vector, because the solvers read and write it in functions compiled for AVX2
 // and AVX-512. Those use aligned moves, which fault on any other address.
 
-#include <smkov/simd.h>
+#include <smkov/base/simd.h>
 
 #include <cstddef>
 #include <cstdint>

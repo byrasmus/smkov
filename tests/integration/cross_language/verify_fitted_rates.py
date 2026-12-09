@@ -12,7 +12,7 @@ from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-OBSERVATIONS = ROOT / "examples/fitted-rate/mortality.csv"
+OBSERVATIONS = ROOT / "frontends/cpp/examples/fitted-rate/mortality.csv"
 PYTHON = [sys.executable, str(ROOT / "frontends/python/examples/portable_rate.py")]
 R_EXAMPLE = ROOT / "frontends/r/inst/examples/portable-rate.R"
 SURVIVAL_COLUMNS = ["age_score", "alive_at_2", "dead_at_2"]

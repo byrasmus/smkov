@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/byrasmus/smkov/blob/main/frontends/r/README.md
     about: Installation, quickstart, and function overview for the R package.
   - name: C and C++ engine guide
-    url: https://github.com/byrasmus/smkov/blob/main/examples/README.md
+    url: https://github.com/byrasmus/smkov/blob/main/frontends/cpp/examples/README.md
     about: Standalone C++17, OpenCL GPU, and C ABI build and usage instructions.

@@ -4,9 +4,11 @@
 // into the names, integers and doubles these take; indices are zero-based
 // here and one-based in R.
 
-#include "../inst/include/smkov/plan.h"
-
 #include <Rcpp.h>
+#include <smkov/cpu/aggregate.h>
+#include <smkov/model/model.h>
+#include <smkov/model/plan.h>
+#include <smkov/model/portfolio.h>
 
 #include <algorithm>
 #include <limits>
@@ -14,9 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include "../inst/include/smkov/aggregate.h"
-#include "../inst/include/smkov/model.h"
-#include "../inst/include/smkov/portfolio_plan.h"
 #include "r_errors.h"
 #include "r_grid_inputs.h"
 

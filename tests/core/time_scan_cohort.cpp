@@ -1,7 +1,7 @@
 // Regression tests for SIMD NaN propagation in cohort_cpu and time_scan, and
 // overflow-free parallel block boundaries in time_scan.
 
-#include <smkov/solver.h>
+#include <smkov/cpu/solver.h>
 
 #include <cmath>
 #include <cstdio>

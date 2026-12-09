@@ -105,7 +105,7 @@ shared portfolio with `python -m smkov.examples.portfolio`.
 
 The [Python agent skill](https://github.com/byrasmus/smkov/blob/main/frontends/python/src/smkov/agents/smkov-python/SKILL.md)
 ships in the wheel at `smkov/agents/smkov-python/SKILL.md`. The
-[shared example](https://github.com/byrasmus/smkov/blob/main/examples/README.md)
+[shared example](https://github.com/byrasmus/smkov/blob/main/frontends/cpp/examples/README.md)
 has equivalent R, C++, and C versions.
 
 ## What you can rely on

@@ -1,7 +1,7 @@
 // CPU and OpenCL cohort eligibility on the same model, without an OpenCL device.
 
-#include <smkov/gpu/kernel_gen.h>
-#include <smkov/solver.h>
+#include <smkov/cpu/solver.h>
+#include <smkov/gpu/kernel_source.h>
 
 #include <cstdio>
 #include <vector>

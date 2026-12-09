@@ -2,14 +2,14 @@
 // sm_cpp(): pointer tag inspection and probing before a solve.
 
 #include <Rcpp.h>
+#include <smkov/solve/native_block.h>
+#include <smkov/table/tabulate.h>
 
 #include <cmath>
 #include <limits>
 #include <string>
 #include <vector>
 
-#include "../inst/include/smkov/runtime/native_block.h"
-#include "../inst/include/smkov/tabulate.h"
 #include "../inst/include/smkov_plugin.h"
 #include "r_errors.h"
 #include "r_grid_inputs.h"

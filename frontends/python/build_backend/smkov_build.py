@@ -34,7 +34,6 @@ PROJECT = Path(__file__).resolve().parents[1]
 REPOSITORY = PROJECT.parents[1]
 PACKAGE = PROJECT / "src" / "smkov"
 SKILL = Path("agents/smkov-python/SKILL.md")
-HEADER_LAYERS = ("core", "compiler", "runtime")
 SOURCES = ("module.cpp", "solve.cpp", "kernels.cpp", "glm.cpp", "xgboost.cpp")
 INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', re.MULTILINE)
 LIMITED_API = "0x030C0000"
@@ -49,11 +48,9 @@ def _include_directories() -> list[Path]:
     bundled = PROJECT / "include"
     if bundled.is_dir():
         return [bundled]
-    directories = [REPOSITORY / layer / "include" for layer in HEADER_LAYERS]
-    missing = [str(path) for path in directories if not path.is_dir()]
-    if missing:
-        raise RuntimeError("smkov native headers not found: " + ", ".join(missing))
-    return directories
+    if (REPOSITORY / "smkov").is_dir():
+        return [REPOSITORY]
+    raise RuntimeError(f"smkov native headers not found: {REPOSITORY / 'smkov'}")
 
 
 def _compiler() -> list[str]:
@@ -92,7 +89,7 @@ def _kernel_headers() -> dict[str, Path]:
     """The headers that a kernel is compiled from, by their path below the include directory."""
     found: dict[str, Path] = {}
     roots = _include_directories()
-    pending = ["smkov/fused.h"]
+    pending = ["smkov/cpu/fused.h"]
     while pending:
         name = posixpath.normpath(pending.pop())
         if name in found:
@@ -321,7 +318,7 @@ def build_sdist(sdist_directory, config_settings=None) -> str:
             if path.suffix in suffixes:
                 entries[f"{folder}/{path.name}"] = path
     for root in _include_directories():
-        for path in sorted(root.rglob("*.h")):
+        for path in sorted((root / "smkov").rglob("*.h")):
             entries[f"include/{path.relative_to(root).as_posix()}"] = path
     name = f"{stem}.tar.gz"
     with tempfile.TemporaryDirectory(dir=sdist_directory) as work:

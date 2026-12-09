@@ -1,8 +1,8 @@
 // Convert R keys and persisted choices for the shared CPU/GPU calibration.
 
-#include "../inst/include/smkov/runtime/thread_calibration.h"
-
 #include <Rcpp.h>
+#include <smkov/module/calibration.h>
+#include <smkov/module/thread_calibration.h>
 
 #include <memory>
 #include <string>
@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "../inst/include/smkov/runtime/calibration_store.h"
 #include "owned_external_pointer.h"
 
 namespace {

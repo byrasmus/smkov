@@ -8,10 +8,10 @@
 //   cmake -S . -B build
 //   cmake --build build && ctest --test-dir build
 
-#include <smkov/ir.h>
-#include <smkov/jit.h>
-#include <smkov/r_ops.h>
-#include <smkov/tabulate.h>
+#include <smkov/ir/lowering.h>
+#include <smkov/ir/r_ops.h>
+#include <smkov/jit/jit.h>
+#include <smkov/table/tabulate.h>
 
 #include <cmath>
 #include <cstdio>

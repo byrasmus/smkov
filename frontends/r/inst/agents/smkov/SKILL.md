@@ -152,7 +152,7 @@ When working outside the repository, these paths are relative to
 | Published CPU benchmark protocol | `docs/benchmark.md` |
 | Equations, GLM estimation, and numerical method | `docs/method.md` |
 | Engine design and options | `docs/architecture.md` |
-| C++ and C interfaces | `core/README.md`, `examples/README.md` |
+| C++ and C interfaces | `frontends/cpp/README.md`, `frontends/cpp/examples/README.md` |
 | Documentation checks and maintenance | `CONTRIBUTING.md` |
 
 If a repository source is unavailable, state which guidance you could not verify.
