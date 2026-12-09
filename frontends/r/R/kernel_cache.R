@@ -225,7 +225,7 @@ fused_build <- function(structure, counters = FALSE) {
         "Loading the kernel compiled for this model failed",
         conditionMessage(out)
       ),
-      cacheable = FALSE
+      cacheable = TRUE
     ))
   }
   dt <- as.numeric(Sys.time()) - as.numeric(t0)
