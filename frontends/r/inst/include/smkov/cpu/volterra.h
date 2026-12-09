@@ -1,12 +1,284 @@
 // Exact Volterra evolution for one individual.
 
-#ifndef SMKOV_DETAIL_VOLTERRA_INDIVIDUAL_H
-#define SMKOV_DETAIL_VOLTERRA_INDIVIDUAL_H
+#ifndef SMKOV_CPU_VOLTERRA_H
+#define SMKOV_CPU_VOLTERRA_H
 
-#include <smkov/model/cashflow_kind.h>
-#include <smkov/cpu/factor_kind.h>
-#include <smkov/cpu/view_fold.h>
-#include <smkov/cpu/volterra_fft_detail.h>
+#include <smkov/base/fastmath.h>
+#include <smkov/base/parallel.h>
+#include <smkov/cpu/kernel.h>
+#include <smkov/cpu/plugin.h>
+#include <smkov/cpu/solver_common.h>
+#include <smkov/model/plan.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace smkov {
+namespace fft_volterra {
+namespace detail {
+
+constexpr double kPi = 3.141592653589793238462643383279502884;
+constexpr int kBaseCase = 32;
+
+inline int next_pow2(int n) {
+  int m = 1;
+  while (m < n)
+    m <<= 1;
+  return m;
+}
+
+inline int ilog2(int m) {
+  int l = 0;
+  while ((1 << l) < m)
+    ++l;
+  return l;
+}
+
+inline double clip_pos(double x) {
+  return x < 0.0 ? 0.0 : x;
+}
+
+// The survival terms of a step are the ones every engine uses, so this solver
+// agrees with the direct one cell for cell.
+using smkov::scheme::half_survival;
+using smkov::scheme::survive_em;
+using smkov::scheme::transfer_factor;
+
+// Precomputed bit-reversal and twiddle tables for power-of-2 radix-2 FFTs.
+struct FftPlan {
+  int max_log = 0;
+  std::vector<std::vector<int>> rev;
+  std::vector<std::vector<double>> wr;  // cos(-2*pi*j/len) for len = 2..max_m
+  std::vector<std::vector<double>> wi;  // sin(-2*pi*j/len)
+
+  void ensure(int max_m) {
+    const int lg = ilog2(max_m);
+    if (lg <= max_log)
+      return;
+    rev.resize(lg + 1);
+    wr.resize(lg + 1);
+    wi.resize(lg + 1);
+    for (int l = max_log + 1; l <= lg; ++l) {
+      const int m = 1 << l;
+      rev[l].resize(m);
+      for (int i = 0; i < m; ++i) {
+        rev[l][i] = (rev[l][i >> 1] >> 1) | ((i & 1) << (l - 1));
+      }
+      const int half = m >> 1;
+      wr[l].resize(half);
+      wi[l].resize(half);
+      const double ang = -2.0 * kPi / static_cast<double>(m);
+      for (int j = 0; j < half; ++j) {
+        wr[l][j] = std::cos(ang * j);
+        wi[l][j] = std::sin(ang * j);
+      }
+    }
+    max_log = lg;
+  }
+
+  // One radix-2 butterfly at index j of u = (ru, iu) and v = (rv, iv) with the
+  // twiddle (twr, twi), conjugated for the inverse. V is double or a pack of
+  // four doubles; each keeps its own form of the products, as their roundings
+  // (and fused multiply-adds) depend on it.
+  template <bool Inv, class V>
+  static SM_INLINE void butterfly(double* __restrict ru, double* __restrict iu,
+                                  double* __restrict rv, double* __restrict iv,
+                                  const double* __restrict twr, const double* __restrict twi,
+                                  int j) {
+    if constexpr (std::is_same_v<V, double>) {
+      const double vr = rv[j];
+      const double vi = iv[j];
+      double tr;
+      double ti;
+      if constexpr (Inv) {
+        tr = vr * twr[j] + vi * twi[j];
+        ti = -vr * twi[j] + vi * twr[j];
+      } else {
+        tr = vr * twr[j] - vi * twi[j];
+        ti = vr * twi[j] + vi * twr[j];
+      }
+      rv[j] = ru[j] - tr;
+      iv[j] = iu[j] - ti;
+      ru[j] += tr;
+      iu[j] += ti;
+    } else {
+      const V ur = V::load(ru + j);
+      const V ui = V::load(iu + j);
+      const V vr = V::load(rv + j);
+      const V vi = V::load(iv + j);
+      const V wrv = V::load(twr + j);
+      const V wiv = V::load(twi + j);
+      V tr;
+      V ti;
+      if constexpr (Inv) {
+        tr = vr * wrv + vi * wiv;
+        ti = vi * wrv - vr * wiv;
+      } else {
+        tr = vr * wrv - vi * wiv;
+        ti = vr * wiv + vi * wrv;
+      }
+      (ur - tr).store(rv + j);
+      (ui - ti).store(iv + j);
+      (ur + tr).store(ru + j);
+      (ui + ti).store(iu + j);
+    }
+  }
+
+  // One stage of butterflies of span len: W at a time while they fit, then one.
+  template <bool Inv, int W>
+  SM_INLINE void stage(double* __restrict re, double* __restrict im, int m, int l) const {
+    const int len = 1 << l;
+    const int half = len >> 1;
+    const double* __restrict twr = wr[l].data();
+    const double* __restrict twi = wi[l].data();
+    for (int i = 0; i < m; i += len) {
+      double* __restrict ru = re + i;
+      double* __restrict iu = im + i;
+      double* __restrict rv = ru + half;
+      double* __restrict iv = iu + half;
+      int j = 0;
+#if SM_HAVE_SIMD
+      if constexpr (W > 1) {
+        for (; j + W <= half; j += W)
+          butterfly<Inv, smkov::simd::pack<W>>(ru, iu, rv, iv, twr, twi, j);
+      }
+#endif
+      for (; j < half; ++j)
+        butterfly<Inv, double>(ru, iu, rv, iv, twr, twi, j);
+    }
+  }
+
+  // In-place iterative Cooley-Tukey radix-2 FFT (forward if !inv, inverse if
+  // inv), W butterflies at a time (W = 1 without SIMD).
+  template <int W>
+  SM_INLINE void transform_with(double* __restrict re, double* __restrict im, int m,
+                                bool inv) const {
+    const int lg = ilog2(m);
+    const int* r = rev[lg].data();
+    for (int i = 0; i < m; ++i) {
+      const int j = r[i];
+      if (i < j) {
+        std::swap(re[i], re[j]);
+        std::swap(im[i], im[j]);
+      }
+    }
+    for (int l = 1; l <= lg; ++l) {
+      if (inv)
+        stage<true, W>(re, im, m, l);
+      else
+        stage<false, W>(re, im, m, l);
+    }
+    if (inv) {
+      const double scale = 1.0 / static_cast<double>(m);
+      int i = 0;
+#if SM_HAVE_SIMD
+      if constexpr (W > 1) {
+        using Pack = smkov::simd::pack<W>;
+        const Pack sc(scale);
+        for (; i + W <= m; i += W) {
+          (Pack::load(re + i) * sc).store(re + i);
+          (Pack::load(im + i) * sc).store(im + i);
+        }
+      }
+#endif
+      for (; i < m; ++i) {
+        re[i] *= scale;
+        im[i] *= scale;
+      }
+    }
+  }
+
+  void transform_impl(double* __restrict re, double* __restrict im, int m, bool inv) const {
+#if SM_HAVE_SIMD
+    transform_with<SM_NATIVE_WIDTH>(re, im, m, inv);
+#else
+    transform_with<1>(re, im, m, inv);
+#endif
+  }
+
+#if SM_X86_AVX512_DISPATCH && SM_HAVE_SIMD
+  __attribute__((target("avx512f,avx512dq,avx512vl,fma"))) void transform_avx512(
+      double* __restrict re, double* __restrict im, int m, bool inv) const {
+    transform_with<8>(re, im, m, inv);
+  }
+#endif
+
+#if SM_X86_DISPATCH && SM_HAVE_SIMD
+  __attribute__((target("avx2,fma"))) void transform_avx2(double* __restrict re,
+                                                          double* __restrict im, int m,
+                                                          bool inv) const {
+    transform_with<4>(re, im, m, inv);
+  }
+#endif
+
+  bool use_avx512 = false;
+  bool use_avx2 = false;
+
+  void transform(double* re, double* im, int m, bool inv) const {
+#if SM_X86_AVX512_DISPATCH && SM_HAVE_SIMD
+    if (use_avx512) {
+      transform_avx512(re, im, m, inv);
+      return;
+    }
+#endif
+#if SM_X86_DISPATCH && SM_HAVE_SIMD
+    if (use_avx2) {
+      transform_avx2(re, im, m, inv);
+      return;
+    }
+#endif
+    transform_impl(re, im, m, inv);
+  }
+
+  // Forward FFT of two real signals x, y of length m packed into z = x + i*y,
+  // unpacked into separate complex spectra (xr, xi) and (yr, yi).
+  void rfft2(const double* x, const double* y, int m, double* xr, double* xi, double* yr,
+             double* yi) const {
+    for (int i = 0; i < m; ++i) {
+      xr[i] = x[i];
+      xi[i] = y[i];
+    }
+    transform(xr, xi, m, false);
+    // Z[k] = X[k] + i*Y[k], conj(Z[m-k]) = X[k] - i*Y[k]
+    yr[0] = xi[0];
+    yi[0] = 0.0;
+    xi[0] = 0.0;
+    const int half = m >> 1;
+    if (half > 0) {
+      yr[half] = xi[half];
+      yi[half] = 0.0;
+      xi[half] = 0.0;
+    }
+    for (int k = 1; k < half; ++k) {
+      const int mk = m - k;
+      const double ar = xr[k];
+      const double ai = xi[k];
+      const double br = xr[mk];
+      const double bi = xi[mk];
+      const double xkr = 0.5 * (ar + br);
+      const double xki = 0.5 * (ai - bi);
+      const double ykr = 0.5 * (ai + bi);
+      const double yki = 0.5 * (br - ar);
+      xr[k] = xkr;
+      xi[k] = xki;
+      xr[mk] = xkr;
+      xi[mk] = -xki;
+      yr[k] = ykr;
+      yi[k] = yki;
+      yr[mk] = ykr;
+      yi[mk] = -yki;
+    }
+  }
+};
+
+}  // namespace detail
+}  // namespace fft_volterra
+}  // namespace smkov
 
 namespace smkov {
 namespace fft_volterra {
@@ -1268,4 +1540,284 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
 }  // namespace fft_volterra
 }  // namespace smkov
 
-#endif  // SMKOV_DETAIL_VOLTERRA_INDIVIDUAL_H
+// Exact O(N log^2 N) divide-and-conquer (relaxed) FFT Volterra solver for
+// time-homogeneous semi-Markov models (cyclic or acyclic).
+//
+// In the midpoint characteristic scheme, when a density state's exit hazards
+// depend only on duration k (stride sn == 0, table-only), its duration-cell
+// occupancy at step n is an exact discrete causal convolution of its step-wise
+// cell-0 and cell-1 inflows (a_s[m], b_s[m]) with the fixed duration-survival
+// kernels U0_s and U1_s. Divide-and-conquer (CDQ) recursion with radix-2 FFT
+// computes all N steps of the coupled (possibly cyclic) renewal system in
+// O(N log^2 N) instead of O(N * min(N, Wt)), and then evaluates state
+// occupancies and separable cashflows via single O(N log N) FFT convolutions.
+
+namespace smkov {
+namespace fft_volterra {
+
+template <class SolverT>
+inline bool eligible(const SolverT& s, bool has_fused_kernel) {
+  if (!s.whole)
+    return false;
+  if (s.rec_mask & 16)
+    return false;  // full 3D density grid is O(R * Kr)
+  // Crossover: FFT beats generic O(N * min(N, Wt)) around N >= 192, Wt >= 64,
+  // and beats SIMD fused kernels around N >= 384, Wt >= 128.
+  const int min_n = has_fused_kernel ? 384 : 192;
+  const int min_w = has_fused_kernel ? 128 : 64;
+  if (s.N < min_n || s.Wt < min_w)
+    return false;
+
+  // Need at least one duration-varying density state with exits (otherwise
+  // the problem is already O(N) or pure point-mass).
+  bool has_dens_exit = false;
+  for (int i = 0; i < s.S; ++i) {
+    const auto& sd = s.st[i];
+    if (sd.has_point) {
+      for (int e : sd.exits) {
+        if (!smkov::detail::is_table_expression(s.exits[e].point))
+          return false;
+      }
+    }
+    if (sd.empty)
+      continue;
+    if (sd.scalar) {
+      for (int e : sd.exits) {
+        if (!smkov::detail::is_table_expression(s.exits[e].grid))
+          return false;
+      }
+      continue;
+    }
+    if (!sd.exits.empty()) {
+      if (!sd.kconst)
+        has_dens_exit = true;
+      for (int e : sd.exits) {
+        if (!detail::is_time_homog_table(s.exits[e].grid))
+          return false;
+      }
+    }
+  }
+  if (!has_dens_exit)
+    return false;
+
+  for (const auto& t : s.tasks) {
+    const auto& sd = s.st[t.state];
+    if (sd.has_point && !smkov::detail::is_table_expression(t.point))
+      return false;
+    if (t.kind == model::STATE_RATE) {
+      if (!sd.empty && !sd.scalar) {
+        if (!detail::is_separable_table(t.grid))
+          return false;
+      } else if (!sd.empty) {
+        if (!smkov::detail::is_table_expression(t.grid))
+          return false;
+      }
+      if (sd.incoming && !smkov::detail::is_table_expression(t.inflow))
+        return false;
+    } else if (t.kind == model::TRANSITION_LUMP) {
+      if (!sd.empty && !sd.scalar) {
+        if (!detail::is_separable_table(t.grid))
+          return false;
+      } else if (!sd.empty) {
+        if (!smkov::detail::is_table_expression(t.grid))
+          return false;
+      }
+      if (sd.incoming && !smkov::detail::is_table_expression(t.chain))
+        return false;
+    } else if (t.kind == model::SCHEDULED_EVENT) {
+      if (!sd.empty && !smkov::detail::is_table_expression(t.grid))
+        return false;
+    } else {  // DURATION
+      if (!smkov::detail::is_table_expression(t.value))
+        return false;
+      if (!sd.empty && !sd.scalar) {
+        for (int b = 0; b < s.B; ++b) {
+          const int c = t.dur_cell[b];
+          if (c >= s.Wt - 1)
+            return false;  // absorbing boundary cell
+        }
+      }
+    }
+  }
+  for (const auto& a : s.atts) {
+    if (a.weight.present() && !smkov::detail::is_table_expression(a.weight))
+      return false;
+  }
+  for (const auto& v : s.views) {
+    if (v.w_mid.present() && !smkov::detail::is_table_expression(v.w_mid))
+      return false;
+    if (v.w_left.present() && !smkov::detail::is_table_expression(v.w_left))
+      return false;
+  }
+  return true;
+}
+
+template <class SolverT>
+inline bool outputs_identical_across_individuals(const SolverT& s) {
+  if (s.B <= 1)
+    return false;
+  const int S = s.S;
+  const double* pi0 = s.init0.data();
+  for (int b = 1; b < s.B; ++b) {
+    const double* pib = pi0 + static_cast<std::size_t>(b) * S;
+    for (int i = 0; i < S; ++i) {
+      if (!(pib[i] == pi0[i]))
+        return false;
+    }
+  }
+  for (const auto& e : s.exits) {
+    if (!detail::is_b_invariant_expr(e.grid) || !detail::is_b_invariant_expr(e.point))
+      return false;
+  }
+  for (const auto& t : s.tasks) {
+    if (!detail::is_b_invariant_expr(t.grid) || !detail::is_b_invariant_expr(t.point) ||
+        !detail::is_b_invariant_expr(t.inflow) || !detail::is_b_invariant_expr(t.chain) ||
+        !detail::is_b_invariant_expr(t.value)) {
+      return false;
+    }
+    if (!t.ev_idx.empty()) {
+      const int v0 = t.ev_idx[0];
+      for (int b = 1; b < s.B; ++b)
+        if (t.ev_idx[b] != v0)
+          return false;
+    }
+    if (!t.dur_cell.empty()) {
+      const int v0 = t.dur_cell[0];
+      for (int b = 1; b < s.B; ++b)
+        if (t.dur_cell[b] != v0)
+          return false;
+    }
+    if (!t.dur_trig.empty()) {
+      const int v0 = t.dur_trig[0];
+      for (int b = 1; b < s.B; ++b)
+        if (t.dur_trig[b] != v0)
+          return false;
+    }
+  }
+  for (const auto& a : s.atts) {
+    if (a.weight.present() && !detail::is_b_invariant_expr(a.weight))
+      return false;
+  }
+  for (const auto& v : s.views) {
+    if ((v.w_mid.present() && !detail::is_b_invariant_expr(v.w_mid)) ||
+        (v.w_left.present() && !detail::is_b_invariant_expr(v.w_left))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <class SolverT, class Interrupt>
+inline void solve_parallel(SolverT& s, int threads, Interrupt&& interrupt) {
+  const int B = s.B;
+  const int team = std::max(1, std::min(threads, B));
+  detail::FftPlan plan;
+  plan.ensure(detail::next_pow2(2 * s.N));
+#if SM_X86_AVX512_DISPATCH
+  plan.use_avx512 = smkov::detail::cpu_has_avx512();
+#endif
+#if SM_X86_DISPATCH
+  plan.use_avx2 = smkov::detail::cpu_has_avx2_fma();
+#endif
+  if (outputs_identical_across_individuals(s)) {
+    detail::ThreadWork work0;
+    if (detail::solve_individual(s, 0, plan, work0, nullptr, interrupt)) {
+      interrupt();
+      const std::size_t T_rec = static_cast<std::size_t>(s.R) + 1;
+      const std::size_t B_sz = static_cast<std::size_t>(B);
+      const std::size_t strm_stride = static_cast<std::size_t>(s.R) * s.n_stream;
+      const std::size_t term_stride = static_cast<std::size_t>(s.n_terminal);
+      smkov::threading::for_static(team, B - 1, [&](int, int beg, int end) {
+        for (int idx = beg; idx < end; ++idx) {
+          const int b = idx + 1;
+          if (s.rec_mask != 0) {
+            for (int i = 0; i < s.S; ++i) {
+              const std::size_t src = T_rec * (B_sz * i);
+              const std::size_t dst = T_rec * (static_cast<std::size_t>(b) + B_sz * i);
+              if (s.rec_mask & 1)
+                std::copy_n(s.rec_ptr[0] + src, T_rec, s.rec_ptr[0] + dst);
+              if (s.rec_mask & 2)
+                std::copy_n(s.rec_ptr[1] + src, T_rec, s.rec_ptr[1] + dst);
+              if (s.rec_mask & 4)
+                std::copy_n(s.rec_ptr[2] + src, T_rec, s.rec_ptr[2] + dst);
+              if (s.rec_mask & 8)
+                std::copy_n(s.rec_ptr[3] + src, T_rec, s.rec_ptr[3] + dst);
+            }
+          }
+          if (strm_stride > 0) {
+            std::copy_n(s.stream_rec.data(), strm_stride,
+                        s.stream_rec.data() + static_cast<std::size_t>(b) * strm_stride);
+          }
+          if (term_stride > 0) {
+            std::copy_n(s.terminal.data(), term_stride,
+                        s.terminal.data() + static_cast<std::size_t>(b) * term_stride);
+          }
+        }
+      });
+      return;
+    }
+  }
+
+  detail::SharedDensityCache shared_cache;
+  const detail::SharedDensityCache* shared_ptr = nullptr;
+  if (B > 1) {
+    detail::build_shared_density_cache(s, plan, shared_cache);
+    shared_ptr = &shared_cache;
+  }
+
+  std::vector<detail::ThreadWork> works(static_cast<std::size_t>(team));
+  std::vector<unsigned char> fallback(static_cast<std::size_t>(B), 0);
+
+  // Adaptive interruptible blocks (preserves interrupt responsiveness between blocks).
+  long long block = std::max(1, team);
+  for (int b0 = 0; b0 < B;) {
+    const int b1 = static_cast<int>(std::min<long long>(B, static_cast<long long>(b0) + block));
+    const int n = b1 - b0;
+    const double t0 = smkov::detail::wall_time();
+    if (team <= 1 || n <= 1) {
+      for (int b = b0; b < b1; ++b) {
+        if (!detail::solve_individual(s, b, plan, works[0], shared_ptr, interrupt))
+          fallback[b] = 1;
+      }
+    } else {
+      const int chunk = std::max(1, std::min(8, n / (team * 2)));
+      smkov::threading::for_dynamic(team, n, chunk, [&](int slot, int i) {
+        const int b = b0 + i;
+        if (!detail::solve_individual(s, b, plan, works[static_cast<std::size_t>(slot)], shared_ptr,
+                                      [] {})) {
+          fallback[b] = 1;
+        }
+      });
+    }
+    const double dt = smkov::detail::wall_time() - t0;
+    const double per = dt / n;
+    b0 = b1;
+    const double want = per > 0 ? 0.2 / per : 1e9;
+    if (want > 4.0 * block)
+      block = static_cast<long long>(std::min(4.0 * block + 16.0 * team, 1e9));
+    else
+      block = static_cast<long long>(std::max<double>(team, std::min(want, 1e9)));
+    interrupt();
+  }
+
+  // Exact fallback for any individual that encountered NaN/Inf.
+  bool any_fb = false;
+  for (int b = 0; b < B; ++b) {
+    if (fallback[b]) {
+      any_fb = true;
+      break;
+    }
+  }
+  if (any_fb) {
+    s.ensure_generic(1);
+    for (int b = 0; b < B; ++b) {
+      if (fallback[b])
+        s.solve_one(b, 0);
+    }
+  }
+}
+
+}  // namespace fft_volterra
+}  // namespace smkov
+
+#endif  // SMKOV_CPU_VOLTERRA_H

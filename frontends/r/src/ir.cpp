@@ -3,23 +3,22 @@
 // R/ir.R hands its fields here as list(op, args, val, name) and turns the
 // results back into R lists. Hashing keys stays in R (source_hash()).
 
-#include "../inst/include/smkov/ir.h"
-
 #include <Rcpp.h>
+#include <smkov/ir/cpp_split.h>
+#include <smkov/ir/lowering.h>
+#include <smkov/jit/jit.h>
+#include <smkov/model/model.h>
+#include <smkov/model/plan.h>
+#include <smkov/module/ir_cache.h>
+#include <smkov/solve/answer.h>
+#include <smkov/solve/native_block.h>
+#include <smkov/table/tabulate.h>
 
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "../inst/include/smkov/answer.h"
-#include "../inst/include/smkov/jit.h"
-#include "../inst/include/smkov/model.h"
-#include "../inst/include/smkov/plan.h"
-#include "../inst/include/smkov/runtime/cpp_split.h"
-#include "../inst/include/smkov/runtime/ir_cache.h"
-#include "../inst/include/smkov/runtime/native_block.h"
-#include "../inst/include/smkov/tabulate.h"
 #include "../inst/include/smkov_plugin.h"
 #include "owned_external_pointer.h"
 #include "r_errors.h"

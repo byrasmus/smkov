@@ -2,11 +2,11 @@
 #ifndef SMKOV_RATE_NETWORK_H
 #define SMKOV_RATE_NETWORK_H
 
+#include <smkov/ir/rate_file.h>
+
 #include <set>
 #include <string>
 #include <vector>
-
-#include <smkov/ir/rate_file.h>
 
 namespace smkov::ir {
 

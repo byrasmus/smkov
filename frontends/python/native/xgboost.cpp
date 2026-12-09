@@ -1,7 +1,8 @@
 // Portable XGBoost model binding for the Python projection frontend.
-#include "python_support.h"
 #include <smkov/solve/xgboost.h>
 #include <smkov/xgboost/json.h>
+
+#include "python_support.h"
 
 namespace smkov_python {
 

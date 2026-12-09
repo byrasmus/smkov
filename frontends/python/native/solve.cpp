@@ -1,16 +1,16 @@
 // Translates the tuples of the Python layer to smkov::model::solve().
 
+#include <smkov/base/row_major.h>
+#include <smkov/cpu/builtin_kernels.h>
+#include <smkov/ir/rate_file.h>
+#include <smkov/ir/rate_network.h>
+#include <smkov/solve/gpu.h>
 #include <smkov/solve/solve.h>
 
 #include <optional>
 
 #include "kernels.h"
 #include "python_support.h"
-#include <smkov/solve/gpu.h>
-#include <smkov/ir/rate_file.h>
-#include <smkov/ir/rate_network.h>
-#include <smkov/base/row_major.h>
-#include <smkov/cpu/builtin_kernels.h>
 
 SMKOV_DEFINE_BUILTIN_KERNELS()
 

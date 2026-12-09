@@ -11,16 +11,15 @@
 // when streamed), so each leaf's buffer is a value column as it is and only
 // the keys are written.
 
+#include <smkov/base/error.h>
+#include <smkov/model/plan.h>
+
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
-
-#include <smkov/base/checked_size.h>
-#include <smkov/base/error.h>
-#include <smkov/model/plan.h>
 
 namespace smkov {
 namespace view_frame {

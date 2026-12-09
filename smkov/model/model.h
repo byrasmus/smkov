@@ -21,10 +21,10 @@
 #ifndef SMKOV_MODEL_H
 #define SMKOV_MODEL_H
 
-#include <cmath>
-
 #include <smkov/model/topology.h>
 #include <smkov/model/view_frame.h>
+
+#include <cmath>
 
 namespace smkov {
 namespace model {

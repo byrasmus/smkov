@@ -1,10 +1,10 @@
 // IR lowering to row functions and axis table programs.
 
-#ifndef SMKOV_DETAIL_IR_LOWERING_H
-#define SMKOV_DETAIL_IR_LOWERING_H
+#ifndef SMKOV_IR_LOWERING_H
+#define SMKOV_IR_LOWERING_H
 
 #include <smkov/ir/emit_cpp.h>
-#include <smkov/ir/table_ops.h>
+#include <smkov/ir/table.h>
 
 namespace smkov {
 namespace ir {
@@ -292,4 +292,4 @@ inline std::vector<int> duration_arrivals(const std::vector<double>& values,
 }  // namespace ir
 }  // namespace smkov
 
-#endif  // SMKOV_DETAIL_IR_LOWERING_H
+#endif  // SMKOV_IR_LOWERING_H

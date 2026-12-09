@@ -2,13 +2,12 @@
 #define SMKOV_R_TABLE_PROBE_H
 
 #include <Rcpp.h>
+#include <smkov/table/tabulate.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <vector>
-
-#include "../inst/include/smkov/tabulate.h"
 
 namespace smkov_r {
 

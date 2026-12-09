@@ -15,15 +15,15 @@
 #ifndef SMKOV_JIT_H
 #define SMKOV_JIT_H
 
+#include <smkov/jit/eval.h>
+#include <smkov/jit/program.h>
+#include <smkov/jit/x86_64.h>
+
 #include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <smkov/jit/eval.h>
-#include <smkov/jit/program.h>
-#include <smkov/jit/x86_64.h>
 
 namespace smkov {
 namespace jit {

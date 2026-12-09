@@ -6,10 +6,17 @@
 // int32_t level codes. Also provides exact sufficient-statistics row
 // compression (including arbitrary offsets for log-link Poisson).
 
-#ifndef SMKOV_DETAIL_GLM_DESIGN_H
-#define SMKOV_DETAIL_GLM_DESIGN_H
+#ifndef SMKOV_GLM_DESIGN_H
+#define SMKOV_GLM_DESIGN_H
+
+#include <smkov/base/error.h>
+#include <smkov/base/fastmath.h>
+#include <smkov/base/parallel.h>
+#include <smkov/glm/family.h>
+#include <smkov/glm/prep.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -17,10 +24,145 @@
 #include <limits>
 #include <vector>
 
-#include <smkov/base/error.h>
-#include <smkov/base/fastmath.h>
-#include <smkov/base/parallel.h>
-#include <smkov/glm/family.h>
+namespace smkov {
+namespace glm {
+
+struct SplinePiece {
+  double pivot;
+  // Row-major [power, basis column], in ascending power order.
+  std::vector<double> coefficients;
+};
+
+struct SplinePolynomial {
+  std::vector<double> breaks;
+  int columns;
+  // Left extrapolation, interior intervals, then right extrapolation.
+  std::vector<SplinePiece> pieces;
+};
+
+struct SplineBasis {
+  std::vector<double> augmented;
+  std::vector<double> projection;
+  double lower;
+  double upper;
+  int order;
+  int shift;
+  int columns;
+  bool natural;
+};
+
+inline bool can_evaluate_spline_degree(int degree) {
+  return degree >= 1 && degree < detail::kMaxSplineOrd;
+}
+
+inline SplineBasis prepare_spline_basis(const std::vector<double>& knots, double lower,
+                                        double upper, int degree, bool natural,
+                                        bool include_intercept) {
+  const auto max_index = static_cast<std::size_t>(std::numeric_limits<int>::max());
+  if (!std::isfinite(lower) || !std::isfinite(upper) || lower >= upper || degree < 1 ||
+      (natural && degree != 3) || knots.size() > max_index ||
+      2 * (static_cast<std::size_t>(degree) + 1) > max_index - knots.size()) {
+    fail("Invalid spline degree or knot boundaries. Check the fitted spline basis.");
+  }
+  for (std::size_t i = 0; i < knots.size(); ++i) {
+    const double knot = knots[i];
+    if (!std::isfinite(knot) || !(knot > lower && knot < upper)) {
+      fail("Interior spline knot %.0f (%g) must lie strictly between boundary knots (%g, %g).",
+           static_cast<double>(i + 1), knot, lower, upper);
+    }
+  }
+  const int order = degree + 1;
+  const int shift = include_intercept ? 0 : 1;
+  auto augmented = detail::make_augmented_knots(knots.data(), static_cast<int>(knots.size()), lower,
+                                                upper, order);
+  const int columns = static_cast<int>(augmented.size()) - order - shift - (natural ? 2 : 0);
+  auto projection = natural ? detail::natural_spline_projection(augmented, lower, upper, shift)
+                            : std::vector<double>{};
+  return {
+      std::move(augmented), std::move(projection), lower, upper, order, shift, columns, natural};
+}
+
+namespace detail {
+
+inline SplinePiece spline_piece(const SplineBasis& basis, double pivot, int powers) {
+  if (!basis.natural) {
+    return {pivot, bspline_taylor(basis.augmented, basis.order, basis.shift, pivot)};
+  }
+  const int columns = basis.columns;
+  SplinePiece piece{pivot, std::vector<double>(static_cast<std::size_t>(powers) * columns)};
+  double factorial = 1.0;
+  for (int derivative = 0; derivative < powers; ++derivative) {
+    if (derivative > 1) {
+      factorial *= static_cast<double>(derivative);
+    }
+    double* row = piece.coefficients.data() + static_cast<std::size_t>(derivative) * columns;
+    projected_spline_derivative(basis.augmented, basis.projection, columns, pivot, derivative, row);
+    for (int col = 0; col < columns; ++col) {
+      row[col] /= factorial;
+    }
+  }
+  return piece;
+}
+
+inline SplinePiece exterior_spline_piece(const SplineBasis& basis, bool left) {
+  const double boundary = left ? basis.lower : basis.upper;
+  if (basis.natural) {
+    return spline_piece(basis, boundary, 2);
+  }
+  const std::size_t knot = left ? basis.order : basis.augmented.size() - basis.order - 1;
+  const double pivot = 0.75 * boundary + 0.25 * basis.augmented[knot];
+  return spline_piece(basis, pivot, basis.order);
+}
+
+}  // namespace detail
+
+// Writes a column-major basis for finite predictors. The caller supplies
+// has_outside from the predictor range so in-range data skip exterior setup.
+inline void evaluate_spline_basis(const SplineBasis& basis, const double* x, std::size_t rows,
+                                  bool has_outside, int threads, double* out) {
+  if (x == nullptr || out == nullptr || rows == 0 || !can_evaluate_spline_degree(basis.order - 1)) {
+    fail("Invalid spline evaluation dimensions or order.");
+  }
+  const auto left = has_outside ? detail::exterior_spline_piece(basis, true) : SplinePiece{};
+  const auto right = has_outside ? detail::exterior_spline_piece(basis, false) : SplinePiece{};
+  const double* left_base = has_outside ? left.coefficients.data() : nullptr;
+  const double* right_base = has_outside ? right.coefficients.data() : nullptr;
+  const int knot_count = static_cast<int>(basis.augmented.size());
+  if (basis.natural) {
+    eval_ns_basis(x, rows, basis.augmented.data(), knot_count, basis.lower, basis.upper,
+                  basis.projection.data(), left_base,
+                  has_outside ? left_base + basis.columns : nullptr, right_base,
+                  has_outside ? right_base + basis.columns : nullptr, basis.columns, threads, out);
+  } else {
+    eval_bs_basis(x, rows, basis.augmented.data(), knot_count, basis.order, basis.shift == 0,
+                  basis.lower, basis.upper, left.pivot, left_base, right.pivot, right_base,
+                  basis.columns, threads, out);
+  }
+}
+
+// Turn each polynomial piece into Horner coefficients at an interior pivot.
+inline SplinePolynomial spline_polynomial(const std::vector<double>& knots, double lower,
+                                          double upper, int degree, bool natural,
+                                          bool include_intercept) {
+  const auto basis = prepare_spline_basis(knots, lower, upper, degree, natural, include_intercept);
+  SplinePolynomial result{{lower}, basis.columns, {}};
+  for (double knot : basis.augmented) {
+    if (knot > result.breaks.back() && knot < upper) {
+      result.breaks.push_back(knot);
+    }
+  }
+  result.breaks.push_back(upper);
+  result.pieces.push_back(detail::exterior_spline_piece(basis, true));
+  for (std::size_t i = 1; i < result.breaks.size(); ++i) {
+    const double pivot = 0.5 * result.breaks[i - 1] + 0.5 * result.breaks[i];
+    result.pieces.push_back(detail::spline_piece(basis, pivot, basis.order));
+  }
+  result.pieces.push_back(detail::exterior_spline_piece(basis, false));
+  return result;
+}
+
+}  // namespace glm
+}  // namespace smkov
 
 namespace smkov {
 namespace glm {
@@ -2012,4 +2154,81 @@ inline int classify_treatment_contrast(const double* col_major_mat, int n_levels
 }  // namespace glm
 }  // namespace smkov
 
-#endif  // SMKOV_DETAIL_GLM_DESIGN_H
+namespace smkov {
+namespace glm {
+
+// The persisted design-spec code of a general interaction term, matching
+// BlockKind::kInteraction for streaming prediction.
+inline constexpr int kInteractionSpecKind = static_cast<int>(BlockKind::kInteraction);
+
+// Writes the term's n_out x interaction_width(parts) columns, column-major,
+// into `out`. Output row i reads source row rows[i] (0-based), or row i when
+// `rows` is null. Each value multiplies the parts left to right, the order
+// R's model.matrix() uses, so the columns match it bit for bit.
+inline void expand_interaction(const std::vector<InteractionPart>& parts, std::size_t n_source,
+                               const std::int64_t* rows, std::size_t n_out, double* out,
+                               int threads) {
+  const int width = interaction_width(parts);
+  if (n_out > 0 && width > 0 && out == nullptr) {
+    fail("internal: interaction output buffer is null");
+  }
+  if (rows != nullptr) {
+    for (std::size_t i = 0; i < n_out; ++i) {
+      if (rows[i] < 0 || static_cast<std::uint64_t>(rows[i]) >= n_source) {
+        fail("internal: interaction row index %.0f outside [0, %.0f)", static_cast<double>(rows[i]),
+             static_cast<double>(n_source));
+      }
+    }
+  } else if (n_out > n_source) {
+    fail("internal: interaction output has more rows than its source");
+  }
+  for (const InteractionPart& part : parts) {
+    if (!part.is_factor()) {
+      for (const double* column : part.columns) {
+        if (column == nullptr && n_source > 0) {
+          fail("internal: interaction numeric column is null");
+        }
+      }
+      continue;
+    }
+    detail::validate_factor_meta(part.codes, part.n_levels, part.ref_level, part.contrasts,
+                                 part.n_contrast_cols);
+    for (std::size_t i = 0; i < n_out; ++i) {
+      const std::size_t row = rows != nullptr ? static_cast<std::size_t>(rows[i]) : i;
+      const std::int32_t code = part.codes[row];
+      if (code < 1 || code > part.n_levels) {
+        fail("Factor code out of range [1, %d] at row %.0f (got %d).", part.n_levels,
+             static_cast<double>(row) + 1.0, static_cast<int>(code));
+      }
+    }
+  }
+  if (n_out == 0 || width == 0) {
+    return;
+  }
+
+  const std::size_t n_parts = parts.size();
+  threading::for_dynamic(threads, width, 1, [&](int /*tid*/, int col) {
+    // Local column of each part: the first part varies fastest.
+    int local_cols[kMaxInteractionParts];
+    int rest = col;
+    for (std::size_t p = 0; p < n_parts; ++p) {
+      const int part_width = parts[p].width();
+      local_cols[p] = rest % part_width;
+      rest /= part_width;
+    }
+    double* dst = out + static_cast<std::size_t>(col) * n_out;
+    for (std::size_t i = 0; i < n_out; ++i) {
+      const std::size_t row = rows != nullptr ? static_cast<std::size_t>(rows[i]) : i;
+      double v = parts[0].value(row, local_cols[0]);
+      for (std::size_t p = 1; p < n_parts; ++p) {
+        v *= parts[p].value(row, local_cols[p]);
+      }
+      dst[i] = v;
+    }
+  });
+}
+
+}  // namespace glm
+}  // namespace smkov
+
+#endif  // SMKOV_GLM_DESIGN_H

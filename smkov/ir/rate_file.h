@@ -2,6 +2,8 @@
 #ifndef SMKOV_RATE_FILE_H
 #define SMKOV_RATE_FILE_H
 
+#include <smkov/ir/lowering.h>
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -11,8 +13,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <smkov/ir/ir.h>
 
 namespace smkov::ir {
 

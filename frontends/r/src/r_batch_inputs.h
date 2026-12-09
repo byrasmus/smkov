@@ -2,14 +2,13 @@
 #define SMKOV_R_BATCH_INPUTS_H
 
 #include <Rcpp.h>
+#include <smkov/solve/answer.h>
+#include <smkov/solve/batch.h>
+#include <smkov/solve/prepared_plan.h>
 
 #include <cstddef>
 #include <utility>
 #include <vector>
-
-#include "../inst/include/smkov/answer.h"
-#include "../inst/include/smkov/batch.h"
-#include "../inst/include/smkov/runtime/prepared_plan.h"
 
 namespace smkov_r {
 

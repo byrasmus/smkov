@@ -1,13 +1,13 @@
+#include <smkov/cpu/plugin.h>
+#include <smkov/xgboost/codegen.h>
+#include <smkov/xgboost/opencl.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <vector>
-
-#include <smkov/cpu/plugin.h>
-#include <smkov/xgboost/opencl.h>
-#include <smkov/xgboost/codegen.h>
 
 namespace xgb = smkov::xgboost;
 namespace gpu = smkov::gpu::detail;
@@ -185,10 +185,9 @@ int test_compact_opencl_parity() {
     const int g_val_bits = gpu_sized[node_off + 4u * i + 3u];
     if (cn.code != g_code || cn.left != g_left || cn.right != g_right ||
         cpu_val_bits != g_val_bits) {
-      std::fprintf(stderr,
-                   "node[%zu] mismatch: cpu (%d,%d,%d,0x%08x) vs gpu (%d,%d,%d,0x%08x)\n", i,
-                   cn.code, cn.left, cn.right, static_cast<unsigned>(cpu_val_bits), g_code, g_left,
-                   g_right, static_cast<unsigned>(g_val_bits));
+      std::fprintf(stderr, "node[%zu] mismatch: cpu (%d,%d,%d,0x%08x) vs gpu (%d,%d,%d,0x%08x)\n",
+                   i, cn.code, cn.left, cn.right, static_cast<unsigned>(cpu_val_bits), g_code,
+                   g_left, g_right, static_cast<unsigned>(g_val_bits));
       return 1;
     }
   }

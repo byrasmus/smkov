@@ -9,7 +9,7 @@ description: Use the versioned smkov C ABI for semi-Markov projections from C or
   Check every returned status and show the supplied error message on failure.
   Release owning handles with their matching `smkov_v1_*_free()` functions.
 - Use `smkov_v1_prepare()` and `smkov_v1_solve()`. Read the layout from the
-  result accessors. `examples/portfolio.c` projects the same scenario and
+  result accessors. `frontends/c/examples/portfolio.c` projects the same scenario and
   outputs as the C++, R, and Python examples.
 - To avoid per-cell FFI callbacks, decode a fitted scalar IR rate with
   `smkov_v1_ir_decode_rate()` and bind it with `smkov_v1_bind_ir()`. For a
@@ -18,8 +18,8 @@ description: Use the versioned smkov C ABI for semi-Markov projections from C or
   currently runs on CPU.
 
 Build `smkov_portfolio_c` and run the `portfolio_c` CTest. See the
-[C quickstart](https://github.com/byrasmus/smkov/blob/main/examples/README.md#c-abi)
-and [versioned header](https://github.com/byrasmus/smkov/blob/main/abi/include/smkov/c_api.h).
+[C quickstart](https://github.com/byrasmus/smkov/blob/main/frontends/cpp/examples/README.md#c-abi)
+and [versioned header](https://github.com/byrasmus/smkov/blob/main/frontends/c/smkov/c_api.h).
 Run the [fitted rate example](https://github.com/byrasmus/smkov/blob/main/docs/fitted-models.md#project-one-fit-in-every-frontend)
 with `smkov_project_rate_c` to verify a fit produced in Python or R.
 See the [verification matrix](https://github.com/byrasmus/smkov/blob/main/docs/releasing.md#routine-changes)

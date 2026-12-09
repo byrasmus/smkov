@@ -5,15 +5,15 @@
 // CPU vs GPU execution plan for the current hardware and workload, and
 // execute whole-horizon smkov::Solver batches with transparent CPU fallback.
 
-#ifndef SMKOV_GPU_H
-#define SMKOV_GPU_H
-
-#include <smkov/ir/emit_opencl.h>
-#include <smkov/gpu/kernel_gen.h>
+#ifndef SMKOV_GPU_GPU_H
+#define SMKOV_GPU_GPU_H
 
 #include <smkov/gpu/device.h>
+#include <smkov/gpu/kernel_source.h>
 #include <smkov/gpu/opencl_loader.h>
 #include <smkov/gpu/planner.h>
-#include <smkov/gpu/gpu_runner.h>
+#include <smkov/gpu/runner.h>
+#include <smkov/gpu/runner_state.h>
+#include <smkov/ir/emit_opencl.h>
 
-#endif  // SMKOV_GPU_H
+#endif  // SMKOV_GPU_GPU_H

@@ -1,8 +1,7 @@
-#include "../inst/include/smkov/rate_file.h"
-
 #include <Rcpp.h>
+#include <smkov/ir/rate_file.h>
+#include <smkov/ir/rate_network.h>
 
-#include "../inst/include/smkov/rate_network.h"
 #include "r_errors.h"
 #include "r_ir_input.h"
 

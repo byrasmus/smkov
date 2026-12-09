@@ -14,16 +14,16 @@
 // Solving only the G <= B representative classes and summing the resulting
 // trajectories yields exact portfolio totals with G / B work.
 
+#include <smkov/base/error.h>
+#include <smkov/base/parallel.h>
+#include <smkov/model/plan.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
-
-#include <smkov/base/error.h>
-#include <smkov/base/parallel.h>
-#include <smkov/model/initial_mass.h>
 
 namespace smkov {
 namespace aggregate {

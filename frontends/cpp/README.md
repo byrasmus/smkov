@@ -1,49 +1,48 @@
 # smkov C and C++ Engine
 
-The `core/` directory owns GLM fitting, model planning, and CPU solvers. The
-header-only C++17 implementation also includes `compiler/` for IR and code
-generation and `runtime/` for solve orchestration and OpenCL execution.
-`abi/` exposes the CPU pipeline in an optional versioned C shared library.
+The `smkov/` directory owns the header-only C++17 engine in flat topic folders
+(`base/`, `model/`, `cpu/`, `ir/`, `jit/`, `module/`, `table/`, `xgboost/`,
+`gpu/`, `glm/`, and `solve/`). `frontends/c/` exposes the CPU pipeline in an
+optional versioned C shared library (`smkov_c`).
 
-See [docs/method.md](../docs/method.md) for the mathematical scheme and
-[docs/architecture.md](../docs/architecture.md) for the header layout and
-dependency graph. The [C and C++ guide](../examples/README.md) shows how to
+See [docs/method.md](../../docs/method.md) for the mathematical scheme and
+[docs/architecture.md](../../docs/architecture.md) for the header layout and
+dependency graph. The [C and C++ guide](examples/README.md) shows how to
 link the native targets and run the examples. The native agent skills cover
-[C++](agents/smkov-cpp/SKILL.md) and [C](../abi/agents/smkov-c/SKILL.md).
+[C++](SKILL.md) and [C](../c/SKILL.md).
 
-The [native GLM interface](include/smkov/glm.h) fits structured designs on
-the threaded CPU. The [OpenCL GLM runtime](../runtime/include/smkov/gpu/glm_opencl.h)
-adds device dispatch. The [Python quickstart](../frontends/python/README.md#from-data-to-a-projection)
-and [R fit-to-projection guide](../frontends/r/vignettes/from-data.Rmd) show
+The [native GLM interface](../../smkov/glm/glm.h) fits structured designs on
+the threaded CPU. The [OpenCL GLM runtime](../../smkov/glm/opencl.h)
+adds device dispatch. The [Python quickstart](../python/README.md#from-data-to-a-projection)
+and [R fit-to-projection guide](../r/vignettes/from-data.Rmd) show
 how each frontend connects fitted rates to the solver.
 
 ## Interfaces
 
 | Interface | Build requirements | Entry point |
 |---|---|---|
-| **C++17 CPU** | C++17 compiler | [`smkov/solve.h`](../runtime/include/smkov/solve.h) · CMake target `smkov::core` |
-| **C++17 OpenCL GPU** | C++17 compiler and an OpenCL FP64 runtime | [`smkov/gpu.h`](../runtime/include/smkov/gpu.h) · CMake target `smkov::gpu` |
-| **Versioned C ABI** | C++17 compiler for `smkov_c` shared library and C compiler for client | [`smkov/c_api.h`](../abi/include/smkov/c_api.h) · CMake target `smkov_c` |
+| **C++17 CPU** | C++17 compiler | [`smkov/smkov.h`](../../smkov/smkov.h) · [`smkov/solve/solve.h`](../../smkov/solve/solve.h) · CMake target `smkov` |
+| **C++17 OpenCL GPU** | C++17 compiler and an OpenCL FP64 runtime | [`smkov/solve/gpu.h`](../../smkov/solve/gpu.h) · [`smkov/gpu/gpu.h`](../../smkov/gpu/gpu.h) · CMake target `smkov` |
+| **Versioned C ABI** | C++17 compiler for `smkov_c` shared library and C compiler for client | [`smkov/c_api.h`](../c/smkov/c_api.h) · CMake target `smkov_c` |
 
-### Header layout (`include/smkov/`)
+### Header layout (`smkov/`)
 
-Each native layer contributes an `include/smkov/` tree to the same public
-namespace. Configure CMake from the repository root to compose the include
-paths. `smkov::numerics` exposes the numerical layer. `smkov::compiler`
-adds IR and code generation. `smkov::runtime` exposes the shared C++ API.
-Public headers include any private implementations from domain-specific
-`detail/` directories.
+All C++ engine headers live directly under `smkov/<topic>/<file>.h` with the
+repository root on the include path (`#include <smkov/smkov.h>` or
+`#include <smkov/glm/glm.h>`). One CMake INTERFACE target, `smkov`, exposes the
+entire header-only C++ API, and `tests/release/check-layers.R` enforces the
+acyclic dependency order across topics.
 
 ## Planning and aggregation
 
-The [portfolio planner](include/smkov/portfolio_plan.h) classifies initial
+The [portfolio planner](../../smkov/model/portfolio.h) classifies initial
 states from borrowed mass columns and uses those groups to bucket individual
 horizons before CPU or OpenCL execution. Each bucket keeps individuals in
 ascending horizon order and preserves their input order at equal horizons.
 Large groups with a narrow horizon range use stable counting sort. The
-[portfolio planning test](../tests/core/portfolio_plan.cpp) checks state
+[portfolio planning test](../../tests/core/portfolio_plan.cpp) checks state
 reachability, merged groups, and horizon partitions. The planner builds the
-state graph once for all starting states. The [aggregation API](include/smkov/aggregate.h)
+state graph once for all starting states. The [aggregation API](../../smkov/cpu/aggregate.h)
 keeps opposite signed zeros distinct in floating-point group keys, since
 model functions can distinguish them.
 Portfolio probability assembly reserves the initial time row and caps the
@@ -60,12 +59,12 @@ planning and use `make_grid()` before evaluating functions on grid points.
 
 The fused CPU solver reuses one SIMD result within a group when its initial
 masses, transition rates, payment inputs, event times, and output weights
-are identical. The [fused groups test](../tests/core/fused_groups.cpp)
+are identical. The [fused groups test](../../tests/core/fused_groups.cpp)
 checks exact agreement with ordinary SIMD execution.
 
 ## Optional OpenCL GPU execution
 
-Add the repository root in CMake and link `smkov::gpu`. The GPU runner consumes the
+Add the repository root in CMake and link `smkov`. The GPU runner consumes the
 same `ModelSpec`, loads the system OpenCL driver dynamically at run time (zero
 build-time GPU SDK), verifies strict IEEE-754 float64 (`cl_khr_fp64`), adapts
 CPU vs. GPU kernel layouts automatically, and falls back transparently to CPU
@@ -80,17 +79,17 @@ CPU and GPU use the same recording grid. A partial final interval flushes
 streamed cashflows through the policy's final step.
 Both cohort planners use the same downstream graph traversal to check for
 cycles and identify absorbing states. The
-[cohort topology test](../tests/compiler/cohort_topology.cpp) checks both
+[cohort topology test](../../tests/compiler/cohort_topology.cpp) checks both
 planners without an OpenCL device.
 
-The [GPU test](../tests/runtime/gpu_solve.cpp) tests the device planner and,
+The [GPU test](../../tests/runtime/gpu_solve.cpp) tests the device planner and,
 when a float64 OpenCL GPU is present, checks elementwise CPU/GPU agreement
 to `1e-12` and rejects non-finite results.
 
 ## Versioned C ABI
 
 For fitted rate files produced in R or Python, C++ clients can call
-`smkov::ir::decode_rate()` from `smkov/rate_file.h`, then pass the returned
+`smkov::ir::decode_rate()` from `smkov/ir/rate_file.h`, then pass the returned
 graph and output to `smkov::model::IrFunction`. C clients can call
 `smkov_v1_ir_decode_rate()` and pass the returned handle and node ID to
 `smkov_v1_bind_ir()` or `smkov_v1_ir_compile()`. Bind the file's numeric
@@ -103,7 +102,7 @@ by `build_forest()` and `smkov::model::bind_xgboost()` in C++. In C, open the JS
 bytes with `smkov_v1_xgboost_read()`, bind the ordered covariate columns with
 `smkov_v1_bind_xgboost()`, and pass the result to `smkov_v1_bound_function()`.
 
-[`abi/include/smkov/c_api.h`](../abi/include/smkov/c_api.h) defines the stable v1
+[`frontends/c/smkov/c_api.h`](../c/smkov/c_api.h) defines the stable v1
 pointer/count descriptors, status codes, cancellation hooks, and handle
 lifetimes. Returned array pointers borrow storage from the result handle until
 the result is freed. The v1 ABI also exposes language-agnostic IR v2 graph
@@ -113,15 +112,15 @@ construction (`smkov_v1_ir_*`), in-process JIT compilation
 backed by built-in fused kernels inside `smkov_c`.
 
 Enable `SMKOV_BUILD_C_API` to build `smkov_c`. See the
-[C quickstart](../examples/README.md#c-abi) for a complete client.
+[C quickstart](examples/README.md#c-abi) for a complete client.
 
 ## Portability and build flags
 
 - All public headers compile cleanly with `-std=c++17 -Wall -Wextra -pedantic`.
-- `smkov::numerics` links OpenMP when available and propagates the platform's C++
+- `smkov` links OpenMP when available and propagates the platform's C++
   thread dependency otherwise. To exercise the fallback, configure CMake with
   `-DCMAKE_DISABLE_FIND_PACKAGE_OpenMP=ON`.
-- `smkov/jit.h` compiles `smkov::ir::Graph` expressions in memory to
+- `smkov/jit/jit.h` compiles `smkov::ir::Graph` expressions in memory to
   `sm_row_fn` / `sm_points_fn` pointers (x86-64 AVX2+FMA with W^X RX pages and
   transparent fallback to a portable SIMD bytecode evaluator on ARM64,
   `-DSMKOV_NO_DISPATCH`, or restricted environments).
@@ -151,15 +150,16 @@ Enable `SMKOV_BUILD_C_API` to build `smkov_c`. See the
 - The compiled-module cache tries the oldest artifacts first when it exceeds
   its byte limit and stops once it reaches three quarters of the limit.
   The in-memory module policy bounds the index by entry count and bytes.
-- `runtime/module_artifacts.h` handles disk hits, stale failure markers and
-  atomic publication of complete compiler artifacts; `runtime/module_runtime.h`
+- `smkov/module/module_artifacts.h` handles disk hits, stale failure markers and
+  atomic publication of complete compiler artifacts; `smkov/module/module_runtime.h`
   orchestrates content-addressed module builds, LRU disk pruning,
   `SessionModuleCache`, and uniform `LoadedNativeFunction`/`LoadedFusedKernel`
   handles across language bindings.
 - Portfolio planning accepts compact indices into the declared starting states.
-  The planner validates strides for compact factors. Core defines cashflow codes.
-  Runtime defines parameter-block layouts shared by the bindings.
-- `glm.h` uses the same knot and boundary setup to evaluate spline designs and produce
+  The planner validates strides for compact factors. `smkov/model/` defines
+  cashflow codes, and `smkov/solve/` defines parameter-block layouts shared by
+  the bindings.
+- `smkov/glm/glm.h` uses the same knot and boundary setup to evaluate spline designs and produce
   polynomial pieces for traceable expressions.
 - Runtime modules and optional OpenCL use the same platform loader. Binding
   handles retain a module while any resolved symbol is in use.

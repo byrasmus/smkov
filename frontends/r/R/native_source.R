@@ -1,4 +1,4 @@
-# Build the C++ spec passed to compiler/include/smkov/runtime/module_source.h.
+# Build the C++ spec passed to smkov/module/module_source.h.
 native_module_spec <- function(native, headers = NULL) {
   nodes <- native$ir_nodes
   hdr_scope <- if (length(native$includes) && any(grepl("smkov", native$includes, fixed = TRUE))) {

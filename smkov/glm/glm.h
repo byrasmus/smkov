@@ -24,11 +24,9 @@
 
 #include <smkov/glm/design.h>
 #include <smkov/glm/family.h>
-#include <smkov/glm/interaction.h>
 #include <smkov/glm/irls.h>
 #include <smkov/glm/linalg.h>
 #include <smkov/glm/predict.h>
 #include <smkov/glm/prep.h>
-#include <smkov/glm/spline_polynomial.h>
 
 #endif  // SMKOV_GLM_H

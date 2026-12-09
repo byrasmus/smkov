@@ -58,8 +58,9 @@ messages, examples, documentation and tests.
   model family, and test that an incompatible file is rejected by every reader.
 - **One way to run a function.** A frontend translates the functions of its language to a
   `smkov::ir::Graph` and hands it to the runtime with its data and parameters.
-  `compiler/` and `runtime/` own the passes, the machine code, the bytecode, the OpenCL source
-  and their caches. A frontend has no optimizer, code generator or evaluator of its own.
+  `smkov/` (`smkov/ir/`, `smkov/jit/`, `smkov/module/`, `smkov/gpu/`) owns the passes,
+  the machine code, the bytecode, the OpenCL source and their caches. A frontend has no
+  optimizer, code generator or evaluator of its own.
   If an operation or a speed-up is missing, add it to the IR, so that every frontend gets it.
 - **Same numbers.** The same model and inputs give the same results in every frontend.
   Shared workflows have an example per language with the same model, inputs and
@@ -78,7 +79,7 @@ messages, examples, documentation and tests.
   the benchmark scenarios. Its results may differ from the generic kernel's in the last
   digits (about 1e-16). A model where it is slower is a
   regression: fix the kernel, not the choice, and add the model to the paired timings. The
-  rule lives in `runtime/` and is the same in every frontend.
+  rule lives in `smkov/` and is the same in every frontend.
 - **One kernel choice.** Users never pick a kernel to get speed. The kernel choice has two
   values: `auto`, the default, which switches to the compiled kernel when it is ready, and
   `generic`, which never compiles. `generic` serves places that may not compile, such as

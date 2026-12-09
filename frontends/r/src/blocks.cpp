@@ -3,13 +3,13 @@
 // and the kernel factor lists made from the values.
 
 #include <Rcpp.h>
+#include <smkov/model/plan.h>
+#include <smkov/table/tabulate.h>
 
 #include <array>
 #include <cmath>
 #include <cstring>
 
-#include "../inst/include/smkov/plan.h"
-#include "../inst/include/smkov/tabulate.h"
 #include "r_errors.h"
 
 using namespace Rcpp;

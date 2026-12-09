@@ -2,6 +2,9 @@
 
 #include <Rcpp.h>
 #include <Rversion.h>
+#include <smkov/cpu/kernel.h>
+#include <smkov/module/compiler_diagnostics.h>
+#include <smkov/table/tabulate.h>
 
 #include <algorithm>
 #include <cmath>
@@ -9,9 +12,6 @@
 #include <string>
 #include <vector>
 
-#include "../inst/include/smkov/kernel.h"
-#include "../inst/include/smkov/runtime/compiler_diagnostics.h"
-#include "../inst/include/smkov/tabulate.h"
 #include "../inst/include/smkov_plugin.h"
 #include "r_errors.h"
 #include "r_table_probe.h"

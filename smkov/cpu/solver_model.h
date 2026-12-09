@@ -3,6 +3,16 @@
 #ifndef SMKOV_DETAIL_SOLVER_MODEL_H
 #define SMKOV_DETAIL_SOLVER_MODEL_H
 
+#include <smkov/base/error.h>
+#include <smkov/base/parallel.h>
+#include <smkov/cpu/cohort.h>
+#include <smkov/cpu/kernel.h>
+#include <smkov/cpu/plugin.h>
+#include <smkov/cpu/solver_common.h>
+#include <smkov/cpu/time_scan.h>
+#include <smkov/cpu/volterra.h>
+#include <smkov/model/plan.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -19,16 +29,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <smkov/cpu/cohort.h>
-#include <smkov/base/error.h>
-#include <smkov/cpu/volterra_fft.h>
-#include <smkov/cpu/kernel.h>
-#include <smkov/base/parallel.h>
-#include <smkov/model/cashflow_kind.h>
-#include <smkov/cpu/plugin.h>
-#include <smkov/cpu/time_scan.h>
-#include <smkov/cpu/factor_kind.h>
 #ifdef _OPENMP
 #define SM_SIMD _Pragma("omp simd")
 #define SM_SIMD_SUM(v) _Pragma(SM_STR(omp simd reduction(+ : v)))

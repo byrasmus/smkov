@@ -11,10 +11,11 @@ body:
     attributes:
       label: Interface
       options:
-        - R package (r/)
-        - C++17 core (core/)
-        - C++ OpenCL GPU (runtime/)
-        - C ABI (smkov_c)
+        - R package (frontends/r/)
+        - Python package (frontends/python/)
+        - C++17 engine (smkov/)
+        - C++ OpenCL GPU (smkov/gpu/)
+        - C ABI (smkov_c, frontends/c/)
     validations:
       required: true
   - type: textarea

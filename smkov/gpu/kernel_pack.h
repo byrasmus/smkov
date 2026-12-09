@@ -1,13 +1,16 @@
 // GPU topology analysis, table packing, and fingerprints.
 
-#ifndef SMKOV_GPU_DETAIL_KERNEL_PACK_H
-#define SMKOV_GPU_DETAIL_KERNEL_PACK_H
+#ifndef SMKOV_GPU_KERNEL_PACK_H
+#define SMKOV_GPU_KERNEL_PACK_H
 
-#include <smkov/cpu/cohort_graph.h>
-
+#include <smkov/cpu/cohort.h>
+#include <smkov/cpu/kernel.h>
+#include <smkov/cpu/volterra.h>
 #include <smkov/gpu/kernel_types.h>
 #include <smkov/table/opencl.h>
 #include <smkov/xgboost/opencl.h>
+
+#include <cstdio>
 
 namespace smkov {
 namespace gpu {
@@ -248,4 +251,363 @@ inline bool collect_kernel_factors(const smkov::Solver& s, const IrRegistry* reg
 }  // namespace gpu
 }  // namespace smkov
 
-#endif  // SMKOV_GPU_DETAIL_KERNEL_PACK_H
+namespace smkov {
+namespace gpu {
+namespace detail {
+
+inline std::string emit_coord(const smkov::engine::Coord& c, const PackedModelData& pd,
+                              const char* b_var, const char* n_var, const char* k_var) {
+  const std::size_t id = pd.factor_meta_id.at(SoaTableKey{c.p, c.sb, c.sn, c.sk});
+  std::ostringstream os;
+  os << "tables[meta[" << id << "]";
+  if (c.sb == 1)
+    os << " + (size_t)(" << b_var << ")";
+  else if (c.sb != 0)
+    os << " + (size_t)(" << b_var << ") * meta[" << (id + 1u) << "]";
+  if (c.sn == 1)
+    os << " + (size_t)(" << n_var << ")";
+  else if (c.sn != 0)
+    os << " + (size_t)(" << n_var << ") * meta[" << (id + 2u) << "]";
+  if (c.sk == 1)
+    os << " + (size_t)(" << k_var << ")";
+  else if (c.sk != 0)
+    os << " + (size_t)(" << k_var << ") * meta[" << (id + 3u) << "]";
+  os << "]";
+  return os.str();
+}
+
+inline std::string emit_factor(const smkov::engine::Factor& f, const PackedModelData& pd,
+                               const char* b_var, const char* n_var, const char* k_var) {
+  if (f.fn != nullptr) {
+    std::ostringstream os;
+    if (is_xgboost_forest_fn(f.fn)) {
+      const std::size_t xp_id = pd.xgb_par_meta_id.at(f.par);
+      const std::size_t xx_id = pd.xgb_x_meta_id.at(f.x);
+      os << "sm_xgb_eval_cl(" << emit_coord(f.t, pd, b_var, n_var, k_var) << ", "
+         << emit_coord(f.d, pd, b_var, n_var, k_var) << ", ints + meta[" << xx_id << "], (size_t)("
+         << b_var << "), ints + meta[" << xp_id << "])";
+      return os.str();
+    }
+    const std::size_t par_id = pd.table_meta_id.at(f.par);
+    if (is_interp_table_fn(f.fn)) {
+      const std::size_t x_id = pd.table_meta_id.at(f.x);
+      os << "sm_table_eval_cl(" << emit_coord(f.t, pd, b_var, n_var, k_var) << ", "
+         << emit_coord(f.d, pd, b_var, n_var, k_var) << ", tables + meta[" << x_id << "]";
+      if (f.nx != 0)
+        os << " + (size_t)(" << b_var << ") * " << f.nx << "UL";
+      os << ", tables + meta[" << par_id << "])";
+      return os.str();
+    }
+    auto it = pd.fn_id.find(IrKey{f.fn, f.par});
+    const int fid = (it != pd.fn_id.end()) ? it->second : pd.fn_id.at(IrKey{f.fn, nullptr});
+    const std::size_t ir_x_id = pd.ir_x_meta_id.at({f.x, f.nx});
+    os << "sm_ir_fn_" << fid << "(" << emit_coord(f.t, pd, b_var, n_var, k_var) << ", "
+       << emit_coord(f.d, pd, b_var, n_var, k_var) << ", tables + meta[" << ir_x_id << "]";
+    if (f.nx != 0) {
+      os << " + (size_t)(" << b_var << ") * meta[" << (ir_x_id + 1u) << "]";
+    }
+    os << ", (int)meta[" << (ir_x_id + 2u) << "], tables + meta[" << par_id << "])";
+    return os.str();
+  }
+  const std::size_t id = pd.factor_meta_id.at(SoaTableKey{f.p, f.sb, f.sn, f.sk});
+  // Only non-B-varying tables (f.sb == 0) have invariant unit sn/sk strides;
+  // B-varying tables may be transposed to SoA where sn_soa = B and sk_soa = B * N.
+  const bool fixed_layout = (f.sb == 0);
+  std::ostringstream os;
+  os << "tables[meta[" << id << "]";
+  if (f.sb == 1)
+    os << " + (size_t)(" << b_var << ")";
+  else if (f.sb != 0)
+    os << " + (size_t)(" << b_var << ") * meta[" << (id + 1u) << "]";
+  if (fixed_layout && f.sn == 1)
+    os << " + (size_t)(" << n_var << ")";
+  else if (f.sn != 0)
+    os << " + (size_t)(" << n_var << ") * meta[" << (id + 2u) << "]";
+  if (fixed_layout && f.sk == 1)
+    os << " + (size_t)(" << k_var << ")";
+  else if (f.sk != 0)
+    os << " + (size_t)(" << k_var << ") * meta[" << (id + 3u) << "]";
+  os << "]";
+  return os.str();
+}
+
+inline bool factor_varies_k(const smkov::engine::Factor& f) {
+  if (f.fn != nullptr) {
+    return f.d.sk != 0 || f.t.sk != 0;
+  }
+  return f.sk != 0;
+}
+
+// Deduplicated hoisting of k-invariant factors out of inner duration loops.
+struct HoistScope {
+  std::map<std::string, std::string> vars;
+  std::ostringstream decls;
+  int next_id = 0;
+
+  std::string hoist(const std::string& expr_str, const char* ind) {
+    auto it = vars.find(expr_str);
+    if (it != vars.end())
+      return it->second;
+    const std::string name = "hv_" + std::to_string(next_id++);
+    vars.emplace(expr_str, name);
+    decls << ind << "const sm_real " << name << " = " << expr_str << ";\n";
+    return name;
+  }
+};
+
+inline std::string emit_expr_hoisted(const smkov::engine::Expr& e, const PackedModelData& pd,
+                                     const char* b_var, const char* n_var, const char* k_var,
+                                     HoistScope& scope, const char* ind) {
+  if (e.terms.empty())
+    return "SM_C(0.0)";
+  std::ostringstream os;
+  os << "(";
+  for (std::size_t ti = 0; ti < e.terms.size(); ++ti) {
+    if (ti > 0)
+      os << " + ";
+    const auto& term = e.terms[ti];
+    os << "(";
+    for (std::size_t fi = 0; fi < term.size(); ++fi) {
+      if (fi > 0)
+        os << " * ";
+      if (!factor_varies_k(term[fi])) {
+        const std::string raw = emit_factor(term[fi], pd, b_var, n_var, "0");
+        os << scope.hoist(raw, ind);
+      } else {
+        os << emit_factor(term[fi], pd, b_var, n_var, k_var);
+      }
+    }
+    os << ")";
+  }
+  os << ")";
+  return os.str();
+}
+
+inline std::string emit_expr(const smkov::engine::Expr& e, const PackedModelData& pd,
+                             const char* b_var, const char* n_var, const char* k_var) {
+  if (e.terms.empty())
+    return "SM_C(0.0)";
+  std::ostringstream os;
+  os << "(";
+  for (std::size_t ti = 0; ti < e.terms.size(); ++ti) {
+    if (ti > 0)
+      os << " + ";
+    const auto& term = e.terms[ti];
+    os << "(";
+    for (std::size_t fi = 0; fi < term.size(); ++fi) {
+      if (fi > 0)
+        os << " * ";
+      os << emit_factor(term[fi], pd, b_var, n_var, k_var);
+    }
+    os << ")";
+  }
+  os << ")";
+  return os.str();
+}
+
+inline std::string math_preamble(Precision prec) {
+  std::string out;
+  if (prec == Precision::Float64 || prec == Precision::Mixed) {
+    out +=
+        "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n"
+        "typedef double sm_real;\n"
+        "#define SM_C(x) (x)\n";
+    if (prec == Precision::Mixed) {
+      out +=
+          "#define SM_EVAL_IS_F32 1\n"
+          "typedef float sm_eval;\n"
+          "#define SM_EC(x) ((float)(x))\n\n";
+    } else {
+      out +=
+          "typedef double sm_eval;\n"
+          "#define SM_EC(x) (x)\n\n";
+    }
+    out +=
+        "static sm_real sm_transfer_poly(sm_real x) {\n"
+        "  const sm_real y = -x;\n"
+        "  const sm_real y2 = y * y;\n"
+        "  const sm_real y4 = y2 * y2;\n"
+        "  const sm_real y8 = y4 * y4;\n"
+        "  const sm_real p01 = SM_C(1.0) + y * SM_C(0.5);\n"
+        "  const sm_real p23 = SM_C(1.0 / 6.0) + y * SM_C(1.0 / 24.0);\n"
+        "  const sm_real p45 = SM_C(1.0 / 120.0) + y * SM_C(1.0 / 720.0);\n"
+        "  const sm_real p67 = SM_C(1.0 / 5040.0) + y * SM_C(1.0 / 40320.0);\n"
+        "  const sm_real p89 = SM_C(1.0 / 362880.0) + y * SM_C(1.0 / 3628800.0);\n"
+        "  const sm_real pab = SM_C(1.0 / 39916800.0) + y * SM_C(1.0 / 479001600.0);\n"
+        "  const sm_real q0 = p01 + y2 * p23;\n"
+        "  const sm_real q1 = p45 + y2 * p67;\n"
+        "  const sm_real q2 = p89 + y2 * pab;\n"
+        "  return (q0 + y4 * q1) + y8 * q2;\n"
+        "}\n\n";
+  } else {
+    out +=
+        "#define SM_REAL_IS_F32 1\n"
+        "#define SM_EVAL_IS_F32 1\n"
+        "typedef float sm_real;\n"
+        "#define SM_C(x) ((float)(x))\n"
+        "typedef float sm_eval;\n"
+        "#define SM_EC(x) ((float)(x))\n\n"
+        "// Degree-5 Estrin polynomial: max truncation error < 8e-10 on [0, 0.125), well below "
+        "float32 eps.\n"
+        "static sm_real sm_transfer_poly(sm_real x) {\n"
+        "  const sm_real y = -x;\n"
+        "  const sm_real y2 = y * y;\n"
+        "  const sm_real y4 = y2 * y2;\n"
+        "  const sm_real p01 = SM_C(1.0) + y * SM_C(0.5);\n"
+        "  const sm_real p23 = SM_C(1.0 / 6.0) + y * SM_C(1.0 / 24.0);\n"
+        "  const sm_real p45 = SM_C(1.0 / 120.0) + y * SM_C(1.0 / 720.0);\n"
+        "  return (p01 + y2 * p23) + y4 * p45;\n"
+        "}\n\n";
+  }
+  char poly_buf[64];
+  std::snprintf(poly_buf, sizeof(poly_buf), "%.17g", smkov::scheme::kPolyMax);
+  out += std::string("#define SM_POLY_MAX ") + poly_buf + "\n";
+  out +=
+      "static sm_real sm_clip(sm_real x) { return x < SM_C(0.0) ? SM_C(0.0) : x; }\n\n"
+      "static sm_real sm_transfer_factor(sm_real x) {\n"
+      "  if (x >= SM_C(0.0) && x < SM_C(SM_POLY_MAX)) return sm_transfer_poly(x);\n"
+      "  return x > SM_C(0.0) ? -expm1(-x) / x : SM_C(1.0);\n"
+      "}\n\n"
+      "static void sm_survival_one(sm_real x, sm_real* em, sm_real* tf) {\n"
+      "  if (x >= SM_C(0.0) && x < SM_C(SM_POLY_MAX)) {\n"
+      "    const sm_real t = sm_transfer_poly(x);\n"
+      "    *tf = t;\n"
+      "    *em = -x * t;\n"
+      "    return;\n"
+      "  }\n"
+      "  const sm_real e = expm1(-x);\n"
+      "  *em = e;\n"
+      "  *tf = (x > SM_C(0.0)) ? (-e / x) : SM_C(1.0);\n"
+      "}\n\n"
+      "static sm_real sm_half_survival(sm_real x, sm_real em) {\n"
+      "  if (x >= SM_C(0.0) && x < SM_C(SM_POLY_MAX)) {\n"
+      "    const sm_real e = -em;\n"
+      "    return (SM_C(1.0) - e) >= SM_C(0.0) ? sqrt(SM_C(1.0) - e) : exp(SM_C(-0.5) * x);\n"
+      "  }\n"
+      "  return exp(SM_C(-0.5) * x);\n"
+      "}\n\n"
+      "static sm_real sm_survive_em(sm_real d, sm_real em) {\n"
+      "  const sm_real v = d + d * em;\n"
+      "  return v > SM_C(0.0) ? v : SM_C(0.0);\n"
+      "}\n";
+  return out;
+}
+
+}  // namespace detail
+}  // namespace gpu
+}  // namespace smkov
+
+namespace smkov {
+namespace gpu {
+namespace detail {
+
+inline WorkloadShape inspect_workload(const smkov::Solver& s, const IrRegistry* reg,
+                                      KernelFactorData& tables) {
+  WorkloadShape w;
+  w.B = s.B;
+  w.S = s.S;
+  w.Kr = s.Kr;
+  w.Wt = s.Wt;
+  w.N = s.N;
+  w.rec_every = s.rec_every;
+  w.rec_mask = s.rec_mask;
+  w.n_exits = static_cast<int>(s.exits.size());
+  w.n_tasks = static_cast<int>(s.tasks.size());
+  w.n_stream = s.n_stream;
+  w.n_terminal = s.n_terminal;
+  w.has_tail = s.has_tail;
+  w.shared_states = s.shared_states && s.B > 1;
+  w.cpu_fft_volterra = smkov::fft_volterra::eligible(s, true);
+
+  if (!s.whole) {
+    w.gpu_eligible = false;
+    w.ineligible_reason = "only whole-horizon solves execute on GPU";
+    return w;
+  }
+
+  for (int i = 0; i < s.S; ++i) {
+    if (!s.st[i].empty && !s.st[i].scalar)
+      ++w.n_dens_states;
+  }
+  std::vector<int> non_dur_tasks(static_cast<std::size_t>(std::max(0, s.S)), 0);
+  for (const auto& tk : s.tasks) {
+    if (tk.kind == smkov::engine::DURATION) {
+      w.has_dur_tasks = true;
+    } else if (tk.state >= 0 && tk.state < s.S) {
+      ++non_dur_tasks[static_cast<std::size_t>(tk.state)];
+    }
+  }
+  int max_red_ch = 1;
+  for (int i = 0; i < s.S; ++i) {
+    if (s.st[i].empty || s.st[i].scalar)
+      continue;
+    const int ch =
+        static_cast<int>(s.st[i].exits.size()) + non_dur_tasks[static_cast<std::size_t>(i)];
+    if (ch > max_red_ch)
+      max_red_ch = ch;
+  }
+  w.max_red_channels_2d = std::min(8, max_red_ch);
+  const CohortTopology topo = detect_cohort_topology(s);
+  w.cohort_eligible = topo.eligible;
+  w.n_cohort_states = topo.n_cohort;
+  w.n_down_states = topo.n_down;
+
+  w.gpu_eligible = collect_kernel_factors(s, reg, tables, w.ineligible_reason);
+  if (!w.gpu_eligible)
+    return w;
+
+  // Estimate unique table bytes, inline IR complexity, and per-individual output bytes.
+  w.table_bytes = tables.double_count() * sizeof(double);
+  w.ir_ops = tables.ir_ops;
+
+  const std::size_t T = static_cast<std::size_t>(s.R) + 1u;
+  std::size_t out_doubles = 0;
+  for (int type = 0; type < 5; ++type) {
+    if (!(s.rec_mask & (1 << type)))
+      continue;
+    out_doubles +=
+        T * static_cast<std::size_t>(s.S) * (type == 4 ? static_cast<std::size_t>(s.Kr) : 1u);
+  }
+  out_doubles += static_cast<std::size_t>(s.R) * static_cast<std::size_t>(s.n_stream);
+  out_doubles += static_cast<std::size_t>(s.n_terminal);
+  w.per_ind_output_bytes = out_doubles * sizeof(double);
+
+  auto bucket_u64 = [](std::uint64_t v) -> std::uint64_t {
+    if (v == 0)
+      return 0;
+    std::uint64_t b = 16;
+    while (b < v && b < (1ULL << 40))
+      b <<= 1;
+    return b;
+  };
+  std::ostringstream sig;
+  sig << s.S << ":" << s.Wt << ":" << s.Kr << ":" << s.has_tail << ":" << w.shared_states << ":"
+      << s.rec_mask << ":" << s.exits.size() << ":" << s.tasks.size() << ":" << s.n_stream << ":"
+      << s.n_terminal << ":ir" << bucket_u64(static_cast<std::uint64_t>(std::max(0, w.ir_ops)))
+      << ":tb" << bucket_u64(static_cast<std::uint64_t>(w.table_bytes / 1024u)) << ":x"
+      << tables.uses_xgb << ":u" << tables.uses_table << ":f" << w.cpu_fft_volterra << ":c"
+      << w.cohort_eligible;
+  for (int i = 0; i < s.S; ++i) {
+    sig << "," << s.st[i].empty << s.st[i].scalar << s.st[i].has_point << s.st[i].incoming
+        << s.st[i].exits.size();
+  }
+  for (const auto& vw : s.views) {
+    sig << ";v" << vw.has_coeffs;
+  }
+  w.structure_hash = fnv1a_64(sig.str());
+  return w;
+}
+
+}  // namespace detail
+
+// Inspect a Solver and produce its WorkloadShape for the automatic planner.
+inline WorkloadShape inspect_workload(const smkov::Solver& s,
+                                      const IrRegistry* reg = &global_ir_registry()) {
+  detail::KernelFactorData tables;
+  return detail::inspect_workload(s, reg, tables);
+}
+
+}  // namespace gpu
+}  // namespace smkov
+
+#endif  // SMKOV_GPU_KERNEL_PACK_H

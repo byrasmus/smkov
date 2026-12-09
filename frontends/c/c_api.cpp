@@ -1,5 +1,16 @@
 #include "smkov/c_api.h"
 
+#include <smkov/cpu/builtin_kernels.h>
+#include <smkov/ir/lowering.h>
+#include <smkov/ir/rate_file.h>
+#include <smkov/jit/jit.h>
+#include <smkov/module/compiler_diagnostics.h>
+#include <smkov/module/ir_cache.h>
+#include <smkov/solve/native_block.h>
+#include <smkov/solve/solve.h>
+#include <smkov/solve/xgboost.h>
+#include <smkov/xgboost/json.h>
+
 #include <algorithm>
 #include <cstring>
 #include <exception>
@@ -8,17 +19,6 @@
 #include <string>
 #include <type_traits>
 #include <utility>
-
-#include <smkov/ir/ir.h>
-#include <smkov/jit/jit.h>
-#include <smkov/ir/rate_file.h>
-#include <smkov/cpu/builtin_kernels.h>
-#include <smkov/module/compiler_diagnostics.h>
-#include <smkov/module/ir_cache.h>
-#include <smkov/solve/native_block.h>
-#include <smkov/solve/xgboost.h>
-#include <smkov/solve/solve.h>
-#include <smkov/xgboost/json.h>
 
 SMKOV_DEFINE_BUILTIN_KERNELS()
 

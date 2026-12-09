@@ -4,14 +4,13 @@
 #define SMKOV_RUNTIME_IR_CACHE_H
 
 #include <smkov/jit/jit.h>
+#include <smkov/module/compiled_module_cache.h>
 
 #include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <smkov/module/compiled_module_cache.h>
 
 namespace smkov {
 namespace runtime {

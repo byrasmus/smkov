@@ -3,14 +3,14 @@
 #ifndef SMKOV_DETAIL_PLAN_GRID_H
 #define SMKOV_DETAIL_PLAN_GRID_H
 
+#include <smkov/base/error.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
-
-#include <smkov/base/error.h>
 
 namespace smkov {
 namespace plan {

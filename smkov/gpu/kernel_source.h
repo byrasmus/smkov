@@ -1,11 +1,11 @@
 // Generate one OpenCL kernel for the selected launch mode.
 
-#ifndef SMKOV_GPU_DETAIL_KERNEL_SOURCE_H
-#define SMKOV_GPU_DETAIL_KERNEL_SOURCE_H
+#ifndef SMKOV_GPU_KERNEL_SOURCE_H
+#define SMKOV_GPU_KERNEL_SOURCE_H
+
+#include <smkov/gpu/kernel_pack.h>
 
 #include <cstdio>
-
-#include <smkov/gpu/kernel_workload.h>
 
 namespace smkov {
 namespace gpu {
@@ -1891,4 +1891,22 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
 }  // namespace gpu
 }  // namespace smkov
 
-#endif  // SMKOV_GPU_DETAIL_KERNEL_SOURCE_H
+namespace smkov {
+namespace gpu {
+
+inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, bool emit_2d = false,
+                                              const IrRegistry* reg = &global_ir_registry()) {
+  return generate_opencl_kernel(s, emit_2d ? LaunchMode::Gpu2DCoop : LaunchMode::Gpu1D,
+                                Precision::Float64, reg);
+}
+
+// Register a host-specialized XGBoost row function pointer so the OpenCL GPU
+// backend recognizes its packed forest parameter block.
+inline void register_xgboost_fn(smkov::sm_row_fn fn) {
+  detail::register_xgboost_fn(fn);
+}
+
+}  // namespace gpu
+}  // namespace smkov
+
+#endif  // SMKOV_GPU_KERNEL_SOURCE_H

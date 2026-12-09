@@ -18,12 +18,12 @@
 #ifndef SMKOV_CORE_PLUGIN_H
 #define SMKOV_CORE_PLUGIN_H
 
+#include <smkov/base/fastmath.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
-
-#include <smkov/base/fastmath.h>
 
 namespace smkov {
 

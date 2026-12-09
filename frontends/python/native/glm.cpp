@@ -1,12 +1,12 @@
 // Translates the tuples of the Python layer to the smkov::glm engine.
 
 #include <smkov/glm/glm.h>
+#include <smkov/glm/opencl.h>
 
 #include <algorithm>
 #include <numeric>
 
 #include "python_support.h"
-#include <smkov/glm/opencl.h>
 
 namespace smkov_python {
 namespace {

@@ -3,9 +3,9 @@
 #ifndef SMKOV_DETAIL_MODEL_SOLVE_ENGINE_H
 #define SMKOV_DETAIL_MODEL_SOLVE_ENGINE_H
 
-#include <smkov/solve/row_groups.h>
 #include <smkov/module/thread_calibration.h>
 #include <smkov/solve/native.h>
+#include <smkov/solve/row_groups.h>
 #include <smkov/solve/types.h>
 
 namespace smkov {

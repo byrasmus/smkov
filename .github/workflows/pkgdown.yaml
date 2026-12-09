@@ -79,7 +79,7 @@ jobs:
               </a>
             </div>
             <p class="links">
-              Also see <a href="https://github.com/byrasmus/smkov/blob/main/examples/README.md">C and C++ quickstarts</a>,
+              Also see <a href="https://github.com/byrasmus/smkov/blob/main/frontends/cpp/examples/README.md">C and C++ quickstarts</a>,
               <a href="https://github.com/byrasmus/smkov/blob/main/docs/fitted-models.md">fitted model exchange</a>,
               and the <a href="https://github.com/byrasmus/smkov">GitHub repository</a>.
             </p>

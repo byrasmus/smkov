@@ -48,10 +48,10 @@ jobs:
 
           # HEAD is the PR test merge. Its first parent is the tested base.
           changed=$(git diff --name-only HEAD^1 HEAD -- \
-            frontends/python core/include compiler/include runtime/include abi \
+            frontends/python smkov frontends/c \
             frontends/r/R frontends/r/src frontends/r/inst/include \
             frontends/r/inst/examples/portable-rate.R frontends/r/DESCRIPTION \
-            frontends/r/NAMESPACE examples/fitted-rate examples/CMakeLists.txt \
+            frontends/r/NAMESPACE frontends/cpp/examples/fitted-rate frontends/cpp/examples/CMakeLists.txt \
             tests/integration/cross_language CMakeLists.txt LICENSE NOTICE \
             .github/actions/build-cache .github/workflows/python-check.yaml)
           if [[ -n "$changed" ]]; then
@@ -136,7 +136,7 @@ jobs:
           python -m pip install xgboost
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python tests/integration/cross_language/verify_fitted_rates.py \
-            --cpp "$RUNNER_TEMP/exchange-build/examples/smkov_project_rate" \
+            --cpp "$RUNNER_TEMP/exchange-build/smkov_project_rate" \
             --c "$RUNNER_TEMP/exchange-build/smkov_project_rate_c" --jobs 2
       - uses: actions/upload-artifact@v4
         if: steps.python.outputs.run == 'true' && github.event_name == 'workflow_dispatch'

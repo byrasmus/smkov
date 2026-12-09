@@ -3,13 +3,13 @@
 #ifndef SMKOV_ROW_MAJOR_H
 #define SMKOV_ROW_MAJOR_H
 
+#include <smkov/base/error.h>
+#include <smkov/base/parallel.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <utility>
 #include <vector>
-
-#include <smkov/base/error.h>
-#include <smkov/base/parallel.h>
 
 namespace smkov {
 

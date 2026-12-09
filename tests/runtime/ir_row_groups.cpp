@@ -1,10 +1,10 @@
 // Rows compiled from IR graphs that share a node of time, duration and person are put into one
 // group (runtime::group_rows), and the group gives the numbers of the rows evaluated apart.
 
+#include <smkov/cpu/solver.h>
 #include <smkov/jit/jit.h>
 #include <smkov/solve/native_block.h>
 #include <smkov/solve/row_groups.h>
-#include <smkov/cpu/solver.h>
 
 #include <cmath>
 #include <cstdio>

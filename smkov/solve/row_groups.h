@@ -9,13 +9,13 @@
 #ifndef SMKOV_RUNTIME_ROW_GROUPS_H
 #define SMKOV_RUNTIME_ROW_GROUPS_H
 
+#include <smkov/cpu/solver.h>
 #include <smkov/ir/emit_opencl.h>
-#include <smkov/ir/ir.h>
+#include <smkov/ir/lowering.h>
 #include <smkov/ir/opt.h>
 #include <smkov/jit/jit.h>
 #include <smkov/module/ir_cache.h>
 #include <smkov/solve/native_block.h>
-#include <smkov/cpu/solver.h>
 
 #include <algorithm>
 #include <cstddef>

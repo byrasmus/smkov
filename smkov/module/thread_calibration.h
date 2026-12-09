@@ -3,7 +3,9 @@
 #ifndef SMKOV_DETAIL_THREAD_CALIBRATION_H
 #define SMKOV_DETAIL_THREAD_CALIBRATION_H
 
+#include <smkov/base/md5.h>
 #include <smkov/base/parallel.h>
+#include <smkov/module/calibration.h>
 
 #include <algorithm>
 #include <array>
@@ -18,9 +20,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-
-#include <smkov/module/calibration.h>
-#include <smkov/base/md5.h>
 
 namespace smkov {
 namespace threading {

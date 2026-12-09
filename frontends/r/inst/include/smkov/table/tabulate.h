@@ -14,10 +14,9 @@
 #ifndef SMKOV_TABULATE_H
 #define SMKOV_TABULATE_H
 
-#include <smkov/table/tabulate_rows.h>
-
-#include <smkov/ir/active_grid.h>
+#include <smkov/ir/axes.h>
 #include <smkov/ir/table.h>
+#include <smkov/table/table.h>
 
 namespace smkov {
 namespace table {

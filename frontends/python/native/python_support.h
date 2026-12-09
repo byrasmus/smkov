@@ -5,6 +5,7 @@
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <smkov/base/error.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -13,8 +14,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <smkov/base/error.h>
 
 namespace smkov::model {
 struct Function;

@@ -3,8 +3,9 @@
 #ifndef SMKOV_DETAIL_PREPARED_PLAN_H
 #define SMKOV_DETAIL_PREPARED_PLAN_H
 
-#include <smkov/solve/batch.h>
 #include <smkov/base/error.h>
+#include <smkov/solve/answer.h>
+#include <smkov/solve/batch.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -12,8 +13,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <smkov/solve/answer.h>
 
 namespace smkov {
 namespace prepared {

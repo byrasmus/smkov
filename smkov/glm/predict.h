@@ -3,6 +3,9 @@
 #ifndef SMKOV_GLM_DETAIL_GLM_PREDICT_H
 #define SMKOV_GLM_DETAIL_GLM_PREDICT_H
 
+#include <smkov/glm/irls_sweep.h>
+#include <smkov/glm/linalg.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -10,9 +13,6 @@
 #include <cstring>
 #include <limits>
 #include <vector>
-
-#include <smkov/glm/irls_sweep.h>
-#include <smkov/glm/vector.h>
 
 namespace smkov {
 namespace glm {

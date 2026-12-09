@@ -20,8 +20,8 @@ probabilities, cashflows, and present values in all four interfaces.
 |---|---|---|---|
 | Python / JACT | [Python quickstart](frontends/python/README.md) | [portfolio.py](frontends/python/examples/portfolio.py) | [Python](frontends/python/src/smkov/agents/smkov-python/SKILL.md) |
 | R | [R quickstart](frontends/r/README.md) | [portfolio.R](frontends/r/inst/examples/portfolio.R) | [R](frontends/r/inst/agents/smkov/SKILL.md) |
-| C++ | [C++ quickstart](examples/README.md#c-quickstart) | [portfolio.cpp](examples/portfolio.cpp) | [C++](core/agents/smkov-cpp/SKILL.md) |
-| C | [C ABI quickstart](examples/README.md#c-abi) | [portfolio.c](examples/portfolio.c) | [C](abi/agents/smkov-c/SKILL.md) |
+| C++ | [C++ quickstart](frontends/cpp/examples/README.md#c-quickstart) | [portfolio.cpp](frontends/cpp/examples/portfolio.cpp) | [C++](frontends/cpp/SKILL.md) |
+| C | [C ABI quickstart](frontends/cpp/examples/README.md#c-abi) | [portfolio.c](frontends/c/examples/portfolio.c) | [C](frontends/c/SKILL.md) |
 
 The [fitted mortality example](docs/fitted-models.md#project-one-fit-in-every-frontend)
 trains a GLM or neural network in Python or R and checks the same saved model
@@ -31,7 +31,7 @@ in every frontend. See the [cross-language checks](tests/integration/cross_langu
 
 - **Fit rates.** Fit a Poisson GLM with a log-exposure offset to estimate
   event rates per unit time. Use [Python](frontends/python/README.md#from-data-to-a-projection),
-  [R](frontends/r/vignettes/from-data.Rmd), or the [C++ GLM API](core/include/smkov/glm.h).
+  [R](frontends/r/vignettes/from-data.Rmd), or the [C++ GLM API](smkov/glm/glm.h).
   Share compatible GLMs, networks, and XGBoost boosters through
   [fitted model files](docs/fitted-models.md).
 - **Project a population.** A semi-Markov model can let recovery depend on
@@ -44,7 +44,7 @@ in every frontend. See the [cross-language checks](tests/integration/cross_langu
 
 ## Fit a rate and project
 
-Start with the Python or R example below. The [native C++ GLM API](core/include/smkov/glm.h)
+Start with the Python or R example below. The [native C++ GLM API](smkov/glm/glm.h)
 accepts a design matrix and exposure offsets.
 
 Fit a disability onset rate from simulated event counts and person-years at risk. In the projection, attained age is starting age plus elapsed time `t`, and `d` is time since entering the current state.
@@ -195,7 +195,7 @@ print(result.cashflows["present_value"])
 For the member starting at age 55, the fitted model gives a 7.1% probability
 of being disabled at year five.
 
-[Read real-world input requirements](frontends/r/vignettes/from-data.Rmd#prepare-your-own-transition-data) · [Run the same supplied-rate example in R, Python, C, or C++](examples/README.md)
+[Read real-world input requirements](frontends/r/vignettes/from-data.Rmd#prepare-your-own-transition-data) · [Run the same supplied-rate example in R, Python, C, or C++](frontends/cpp/examples/README.md)
 
 ## CPU and GPU
 
@@ -210,7 +210,7 @@ with automatic CPU fallback and an option to require the GPU.
 For large portfolios, request only the outputs you need. See the
 [Python execution guide](frontends/python/README.md#compiled-kernels-and-gpus),
 [R performance guide](frontends/r/vignettes/performance.Rmd), and
-[native OpenCL example](examples/README.md#opencl-and-verification).
+[native OpenCL example](frontends/cpp/examples/README.md#opencl-and-verification).
 
 ## Performance at a glance
 
@@ -230,7 +230,7 @@ The live notebook measures the installed release and checks numerical agreement.
 | Run a portfolio in your language | [Shared examples](#choose-your-interface) |
 | Project JACT models or fit rates from Python | [smkov for Python](frontends/python/README.md) |
 | Exchange fitted rates across frontends | [Fitted model exchange](docs/fitted-models.md) |
-| Use or extend the native engine | [C and C++ quickstart](examples/README.md) · [Architecture](docs/architecture.md) |
+| Use or extend the native engine | [C and C++ quickstart](frontends/cpp/examples/README.md) · [Architecture](docs/architecture.md) |
 | Fit counts and exposure, map predictors, or use existing rates | [From transition data to projections](frontends/r/vignettes/from-data.Rmd) |
 | Define starting states, durations, and per-person horizons | [Getting started in R](frontends/r/vignettes/smkov.Rmd) |
 | Export tables, group cashflows, or compare discount curves | [Cashflows and views](frontends/r/vignettes/valuation.Rmd) |

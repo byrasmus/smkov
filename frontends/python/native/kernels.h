@@ -3,11 +3,12 @@
 #ifndef SMKOV_PYTHON_KERNELS_H
 #define SMKOV_PYTHON_KERNELS_H
 
+#include <smkov/module/module_runtime.h>
+
 #include <memory>
 #include <string>
 
 #include "python_support.h"
-#include <smkov/module/module_runtime.h>
 
 namespace smkov_python {
 

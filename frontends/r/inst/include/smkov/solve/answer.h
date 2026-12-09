@@ -26,7 +26,9 @@
 
 #include <smkov/base/error.h>
 #include <smkov/cpu/solver.h>
+#include <smkov/solve/batch.h>
 #include <smkov/table/tabulate.h>
+#include <smkov/xgboost/leaf_cache.h>
 
 #include <algorithm>
 #include <cmath>
@@ -38,9 +40,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#include <smkov/solve/batch.h>
-#include <smkov/xgboost/leaf_cache.h>
 
 namespace smkov {
 namespace answer {

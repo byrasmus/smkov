@@ -16,6 +16,12 @@
 #include <smkov/base/error.h>
 #include <smkov/cpu/kernel.h>
 #include <smkov/cpu/plugin.h>
+#include <smkov/module/calibration.h>
+#include <smkov/module/compiled_module_cache.h>
+#include <smkov/module/compiler_diagnostics.h>
+#include <smkov/module/ir_cache.h>
+#include <smkov/module/module_artifacts.h>
+#include <smkov/module/shared_library.h>
 
 #include <atomic>
 #include <chrono>
@@ -33,14 +39,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#include <smkov/module/compiled_module_cache.h>
-#include <smkov/module/compiler_diagnostics.h>
-#include <smkov/module/calibration_io.h>
-#include <smkov/module/ir_cache.h>
-#include <smkov/module/module_artifacts.h>
-#include <smkov/module/module_paths.h>
-#include <smkov/module/shared_library.h>
 
 namespace smkov {
 namespace runtime {

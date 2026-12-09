@@ -1,3 +1,8 @@
+#include <smkov/ir/rate_file.h>
+#include <smkov/solve/solve.h>
+#include <smkov/solve/xgboost.h>
+#include <smkov/xgboost/json.h>
+
 #include <clocale>
 #include <cstdio>
 #include <exception>
@@ -7,10 +12,6 @@
 #include <vector>
 
 #include "fixture.h"
-#include <smkov/ir/rate_file.h>
-#include <smkov/solve/xgboost.h>
-#include <smkov/solve/solve.h>
-#include <smkov/xgboost/json.h>
 
 int main(int argc, char** argv) {
   namespace model = smkov::model;

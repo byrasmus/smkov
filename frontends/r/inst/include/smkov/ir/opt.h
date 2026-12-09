@@ -13,6 +13,9 @@
 #ifndef SMKOV_IR_OPT_H
 #define SMKOV_IR_OPT_H
 
+#include <smkov/ir/lowering.h>
+#include <smkov/ir/r_ops.h>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -20,9 +23,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <smkov/ir/ir.h>
-#include <smkov/ir/r_ops.h>
 
 namespace smkov {
 namespace ir {

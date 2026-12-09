@@ -1,12 +1,12 @@
 // R binding of the native XGBoost model reader and forest evaluator.
 
 #include <Rcpp.h>
+#include <smkov/xgboost/codegen.h>
+#include <smkov/xgboost/json.h>
 
 #include <string>
 #include <vector>
 
-#include "../inst/include/smkov/xgboost_forest.h"
-#include "../inst/include/smkov/xgboost_json.h"
 #include "../inst/include/smkov_plugin.h"
 #include "r_errors.h"
 

@@ -1,11 +1,11 @@
 // Tables of IR functions within one solve: what they share and how constants are applied.
+#include <smkov/solve/solve.h>
+
 #include <cmath>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
 #include <vector>
-
-#include <smkov/solve/solve.h>
 
 namespace {
 

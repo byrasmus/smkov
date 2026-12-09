@@ -1,4 +1,5 @@
 #include <smkov/ir/rate_file.h>
+#include <smkov/ir/rate_network.h>
 
 #include <cmath>
 #include <cstdio>
@@ -6,8 +7,6 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-#include <smkov/ir/rate_network.h>
 
 namespace {
 

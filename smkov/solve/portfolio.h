@@ -8,6 +8,7 @@
 #define SMKOV_DETAIL_MODEL_SOLVE_PORTFOLIO_H
 
 #include <smkov/model/portfolio.h>
+#include <smkov/solve/engine.h>
 
 #include <algorithm>
 #include <limits>
@@ -16,8 +17,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <smkov/solve/engine.h>
 
 namespace smkov {
 namespace model {

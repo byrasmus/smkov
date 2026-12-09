@@ -9,25 +9,25 @@
 //   cmake --build build && ctest --test-dir build
 
 #include <smkov/cpu/aggregate.h>
-#include <smkov/solve/answer.h>
-#include <smkov/solve/batch.h>
-#include <smkov/gpu/planner.h>
-#include <smkov/gpu/gpu_runner.h>
-#include <smkov/ir/ir.h>
 #include <smkov/cpu/kernel.h>
+#include <smkov/gpu/gpu.h>
+#include <smkov/gpu/planner.h>
+#include <smkov/ir/cpp_split.h>
+#include <smkov/ir/lowering.h>
 #include <smkov/model/model.h>
 #include <smkov/model/plan.h>
 #include <smkov/module/calibration.h>
 #include <smkov/module/compiled_module_cache.h>
 #include <smkov/module/compiler_diagnostics.h>
-#include <smkov/ir/cpp_split.h>
 #include <smkov/module/header_dependencies.h>
 #include <smkov/module/ir_cache.h>
 #include <smkov/module/module_artifacts.h>
 #include <smkov/module/module_runtime.h>
 #include <smkov/module/module_source.h>
-#include <smkov/solve/native_block.h>
 #include <smkov/module/thread_calibration.h>
+#include <smkov/solve/answer.h>
+#include <smkov/solve/batch.h>
+#include <smkov/solve/native_block.h>
 #include <smkov/table/tabulate.h>
 #include <smkov/xgboost/codegen.h>
 

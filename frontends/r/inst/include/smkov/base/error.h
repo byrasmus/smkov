@@ -3,10 +3,11 @@
 // Every message is complete, so a binding passes it on unchanged (as an R
 // error, a Python exception, ...). No language runtime is included.
 
-#ifndef SMKOV_ERROR_H
-#define SMKOV_ERROR_H
+#ifndef SMKOV_BASE_ERROR_H
+#define SMKOV_BASE_ERROR_H
 
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <stdexcept>
 
@@ -33,4 +34,18 @@ inline void fail(const char* fmt, ...) {
 
 }  // namespace smkov
 
-#endif  // SMKOV_ERROR_H
+namespace smkov {
+namespace detail {
+
+inline std::size_t checked_size_product(std::size_t a, std::size_t b, std::size_t limit,
+                                        const char* message) {
+  if (a != 0 && b > limit / a) {
+    fail("%s", message);
+  }
+  return a * b;
+}
+
+}  // namespace detail
+}  // namespace smkov
+
+#endif  // SMKOV_BASE_ERROR_H

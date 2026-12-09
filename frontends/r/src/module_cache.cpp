@@ -1,6 +1,13 @@
 // Adapt R file metadata and removal to the core module cache policy.
 
 #include <Rcpp.h>
+#include <smkov/ir/cpp_split.h>
+#include <smkov/module/compiled_module_cache.h>
+#include <smkov/module/compiler_diagnostics.h>
+#include <smkov/module/header_dependencies.h>
+#include <smkov/module/module_runtime.h>
+#include <smkov/module/module_source.h>
+#include <smkov/module/shared_library.h>
 
 #include <cstddef>
 #include <filesystem>
@@ -10,13 +17,6 @@
 #include <utility>
 #include <vector>
 
-#include "../inst/include/smkov/runtime/compiled_module_cache.h"
-#include "../inst/include/smkov/runtime/compiler_diagnostics.h"
-#include "../inst/include/smkov/runtime/cpp_split.h"
-#include "../inst/include/smkov/runtime/header_dependencies.h"
-#include "../inst/include/smkov/runtime/module_runtime.h"
-#include "../inst/include/smkov/runtime/module_source.h"
-#include "../inst/include/smkov/runtime/shared_library.h"
 #include "owned_external_pointer.h"
 #include "r_errors.h"
 

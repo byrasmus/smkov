@@ -26,14 +26,13 @@ optional C ABI shared library.
 
 | Path | Role |
 |---|---|
-| `core/` | C++17 numerics, solvers, model planning and buffer layouts. |
-| `compiler/` | IR, validation, optimization, lowering and CPU/OpenCL code generation. |
-| `runtime/` | Solve orchestration, caching, loading, execution and device selection. |
-| `abi/` | Optional versioned C ABI library. |
-| `frontends/r/` | Standalone CRAN package with R APIs, thin native adapters and package tests. |
+| `smkov/` | Header-only C++17 engine organized in flat topic folders (`base/`, `model/`, `cpu/`, `ir/`, `jit/`, `module/`, `table/`, `xgboost/`, `gpu/`, `glm/`, `solve/`) plus the `smkov/smkov.h` umbrella header and `smkov` CMake target. |
+| `frontends/c/` | Optional versioned C ABI shared library (`smkov_c`, `<smkov/c_api.h>`), C examples, and C agent skill. |
+| `frontends/cpp/` | C++ quickstarts, standalone examples, engine README, and C++ agent skill. |
+| `frontends/r/` | Standalone CRAN package with R APIs, thin native adapters, and package tests. |
 | `frontends/python/` | Python package that runs JAX multi-state models on the engine, with its extension module and tests. |
-| `tests/`, `examples/` | Native contract tests, integration checks and C/C++ quickstarts. |
-| `benchmarks/` | Runner, scenarios and evidence for the README benchmark. |
+| `tests/` | Native contract tests, layer checks, cross-language integration checks, and documentation rendering. |
+| `benchmarks/` | Runner, scenarios, and evidence for the README benchmark. |
 | `docs/` | Public mathematical method ([`docs/method.md`](docs/method.md)) and architecture ([`docs/architecture.md`](docs/architecture.md)). |
 
 The R package owns the R API, `data.frame` and S3 types, plotting, and
@@ -48,9 +47,9 @@ source archive and test the installed wheel against reference results.
 The [release guide](docs/releasing.md#python-distribution) gives the commands.
 Each interface has an [agent skill and shared example](README.md#choose-your-interface).
 
-The R package ships a byte-identical merge of the native headers under
+The R package ships a byte-identical copy of `smkov/` under
 `frontends/r/inst/include/smkov/` for CRAN source builds. Edit each header
-in its owning layer. Synchronize the mirror after every header change.
+under `smkov/`. Synchronize the mirror after every header change.
 
 ```sh
 Rscript frontends/r/tools/sync-core.R
@@ -244,10 +243,12 @@ the fused kernel.
     templates (`follows<s>`, like `std::is_same_v`) are `snake_case`.
   - In GPU code, prefix memory spaces to prevent host/device confusion:
     `d_` (device), `h_` (pinned host), `s_` (shared/local), `*_kernel` (kernels).
-- **Modularity & zero-overhead header splitting:**
-  - Aim for public headers of about 500 lines or fewer. Longer headers are
-    acceptable when they keep related public declarations together. Split
-    large private implementations into inline headers under `detail/`.
+- **Modularity & zero-overhead header layout:**
+  - Organize engine headers at most two levels deep under `smkov/<topic>/<file>.h`
+    with one cohesive concept per file (no `include/` or `detail/` subdirectories,
+    no facade wrappers, and no arbitrary line limit).
+  - Use `<smkov/<topic>/<file>.h>` angle-bracket includes and respect the acyclic
+    topic dependency order enforced by `tests/release/check-layers.R`.
   - Never split a hot SIMD/GPU inner loop across separate `.cpp` translation
     units if it breaks `SM_INLINE` or introduces call overhead.
 - **Hot-path performance & safety:**

@@ -3,6 +3,7 @@
 #ifndef SMKOV_GPU_DETAIL_BINARY_CACHE_H
 #define SMKOV_GPU_DETAIL_BINARY_CACHE_H
 
+#include <smkov/gpu/opencl_loader.h>
 #include <smkov/module/compiled_module_cache.h>
 
 #include <chrono>
@@ -16,8 +17,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <smkov/gpu/opencl_loader.h>
 
 namespace smkov {
 namespace gpu {

@@ -7,6 +7,13 @@
 // step lives in the shared engine.
 
 #include <Rcpp.h>
+#include <smkov/cpu/solver.h>
+#include <smkov/gpu/gpu.h>
+#include <smkov/solve/answer.h>
+#include <smkov/solve/batch.h>
+#include <smkov/solve/prepared_plan.h>
+#include <smkov/solve/row_groups.h>
+#include <smkov/table/tabulate.h>
 
 #include <algorithm>
 #include <cmath>
@@ -18,13 +25,6 @@
 #include <string>
 #include <vector>
 
-#include "../inst/include/smkov/answer.h"
-#include "../inst/include/smkov/batch.h"
-#include "../inst/include/smkov/gpu.h"
-#include "../inst/include/smkov/runtime/prepared_plan.h"
-#include "../inst/include/smkov/runtime/row_groups.h"
-#include "../inst/include/smkov/solver.h"
-#include "../inst/include/smkov/tabulate.h"
 #include "../inst/include/smkov_plugin.h"
 #include "owned_external_pointer.h"
 #include "r_batch_inputs.h"

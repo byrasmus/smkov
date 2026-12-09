@@ -3,10 +3,12 @@
 #ifndef SMKOV_DETAIL_MODEL_SOLVE_NATIVE_H
 #define SMKOV_DETAIL_MODEL_SOLVE_NATIVE_H
 
-#include <smkov/solve/batch.h>
 #include <smkov/base/error.h>
 #include <smkov/cpu/plugin.h>
 #include <smkov/cpu/solver.h>
+#include <smkov/solve/batch.h>
+#include <smkov/solve/native_block.h>
+#include <smkov/solve/types.h>
 #include <smkov/table/tabulate.h>
 
 #include <algorithm>
@@ -18,9 +20,6 @@
 #include <memory>
 #include <utility>
 #include <vector>
-
-#include <smkov/solve/native_block.h>
-#include <smkov/solve/types.h>
 
 namespace smkov {
 namespace model {

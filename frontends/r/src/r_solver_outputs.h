@@ -2,13 +2,12 @@
 #define SMKOV_R_SOLVER_OUTPUTS_H
 
 #include <Rcpp.h>
+#include <smkov/cpu/solver.h>
+#include <smkov/model/plan.h>
+#include <smkov/table/tabulate.h>
 
 #include <cstddef>
 #include <vector>
-
-#include "../inst/include/smkov/plan.h"
-#include "../inst/include/smkov/solver.h"
-#include "../inst/include/smkov/tabulate.h"
 
 namespace smkov_r {
 

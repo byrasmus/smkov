@@ -10,9 +10,9 @@
 // cashflows) in GPU 1D (coalesced SoA), GPU 2D Cooperative, VRAM-chunked,
 // and transparent CPU-fallback modes, plus cross-vendor auto-planner tests.
 
-#include <smkov/gpu/gpu.h>
-#include <smkov/glm/opencl.h>
 #include <smkov/cpu/solver.h>
+#include <smkov/glm/opencl.h>
+#include <smkov/gpu/gpu.h>
 
 #include <algorithm>
 #include <cmath>

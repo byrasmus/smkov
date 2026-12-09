@@ -1,18 +1,21 @@
 // The high-level C++ model, solve request, and result types.
 
-#ifndef SMKOV_DETAIL_MODEL_SOLVE_TYPES_H
-#define SMKOV_DETAIL_MODEL_SOLVE_TYPES_H
+#ifndef SMKOV_SOLVE_TYPES_H
+#define SMKOV_SOLVE_TYPES_H
 
-#include <smkov/solve/batch.h>
 #include <smkov/base/error.h>
-#include <smkov/ir/ir.h>
-#include <smkov/model/model.h>
 #include <smkov/base/parallel.h>
-#include <smkov/model/plan.h>
 #include <smkov/cpu/plugin.h>
 #include <smkov/cpu/solver.h>
+#include <smkov/ir/lowering.h>
+#include <smkov/model/model.h>
+#include <smkov/model/plan.h>
+#include <smkov/solve/batch.h>
+#include <smkov/solve/ir_function.h>
+#include <smkov/solve/native_block.h>
 
 #include <cmath>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -24,8 +27,35 @@
 #include <variant>
 #include <vector>
 
-#include <smkov/solve/native_block.h>
-#include <smkov/solve/ir_function.h>
+namespace smkov {
+namespace report {
+
+enum class Status { Ready, Limited, Unknown };
+
+struct Classification {
+  Status status;
+  std::size_t first_limitation;
+};
+
+// Bindings supply facts about each leaf. They own the wording and shape of
+// the result and any diagnostics specific to their host language.
+template <class ReadStatus>
+inline Classification classify(bool all_fused, std::size_t count, ReadStatus read_status) {
+  Status overall = all_fused ? Status::Ready : Status::Limited;
+  for (std::size_t leaf = 0; leaf < count; ++leaf) {
+    const Status status = read_status(leaf);
+    if (status == Status::Limited) {
+      return {status, leaf};
+    }
+    if (status == Status::Unknown && overall == Status::Ready) {
+      overall = status;
+    }
+  }
+  return {overall, count};
+}
+
+}  // namespace report
+}  // namespace smkov
 
 namespace smkov {
 namespace model {
@@ -342,4 +372,4 @@ struct Result {
 }  // namespace model
 }  // namespace smkov
 
-#endif  // SMKOV_DETAIL_MODEL_SOLVE_TYPES_H
+#endif  // SMKOV_SOLVE_TYPES_H

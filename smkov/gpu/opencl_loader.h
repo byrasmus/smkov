@@ -8,6 +8,8 @@
 #ifndef SMKOV_GPU_OPENCL_LOADER_H
 #define SMKOV_GPU_OPENCL_LOADER_H
 
+#include <smkov/module/shared_library.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,8 +17,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <smkov/module/shared_library.h>
 
 namespace smkov {
 namespace gpu {

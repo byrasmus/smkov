@@ -4,6 +4,7 @@
 #ifndef SMKOV_RUNTIME_COMPILER_DIAGNOSTICS_H
 #define SMKOV_RUNTIME_COMPILER_DIAGNOSTICS_H
 
+#include <smkov/base/md5.h>
 #include <smkov/cpu/plugin.h>
 
 #include <algorithm>
@@ -13,8 +14,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <smkov/base/md5.h>
 
 namespace smkov {
 namespace runtime {

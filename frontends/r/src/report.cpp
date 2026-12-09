@@ -1,8 +1,7 @@
 // Convert binding observations into a shared engine report classification.
 
 #include <Rcpp.h>
-
-#include "../inst/include/smkov/runtime/report_classification.h"
+#include <smkov/solve/types.h>
 
 // [[Rcpp::export(.sm_report_classify, rng = false)]]
 Rcpp::List sm_report_classify(bool all_fused, Rcpp::LogicalVector limitations) {

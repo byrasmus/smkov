@@ -8,6 +8,11 @@
 #ifndef SMKOV_DETAIL_GLM_FAMILY_H
 #define SMKOV_DETAIL_GLM_FAMILY_H
 
+#include <smkov/base/error.h>
+#include <smkov/base/fastmath.h>
+#include <smkov/base/parallel.h>
+#include <smkov/base/simd.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -17,11 +22,6 @@
 #include <limits>
 #include <string>
 #include <string_view>
-
-#include <smkov/base/error.h>
-#include <smkov/base/fastmath.h>
-#include <smkov/base/parallel.h>
-#include <smkov/base/simd.h>
 
 namespace smkov {
 namespace glm {

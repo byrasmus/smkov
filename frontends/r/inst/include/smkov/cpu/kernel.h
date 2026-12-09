@@ -20,10 +20,10 @@
 #ifndef SMKOV_KERNEL_H
 #define SMKOV_KERNEL_H
 
+#include <smkov/base/fastmath.h>
+
 #include <cstddef>
 #include <cstring>
-
-#include <smkov/base/fastmath.h>
 
 // ---- the kernel interface (plain C layout) ----------------------------------
 

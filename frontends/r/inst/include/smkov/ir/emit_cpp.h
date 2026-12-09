@@ -3,9 +3,9 @@
 #ifndef SMKOV_DETAIL_IR_CPP_EMIT_H
 #define SMKOV_DETAIL_IR_CPP_EMIT_H
 
-#include <functional>
-
 #include <smkov/ir/axes.h>
+
+#include <functional>
 
 namespace smkov {
 namespace ir {

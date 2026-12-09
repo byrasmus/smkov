@@ -3,13 +3,13 @@
 #ifndef SMKOV_GPU_MODEL_H
 #define SMKOV_GPU_MODEL_H
 
+#include <smkov/gpu/gpu.h>
+#include <smkov/solve/solve.h>
+
 #include <map>
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <smkov/gpu/gpu.h>
-#include <smkov/solve/solve.h>
 
 namespace smkov {
 namespace gpu {

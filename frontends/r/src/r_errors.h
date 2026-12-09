@@ -2,11 +2,10 @@
 #define SMKOV_R_ERRORS_H
 
 #include <Rcpp.h>
+#include <smkov/base/error.h>
 
 #include <new>
 #include <string>
-
-#include "../inst/include/smkov/error.h"
 
 // Run engine code and raise its errors as R errors. A user error from the
 // engine keeps its own message. An allocation failure raises `out_of_memory`,

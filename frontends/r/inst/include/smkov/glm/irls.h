@@ -4,9 +4,8 @@
 #ifndef SMKOV_GLM_DETAIL_GLM_IRLS_SOLVER_H
 #define SMKOV_GLM_DETAIL_GLM_IRLS_SOLVER_H
 
-#include <smkov/glm/contrast_bridge.h>
+#include <smkov/glm/factor_gram.h>
 #include <smkov/glm/irls_sweep.h>
-#include <smkov/glm/tsqr.h>
 
 namespace smkov {
 namespace glm {

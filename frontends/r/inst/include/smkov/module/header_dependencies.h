@@ -4,6 +4,7 @@
 #define SMKOV_DETAIL_HEADER_DEPENDENCIES_H
 
 #include <smkov/base/error.h>
+#include <smkov/base/md5.h>
 
 #include <algorithm>
 #include <array>
@@ -15,8 +16,6 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
-#include <smkov/base/md5.h>
 
 namespace smkov {
 namespace cache {

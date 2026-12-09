@@ -13,7 +13,7 @@ prior art behind the method.
 The projection takes the intensities $\mu_{ij}(t, d; x)$ as given. They can come
 from rate tables, functions or any fitted model. This section describes the
 generalized linear models fitted by the shared engine
-([`smkov/glm.h`](../core/include/smkov/glm.h), `sm_glm()` in R); see the
+([`smkov/glm/glm.h`](../smkov/glm/glm.h), `sm_glm()` in R); see the
 [worked R example](../frontends/r/vignettes/from-data.Rmd).
 
 ### Events and exposure

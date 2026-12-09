@@ -3,6 +3,9 @@
 #ifndef SMKOV_DETAIL_MODEL_TOPOLOGY_H
 #define SMKOV_DETAIL_MODEL_TOPOLOGY_H
 
+#include <smkov/base/error.h>
+#include <smkov/model/plan.h>
+
 #include <algorithm>
 #include <map>
 #include <numeric>
@@ -12,10 +15,6 @@
 #include <utility>
 #include <variant>
 #include <vector>
-
-#include <smkov/base/error.h>
-#include <smkov/model/plan.h>
-#include <smkov/model/cashflow_kind.h>
 
 namespace smkov {
 namespace model {

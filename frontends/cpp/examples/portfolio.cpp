@@ -1,3 +1,5 @@
+#include <smkov/solve/solve.h>
+
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -5,8 +7,6 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
-
-#include <smkov/solve/solve.h>
 
 namespace model = smkov::model;
 

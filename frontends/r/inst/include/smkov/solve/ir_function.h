@@ -4,8 +4,9 @@
 #define SMKOV_DETAIL_MODEL_IR_FUNCTION_H
 
 #include <smkov/base/error.h>
-#include <smkov/ir/ir.h>
+#include <smkov/ir/lowering.h>
 #include <smkov/ir/opt.h>
+#include <smkov/module/ir_cache.h>
 
 #include <algorithm>
 #include <cmath>
@@ -17,8 +18,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <smkov/module/ir_cache.h>
 
 namespace smkov {
 namespace model {
