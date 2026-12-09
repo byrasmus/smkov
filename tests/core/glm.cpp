@@ -1770,6 +1770,238 @@ void test_streaming_interaction_prediction() {
   check(threw_bad_w, "streaming kInteraction rejects n_cols mismatch");
 }
 
+void test_extreme_scales_fractional_poisson_and_rank_polishing() {
+  using namespace smkov::glm;
+
+  // 1. Extreme predictor scaling (1e55, 1e180, 1e-180) must be scale-invariant
+  //    without reparameterisation: full rank, exact coef scaling, deviance, and SE.
+  {
+    const std::size_t n = 200;
+    Rng rng;
+    std::vector<double> u(n);
+    std::vector<double> pred(n);
+    std::vector<double> y(n);
+    std::vector<double> y_half(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const double lv = 5e4 + (15e5 - 5e4) * static_cast<double>(i) / static_cast<double>(n - 1);
+      const double lv9 = std::pow(lv, 9.0);
+      u[i] = lv9 * 1e-55;
+      pred[i] = -1.0 + 2.0 * rng.uniform();
+      const double mu = std::exp(0.5 + 0.4 * pred[i]);
+      y[i] = std::floor(mu + 2.0 * rng.uniform());
+      y_half[i] = y[i] * 0.5;
+    }
+
+    auto make_dm = [&](const std::vector<double>& col1) {
+      DesignMatrix dm;
+      dm.n_rows = n;
+      dm.n_cols = 3;
+      dm.n_terms = 2;
+      dm.has_intercept = true;
+      dm.intercept_col = 0;
+      DesignBlock b0;
+      b0.kind = BlockKind::kIntercept;
+      b0.col_offset = 0;
+      b0.n_cols = 1;
+      DesignBlock b1;
+      b1.kind = BlockKind::kDense;
+      b1.col_offset = 1;
+      b1.n_cols = 2;
+      b1.term_index = 1;
+      b1.num_cols = {col1.data(), pred.data()};
+      dm.blocks = {b0, b1};
+      return dm;
+    };
+
+    FamilySpec pois;
+    pois.family = FamilyKind::kPoisson;
+    pois.link = LinkKind::kLog;
+    FitOptions opt;
+    opt.threads = 2;
+    opt.keep_fitted = true;
+    opt.compute_aic = true;
+
+    const DesignMatrix dm_unit = make_dm(u);
+    const FitResult ref = fit_glm(dm_unit, y.data(), nullptr, nullptr, pois, opt);
+    check(ref.converged && ref.rank == 3, "unit-scale Poisson reference converges with rank 3");
+    std::vector<double> ref_fit(n);
+    std::vector<double> ref_se(n);
+    predict_glm(dm_unit, ref.coefficients.data(), nullptr, pois, false, ref.r_mat.data(),
+                ref.pivot.data(), ref.rank, ref.dispersion, 1, ref_fit.data(), ref_se.data());
+
+    for (double scale : {1e55, 1e180, 1e-180}) {
+      std::vector<double> x_ext(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        x_ext[i] = u[i] * scale;
+      }
+      const DesignMatrix dm_ext = make_dm(x_ext);
+      const FitResult got = fit_glm(dm_ext, y.data(), nullptr, nullptr, pois, opt);
+      check(got.converged && got.rank == 3, "extreme-scale Poisson keeps full rank 3");
+      check(near(got.coefficients[0], ref.coefficients[0], 1e-11),
+            "extreme-scale intercept matches unit-scale reference");
+      check(near(got.coefficients[1] * scale, ref.coefficients[1], 1e-10),
+            "extreme-scale slope scales inversely with column scale");
+      check(near(got.coefficients[2], ref.coefficients[2], 1e-11),
+            "extreme-scale companion predictor matches reference (not dropped as NA)");
+      check(near(got.deviance, ref.deviance, 1e-11), "extreme-scale deviance matches reference");
+      check(near(got.aic, ref.aic, 1e-11), "extreme-scale AIC matches reference");
+
+      std::vector<double> got_fit(n);
+      std::vector<double> got_se(n);
+      predict_glm(dm_ext, got.coefficients.data(), nullptr, pois, false, got.r_mat.data(),
+                  got.pivot.data(), got.rank, got.dispersion, 1, got_fit.data(), got_se.data());
+      for (std::size_t i = 0; i < n; ++i) {
+        check(near(got_fit[i], ref_fit[i], 1e-10) && near(got_se[i], ref_se[i], 1e-9),
+              "extreme-scale predictions and SE match unit-scale reference");
+      }
+    }
+
+    // 2. Fractional Poisson response: exact deviance halving, intercept shift -log(2),
+    //    and AIC == +Inf (matching stats::poisson()$aic) for both keep_fitted modes.
+    std::vector<double> x_pow9(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      x_pow9[i] = u[i] * 1e55;
+    }
+    const DesignMatrix dm_pow9 = make_dm(x_pow9);
+    for (bool keep_f : {false, true}) {
+      FitOptions fopt = opt;
+      fopt.keep_fitted = keep_f;
+      const FitResult frac = fit_glm(dm_pow9, y_half.data(), nullptr, nullptr, pois, fopt);
+      check(frac.converged && frac.rank == 3, "fractional Poisson converges with full rank 3");
+      check(near(frac.coefficients[0], ref.coefficients[0] - std::log(2.0), 1e-10),
+            "fractional Poisson intercept shifts by -log(2)");
+      check(near(frac.coefficients[1] * 1e55, ref.coefficients[1], 1e-10),
+            "fractional Poisson extreme slope matches");
+      check(near(frac.coefficients[2], ref.coefficients[2], 1e-10),
+            "fractional Poisson companion slope matches");
+      check(near(frac.deviance, ref.deviance * 0.5, 1e-10),
+            "fractional Poisson deviance halves exactly");
+      check(std::isinf(frac.aic) && frac.aic > 0.0,
+            "fractional Poisson AIC is +Inf matching stats::poisson()");
+    }
+  }
+
+  // 3. Ill-conditioned polynomial + factor interactions + empty=0 + duplicate=age:
+  //    exact left-to-right aliasing (age kept, empty & duplicate NaN), no deviance blow-up,
+  //    and exact parity with the reduced full-rank design across multiple seeds.
+  {
+    const std::size_t n = 600;
+    FamilySpec pois;
+    pois.family = FamilyKind::kPoisson;
+    pois.link = LinkKind::kLog;
+    FitOptions opt;
+    opt.threads = 2;
+    opt.compress = CompressMode::kOff;
+
+    for (std::uint64_t seed : {11ULL, 22ULL, 33ULL, 44ULL}) {
+      Rng rng;
+      rng.state = seed;
+      std::vector<double> age(n);
+      std::vector<double> age2(n);
+      std::vector<double> age3(n);
+      std::vector<double> empty(n, 0.0);
+      std::vector<double> dup(n);
+      std::vector<std::int32_t> grp(n);
+      std::vector<double> y(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        age[i] = 20.0 + 55.0 * rng.uniform();
+        age2[i] = age[i] * age[i];
+        age3[i] = age2[i] * age[i];
+        dup[i] = age[i];
+        grp[i] = 1 + static_cast<std::int32_t>(i % 5);
+        const double lam = std::exp(-0.5 + 0.01 * age[i]);
+        y[i] = std::floor(lam + 2.0 * rng.uniform());
+      }
+
+      auto build_dm = [&](bool with_deficiency) {
+        DesignMatrix dm;
+        dm.n_rows = n;
+        dm.has_intercept = true;
+        dm.intercept_col = 0;
+        int col = 0;
+        DesignBlock b0;
+        b0.kind = BlockKind::kIntercept;
+        b0.col_offset = col;
+        b0.n_cols = 1;
+        col += 1;
+        dm.blocks.push_back(b0);
+
+        DesignBlock b_poly;
+        b_poly.kind = BlockKind::kDense;
+        b_poly.col_offset = col;
+        b_poly.n_cols = 3;
+        b_poly.term_index = 1;
+        b_poly.num_cols = {age.data(), age2.data(), age3.data()};
+        col += 3;
+        dm.blocks.push_back(b_poly);
+
+        DesignBlock b_grp;
+        b_grp.kind = BlockKind::kCategorical;
+        b_grp.col_offset = col;
+        b_grp.n_cols = 4;
+        b_grp.term_index = 2;
+        b_grp.cat_codes = grp.data();
+        b_grp.n_levels = 5;
+        b_grp.ref_level = 1;
+        col += 4;
+        dm.blocks.push_back(b_grp);
+
+        if (with_deficiency) {
+          DesignBlock b_bad;
+          b_bad.kind = BlockKind::kDense;
+          b_bad.col_offset = col;
+          b_bad.n_cols = 2;
+          b_bad.term_index = 3;
+          b_bad.num_cols = {empty.data(), dup.data()};
+          col += 2;
+          dm.blocks.push_back(b_bad);
+        }
+
+        DesignBlock b_int;
+        b_int.kind = BlockKind::kCatNum;
+        b_int.col_offset = col;
+        b_int.n_cols = 12;
+        b_int.term_index = with_deficiency ? 4 : 3;
+        b_int.cat_codes = grp.data();
+        b_int.n_levels = 5;
+        b_int.ref_level = 1;
+        b_int.num_cols = {age.data(), age2.data(), age3.data()};
+        col += 12;
+        dm.blocks.push_back(b_int);
+
+        dm.n_cols = col;
+        dm.n_terms = with_deficiency ? 4 : 3;
+        return dm;
+      };
+
+      const DesignMatrix dm_ref = build_dm(false);
+      const DesignMatrix dm_full = build_dm(true);
+      const FitResult ref = fit_glm(dm_ref, y.data(), nullptr, nullptr, pois, opt);
+      const FitResult got = fit_glm(dm_full, y.data(), nullptr, nullptr, pois, opt);
+      check(ref.converged && ref.rank == 20, "reduced polynomial interaction fit has rank 20");
+      check(got.converged && got.rank == 20,
+            "rank-deficient polynomial interaction fit converges with exact rank 20");
+      check(std::isfinite(got.deviance) && near(got.deviance, ref.deviance, 1e-10),
+            "rank-deficient polynomial interaction deviance matches reduced fit");
+      check(std::isfinite(got.coefficients[1]), "leftmost age column stays finite (not aliased)");
+      check(std::isnan(got.coefficients[8]) && std::isnan(got.coefficients[9]),
+            "empty and later duplicate columns are aliased as NaN");
+
+      // Also exercise rank-deficiency polishing directly with a huge non-zero start on duplicate.
+      FitOptions popt = opt;
+      popt.start_beta.assign(static_cast<std::size_t>(dm_full.n_cols), 0.0);
+      popt.start_beta[1] = -2.0;
+      popt.start_beta[9] = 2.01;  // cancels age in eta, but sits on the aliased duplicate column
+      const FitResult pol = fit_glm(dm_full, y.data(), nullptr, nullptr, pois, popt);
+      check(pol.converged && pol.rank == 20 && std::isfinite(pol.deviance) &&
+                near(pol.deviance, ref.deviance, 1e-10),
+            "non-zero start on aliased column projects cleanly without deviance blow-up");
+      check(std::isnan(pol.coefficients[8]) && std::isnan(pol.coefficients[9]),
+            "polished fit keeps exact left-to-right aliasing");
+    }
+  }
+}
+
 int main() {
   test_spline_polynomial();
   test_spline_knot_bounds();
@@ -1794,6 +2026,7 @@ int main() {
   test_prediction_of_weighted_and_saturated_fits();
   test_tsqr_reconstructs_gram_in_original_column_order();
   test_tsqr_ill_conditioned_designs();
+  test_extreme_scales_fractional_poisson_and_rank_polishing();
   std::printf("core/glm checks passed.\n");
   return 0;
 }

@@ -469,9 +469,10 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
   std::vector<double> init_beta;
   std::vector<double> init_eta;
   bool use_init_eta_first = false;
-  glm::detail::init_beta_and_eta(dm_solve, y_act, pw_act, spec, opt, rows.compressed,
-                                 centred_active, centred_active ? &centred.col_shifts : nullptr,
-                                 init_beta, init_eta, use_init_eta_first);
+  glm::detail::init_beta_and_eta(
+      dm_solve, y_act, pw_act, spec, opt, rows.compressed, centred.has_shifts,
+      centred.has_shifts ? &centred.col_shifts : nullptr,
+      centred.has_scales ? &centred.col_scales : nullptr, init_beta, init_eta, use_init_eta_first);
 
   auto upload_chunk = [&](std::size_t row_beg, std::size_t cnt) -> bool {
     const double* x_src = nullptr;
@@ -657,7 +658,8 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
   glm::detail::IrlsDriverState state;
   if (!glm::detail::run_irls_driver(
           dm_solve, y_act, pw_act, off_act, spec, opt, rows.compression_deviance, rows.weight_sum,
-          centred_active, centred_active ? &centred.col_shifts : nullptr, init_beta,
+          centred.has_shifts, centred.has_shifts ? &centred.col_shifts : nullptr,
+          centred.has_scales ? &centred.col_scales : nullptr, init_beta,
           init_eta.empty() ? nullptr : init_eta.data(), use_init_eta_first, checked_irls_pass,
           checked_dev_pass, state)) {
     return false;

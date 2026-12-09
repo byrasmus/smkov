@@ -426,7 +426,7 @@ Rcpp::List sm_glm_fit_cpp(const Rcpp::List& blocks_r, double n_rows_d, int n_col
       Rcpp::Named("coefficients") = coef_r, Rcpp::Named("R") = r_mat_r,
       Rcpp::Named("pivot") = pivot_r, Rcpp::Named("rank") = res.rank,
       Rcpp::Named("deviance") = res.deviance, Rcpp::Named("null_deviance") = res.null_deviance,
-      Rcpp::Named("aic") = std::isfinite(res.aic) ? res.aic : NA_REAL,
+      Rcpp::Named("aic") = std::isnan(res.aic) ? NA_REAL : res.aic,
       Rcpp::Named("dispersion") = res.dispersion, Rcpp::Named("df_residual") = res.df_residual,
       Rcpp::Named("df_null") = res.df_null, Rcpp::Named("theta") = res.theta,
       Rcpp::Named("iter") = res.iter, Rcpp::Named("converged") = res.converged,

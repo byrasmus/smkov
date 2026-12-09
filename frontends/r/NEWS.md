@@ -22,6 +22,13 @@
   rebuild corrupt cached modules once, invalidate toolchain and failure caches
   when compiler binaries or `Makeconf` change, and respect
   `options(smkov.cpp_native_isa)` changes within a session.
+- `sm_glm()` and `sm_glm.fit()` now equilibrate each design column independently
+  and apply exact power-of-2 internal column scaling for extreme predictor
+  magnitudes, use LINPACK `dqrdc2` left-to-right QR column pivoting so aliased
+  `NA` coefficients match `stats::glm()`, project aliased weights onto the
+  active basis with backtracking step-halving when polishing rank-deficient fits
+  (preventing deviance blow-up), and return `aic = Inf` for non-integer
+  `poisson()` responses to match `stats::glm()`.
 - `sm_glm()` now sets `boundary = TRUE` only on domain violations or non-finite
   trial deviances (not on finite deviance overshoots during step-halving),
   zeroes zero-curvature columns under pure L1 penalty from nonzero starting

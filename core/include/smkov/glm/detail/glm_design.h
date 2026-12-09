@@ -1608,13 +1608,17 @@ inline bool try_compress_rows(const DesignMatrix& dm, const double* y, const dou
   return true;
 }
 
-// Conditional zero-overhead centring of ill-centred dense numeric columns when an
-// unpenalised unit intercept is present. Triggers only when |mean| > 100 * sd so
-// normal well-conditioned fits pay zero copy/sweep overhead.
+// Conditional zero-overhead centring of ill-centred dense numeric columns and
+// exact power-of-2 column scaling of extreme-magnitude numeric columns.
+// Normal well-scaled, well-centred designs pay only a 256-row strided probe and
+// allocate nothing.
 struct CentredDesignData {
   DesignMatrix design;
   std::vector<std::vector<double>> shifted_cols;
   std::vector<double> col_shifts;
+  std::vector<double> col_scales;
+  bool has_shifts = false;
+  bool has_scales = false;
   bool active = false;
 };
 
@@ -1640,11 +1644,44 @@ inline bool is_unit_intercept_column(const DesignMatrix& dm, int intercept_col) 
   return false;
 }
 
+inline double extreme_power2_scale(double max_abs) {
+  constexpr double kScaleHi = 1e8;
+  constexpr double kScaleLo = 1e-8;
+  if (!(max_abs > 0.0) || !std::isfinite(max_abs)) {
+    return 1.0;
+  }
+  if (max_abs <= kScaleHi && max_abs >= kScaleLo) {
+    return 1.0;
+  }
+  int exp2 = 0;
+  (void)std::frexp(max_abs, &exp2);
+  const double s = std::ldexp(1.0, -exp2);
+  return (std::isfinite(s) && s > 0.0) ? s : 1.0;
+}
+
+inline double column_max_abs(const double* src, const double* prior_w, std::size_t n) {
+  double max_abs = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (prior_w != nullptr && prior_w[i] <= 0.0) {
+      continue;
+    }
+    const double a = std::fabs(src[i]);
+    if (a > max_abs) {
+      max_abs = a;
+    }
+  }
+  return max_abs;
+}
+
 inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* prior_w,
                                        bool intercept_penalised, CentredDesignData& out) {
   out.active = false;
-  if (!dm.has_intercept || dm.intercept_col < 0 || dm.intercept_col >= dm.n_cols ||
-      intercept_penalised || dm.n_rows < 2) {
+  out.has_shifts = false;
+  out.has_scales = false;
+  out.col_shifts.clear();
+  out.col_scales.clear();
+  out.shifted_cols.clear();
+  if (dm.n_rows < 1 || dm.n_cols < 1) {
     return false;
   }
 
@@ -1652,95 +1689,278 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
   const std::size_t n = dm.n_rows;
   const std::size_t probe_n = std::min<std::size_t>(n, 256);
   const std::size_t stride = std::max<std::size_t>(1, n / probe_n);
+  const bool can_centre_any = dm.has_intercept && dm.intercept_col >= 0 &&
+                              dm.intercept_col < dm.n_cols && !intercept_penalised && n >= 2;
 
-  struct Candidate {
+  struct DenseCandidate {
     std::size_t block_idx = 0;
     int local_col = 0;
     int global_col = 0;
+    bool want_centre = false;
+    bool want_scale = false;
     double probe_mean = 0.0;
   };
-  std::vector<Candidate> candidates;
+  struct ScaleTarget {
+    std::size_t block_idx = 0;
+    int local_col = 0;
+    bool second_num = false;
+  };
+  std::vector<DenseCandidate> dense_cands;
+  std::vector<ScaleTarget> scale_targets;
 
+  auto probe_col = [&](const double* col, bool check_centre, bool& want_centre, bool& want_scale,
+                       double& probe_mean_out) {
+    want_centre = false;
+    want_scale = false;
+    probe_mean_out = 0.0;
+    double p_max = 0.0;
+    std::size_t cnt = 0;
+    for (std::size_t i = 0; i < n && cnt < probe_n; i += stride) {
+      if (prior_w != nullptr && prior_w[i] <= 0.0) {
+        continue;
+      }
+      ++cnt;
+      const double a = std::fabs(col[i]);
+      if (a > p_max) {
+        p_max = a;
+      }
+    }
+    if (cnt == 0 || !(p_max > 0.0)) {
+      return;
+    }
+    if (extreme_power2_scale(p_max) != 1.0) {
+      want_scale = true;
+    }
+    if (!check_centre || cnt < 2) {
+      return;
+    }
+    // Scale by an exact power of 2 before Welford so |x| ~ 1e200 never overflows m2.
+    int exp2 = 0;
+    (void)std::frexp(p_max, &exp2);
+    const double s_probe = std::ldexp(1.0, -exp2);
+    double mean = 0.0;
+    double m2 = 0.0;
+    std::size_t k = 0;
+    for (std::size_t i = 0; i < n && k < probe_n; i += stride) {
+      if (prior_w != nullptr && prior_w[i] <= 0.0) {
+        continue;
+      }
+      ++k;
+      const double x = col[i] * s_probe;
+      const double delta = x - mean;
+      mean += delta / static_cast<double>(k);
+      m2 += delta * (x - mean);
+    }
+    const double sd = std::sqrt(std::max(0.0, m2 / static_cast<double>(k - 1)));
+    if (std::fabs(mean) > kShiftToSdThreshold * sd && std::fabs(mean) > 0.0) {
+      want_centre = true;
+      probe_mean_out = std::ldexp(mean, exp2);
+    }
+  };
+
+  bool any_centre_cand = false;
   for (std::size_t bi = 0; bi < dm.blocks.size(); ++bi) {
     const DesignBlock& blk = dm.blocks[bi];
-    if (blk.kind != BlockKind::kDense) {
-      continue;
-    }
-    for (int j = 0; j < blk.n_cols; ++j) {
-      const int col_idx = blk.col_offset + j;
-      if (col_idx == dm.intercept_col) {
-        continue;
-      }
-      const double* col = blk.num_cols[static_cast<std::size_t>(j)];
-      // Welford pass on strided probe rows avoids cancellation even for 1e9 + eps.
-      double mean = 0.0;
-      double m2 = 0.0;
-      std::size_t cnt = 0;
-      for (std::size_t i = 0; i < n && cnt < probe_n; i += stride) {
-        if (prior_w != nullptr && prior_w[i] <= 0.0) {
+    if (blk.kind == BlockKind::kDense) {
+      for (int j = 0; j < blk.n_cols; ++j) {
+        const int col_idx = blk.col_offset + j;
+        if (col_idx == dm.intercept_col) {
           continue;
         }
-        ++cnt;
-        const double x = col[i];
-        const double delta = x - mean;
-        mean += delta / static_cast<double>(cnt);
-        m2 += delta * (x - mean);
+        bool wc = false;
+        bool ws = false;
+        double pm = 0.0;
+        probe_col(blk.num_cols[static_cast<std::size_t>(j)], can_centre_any, wc, ws, pm);
+        if (wc || ws) {
+          dense_cands.push_back(DenseCandidate{bi, j, col_idx, wc, ws, pm});
+          if (wc) {
+            any_centre_cand = true;
+          }
+        }
       }
-      if (cnt < 2) {
-        continue;
+    } else if (blk.kind == BlockKind::kCatNum) {
+      for (int nj = 0; nj < static_cast<int>(blk.num_cols.size()); ++nj) {
+        bool wc = false;
+        bool ws = false;
+        double pm = 0.0;
+        probe_col(blk.num_cols[static_cast<std::size_t>(nj)], false, wc, ws, pm);
+        if (ws) {
+          scale_targets.push_back(ScaleTarget{bi, nj, false});
+        }
       }
-      const double sd = std::sqrt(std::max(0.0, m2 / static_cast<double>(cnt - 1)));
-      if (std::fabs(mean) > kShiftToSdThreshold * sd && std::fabs(mean) > 0.0) {
-        candidates.push_back(Candidate{bi, j, col_idx, mean});
+    } else if (blk.kind == BlockKind::kNumNum) {
+      for (int j = 0; j < blk.n_cols; ++j) {
+        bool wc = false;
+        bool ws_a = false;
+        bool ws_b = false;
+        double pm = 0.0;
+        probe_col(blk.num_cols[static_cast<std::size_t>(j)], false, wc, ws_a, pm);
+        probe_col(blk.num_cols_b[static_cast<std::size_t>(j)], false, wc, ws_b, pm);
+        if (ws_a) {
+          scale_targets.push_back(ScaleTarget{bi, j, false});
+        }
+        if (ws_b) {
+          scale_targets.push_back(ScaleTarget{bi, j, true});
+        }
       }
     }
   }
 
-  if (candidates.empty() || !is_unit_intercept_column(dm, dm.intercept_col)) {
+  if (dense_cands.empty() && scale_targets.empty()) {
     return false;
   }
 
+  const bool unit_intercept =
+      any_centre_cand ? is_unit_intercept_column(dm, dm.intercept_col) : false;
+
   out.design = dm;
   out.col_shifts.assign(static_cast<std::size_t>(dm.n_cols), 0.0);
-  out.shifted_cols.clear();
-  out.shifted_cols.reserve(candidates.size());
+  out.col_scales.assign(static_cast<std::size_t>(dm.n_cols), 1.0);
 
-  for (const Candidate& cand : candidates) {
-    const double* src =
-        dm.blocks[cand.block_idx].num_cols[static_cast<std::size_t>(cand.local_col)];
-    const double m0 = cand.probe_mean;
-    double sw = 0.0;
-    double s_d = 0.0;
-    double s_d2 = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-      const double wi = prior_w != nullptr ? prior_w[i] : 1.0;
-      if (wi <= 0.0) {
-        continue;
+  struct ScaledPtrCache {
+    const double* raw = nullptr;
+    const double* scaled = nullptr;
+    double factor = 1.0;
+  };
+  std::vector<ScaledPtrCache> scaled_cache;
+
+  auto get_or_scale_ptr = [&](const double* src, double& factor_out) -> const double* {
+    for (const auto& entry : scaled_cache) {
+      if (entry.raw == src) {
+        factor_out = entry.factor;
+        return entry.scaled;
       }
-      const double d = src[i] - m0;
-      sw += wi;
-      s_d += wi * d;
-      s_d2 += wi * d * d;
     }
-    if (sw <= 0.0) {
-      continue;
-    }
-    const double mean_off = s_d / sw;
-    const double full_mean = m0 + mean_off;
-    const double full_var = std::max(0.0, s_d2 / sw - mean_off * mean_off);
-    const double full_sd = std::sqrt(full_var);
-    if (!std::isfinite(full_mean) || std::fabs(full_mean) <= kShiftToSdThreshold * full_sd ||
-        full_mean == 0.0) {
-      continue;
+    const double full_max = column_max_abs(src, prior_w, n);
+    const double s = extreme_power2_scale(full_max);
+    if (s == 1.0) {
+      scaled_cache.push_back(ScaledPtrCache{src, src, 1.0});
+      factor_out = 1.0;
+      return src;
     }
     out.shifted_cols.emplace_back(n);
     double* dst = out.shifted_cols.back().data();
     for (std::size_t i = 0; i < n; ++i) {
-      dst[i] = src[i] - full_mean;
+      dst[i] = src[i] * s;
     }
-    out.design.blocks[cand.block_idx].num_cols[static_cast<std::size_t>(cand.local_col)] = dst;
-    out.col_shifts[static_cast<std::size_t>(cand.global_col)] = full_mean;
-    out.active = true;
+    scaled_cache.push_back(ScaledPtrCache{src, dst, s});
+    factor_out = s;
+    return dst;
+  };
+
+  for (const DenseCandidate& cand : dense_cands) {
+    const double* src =
+        dm.blocks[cand.block_idx].num_cols[static_cast<std::size_t>(cand.local_col)];
+    bool did_centre = false;
+    if (cand.want_centre && unit_intercept) {
+      const double full_max = column_max_abs(src, prior_w, n);
+      int exp2 = 0;
+      (void)std::frexp(full_max > 0.0 ? full_max : 1.0, &exp2);
+      const double s_norm = std::ldexp(1.0, -exp2);
+      const double m0 = cand.probe_mean * s_norm;
+      double sw = 0.0;
+      double s_d = 0.0;
+      double s_d2 = 0.0;
+      for (std::size_t i = 0; i < n; ++i) {
+        const double wi = prior_w != nullptr ? prior_w[i] : 1.0;
+        if (wi <= 0.0) {
+          continue;
+        }
+        const double d = src[i] * s_norm - m0;
+        sw += wi;
+        s_d += wi * d;
+        s_d2 += wi * d * d;
+      }
+      if (sw > 0.0) {
+        const double mean_off = s_d / sw;
+        const double scaled_mean = m0 + mean_off;
+        const double scaled_var = std::max(0.0, s_d2 / sw - mean_off * mean_off);
+        const double scaled_sd = std::sqrt(scaled_var);
+        const double full_mean = std::ldexp(scaled_mean, exp2);
+        if (std::isfinite(full_mean) && std::fabs(scaled_mean) > kShiftToSdThreshold * scaled_sd &&
+            full_mean != 0.0) {
+          out.shifted_cols.emplace_back(n);
+          double* dst = out.shifted_cols.back().data();
+          double post_max = 0.0;
+          for (std::size_t i = 0; i < n; ++i) {
+            const double v = src[i] - full_mean;
+            dst[i] = v;
+            if (prior_w == nullptr || prior_w[i] > 0.0) {
+              const double a = std::fabs(v);
+              if (a > post_max) {
+                post_max = a;
+              }
+            }
+          }
+          out.col_shifts[static_cast<std::size_t>(cand.global_col)] = full_mean;
+          out.has_shifts = true;
+          const double s_post = extreme_power2_scale(post_max);
+          if (s_post != 1.0) {
+            for (std::size_t i = 0; i < n; ++i) {
+              dst[i] *= s_post;
+            }
+            out.col_scales[static_cast<std::size_t>(cand.global_col)] = s_post;
+            out.has_scales = true;
+          }
+          out.design.blocks[cand.block_idx].num_cols[static_cast<std::size_t>(cand.local_col)] =
+              dst;
+          out.active = true;
+          did_centre = true;
+        }
+      }
+    }
+    if (!did_centre && cand.want_scale) {
+      double s = 1.0;
+      const double* ptr = get_or_scale_ptr(src, s);
+      if (s != 1.0) {
+        out.design.blocks[cand.block_idx].num_cols[static_cast<std::size_t>(cand.local_col)] = ptr;
+        out.col_scales[static_cast<std::size_t>(cand.global_col)] = s;
+        out.has_scales = true;
+        out.active = true;
+      }
+    }
+  }
+
+  for (const ScaleTarget& tgt : scale_targets) {
+    DesignBlock& blk = out.design.blocks[tgt.block_idx];
+    if (blk.kind == BlockKind::kCatNum) {
+      const double* src =
+          dm.blocks[tgt.block_idx].num_cols[static_cast<std::size_t>(tgt.local_col)];
+      double s = 1.0;
+      const double* ptr = get_or_scale_ptr(src, s);
+      if (s != 1.0) {
+        blk.num_cols[static_cast<std::size_t>(tgt.local_col)] = ptr;
+        const int cw = blk.cat_width();
+        const int n_num = static_cast<int>(blk.num_cols.size());
+        for (int c = 0; c < cw; ++c) {
+          const int gcol = blk.col_offset + blk.catnum_local_col(tgt.local_col, c, cw, n_num);
+          out.col_scales[static_cast<std::size_t>(gcol)] = s;
+        }
+        out.has_scales = true;
+        out.active = true;
+      }
+    } else if (blk.kind == BlockKind::kNumNum) {
+      const double* src =
+          tgt.second_num
+              ? dm.blocks[tgt.block_idx].num_cols_b[static_cast<std::size_t>(tgt.local_col)]
+              : dm.blocks[tgt.block_idx].num_cols[static_cast<std::size_t>(tgt.local_col)];
+      double s = 1.0;
+      const double* ptr = get_or_scale_ptr(src, s);
+      if (s != 1.0) {
+        const int gcol = blk.col_offset + tgt.local_col;
+        const double next_scale = out.col_scales[static_cast<std::size_t>(gcol)] * s;
+        if (std::isfinite(next_scale) && next_scale > 0.0) {
+          if (tgt.second_num) {
+            blk.num_cols_b[static_cast<std::size_t>(tgt.local_col)] = ptr;
+          } else {
+            blk.num_cols[static_cast<std::size_t>(tgt.local_col)] = ptr;
+          }
+          out.col_scales[static_cast<std::size_t>(gcol)] = next_scale;
+          out.has_scales = true;
+          out.active = true;
+        }
+      }
+    }
   }
 
   return out.active;

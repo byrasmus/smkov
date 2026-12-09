@@ -30,7 +30,13 @@ namespace detail {
 // ignores trivially zero columns (empty factor cells with H_jj == 0).
 inline bool should_trigger_tsqr(const PivotedCholResult& chol, int p) {
   constexpr int kMaxTsqrCols = 2048;
-  if (p < 2 || p > kMaxTsqrCols || chol.n_nonzero_cols < 2) {
+  if (p < 2 || p > kMaxTsqrCols) {
+    return false;
+  }
+  if (chol.had_nonfinite) {
+    return true;
+  }
+  if (chol.n_nonzero_cols < 2) {
     return false;
   }
   // Any non-zero column dropped as numerically rank-deficient (could be true
@@ -48,6 +54,29 @@ inline bool should_trigger_tsqr(const PivotedCholResult& chol, int p) {
     return true;
   }
   return false;
+}
+
+// Overflow- and underflow-safe Euclidean norm of column `col` over rows [row_beg, m).
+SM_INLINE double tsqr_col_norm(const double* buf, int row_beg, int m, int stride, int col) {
+  double max_a = 0.0;
+  for (int i = row_beg; i < m; ++i) {
+    const double a =
+        std::fabs(buf[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + col]);
+    if (a > max_a) {
+      max_a = a;
+    }
+  }
+  if (!(max_a > 0.0) || !std::isfinite(max_a)) {
+    return max_a;
+  }
+  const double inv_m = 1.0 / max_a;
+  double s2 = 0.0;
+  for (int i = row_beg; i < m; ++i) {
+    const double v =
+        buf[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + col] * inv_m;
+    s2 += v * v;
+  }
+  return max_a * std::sqrt(s2);
 }
 
 template <int W>
@@ -72,24 +101,36 @@ template <int W>
 SM_INLINE void tsqr_apply_householder_col(double* buf, int pivot, int col, int tail_start, int m,
                                           int stride, double* tmp) {
   double* pivot_row = buf + static_cast<std::size_t>(pivot) * static_cast<std::size_t>(stride);
-  double tail_norm2 = 0.0;
+  double max_tail = 0.0;
   for (int i = tail_start; i < m; ++i) {
-    const double v = buf[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + col];
-    tail_norm2 += v * v;
+    const double a =
+        std::fabs(buf[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + col]);
+    if (a > max_tail) {
+      max_tail = a;
+    }
   }
-  if (tail_norm2 == 0.0) {
+  if (!(max_tail > 0.0) || !std::isfinite(max_tail)) {
     return;
   }
-  const double x0 = pivot_row[col];
+  const double x0_raw = pivot_row[col];
+  const double scale = std::max(std::fabs(x0_raw), max_tail);
+  const double inv_scale = 1.0 / scale;
+  double tail_norm2 = 0.0;
+  for (int i = tail_start; i < m; ++i) {
+    const double v =
+        buf[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + col] * inv_scale;
+    tail_norm2 += v * v;
+  }
+  const double x0 = x0_raw * inv_scale;
   const double norm = std::sqrt(x0 * x0 + tail_norm2);
   const double alpha = (x0 >= 0.0) ? -norm : norm;
   const double v0 = x0 - alpha;
   const double v_norm2 = v0 * v0 + tail_norm2;
-  if (v_norm2 <= 0.0) {
+  if (!(v_norm2 > 0.0)) {
     return;
   }
   const double beta_h = 2.0 / v_norm2;
-  pivot_row[col] = alpha;
+  pivot_row[col] = alpha * scale;
 
   const int rem = stride - (col + 1);
   for (int j = 0; j < rem; ++j) {
@@ -97,7 +138,7 @@ SM_INLINE void tsqr_apply_householder_col(double* buf, int pivot, int col, int t
   }
   for (int i = tail_start; i < m; ++i) {
     const double* row = buf + static_cast<std::size_t>(i) * static_cast<std::size_t>(stride);
-    const double vi = row[col];
+    const double vi = row[col] * inv_scale;
     if (vi != 0.0) {
       axpy_row<W>(tmp, row + col + 1, vi, rem);
     }
@@ -106,7 +147,7 @@ SM_INLINE void tsqr_apply_householder_col(double* buf, int pivot, int col, int t
   axpy_row<W>(pivot_row + col + 1, tmp, v0, rem);
   for (int i = tail_start; i < m; ++i) {
     double* row = buf + static_cast<std::size_t>(i) * static_cast<std::size_t>(stride);
-    const double vi = row[col];
+    const double vi = row[col] * inv_scale;
     if (vi != 0.0) {
       axpy_row<W>(row + col + 1, tmp, vi, rem);
       row[col] = 0.0;
@@ -295,89 +336,97 @@ inline void pivoted_qr_solve_from_r(std::vector<double>& r_aug, int n_top, int p
     }
   }
 
-  // Exact original column norms (sqrt(H_jj)) and exact score g = R^T rhs before pivoting.
+  // Exact original column norms (overflow-safe) and score g = R^T rhs before pivoting.
   std::vector<double> orig_norm(static_cast<std::size_t>(p), 0.0);
-  double max_norm = 0.0;
+  std::vector<double> rem_norm(static_cast<std::size_t>(p), 0.0);
+  int n_nonzero = 0;
   for (int j = 0; j < p; ++j) {
-    double n2 = 0.0;
     double gj = 0.0;
     for (int i = 0; i < n_top; ++i) {
       const double v = r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + j];
       const double b = r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + p];
-      n2 += v * v;
       gj += v * b;
     }
-    h_diag_out[j] = n2;
+    const double nj = tsqr_col_norm(r_aug.data(), 0, n_top, stride, j);
+    h_diag_out[j] = nj * nj;
     g_out[j] = gj;
-    const double nj = std::sqrt(n2);
-    orig_norm[static_cast<std::size_t>(j)] = nj;
-    if (nj > max_norm && std::isfinite(nj)) {
-      max_norm = nj;
-    }
-  }
-  if (max_norm <= 0.0 || !std::isfinite(max_norm)) {
-    return;
-  }
-
-  const double abs_zero_norm = max_norm * 1e-15;
-  int n_nonzero = 0;
-  std::vector<double> rem_norm(static_cast<std::size_t>(p), 0.0);
-  for (int j = 0; j < p; ++j) {
-    if (orig_norm[static_cast<std::size_t>(j)] > abs_zero_norm) {
-      rem_norm[static_cast<std::size_t>(j)] = orig_norm[static_cast<std::size_t>(j)];
+    if (nj > 0.0 && std::isfinite(nj)) {
+      orig_norm[static_cast<std::size_t>(j)] = nj;
+      rem_norm[static_cast<std::size_t>(j)] = nj;
       ++n_nonzero;
-    } else {
-      orig_norm[static_cast<std::size_t>(j)] = 0.0;
     }
   }
   chol_out.n_nonzero_cols = n_nonzero;
+  if (n_nonzero == 0) {
+    return;
+  }
 
-  // QR column-norm relative tolerance (matches stats::glm.fit's min(1e-7, eps/1000)).
+  // LINPACK dqrdc2 left-to-right column pivoting matching stats::glm.fit():
+  // keep columns in formula order unless a column's remaining norm drops to
+  // <= qr_tol * orig_norm[j] (or orig_norm[j] == 0), rotating rejected columns
+  // to the back while preserving left-to-right order of all other columns.
   const double qr_tol = std::min(1e-7, std::max(rank_tol, 1e-12));
   const int k_max = std::min(n_top, p);
   std::vector<double> house_v(static_cast<std::size_t>(n_top), 0.0);
   double min_ratio = 1.0;
+  int k_rem = p;
 
-  for (int k = 0; k < k_max; ++k) {
-    int best = -1;
-    double best_ratio = -1.0;
-    for (int j = k; j < p; ++j) {
-      const double on = orig_norm[static_cast<std::size_t>(j)];
-      if (on <= 0.0) {
-        continue;
+  for (int k = 0; k < k_max && k < k_rem; ++k) {
+    while (k < k_rem) {
+      const double on = orig_norm[static_cast<std::size_t>(k)];
+      const double rn = rem_norm[static_cast<std::size_t>(k)];
+      const double ratio = (on > 0.0) ? (rn / on) : 0.0;
+      if (on > 0.0 && std::isfinite(ratio) && ratio > qr_tol) {
+        min_ratio = std::min(min_ratio, ratio);
+        break;
       }
-      const double ratio = rem_norm[static_cast<std::size_t>(j)] / on;
-      if (ratio > best_ratio) {
-        best_ratio = ratio;
-        best = j;
+      if (std::isfinite(ratio) && ratio > 0.0) {
+        chol_out.max_rejected_eq_pivot = std::max(chol_out.max_rejected_eq_pivot, ratio * ratio);
       }
+      const int dropped_piv = chol_out.pivot[static_cast<std::size_t>(k)];
+      const double dropped_on = orig_norm[static_cast<std::size_t>(k)];
+      const double dropped_rn = rem_norm[static_cast<std::size_t>(k)];
+      for (int j = k; j < p - 1; ++j) {
+        chol_out.pivot[static_cast<std::size_t>(j)] =
+            chol_out.pivot[static_cast<std::size_t>(j + 1)];
+        orig_norm[static_cast<std::size_t>(j)] = orig_norm[static_cast<std::size_t>(j + 1)];
+        rem_norm[static_cast<std::size_t>(j)] = rem_norm[static_cast<std::size_t>(j + 1)];
+      }
+      chol_out.pivot[static_cast<std::size_t>(p - 1)] = dropped_piv;
+      orig_norm[static_cast<std::size_t>(p - 1)] = dropped_on;
+      rem_norm[static_cast<std::size_t>(p - 1)] = dropped_rn;
+      for (int i = 0; i < n_top; ++i) {
+        double* row = r_aug.data() + static_cast<std::size_t>(i) * static_cast<std::size_t>(stride);
+        const double tmp_val = row[k];
+        std::memmove(row + k, row + k + 1, static_cast<std::size_t>(p - 1 - k) * sizeof(double));
+        row[p - 1] = tmp_val;
+      }
+      --k_rem;
     }
-    if (best < 0 || !std::isfinite(best_ratio) || best_ratio <= qr_tol) {
-      if (best_ratio > 0.0 && std::isfinite(best_ratio)) {
-        chol_out.max_rejected_eq_pivot = best_ratio * best_ratio;
-      }
+    if (k >= k_rem) {
       break;
     }
-    min_ratio = std::min(min_ratio, best_ratio);
 
-    if (best != k) {
-      std::swap(chol_out.pivot[static_cast<std::size_t>(k)],
-                chol_out.pivot[static_cast<std::size_t>(best)]);
-      std::swap(orig_norm[static_cast<std::size_t>(k)], orig_norm[static_cast<std::size_t>(best)]);
-      std::swap(rem_norm[static_cast<std::size_t>(k)], rem_norm[static_cast<std::size_t>(best)]);
-      for (int i = 0; i < n_top; ++i) {
-        std::swap(r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k],
-                  r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + best]);
+    double max_tail = 0.0;
+    for (int i = k + 1; i < n_top; ++i) {
+      const double a =
+          std::fabs(r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k]);
+      if (a > max_tail) {
+        max_tail = a;
       }
     }
-
-    double tail_norm2 = 0.0;
-    for (int i = k + 1; i < n_top; ++i) {
-      const double v = r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k];
-      tail_norm2 += v * v;
-    }
-    if (tail_norm2 > 0.0) {
-      const double x0 = r_aug[static_cast<std::size_t>(k) * static_cast<std::size_t>(stride) + k];
+    if (max_tail > 0.0 && std::isfinite(max_tail)) {
+      const double x0_raw =
+          r_aug[static_cast<std::size_t>(k) * static_cast<std::size_t>(stride) + k];
+      const double scale = std::max(std::fabs(x0_raw), max_tail);
+      const double inv_scale = 1.0 / scale;
+      double tail_norm2 = 0.0;
+      for (int i = k + 1; i < n_top; ++i) {
+        const double v =
+            r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k] * inv_scale;
+        tail_norm2 += v * v;
+      }
+      const double x0 = x0_raw * inv_scale;
       const double norm = std::sqrt(x0 * x0 + tail_norm2);
       const double alpha = (x0 >= 0.0) ? -norm : norm;
       const double v0 = x0 - alpha;
@@ -386,10 +435,10 @@ inline void pivoted_qr_solve_from_r(std::vector<double>& r_aug, int n_top, int p
         house_v[static_cast<std::size_t>(k)] = v0;
         for (int i = k + 1; i < n_top; ++i) {
           house_v[static_cast<std::size_t>(i)] =
-              r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k];
+              r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k] * inv_scale;
         }
         const double beta_h = 2.0 / v_norm2;
-        r_aug[static_cast<std::size_t>(k) * static_cast<std::size_t>(stride) + k] = alpha;
+        r_aug[static_cast<std::size_t>(k) * static_cast<std::size_t>(stride) + k] = alpha * scale;
         for (int i = k + 1; i < n_top; ++i) {
           r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k] = 0.0;
         }
@@ -416,14 +465,9 @@ inline void pivoted_qr_solve_from_r(std::vector<double>& r_aug, int n_top, int p
       }
     }
 
-    // Recompute trailing column norms directly (avoids downdating cancellation).
-    for (int j = k + 1; j < p; ++j) {
-      double s2 = 0.0;
-      for (int i = k + 1; i < n_top; ++i) {
-        const double v = r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + j];
-        s2 += v * v;
-      }
-      rem_norm[static_cast<std::size_t>(j)] = std::sqrt(s2);
+    // Recompute trailing column norms directly (avoids downdating cancellation and overflow).
+    for (int j = k + 1; j < k_rem; ++j) {
+      rem_norm[static_cast<std::size_t>(j)] = tsqr_col_norm(r_aug.data(), k + 1, n_top, stride, j);
     }
     chol_out.rank = k + 1;
   }
