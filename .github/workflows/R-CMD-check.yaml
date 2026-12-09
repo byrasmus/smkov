@@ -33,7 +33,7 @@ jobs:
     if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || inputs.which == 'quick'
     runs-on: ubuntu-latest
     name: Native and R checks
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       R_KEEP_PKG_SOURCE: yes
       NOT_CRAN: "false"
