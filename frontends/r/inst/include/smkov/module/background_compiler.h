@@ -36,9 +36,13 @@
 #else
 #include <fcntl.h>
 #include <signal.h>
+#include <spawn.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char** environ;
 #endif
 
 namespace smkov {
@@ -300,30 +304,43 @@ inline CompileInvocationResult run_compiler_process(const std::string& bin,
     out.log = {"Failed to create pipe for background compiler."};
     return out;
   }
-  const pid_t pid = fork();
-  if (pid < 0) {
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions) != 0) {
     close(pipefd[0]);
     close(pipefd[1]);
-    out.log = {"Failed to fork background C++ compiler."};
+    out.log = {"Failed to initialize spawn file actions for background compiler."};
     return out;
   }
-  if (pid == 0) {
+  const bool actions_ok = posix_spawn_file_actions_addclose(&actions, pipefd[0]) == 0 &&
+                          posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) == 0 &&
+                          posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO) == 0 &&
+                          posix_spawn_file_actions_addclose(&actions, pipefd[1]) == 0;
+  if (!actions_ok) {
+    posix_spawn_file_actions_destroy(&actions);
     close(pipefd[0]);
-    dup2(pipefd[1], STDOUT_FILENO);
-    dup2(pipefd[1], STDERR_FILENO);
     close(pipefd[1]);
-    (void)nice(10);
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 2);
-    argv.push_back(const_cast<char*>(bin.c_str()));
-    for (const std::string& a : args) {
-      argv.push_back(const_cast<char*>(a.c_str()));
-    }
-    argv.push_back(nullptr);
-    execvp(bin.c_str(), argv.data());
-    _exit(127);
+    out.log = {"Failed to configure spawn file actions for background compiler."};
+    return out;
   }
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 2);
+  argv.push_back(const_cast<char*>(bin.c_str()));
+  for (const std::string& a : args) {
+    argv.push_back(const_cast<char*>(a.c_str()));
+  }
+  argv.push_back(nullptr);
+  pid_t pid = -1;
+  const int spawn_rc = posix_spawnp(&pid, bin.c_str(), &actions, nullptr, argv.data(), ::environ);
+  posix_spawn_file_actions_destroy(&actions);
   close(pipefd[1]);
+  if (spawn_rc != 0 || pid <= 0) {
+    close(pipefd[0]);
+    out.log = {"Failed to spawn background C++ compiler."};
+    return out;
+  }
+  if (setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 10) != 0) {
+    // Best-effort lower priority; ignore if disallowed.
+  }
   const int fl = fcntl(pipefd[0], F_GETFL, 0);
   if (fl >= 0) {
     fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);

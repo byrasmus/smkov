@@ -51,7 +51,10 @@ test_that("neural-net.R solves with the network its weights describe", {
     }
     exp(w[10] + w[11] * hidden(1) + w[12] * hidden(4) + w[13] * hidden(7))
   }
-  expected <- ex$project(forward)$outputs$occupancy
+  expected <- withr::with_options(
+    list(smkov.allow_fallback = TRUE),
+    ex$project(forward)$outputs$occupancy
+  )
   expect_equal(ex$res_exact$outputs$occupancy, expected, tolerance = 1e-12)
   # the table interpolates between knots, so it is close but not exact
   expect_lt(max(abs(ex$res_table$outputs$occupancy - expected)), 1e-3)

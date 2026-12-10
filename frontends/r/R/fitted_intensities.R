@@ -77,5 +77,6 @@ bind_intensity <- function(apply_fn, params, feature_fn, ..., output_count = NUL
     raw
   }
   formals(fn) <- formals(feature_fn)
+  attr(fn, "sm_fitted_model") <- TRUE
   fn
 }
