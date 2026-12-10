@@ -144,7 +144,8 @@ void typed_trampoline(double t, const double* d, int n, const double* x, const d
   using smkov::math::log2;      \
   using smkov::math::log10;     \
   using smkov::math::sm_lookup; \
-  using smkov::math::sm_interp
+  using smkov::math::sm_interp; \
+  using smkov::math::sm_find_interval
 
 // Declares the point function object `name` reading N_DATA data columns and
 // N_PARAMS parameter values; the function body follows the macro.

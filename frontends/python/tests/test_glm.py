@@ -455,3 +455,123 @@ def test_extreme_scales_fractional_poisson_and_rank_deficient_polynomials():
             ref_pol.predict(base_terms, scale="link"),
             rtol=1e-8,
         )
+
+
+def test_extreme_poly9_interactions_near_collinearity_and_sparse_extreme():
+    rng = np.random.default_rng(20261209)
+    n = 1200
+    large_value = np.linspace(5e4, 15e5, n)
+    lv_s = large_value * 1e-6
+    predictor = rng.uniform(-1.0, 1.0, n)
+    tiny_pred = rng.normal(0.0, 1e-18, n)
+    noise = rng.uniform(-1.0, 1.0, n)
+    near_col = predictor + 1e-6 * noise
+    group = rng.choice(["G1", "G2", "G3", "G4"], n)
+    segment = rng.choice(["A", "B", "C"], n)
+    seg_code = np.where(segment == "A", 0.0, np.where(segment == "B", 1.0, 2.0))
+    eta = (
+        -0.3
+        + 0.35 * lv_s
+        - 0.12 * lv_s**2
+        + 0.04 * lv_s**9
+        + 0.25 * predictor
+        + 0.08 * (group == "G2")
+        - 0.05 * (lv_s**2) * predictor * seg_code
+    )
+    response = rng.poisson(np.exp(eta))
+
+    ref = smkov.glm(
+        response,
+        {
+            "lv1": lv_s,
+            "lv2": lv_s**2,
+            "lv3": lv_s**3,
+            "lv6": lv_s**6,
+            "lv9": lv_s**9,
+            "predictor": predictor,
+            "tiny": tiny_pred * 1e18,
+            "group": group,
+            "segment": segment,
+            "noise": noise,
+        },
+        "poisson",
+        interactions=[
+            ("lv9", "group"),
+            ("lv3", "predictor"),
+            ("group", "segment"),
+            ("lv2", "predictor", "segment"),
+        ],
+        threads=1,
+        device="cpu",
+        max_iterations=50,
+        tolerance=1e-11,
+    )
+    full_terms = {
+        "lv1": large_value,
+        "lv2": large_value**2,
+        "lv3": large_value**3,
+        "lv6": large_value**6,
+        "lv9": large_value**9,
+        "predictor": predictor,
+        "tiny": tiny_pred,
+        "group": group,
+        "segment": segment,
+        "empty": np.zeros(n),
+        "duplicate": predictor.copy(),
+        "near_col": near_col,
+    }
+    full_ints = [
+        ("lv9", "group"),
+        ("lv3", "predictor"),
+        ("group", "segment"),
+        ("lv2", "predictor", "segment"),
+    ]
+    fit1 = smkov.glm(
+        response,
+        full_terms,
+        "poisson",
+        interactions=full_ints,
+        threads=1,
+        device="cpu",
+        max_iterations=50,
+        tolerance=1e-11,
+    )
+    fit4 = smkov.glm(
+        response,
+        full_terms,
+        "poisson",
+        interactions=full_ints,
+        threads=4,
+        device="cpu",
+        max_iterations=50,
+        tolerance=1e-11,
+    )
+    assert fit1.converged and fit4.converged
+    assert fit1.df_residual == ref.df_residual and fit4.df_residual == ref.df_residual
+    assert [name for name, val in fit1.coefficients.items() if math.isnan(val)] == [
+        "empty",
+        "duplicate",
+    ]
+    np.testing.assert_allclose(fit1.deviance, ref.deviance, rtol=1e-8)
+    np.testing.assert_allclose(fit1.aic, ref.aic, rtol=1e-8)
+    np.testing.assert_allclose(fit4.deviance, fit1.deviance, rtol=1e-11)
+
+    p1, se1 = fit1.predict(full_terms, standard_errors=True)
+    p4, se4 = fit4.predict(full_terms, standard_errors=True)
+    np.testing.assert_allclose(p1, p4, rtol=1e-11)
+    np.testing.assert_allclose(se1, se4, rtol=1e-9)
+
+    # Sparse extreme 1e200 missed by 256-row probe
+    n_sp = 4096
+    x1_sp = rng.normal(0.0, 1.0, n_sp)
+    x_sp = np.zeros(n_sp)
+    x_sp[[2049, 2051, 2053]] = [1e200, 2e200, 1.5e200]
+    x_sp_unit = x_sp * 1e-200
+    y_sp = rng.poisson(np.exp(-0.4 + 0.3 * x1_sp + 0.2 * x_sp_unit))
+    ref_sp = smkov.glm(y_sp, {"x1": x1_sp, "sp": x_sp_unit}, "poisson", threads=2, device="cpu")
+    fit_sp = smkov.glm(y_sp, {"x1": x1_sp, "sp": x_sp}, "poisson", threads=2, device="cpu")
+    assert fit_sp.converged and fit_sp.df_residual == ref_sp.df_residual
+    np.testing.assert_allclose(fit_sp.deviance, ref_sp.deviance, rtol=1e-11)
+    np.testing.assert_allclose(
+        fit_sp.coefficients["sp"] * 1e200, ref_sp.coefficients["sp"], rtol=1e-10
+    )

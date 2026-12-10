@@ -226,7 +226,7 @@ inline std::vector<std::string> text(const Graph& g, const std::vector<int>& out
     std::string rhs;
     if (o == "const") {
       rhs = "const(" + format17(g.val[i]) + ")";
-    } else if (o == "leaf" || o == "ext") {
+    } else if (o == "leaf" || o == "ext" || o == "table" || o == "ext_table") {
       rhs = o + "(" + (g.named[i] ? g.name[i] : "NA") + ")";
     } else {
       rhs = o + "(";
@@ -234,6 +234,9 @@ inline std::vector<std::string> text(const Graph& g, const std::vector<int>& out
         if (j)
           rhs += ", ";
         rhs += "%" + format_int(new_id[g.args[i][j]]);
+      }
+      if (o == "sm_find_interval" && !std::isnan(g.val[i])) {
+        rhs += ", flags=" + format_int(static_cast<long long>(g.val[i]));
       }
       rhs += ")";
     }

@@ -1,0 +1,10 @@
+# Tools that build the Python documentation site (mkdocs.yml). The package itself is
+# installed from this folder, so the executed examples run on the code they document.
+markdown-exec==1.14.1
+matplotlib==3.11.2
+mkdocs==1.6.1
+mkdocs-material==9.8.2
+mkdocstrings==1.0.8
+mkdocstrings-python==2.0.11
+pymdown-extensions==13.1.2
+ruff==0.17.6

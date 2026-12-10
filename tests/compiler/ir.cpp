@@ -8,6 +8,7 @@
 //   cmake -S . -B build
 //   cmake --build build && ctest --test-dir build
 
+#include <smkov/ir/emit_opencl.h>
 #include <smkov/ir/lowering.h>
 #include <smkov/ir/r_ops.h>
 #include <smkov/jit/jit.h>
@@ -247,10 +248,14 @@ int main() {
       const int shift = bc ? 1 : 0;
       if (bc)
         p.push_back(0.0);
-      std::size_t off = static_cast<std::size_t>(shift + params.size());
-      for (const auto& v : params) {
+      const std::size_t off_slots = params.empty() ? 0u : (params.size() + 1u);
+      std::size_t off = static_cast<std::size_t>(shift) + off_slots;
+      if (!params.empty()) {
+        for (const auto& v : params) {
+          p.push_back(static_cast<double>(off));
+          off += v.size();
+        }
         p.push_back(static_cast<double>(off));
-        off += v.size();
       }
       for (const auto& v : params)
         p.insert(p.end(), v.begin(), v.end());
@@ -569,25 +574,33 @@ int main() {
       auto mm_jit = smkov::jit::compile_multi(mg, {mo0, mo1}, {"age"}, {}, true);
       auto mm_int = smkov::jit::compile_multi(mg, {mo0, mo1}, {"age"}, {}, false);
       check(mm_jit && mm_jit->ok() && mm_int && mm_int->ok(), "multi-output compiles");
+      check(mm_int->multi_row_fn() == &smkov::jit::ir_multi_row_eval,
+            "multi-output bytecode exposes stateless entry");
       const auto mpar = make_par({}, nullptr);
+      const auto mpar_bc = make_par({}, &mm_int->bytecode());
       const int points = 2 * smkov::jit::detail::kEvalTile + 5;
       const int stride = points + 2;
       std::vector<double> durations(points);
       for (int k = 0; k < points; ++k)
         durations[k] = (k - points / 2) * 0.125;
-      std::vector<double> mj(2 * stride, -5.0), mi(2 * stride, -5.0);
+      std::vector<double> mj(2 * stride, -5.0), mi(2 * stride, -5.0), ms(2 * stride, -5.0);
       mm_jit->eval(1.5, durations.data(), points, &x_age, mpar.data(), mj.data(), stride);
       mm_int->eval(1.5, durations.data(), points, &x_age, mpar.data(), mi.data(), stride);
+      mm_int->multi_row_fn()(1.5, durations.data(), points, &x_age, mpar_bc.data(), ms.data(),
+                             stride);
       for (int k = 0; k < points; ++k) {
         const double ts = std::exp(0.03 * (x_age + 1.5));
         const double ref0 = 0.01 * ts;
         const double ref1 = std::tanh(durations[k] + ts) + 0.2 * durations[k];
-        check(nearly_equal(mj[k], ref0) && nearly_equal(mi[k], ref0), "multi-output scalar lane");
-        check(nearly_equal(mj[stride + k], ref1) && nearly_equal(mi[stride + k], ref1),
+        check(nearly_equal(mj[k], ref0) && nearly_equal(mi[k], ref0) && nearly_equal(ms[k], ref0),
+              "multi-output scalar lane");
+        check(nearly_equal(mj[stride + k], ref1) && nearly_equal(mi[stride + k], ref1) &&
+                  nearly_equal(ms[stride + k], ref1),
               "multi-output vector lane");
       }
       for (int k = points; k < stride; ++k) {
-        check(mj[k] == -5.0 && mj[stride + k] == -5.0 && mi[k] == -5.0 && mi[stride + k] == -5.0,
+        check(mj[k] == -5.0 && mj[stride + k] == -5.0 && mi[k] == -5.0 && mi[stride + k] == -5.0 &&
+                  ms[k] == -5.0 && ms[stride + k] == -5.0,
               "multi-output stride guard");
       }
     }
@@ -1097,6 +1110,155 @@ int main() {
               }
             }
           }
+        }
+      }
+
+      // (k) O(1) runtime-bound table references (`table`, `sm_table_len`, dynamic
+      // `sm_lookup`/`sm_interp`, and `sm_find_interval`): one compiled module runs
+      // identically across changing table lengths without compile-time expansion.
+      {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+
+        // 1. Dynamic-length sm_lookup + sm_table_len + sm_interp compiled ONCE,
+        //    evaluated on length 1, 5, 25, and 5000 tables across JIT & bytecode.
+        for (bool is_interp : {false, true}) {
+          for (bool force_dual : {false, true}) {
+            ir::Graph dg;
+            const int dd = dg.add("leaf", {}, none, "d");
+            const int tbl = dg.add("table", {}, none, "q");
+            const int tlen = dg.add("sm_table_len", {tbl});
+            const int val = dg.add(is_interp ? "sm_interp" : "sm_lookup", {dd, tbl});
+            int out = dg.add("+", {val, dg.add("*", {dg.add("const", {}, 1e-4), tlen})});
+            if (force_dual) {
+              std::vector<int> live;
+              for (int r = 0; r < 14; ++r) {
+                live.push_back(dg.add("tanh", {dg.add("+", {out, dg.add("const", {}, 0.01 * r)})}));
+              }
+              int s = live[0];
+              for (int r = 1; r < 14; ++r)
+                s = dg.add("+", {s, live[static_cast<std::size_t>(r)]});
+              out = dg.add("+", {out, dg.add("*", {dg.add("const", {}, 1e-6), s})});
+            }
+            check(ir::size(dg, {out}) < (force_dual ? 80 : 12),
+                  "runtime table ref keeps IR size O(1)");
+            const auto mj = smkov::jit::compile(dg, out, {}, {"q"}, true);
+            const auto mb = smkov::jit::compile(dg, out, {}, {"q"}, false);
+            check(mj && mj->ok() && mb && mb->ok(), "dynamic table ref compiles to JIT & bytecode");
+            if (mj && mj->ok() && mb && mb->ok()) {
+              for (int mlen : {1, 5, 25, 5000}) {
+                std::vector<double> tab(static_cast<std::size_t>(mlen));
+                for (int i = 0; i < mlen; ++i)
+                  tab[static_cast<std::size_t>(i)] = 0.5 + 0.013 * i;
+                const auto pj = make_par({tab}, mj->is_jit() ? nullptr : &mj->bytecode());
+                const auto pb = make_par({tab}, &mb->bytecode());
+                const std::vector<double> xs = {qnan,
+                                                -inf,
+                                                -1.0,
+                                                0.0,
+                                                0.5,
+                                                static_cast<double>(mlen - 1) * 0.5,
+                                                static_cast<double>(mlen - 1),
+                                                static_cast<double>(mlen) + 3.0,
+                                                inf};
+                std::vector<double> oj(xs.size()), ob(xs.size());
+                mj->row_fn()(0.0, xs.data(), static_cast<int>(xs.size()), &dummy, pj.data(),
+                             oj.data());
+                mb->row_fn()(0.0, xs.data(), static_cast<int>(xs.size()), &dummy, pb.data(),
+                             ob.data());
+                bool ok = true;
+                for (std::size_t k = 0; k < xs.size(); ++k) {
+                  if (std::isnan(oj[k]) && std::isnan(ob[k]))
+                    continue;
+                  if (!std::isfinite(oj[k]) || !std::isfinite(ob[k]) ||
+                      std::fabs(oj[k] - ob[k]) > 1e-13 * std::max(1.0, std::fabs(ob[k]))) {
+                    ok = false;
+                  }
+                  if (!force_dual) {
+                    const double ref =
+                        (is_interp ? smkov::math::sm_interp(tab.data(), xs[k], mlen)
+                                   : smkov::math::sm_lookup(tab.data(), xs[k], mlen)) +
+                        1e-4 * static_cast<double>(mlen);
+                    if (std::isnan(ref)) {
+                      if (!std::isnan(oj[k]))
+                        ok = false;
+                    } else if (std::fabs(oj[k] - ref) > 1e-13 * std::max(1.0, std::fabs(ref))) {
+                      ok = false;
+                    }
+                  }
+                }
+                check(ok, "dynamic-length table ref matches reference across changing lengths");
+              }
+            }
+          }
+        }
+
+        // 2. sm_find_interval across all 8 flag combinations, JIT vs bytecode vs scalar,
+        //    plus OpenCL C emission and C++ emission.
+        const std::vector<double> knots = {0.0, 1.0, 3.0, 5.0};
+        const std::vector<double> qx = {-inf, -1.0, 0.0, 0.5, 1.0, 3.0, 5.0, 6.0, inf, qnan};
+        for (int flags = 0; flags < 8; ++flags) {
+          ir::Graph fg;
+          const int fd = fg.add("leaf", {}, none, "d");
+          const int kn = fg.add("table", {}, none, "knots");
+          const int fi = fg.add("sm_find_interval", {fd, kn}, static_cast<double>(flags));
+          const auto mj = smkov::jit::compile(fg, fi, {}, {"knots"}, true);
+          const auto mb = smkov::jit::compile(fg, fi, {}, {"knots"}, false);
+          check(mj && mj->ok() && mb && mb->ok(), "sm_find_interval compiles to JIT & bytecode");
+          if (mj && mj->ok() && mb && mb->ok()) {
+            const auto pj = make_par({knots}, mj->is_jit() ? nullptr : &mj->bytecode());
+            const auto pb = make_par({knots}, &mb->bytecode());
+            std::vector<double> oj(qx.size()), ob(qx.size());
+            mj->row_fn()(0.0, qx.data(), static_cast<int>(qx.size()), &dummy, pj.data(), oj.data());
+            mb->row_fn()(0.0, qx.data(), static_cast<int>(qx.size()), &dummy, pb.data(), ob.data());
+            bool ok = true;
+            for (std::size_t k = 0; k < qx.size(); ++k) {
+              const double ref = smkov::math::sm_find_interval(
+                  knots.data(), qx[k], static_cast<int>(knots.size()), flags);
+              if (std::isnan(ref)) {
+                if (!std::isnan(oj[k]) || !std::isnan(ob[k]))
+                  ok = false;
+              } else if (oj[k] != ref || ob[k] != ref) {
+                ok = false;
+              }
+            }
+            check(ok, "sm_find_interval JIT & bytecode match scalar for all 8 flag combos");
+          }
+          // Verify C++ and OpenCL C emission include runtime lengths and flags.
+          const ir::Trace ftr{fg, {fi}, {}};
+          const ir::Cpp fcpp = ir::to_cpp(ftr, fi, {"d", "knots"});
+          check(fcpp.code.find("sm_find_interval(r_a2_, d, r_a2_len_, ") != std::string::npos,
+                "to_cpp emits sm_find_interval with runtime length");
+          smkov::gpu::GpuIrBinding gb;
+          gb.graph = fg;
+          gb.out = fi;
+          gb.par_off["knots"] = 2;
+          gb.par_len_map["knots"] = 4;
+          std::string cl_src;
+          std::string cl_err;
+          check(smkov::gpu::emit_opencl_ir_function(gb, "test_fi", cl_src, cl_err) &&
+                    cl_src.find("sm_find_interval_d(") != std::string::npos,
+                "emit_opencl_ir_function emits sm_find_interval_d");
+        }
+
+        // 3. stage_roots() automatically stages (b, k) subexpressions with sm_find_interval
+        //    or multiple table lookups so they are evaluated once across all calculation months.
+        {
+          ir::Graph sg;
+          const int st = sg.add("leaf", {}, none, "t");
+          const int sd = sg.add("leaf", {}, none, "d");
+          const int sage = sg.add("leaf", {}, none, "age");
+          const int stbl = sg.add("table", {}, none, "tbl");
+          const int idx = sg.add("+", {sage, sd});
+          const int fi = sg.add("sm_find_interval", {idx, stbl}, 3.0);
+          const int val = sg.add("sm_lookup", {fi, stbl});
+          const int pay =
+              sg.add("*", {val, sg.add("exp", {sg.add("*", {sg.add("const", {}, -0.02), st})})});
+          const std::map<std::string, ir::Axes> lax{{"t", {"n"}}, {"d", {"k"}}, {"age", {"b"}}};
+          const ir::StageRoots sr = ir::stage_roots(sg, pay, lax);
+          check(!sr.roots.empty() &&
+                    std::find(sr.roots.begin(), sr.roots.end(), val) != sr.roots.end(),
+                "stage_roots stages (b, k) table-lookup + find_interval subexpression");
         }
       }
     }

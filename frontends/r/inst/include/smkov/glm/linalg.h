@@ -530,6 +530,71 @@ __attribute__((target("avx2,fma"))) inline void chol_update_block_avx2(
 }
 #endif
 
+inline bool equilibrate_gram(const double* h_mat, int p, double ridge_add, PivotedCholResult& res,
+                             std::vector<double>& scale, std::vector<double>& a_mat,
+                             std::vector<double>& diag_rem) {
+  scale.assign(static_cast<std::size_t>(p), 0.0);
+  double max_diag = 0.0;
+  int n_nonzero = 0;
+  for (int j = 0; j < p; ++j) {
+    const double d = h_mat[static_cast<std::size_t>(j) * p + j] + ridge_add;
+    if (!std::isfinite(d)) {
+      res.had_nonfinite = true;
+      return false;
+    }
+    if (d > max_diag) {
+      max_diag = d;
+    }
+    if (d > 0.0) {
+      scale[static_cast<std::size_t>(j)] = std::sqrt(d);
+      ++n_nonzero;
+    }
+  }
+  if (max_diag <= 0.0) {
+    return false;
+  }
+  res.n_nonzero_cols = n_nonzero;
+
+  a_mat.assign(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
+  diag_rem.assign(static_cast<std::size_t>(p), 0.0);
+  for (int i = 0; i < p; ++i) {
+    const double si = scale[static_cast<std::size_t>(i)];
+    if (si <= 0.0) {
+      continue;
+    }
+    a_mat[static_cast<std::size_t>(i) * p + i] = 1.0;
+    diag_rem[static_cast<std::size_t>(i)] = 1.0;
+    for (int j = i + 1; j < p; ++j) {
+      const double sj = scale[static_cast<std::size_t>(j)];
+      if (sj <= 0.0) {
+        continue;
+      }
+      const double raw = h_mat[static_cast<std::size_t>(i) * p + j];
+      const double val = (raw / si) / sj;
+      if (!std::isfinite(val)) {
+        res.had_nonfinite = true;
+        return false;
+      }
+      a_mat[static_cast<std::size_t>(i) * p + j] = val;
+      a_mat[static_cast<std::size_t>(j) * p + i] = val;
+    }
+  }
+  return true;
+}
+
+inline void unscale_cholesky_r(PivotedCholResult& res, const std::vector<double>& scale,
+                               const std::vector<double>& r_col, int p) {
+  for (int j = 0; j < p; ++j) {
+    const int pj = res.pivot[static_cast<std::size_t>(j)];
+    const double sj = scale[static_cast<std::size_t>(pj)];
+    const double* cj = r_col.data() + static_cast<std::size_t>(j) * p;
+    const int i_end = std::min(res.rank, j + 1);
+    for (int i = 0; i < i_end; ++i) {
+      res.r_mat[static_cast<std::size_t>(i) * p + j] = cj[i] * sj;
+    }
+  }
+}
+
 // Complete-pivoted Cholesky on equilibrated symmetric PSD matrix H (p x p,
 // row-major, upper triangle read). Columns with zero or linearly dependent
 // diagonal after equilibration are pushed to the tail and excluded from rank.
@@ -548,55 +613,11 @@ inline PivotedCholResult pivoted_cholesky(const double* h_mat, int p, double tol
     return res;
   }
 
-  // Diagonal equilibration scales: s[j] = sqrt(H_jj) independently per column so
-  // extreme cross-column scales never drop valid predictors. Any non-finite Gram
-  // entry flags `had_nonfinite` so the driver switches to TSQR.
-  std::vector<double> scale(static_cast<std::size_t>(p), 0.0);
-  double max_diag = 0.0;
-  int n_nonzero = 0;
-  for (int j = 0; j < p; ++j) {
-    const double d = h_mat[static_cast<std::size_t>(j) * p + j] + ridge_add;
-    if (!std::isfinite(d)) {
-      res.had_nonfinite = true;
-      return res;
-    }
-    if (d > max_diag) {
-      max_diag = d;
-    }
-    if (d > 0.0) {
-      scale[static_cast<std::size_t>(j)] = std::sqrt(d);
-      ++n_nonzero;
-    }
-  }
-  if (max_diag <= 0.0) {
+  std::vector<double> scale;
+  std::vector<double> a_mat;
+  std::vector<double> diag_rem;
+  if (!equilibrate_gram(h_mat, p, ridge_add, res, scale, a_mat, diag_rem)) {
     return res;
-  }
-  res.n_nonzero_cols = n_nonzero;
-
-  // Build equilibrated working copy A (symmetric) in row-major order.
-  std::vector<double> a_mat(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
-  std::vector<double> diag_rem(static_cast<std::size_t>(p), 0.0);
-  for (int i = 0; i < p; ++i) {
-    const double si = scale[static_cast<std::size_t>(i)];
-    if (si <= 0.0) {
-      continue;
-    }
-    a_mat[static_cast<std::size_t>(i) * p + i] = 1.0;
-    diag_rem[static_cast<std::size_t>(i)] = 1.0;
-    for (int j = i + 1; j < p; ++j) {
-      const double sj = scale[static_cast<std::size_t>(j)];
-      if (sj <= 0.0) {
-        continue;
-      }
-      const double raw = h_mat[static_cast<std::size_t>(i) * p + j];
-      const double val = (raw / si) / sj;
-      if (!std::isfinite(val)) {
-        res.had_nonfinite = true;
-        return res;
-      }
-      a_mat[static_cast<std::size_t>(i) * p + j] = val;
-      a_mat[static_cast<std::size_t>(j) * p + i] = val;
-    }
   }
 
   // Working upper-triangular factor in column-major order: r_col[j * p + r] = R_eq(r, j).
@@ -729,16 +750,121 @@ inline PivotedCholResult pivoted_cholesky(const double* h_mat, int p, double tol
     }
   }
 
-  // Un-scale R back to original column coordinates: R_ij = r_col(j, i) * scale[pivot[j]].
-  for (int j = 0; j < p; ++j) {
-    const int pj = res.pivot[static_cast<std::size_t>(j)];
-    const double sj = scale[static_cast<std::size_t>(pj)];
-    const double* cj = r_col.data() + static_cast<std::size_t>(j) * p;
-    const int i_end = std::min(res.rank, j + 1);
-    for (int i = 0; i < i_end; ++i) {
-      res.r_mat[static_cast<std::size_t>(i) * p + j] = cj[i] * sj;
-    }
+  unscale_cholesky_r(res, scale, r_col, p);
+  return res;
+}
+
+// Left-to-right LINPACK dqrdc2-order Cholesky on equilibrated symmetric PSD matrix H.
+// Preserves formula order of active columns while rotating zero/collinear columns to the
+// back, keeping trailing R_12 exact for uncentring and aliased-effect projection.
+inline PivotedCholResult dqrdc2_cholesky(const double* h_mat, int p, double tol = 1e-11,
+                                         double ridge_add = 0.0) {
+  PivotedCholResult res;
+  res.p = p;
+  res.rank = 0;
+  res.r_mat.assign(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
+  res.pivot.resize(static_cast<std::size_t>(p));
+  std::iota(res.pivot.begin(), res.pivot.end(), 0);
+
+  if (p <= 0) {
+    return res;
   }
+
+  std::vector<double> scale;
+  std::vector<double> a_mat;
+  std::vector<double> diag_rem;
+  if (!equilibrate_gram(h_mat, p, ridge_add, res, scale, a_mat, diag_rem)) {
+    return res;
+  }
+
+  std::vector<double> r_col(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
+  std::vector<double> tmp_col(static_cast<std::size_t>(p), 0.0);
+  double min_accepted = std::numeric_limits<double>::infinity();
+  double max_rejected = 0.0;
+#if SM_HAVE_SIMD && SM_X86_AVX512_DISPATCH
+  const bool use_avx512 = smkov::detail::cpu_has_avx512();
+#endif
+#if SM_HAVE_SIMD && SM_X86_DISPATCH
+  const bool use_avx2 = smkov::detail::cpu_has_avx2_fma();
+#endif
+  const int chol_threads = (p >= 256) ? std::max(1, smkov::threading::max_threads()) : 1;
+
+  int k_rem = p;
+  for (int k = 0; k < k_rem; ++k) {
+    while (k < k_rem) {
+      const int pk = res.pivot[static_cast<std::size_t>(k)];
+      const double d = diag_rem[static_cast<std::size_t>(pk)];
+      if (scale[static_cast<std::size_t>(pk)] > 0.0 && std::isfinite(d) && d > tol) {
+        if (d < min_accepted) {
+          min_accepted = d;
+        }
+        break;
+      }
+      if (std::isfinite(d) && d > 0.0 && d > max_rejected) {
+        max_rejected = d;
+      }
+      const int dropped_piv = res.pivot[static_cast<std::size_t>(k)];
+      for (int j = k; j < p - 1; ++j) {
+        res.pivot[static_cast<std::size_t>(j)] = res.pivot[static_cast<std::size_t>(j + 1)];
+      }
+      res.pivot[static_cast<std::size_t>(p - 1)] = dropped_piv;
+      if (k > 0) {
+        std::memcpy(tmp_col.data(), r_col.data() + static_cast<std::size_t>(k) * p,
+                    static_cast<std::size_t>(k) * sizeof(double));
+        for (int j = k; j < p - 1; ++j) {
+          std::memcpy(r_col.data() + static_cast<std::size_t>(j) * p,
+                      r_col.data() + static_cast<std::size_t>(j + 1) * p,
+                      static_cast<std::size_t>(k) * sizeof(double));
+        }
+        std::memcpy(r_col.data() + static_cast<std::size_t>(p - 1) * p, tmp_col.data(),
+                    static_cast<std::size_t>(k) * sizeof(double));
+      }
+      --k_rem;
+    }
+    if (k >= k_rem) {
+      break;
+    }
+
+    const int pk = res.pivot[static_cast<std::size_t>(k)];
+    const double r_kk = std::sqrt(diag_rem[static_cast<std::size_t>(pk)]);
+    double* rk = r_col.data() + static_cast<std::size_t>(k) * p;
+    rk[k] = r_kk;
+    const double inv_r_kk = 1.0 / r_kk;
+    const double* a_row = a_mat.data() + static_cast<std::size_t>(pk) * p;
+    const int rem = p - (k + 1);
+    if (rem > 0) {
+      auto run_range = [&](int j_beg, int j_end) {
+#if SM_HAVE_SIMD && SM_X86_AVX512_DISPATCH
+        if (use_avx512) {
+          chol_update_block_avx512(a_row, rk, r_col.data(), res.pivot.data(), diag_rem.data(), p, k,
+                                   j_beg, j_end, inv_r_kk);
+          return;
+        }
+#endif
+#if SM_HAVE_SIMD && SM_X86_DISPATCH
+        if (use_avx2) {
+          chol_update_block_avx2(a_row, rk, r_col.data(), res.pivot.data(), diag_rem.data(), p, k,
+                                 j_beg, j_end, inv_r_kk);
+          return;
+        }
+#endif
+        chol_update_block<SM_NATIVE_WIDTH>(a_row, rk, r_col.data(), res.pivot.data(),
+                                           diag_rem.data(), p, k, j_beg, j_end, inv_r_kk);
+      };
+      if (chol_threads > 1 && rem >= 128 && k >= 64) {
+        const int team = std::min(chol_threads, rem / 32);
+        smkov::threading::for_static(
+            team, rem, [&](int, int beg, int end) { run_range(k + 1 + beg, k + 1 + end); });
+      } else {
+        run_range(k + 1, p);
+      }
+    }
+    res.rank = k + 1;
+  }
+
+  res.min_eq_pivot = std::isfinite(min_accepted) ? min_accepted : 0.0;
+  res.max_rejected_eq_pivot = max_rejected;
+  unscale_cholesky_r(res, scale, r_col, p);
   return res;
 }
 

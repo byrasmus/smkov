@@ -16,6 +16,7 @@
 #include <smkov/ir/lowering.h>
 #include <smkov/model/model.h>
 #include <smkov/model/plan.h>
+#include <smkov/module/background_compiler.h>
 #include <smkov/module/calibration.h>
 #include <smkov/module/compiled_module_cache.h>
 #include <smkov/module/compiler_diagnostics.h>
@@ -1759,8 +1760,8 @@ void check_extracted_core_services() {
         smkov::runtime::par_block_size(smkov::runtime::ParLayout::Module, 1, 2, 0));
     smkov::runtime::pack_par_block(smkov::runtime::ParLayout::Module, grps, glens, 1, nullptr, 0,
                                    par.data());
-    check(par[0] == 1.0 && par[1] == 3.0 && par[2] == 4.0 && std::isnan(par[3]),
-          "pack_par_block module layout + NaN guard");
+    check(par[0] == 2.0 && par[1] == 4.0 && par[2] == 3.0 && par[3] == 4.0 && std::isnan(par[4]),
+          "pack_par_block module layout + sentinel end offset + NaN guard");
 
     auto good_fn = [](double t, const double* d, int n, const double*, const double*, double* out) {
       for (int k = 0; k < n; ++k)
@@ -1790,8 +1791,11 @@ void check_extracted_core_services() {
           "append_row_index_covariate appends 0-based row id");
     const auto offs = smkov::runtime::extract_par_offsets(smkov::runtime::ParLayout::Module,
                                                           par.data(), par.size(), 1);
-    check(offs.size() == 1 && offs[0] == 1 && smkov::runtime::par_payload_length(par.size()) == 3,
-          "extract_par_offsets and par_payload_length");
+    const auto lens = smkov::runtime::extract_par_lengths(smkov::runtime::ParLayout::Module,
+                                                          par.data(), par.size(), 1);
+    check(offs.size() == 1 && offs[0] == 2 && lens.size() == 1 && lens[0] == 2 &&
+              smkov::runtime::par_payload_length(par.size()) == 4,
+          "extract_par_offsets, extract_par_lengths, and par_payload_length");
 
     const double dur_idx[4] = {0.0, 1.0, 2.0, 2.0};
     const double base_cnt[1] = {4.0};
@@ -2356,7 +2360,46 @@ void check_bounded_lru_single_flight_and_recovery() {
   }
 }
 
+void check_background_compiler() {
+  namespace rt = smkov::runtime;
+  rt::BackgroundKernelCompiler bg;
+  const auto unknown = bg.poll("missing_key");
+  check(unknown.state == rt::BgCompileState::kMissing, "bg compiler poll missing");
+
+  // Submit a job with a deliberately nonexistent compiler binary to verify
+  // non-blocking enqueue, background failure capture, wait, list, and forget.
+  std::error_code ec;
+  const auto dir = std::filesystem::temp_directory_path(ec) / "smkov_bg_compiler_test";
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+  rt::BgCompileJob job;
+  job.key = "test_missing_cxx";
+  job.structure = "S2";
+  job.source = "int f() { return 1; }\n";
+  job.flags = "-O2";
+  job.cfg.cache_dir = dir;
+  job.cfg.module_ext = ".dll";
+  job.cfg.plugin_abi = 1;
+  job.cfg.cache_limit_bytes = 1024 * 1024;
+  job.cfg.compiler_file = "__smkov_nonexistent_compiler_binary__";
+  job.cxx_bin = "__smkov_nonexistent_compiler_binary__";
+  job.cxx_prefix_args = {"-shared"};
+
+  const auto sub = bg.submit(job);
+  check(sub.state == rt::BgCompileState::kCompiling || sub.state == rt::BgCompileState::kFailed,
+        "bg compiler submit state");
+  check(bg.wait("test_missing_cxx", 10000), "bg compiler wait finishes");
+  const auto done = bg.poll("test_missing_cxx");
+  check(done.state == rt::BgCompileState::kFailed, "bg compiler captures missing toolchain");
+  const auto all = bg.list();
+  check(all.size() == 1 && all[0].key == "test_missing_cxx", "bg compiler list");
+  bg.forget("test_missing_cxx");
+  check(bg.poll("test_missing_cxx").state == rt::BgCompileState::kMissing, "bg compiler forget");
+  std::filesystem::remove_all(dir, ec);
+}
+
 int main() {
+  check_background_compiler();
   check_bounded_lru_single_flight_and_recovery();
   check_answers_batch_ownership_and_leaf_lru();
   check_module_runtime();

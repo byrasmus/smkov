@@ -321,6 +321,7 @@ struct RowFunction {
   int out = -1;
   std::vector<std::string> data_names;     // the columns of a covariate row
   std::map<std::string, int> par_offsets;  // the first element of each parameter in `par`
+  std::map<std::string, int> par_lengths;  // the runtime length of each parameter in `par`
   std::size_t par_len = 0;
 };
 

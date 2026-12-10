@@ -162,15 +162,29 @@ struct NegMulAdd {
   }
 };
 
-// sm_lookup() or sm_interp() at each of the m positions in `at`.
-inline void eval_table(Op op, const double* at, int m, const double* table, int len, double* out) {
+// sm_lookup(), sm_interp(), or sm_find_interval() at each of the m positions in `at`.
+inline void eval_table(Op op, const double* at, int m, const double* table, int len, double* out,
+                       int flags = 0) {
   if (op == OP_LOOKUP) {
     for (int j = 0; j < m; ++j)
       out[j] = smkov::math::sm_lookup(table, at[j], len);
-  } else {
+  } else if (op == OP_INTERP) {
     for (int j = 0; j < m; ++j)
       out[j] = smkov::math::sm_interp(table, at[j], len);
+  } else {
+    for (int j = 0; j < m; ++j)
+      out[j] = smkov::math::sm_find_interval(table, at[j], len, flags);
   }
+}
+
+inline int resolve_par_table_len(const double* par, int par_head_base, int par_idx, int par_off,
+                                 int stored_len) {
+  if (stored_len >= 0)
+    return stored_len;
+  const int start = static_cast<int>(par[par_head_base + par_idx]);
+  const int stop = static_cast<int>(par[par_head_base + par_idx + 1]);
+  const int len = stop - start - par_off;
+  return len > 0 ? len : 0;
 }
 
 // Room for n doubles: on the stack up to `Stack` of them, else on the heap.
@@ -247,23 +261,31 @@ inline void run_prologue_bc(const BytecodeView& bc, double t_scalar, const doubl
         sval[dst] = acc;
         break;
       }
+      case OP_TABLE_LEN: {
+        const double start = par[par_head_base + a];
+        const double stop = par[par_head_base + a + 1];
+        sval[dst] = stop >= start ? (stop - start) : 0.0;
+        break;
+      }
       case OP_LOOKUP:
-      case OP_INTERP: {
+      case OP_INTERP:
+      case OP_FIND_INTERVAL: {
         const double* tp = bc.base + static_cast<std::ptrdiff_t>(bc.tables_off[b]);
         const int par_idx = static_cast<int>(tp[0]);
         const int par_off = static_cast<int>(tp[1]);
-        const int len = static_cast<int>(tp[2]);
+        const int stored_len = static_cast<int>(tp[2]);
         if (par_idx >= 0) {
+          const int len = resolve_par_table_len(par, par_head_base, par_idx, par_off, stored_len);
           const double* tab =
               par + static_cast<std::ptrdiff_t>(par[par_head_base + par_idx]) + par_off;
-          eval_table(op, &sval[a], 1, tab, len, &sval[dst]);
+          eval_table(op, &sval[a], 1, tab, len, &sval[dst], c);
         } else {
           const int ne = static_cast<int>(tp[4]);
           const double* slots = tp + 5;
           Scratch<64> tab(ne);
           for (int j = 0; j < ne; ++j)
             tab.data()[j] = sval[static_cast<int>(slots[j])];
-          eval_table(op, &sval[a], 1, tab.data(), ne, &sval[dst]);
+          eval_table(op, &sval[a], 1, tab.data(), ne, &sval[dst], c);
         }
         break;
       }
@@ -770,16 +792,18 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
         break;
       }
       case OP_LOOKUP:
-      case OP_INTERP: {
+      case OP_INTERP:
+      case OP_FIND_INTERVAL: {
         const double* ap = slot_ptr(a);
         const double* tp = bc.base + static_cast<std::ptrdiff_t>(bc.tables_off[b]);
         const int par_idx = static_cast<int>(tp[0]);
         const int par_off = static_cast<int>(tp[1]);
-        const int len = static_cast<int>(tp[2]);
+        const int stored_len = static_cast<int>(tp[2]);
         if (par_idx >= 0) {
+          const int len = resolve_par_table_len(par, par_head_base, par_idx, par_off, stored_len);
           const double* tab =
               par + static_cast<std::ptrdiff_t>(par[par_head_base + par_idx]) + par_off;
-          eval_table(op, ap, m, tab, len, dp);
+          eval_table(op, ap, m, tab, len, dp, c);
         } else {
           const bool vec_elems = static_cast<int>(tp[3]) != 0;
           const int ne = static_cast<int>(tp[4]);
@@ -788,12 +812,12 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
           if (!vec_elems) {
             for (int e = 0; e < ne; ++e)
               tab.data()[e] = sval[static_cast<int>(slots[e])];
-            eval_table(op, ap, m, tab.data(), ne, dp);
+            eval_table(op, ap, m, tab.data(), ne, dp, c);
           } else {
             for (int j = 0; j < m; ++j) {
               for (int e = 0; e < ne; ++e)
                 tab.data()[e] = slot_ptr(static_cast<int>(slots[e]))[j];
-              eval_table(op, ap + j, 1, tab.data(), ne, dp + j);
+              eval_table(op, ap + j, 1, tab.data(), ne, dp + j, c);
             }
           }
         }
@@ -849,25 +873,27 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
   }
 }
 
-SM_INLINE bool fill_multi_scalar_results(const IrProgram& prog, const double* sval, int n,
+SM_INLINE bool fill_multi_scalar_results(const BytecodeView& bc, const double* sval, int n,
                                          double* out, int out_stride) {
   bool any_vec = false;
-  for (std::size_t result = 0; result < prog.result_slots.size(); ++result) {
-    if (prog.result_is_vecs[result]) {
+  for (int result = 0; result < bc.n_results; ++result) {
+    const int slot = static_cast<int>(bc.result_slots[result]);
+    if (static_cast<int>(bc.result_is_vecs[result]) != 0) {
       any_vec = true;
     } else {
       double* row = out + static_cast<std::ptrdiff_t>(result) * out_stride;
-      std::fill_n(row, n, sval[prog.result_slots[result]]);
+      std::fill_n(row, n, sval[slot]);
     }
   }
   return any_vec;
 }
 
-SM_INLINE void copy_multi_vector_results(const IrProgram& prog, const double* vbuf, int n,
+SM_INLINE void copy_multi_vector_results(const BytecodeView& bc, const double* vbuf, int n,
                                          double* out, int out_stride) {
-  for (std::size_t result = 0; result < prog.result_slots.size(); ++result) {
-    if (prog.result_is_vecs[result]) {
-      const auto slot = static_cast<std::size_t>(prog.vec_phys[prog.result_slots[result]]);
+  for (int result = 0; result < bc.n_results; ++result) {
+    if (static_cast<int>(bc.result_is_vecs[result]) != 0) {
+      const int vslot = static_cast<int>(bc.result_slots[result]);
+      const auto slot = static_cast<std::size_t>(static_cast<int>(bc.vec_phys[vslot]));
       std::copy_n(vbuf + slot * kEvalTile, n,
                   out + static_cast<std::ptrdiff_t>(result) * out_stride);
     }
@@ -877,15 +903,14 @@ SM_INLINE void copy_multi_vector_results(const IrProgram& prog, const double* vb
 template <int W, bool Multi = false>
 SM_INLINE void eval_bytecode(const BytecodeView& bc, double t_scalar, const double* t_vec,
                              const double* d_vec, int n, const double* x, const double* par,
-                             int par_head_base, double* out, const IrProgram* prog = nullptr,
-                             int out_stride = 0) {
+                             int par_head_base, double* out, int out_stride = 0) {
   if (n <= 0)
     return;
   Scratch<kStackScalarCap> scalars(bc.n_scalar);
   double* sval = scalars.data();
   run_prologue_bc(bc, t_scalar, x, par, par_head_base, sval);
   if constexpr (Multi) {
-    if (!fill_multi_scalar_results(*prog, sval, n, out, out_stride))
+    if (!fill_multi_scalar_results(bc, sval, n, out, out_stride))
       return;
   } else if (!bc.result_is_vec) {
     const double val = sval[bc.result_slot];
@@ -901,7 +926,7 @@ SM_INLINE void eval_bytecode(const BytecodeView& bc, double t_scalar, const doub
     run_loop_tile<W>(bc, t_scalar, t_vec ? t_vec + off : nullptr, d_vec + off, m, x, par,
                      par_head_base, sval, vbuf, Multi ? nullptr : out + off, dot_scratch);
     if constexpr (Multi)
-      copy_multi_vector_results(*prog, vbuf, m, out + off, out_stride);
+      copy_multi_vector_results(bc, vbuf, m, out + off, out_stride);
   }
 }
 
@@ -911,10 +936,10 @@ inline void eval_bc_base(const BytecodeView& bc, double t_scalar, const double* 
   eval_bytecode<kEvalLanes>(bc, t_scalar, t_vec, d_vec, n, x, par, par_head_base, out);
 }
 
-inline void eval_bc_multi_base(const IrProgram& prog, const BytecodeView& bc, double t,
-                               const double* d, int n, const double* x, const double* par,
-                               double* out, int out_stride) {
-  eval_bytecode<kEvalLanes, true>(bc, t, nullptr, d, n, x, par, 0, out, &prog, out_stride);
+inline void eval_bc_multi_base(const BytecodeView& bc, double t, const double* d, int n,
+                               const double* x, const double* par, int par_head_base, double* out,
+                               int out_stride) {
+  eval_bytecode<kEvalLanes, true>(bc, t, nullptr, d, n, x, par, par_head_base, out, out_stride);
 }
 
 #if SM_X86_DISPATCH
@@ -927,9 +952,9 @@ __attribute__((target("avx2,fma"))) inline void eval_bc_avx2(const BytecodeView&
 }
 
 __attribute__((target("avx2,fma"))) inline void eval_bc_multi_avx2(
-    const IrProgram& prog, const BytecodeView& bc, double t, const double* d, int n,
-    const double* x, const double* par, double* out, int out_stride) {
-  eval_bytecode<4, true>(bc, t, nullptr, d, n, x, par, 0, out, &prog, out_stride);
+    const BytecodeView& bc, double t, const double* d, int n, const double* x, const double* par,
+    int par_head_base, double* out, int out_stride) {
+  eval_bytecode<4, true>(bc, t, nullptr, d, n, x, par, par_head_base, out, out_stride);
 }
 #endif
 
@@ -953,16 +978,16 @@ inline void dispatch_bc(const BytecodeView& bc, double t_scalar, const double* t
   eval_bc_base(bc, t_scalar, t_vec, d_vec, n, x, par, par_head_base, out);
 }
 
-inline void dispatch_bc_multi(const IrProgram& prog, const BytecodeView& bc, double t,
-                              const double* d, int n, const double* x, const double* par,
-                              double* out, int out_stride) {
+inline void dispatch_bc_multi(const BytecodeView& bc, double t, const double* d, int n,
+                              const double* x, const double* par, int par_head_base, double* out,
+                              int out_stride) {
 #if SM_X86_DISPATCH
   if (smkov::detail::cpu_has_avx2_fma()) {
-    eval_bc_multi_avx2(prog, bc, t, d, n, x, par, out, out_stride);
+    eval_bc_multi_avx2(bc, t, d, n, x, par, par_head_base, out, out_stride);
     return;
   }
 #endif
-  eval_bc_multi_base(prog, bc, t, d, n, x, par, out, out_stride);
+  eval_bc_multi_base(bc, t, d, n, x, par, par_head_base, out, out_stride);
 }
 
 // Scalar math helpers (pointer-based C ABI for prologue calls).
@@ -1016,6 +1041,16 @@ SM_JIT_TBL_ATTR inline void jit_lookup_4(const double* idx, const double* tab, i
 SM_JIT_TBL_ATTR inline void jit_interp_4(const double* idx, const double* tab, int len,
                                          double* out) {
   eval_table(OP_INTERP, idx, 4, tab, len, out);
+}
+
+template <int Flags>
+inline void jit_find_interval_1(const double* x, const double* tab, int len, double* out) {
+  eval_table(OP_FIND_INTERVAL, x, 1, tab, len, out, Flags);
+}
+template <int Flags>
+SM_JIT_TBL_ATTR inline void jit_find_interval_4(const double* x, const double* tab, int len,
+                                                double* out) {
+  eval_table(OP_FIND_INTERVAL, x, 4, tab, len, out, Flags);
 }
 
 // Staged-table C-ABI helpers called by the x86-64 JIT.
@@ -1136,6 +1171,25 @@ inline void eval_points(const IrProgram& prog, const double* t, const double* d,
 typedef void (*sm_multi_row_fn)(double t, const double* d, int n, const double* x,
                                 const double* par, double* out, int out_stride);
 
+// Stateless sm_multi_row_fn entry point for the portable SIMD IR interpreter.
+// `par` layout: [bytecode_offset, head_0, ..., head_{P-1}, values..., bytecode...].
+inline void ir_multi_row_eval(double t, const double* d, int n, const double* x, const double* par,
+                              double* out, int out_stride) {
+  if (n <= 0)
+    return;
+  const double* bc_root = par + static_cast<std::ptrdiff_t>(par[0]);
+  if (bc_root[0] != kBytecodeMagic) {
+    smkov::detail::fail_row(out, n);
+    return;
+  }
+  BytecodeView v;
+  if (!detail::view_one(bc_root + 2, v) || v.n_results <= 0) {
+    smkov::detail::fail_row(out, n);
+    return;
+  }
+  detail::dispatch_bc_multi(v, t, d, n, x, par, /*par_head_base=*/1, out, out_stride);
+}
+
 // Direct portable evaluation of a multi-output IrProgram (single pass over shared trunk).
 // When `pre_bc` is non-null, reuses pre-encoded bytecode (zero heap allocation on hot path).
 inline void eval_multi_row(const IrProgram& prog, double t, const double* d, int n, const double* x,
@@ -1152,7 +1206,7 @@ inline void eval_multi_row(const IrProgram& prog, double t, const double* d, int
       return;
     bcp = &bc_local;
   }
-  detail::dispatch_bc_multi(prog, *bcp, t, d, n, x, par, out, out_stride);
+  detail::dispatch_bc_multi(*bcp, t, d, n, x, par, /*par_head_base=*/0, out, out_stride);
 }
 
 }  // namespace jit

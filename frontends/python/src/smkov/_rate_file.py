@@ -52,7 +52,24 @@ _Node = tuple[str, tuple[int, ...], float | None, str | None]
 
 
 class FittedRate:
-    """A portable fitted rate with named numeric inputs."""
+    """A portable fitted rate with named numeric inputs.
+
+    Read one with ``read_rate()`` from a file that Python, R, C++ or C wrote. The same
+    native reader and evaluator serve every frontend.
+
+    Examples
+    --------
+    >>> from pathlib import Path
+    >>> from tempfile import TemporaryDirectory
+    >>> import jax.numpy as jnp, smkov
+    >>> fit = smkov.glm([2, 4, 3, 7], {"age": [0.0, 1.0, 2.0, 3.0]}, "poisson", threads=1)
+    >>> with TemporaryDirectory() as folder:
+    ...     rate = smkov.read_rate(smkov.export_rate(fit, Path(folder) / "rate.smrate"))
+    >>> rate.inputs
+    ('age',)
+    >>> rate.predict(age=jnp.asarray([0.0, 3.0])).round(3)
+    Array([2.141, 6.359], dtype=float32)
+    """
 
     def __init__(self, nodes: tuple[_Node, ...], output: int) -> None:
         self._nodes = nodes
@@ -65,7 +82,16 @@ class FittedRate:
         return self._inputs
 
     def predict(self, **features: Any) -> jax.Array:
-        """Evaluate the fitted rate on broadcastable named numeric features."""
+        """Evaluate the fitted rate on broadcastable named numeric features.
+
+        Every name in ``inputs`` must be given. The result has JAX's default float type;
+        set ``JAX_ENABLE_X64=1`` for float64.
+
+        Raises
+        ------
+        ValueError
+            If a feature is missing.
+        """
         missing = [name for name in self.inputs if name not in features]
         if missing:
             raise ValueError(f"Fitted rate needs the feature(s) {', '.join(missing)}.")
@@ -85,7 +111,11 @@ class FittedRate:
         return values[self._output]
 
     def intensity(self, features: Callable[..., Mapping[str, Any]]) -> Callable[..., jax.Array]:
-        """Build a transition intensity from `features(t, d, **inputs)` for JACT or smkov."""
+        """Build a transition intensity from ``features(t, d, **inputs)`` for JACT or smkov.
+
+        ``features`` returns a dictionary with a value for every name in ``inputs``,
+        shaped like any other intensity. In ``smkov.solve()`` the rate runs in native code.
+        """
 
         @wraps(features)
         def intensity(t: Any, d: Any, **inputs: Any) -> jax.Array:
@@ -97,7 +127,26 @@ class FittedRate:
 def read_rate(
     file: str | Path, *, features: Sequence[str] | None = None
 ) -> FittedRate | XGBoostModel:
-    """Read a portable scalar rate or an XGBoost JSON model from any language."""
+    """Read a portable scalar rate or an XGBoost JSON model from any language.
+
+    Parameters
+    ----------
+    file
+        A ``.smrate`` file from ``export_rate()`` in Python or ``sm_export_rate()`` in R,
+        or an XGBoost model saved as JSON. The format is recognised from the contents.
+    features
+        For an XGBoost model, the names of its inputs in model order; see
+        ``read_xgboost()``.
+
+    Returns
+    -------
+    FittedRate or XGBoostModel
+
+    Raises
+    ------
+    ValueError
+        For a damaged, incompatible or too large file, or ``features`` with a rate file.
+    """
     with Path(file).open("rb") as stream:
         prefix = stream.read(64)
         stream.seek(0)
@@ -124,6 +173,31 @@ def export_rate(
     For PyTorch, set `inputs` to the fitted feature names in column order.
     Set `log_rate=True` to exponentiate a network's log-rate output.
     Use a `.json` path to save a fitted XGBoost booster in its standard format.
+
+    Parameters
+    ----------
+    fit
+        A converged ``GLMFit`` with numeric or spline terms, a float64
+        ``torch.nn.Sequential`` in evaluation mode, or an XGBoost ``Booster`` or model.
+    file
+        The path to write: ``.smrate`` for GLMs and networks, ``.json`` for XGBoost.
+    inputs
+        For a network, the feature names in the order used in training.
+    log_rate
+        For a network that returns a log-rate.
+
+    Returns
+    -------
+    pathlib.Path
+        The written file. Read it with ``read_rate()`` in Python or ``sm_read_rate()`` in R.
+
+    Raises
+    ------
+    ValueError
+        For a GLM that did not converge or has factor or bins terms, or a fitted formula
+        that does not lower to the supported scalar operations.
+    TypeError
+        For an object that is none of the supported models.
     """
     if not isinstance(fit, GLMFit):
         if inputs is None and Path(file).suffix.lower() == ".json":

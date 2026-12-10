@@ -93,7 +93,31 @@ sym <- function(ids, dim = NULL) structure(list(ids = as.integer(ids), dim = dim
 is_sym <- function(x) inherits(x, "sm_sym")
 sym_ids <- function(x) {
   if (is_sym(x)) {
-    return(x$ids)
+    if (!is.null(x$ids)) {
+      return(x$ids)
+    }
+    if (!is.null(x$table_ref)) {
+      tr <- x$table_ref
+      limit <- engine_const("max_compiled")
+      if (tr$len > limit) {
+        stop(
+          sprintf(
+            "table '%s' (%d elements) cannot be expanded element-by-element; index it with sm_lookup(), sm_interp(), findInterval(), approx(), or tbl[idx]",
+            tr$name,
+            tr$len
+          ),
+          call. = FALSE
+        )
+      }
+      g <- tr$graph %||% .sm_env$trace_graph
+      leaf_op <- if (identical(tr$op, "table")) "leaf" else "ext"
+      return(vapply(
+        seq_len(tr$len),
+        function(i) ir_node(g, leaf_op, name = sprintf("%s[%d]", tr$name, i)),
+        integer(1)
+      ))
+    }
+    return(integer())
   }
   if (is.logical(x)) {
     x <- as.numeric(x)
@@ -134,25 +158,6 @@ sym_map <- function(op, ...) {
     },
     integer(1)
   )
-}
-
-# A table is shared by all points. A bare column, t or d is a value at the
-# current point, so it cannot represent the whole table during a trace.
-trace_table <- function(op, table, index) {
-  g <- .sm_env$trace_graph
-  entries <- sym_ids(table)
-  if (
-    !length(entries) ||
-      !is.null(sym_dim(table)) ||
-      any(!g$op[entries] %in% c("const", "ext", "leaf")) ||
-      any(g$op[entries] == "leaf" & !grepl("[", g$name[entries], fixed = TRUE))
-  ) {
-    stop(
-      "the lookup table must be a vector from params or the function's environment",
-      call. = FALSE
-    )
-  }
-  sym(vapply(sym_ids(index), function(i) ir_node(g, op, c(i, entries)), integer(1)))
 }
 
 # ---- the group generics ---------------------------------------------------------
@@ -356,6 +361,9 @@ Summary.sm_sym <- function(
 }
 
 trace_is_const_table <- function(x) {
+  if (is_table_sym(x)) {
+    return(x$table_ref$len > 0L)
+  }
   g <- .sm_env$trace_graph
   entries <- sym_ids(x)
   length(entries) > 0L &&
@@ -368,12 +376,16 @@ trace_is_const_table <- function(x) {
   call <- sys.call()
   call[[1L]] <- as.name("[")
   dots <- tryCatch(list(...), error = function(e) NULL)
+  fast <- trace_table_subset(x, dots)
+  if (!is.null(fast)) {
+    return(fast)
+  }
   if (!is.null(dots) && any(vapply(dots, is_sym, logical(1)))) {
     d <- sym_dim(x)
     if (length(dots) == 1L && is.null(d) && trace_is_const_table(x)) {
       idx <- trunc(dots[[1L]])
       val <- trace_table("sm_lookup", x, idx - 1)
-      return(trace_masks$ifelse((idx >= 1) & (idx <= length(x$ids)), val, NA_real_))
+      return(trace_masks$ifelse((idx >= 1) & (idx <= length(x)), val, NA_real_))
     }
     if (length(dots) == 1L && length(d) == 2L && trace_is_const_table(x)) {
       idx_m <- dots[[1L]]
@@ -384,7 +396,7 @@ trace_is_const_table <- function(x) {
         arr_idx <- sym_array(idx_m)
         ki <- trunc(sym(arr_idx[, 1L]))
         kj <- trunc(sym(arr_idx[, 2L]))
-        flat <- sym(x$ids)
+        flat <- sym(sym_ids(x))
         val <- trace_table("sm_lookup", flat, (ki - 1) + nr * (kj - 1))
         ok <- (ki >= 1) & (ki <= nr) & (kj >= 1) & (kj <= nc)
         return(trace_masks$ifelse(ok, val, NA_real_))
@@ -395,7 +407,7 @@ trace_is_const_table <- function(x) {
       nc <- d[2L]
       ki <- trunc(dots[[1L]])
       kj <- trunc(dots[[2L]])
-      flat <- sym(x$ids)
+      flat <- sym(sym_ids(x))
       val <- trace_table("sm_lookup", flat, (ki - 1) + nr * (kj - 1))
       ok <- (ki >= 1) & (ki <= nr) & (kj >= 1) & (kj <= nc)
       return(trace_masks$ifelse(ok, val, NA_real_))
@@ -413,6 +425,13 @@ trace_is_const_table <- function(x) {
 `[[.sm_sym` <- function(x, ...) {
   call <- sys.call()
   call[[1L]] <- as.name("[[")
+  dots <- tryCatch(list(...), error = function(e) NULL)
+  if (!is.null(dots) && !any(vapply(dots, is_sym, logical(1)))) {
+    fast <- trace_table_subset(x, dots)
+    if (!is.null(fast) && length(fast) == 1L) {
+      return(fast)
+    }
+  }
   r <- tryCatch(sym_array(x)[[...]], error = function(e) {
     stop(simpleError(conditionMessage(e), call))
   })
@@ -461,15 +480,21 @@ trace_is_const_table <- function(x) {
   sym(as.vector(r), dim(r))
 }
 #' @export
-length.sm_sym <- function(x) length(x$ids)
+length.sm_sym <- function(x) {
+  if (!is.null(x$table_ref)) {
+    x$table_ref$len
+  } else {
+    length(x$ids)
+  }
+}
 #' @export
 dim.sm_sym <- function(x) x$dim
 #' @export
 c.sm_sym <- function(...) sym(unlist(lapply(list(...), sym_ids)))
 #' @export
-rep.sm_sym <- function(x, ...) sym(rep(x$ids, ...))
+rep.sm_sym <- function(x, ...) sym(rep(sym_ids(x), ...))
 #' @export
-rev.sm_sym <- function(x) sym(rev(x$ids))
+rev.sm_sym <- function(x) sym(rev(sym_ids(x)))
 #' @export
 t.sm_sym <- function(x) {
   v <- sym_array(x)
@@ -481,13 +506,13 @@ t.sm_sym <- function(x) {
 }
 # a comparison is already 1 or 0 in the graph; `if` does not dispatch and fails
 #' @export
-as.double.sm_sym <- function(x, ...) sym(x$ids)
+as.double.sm_sym <- function(x, ...) sym(sym_ids(x))
 #' @export
 as.integer.sm_sym <- function(x, ...) {
-  sym(vapply(x$ids, function(i) ir_node(.sm_env$trace_graph, "trunc", i), integer(1)))
+  sym(vapply(sym_ids(x), function(i) ir_node(.sm_env$trace_graph, "trunc", i), integer(1)))
 }
 #' @export
-as.logical.sm_sym <- function(x, ...) sym(x$ids)
+as.logical.sm_sym <- function(x, ...) sym(sym_ids(x))
 #' @export
 print.sm_sym <- function(x, ...) {
   cat("<symbolic value, ", length(x), " node(s)>\n", sep = "")

@@ -3,8 +3,11 @@
 smkov runs [JACT](https://github.com/stojl/jact) models on its native C++ engine and fits
 generalised linear models that give their intensities. You write the model with JACT's
 `StateSpace`, `Model` and `cashflows`, and replace `jact.solve()` by `smkov.solve()`.
-JACT and JAX are dependencies. smkov contains no copy of them. The changes of each
-version are in [NEWS](https://github.com/byrasmus/smkov/blob/main/frontends/python/NEWS.md).
+JACT and JAX are dependencies. smkov contains no copy of them.
+
+See the [Python documentation site](https://byrasmus.github.io/smkov/python/) for the
+full [API reference](https://byrasmus.github.io/smkov/python/reference/), executed guides,
+and [NEWS](https://byrasmus.github.io/smkov/python/news/).
 
 ## Install
 

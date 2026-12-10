@@ -38,9 +38,18 @@ PACKAGE = Path(__file__).resolve().parent
 class KernelStatus:
     """The kernel of one model structure.
 
-    ``state`` is ``"waiting"`` (its solves have not taken enough time to compile it),
-    ``"compiling"``, ``"ready"`` or ``"failed"`` with the ``reason``. ``seconds`` is the time
-    that solves have taken without it.
+    Attributes
+    ----------
+    structure
+        A key of the model structure: its states, transitions, payments and outputs, but
+        none of its numbers.
+    state
+        ``"waiting"`` (its solves have not taken enough time to compile it),
+        ``"compiling"``, ``"ready"`` or ``"failed"``.
+    seconds
+        The time that solves have taken without the kernel.
+    reason
+        Why the compilation failed, or None.
     """
 
     structure: str
@@ -50,7 +59,13 @@ class KernelStatus:
 
 
 class KernelError(RuntimeError):
-    """No kernel could be compiled for a model."""
+    """No kernel could be compiled for a model.
+
+    Raised by ``solve(kernel="compiled")``, with the reason: no compiler, missing headers or
+    the failed compilation. With
+    ``kernel="auto"`` a failed compilation is not an error: solves keep the generic kernel
+    and ``kernels()`` records the reason.
+    """
 
 
 _lock = threading.Condition()
@@ -66,8 +81,24 @@ _closing = False
 def kernels(*, wait: bool = False, timeout: float | None = None) -> tuple[KernelStatus, ...]:
     """The kernels that the solves of this process asked for.
 
-    With ``wait`` the call returns when the compiler has finished the ones that it has
-    started on, or after ``timeout`` seconds.
+    Parameters
+    ----------
+    wait
+        Return when the compiler has finished the kernels that it has started on.
+    timeout
+        Seconds to wait at most, or None for no limit.
+
+    Returns
+    -------
+    tuple of KernelStatus
+        One status per model structure, in the order of the first solve.
+
+    Examples
+    --------
+    >>> import smkov
+    >>> for status in smkov.kernels(wait=True, timeout=60):
+    ...     print(status.state, status.reason or "")  # doctest: +SKIP
+    ready
     """
     with _lock:
         if wait:

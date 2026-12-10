@@ -167,6 +167,9 @@ class CompiledMultiIr {
   sm_multi_row_fn multi_row_fn() const {
     return multi_row_fn_;
   }
+  const std::vector<double>& bytecode() const {
+    return bytecode_;
+  }
   std::size_t code_bytes() const {
     return code_bytes_;
   }
@@ -210,8 +213,9 @@ class CompiledMultiIr {
     (void)allow_jit;
 #endif
 
-    detail::encode_one(mod->prog_, mod->bc_buf_);
-    mod->has_bc_ = detail::view_one(mod->bc_buf_.data(), mod->bc_);
+    mod->bytecode_ = encode_multi_bytecode(mod->prog_);
+    mod->has_bc_ = detail::view_one(mod->bytecode_.data() + 2, mod->bc_);
+    mod->multi_row_fn_ = mod->has_bc_ ? &ir_multi_row_eval : nullptr;
     mod->is_jit_ = false;
     mod->ok_ = mod->has_bc_;
     return mod;
@@ -224,7 +228,7 @@ class CompiledMultiIr {
   sm_multi_row_fn multi_row_fn_ = nullptr;
   std::size_t code_bytes_ = 0;
   IrProgram prog_;
-  std::vector<double> bc_buf_;
+  std::vector<double> bytecode_;
   BytecodeView bc_{};
 #if SMKOV_HAVE_X86_64_JIT
   x64::ExecMem mem_;

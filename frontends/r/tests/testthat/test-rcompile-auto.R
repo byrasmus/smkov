@@ -6,7 +6,12 @@ test_that("unused declared inputs do not force stepwise evaluation", {
   skip_on_cran()
   skip_if_not(has_compiler(), "no C++ toolchain")
   local_test_cache()
-  withr::local_options(smkov.auto_r = TRUE, smkov.kernel = "fused", smkov.report = TRUE)
+  withr::local_options(
+    smkov.auto_r = TRUE,
+    smkov.kernel = "fused",
+    smkov.report = TRUE,
+    smkov.allow_fallback = TRUE
+  )
   ss <- state_space(c("a", "b"), c("a -> b", "b -> a"))
   data <- data.frame(x = 1:3)
   pmin <- base::pmin

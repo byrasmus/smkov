@@ -35,13 +35,19 @@ defines the Git workflow for people and agents.
 
 ## Equal frontends on one engine
 
-R, Python, C++ and C are equal. Each gets the same care for features, speed, error
-messages, examples, documentation and tests.
+All frontends are equally important. R, Python, C++ and C are equal: none is the main
+frontend, and none is a port that may lag behind another. Each gets the same care for
+features, speed, error messages, examples, documentation and tests.
 
 - **Same functionality.** A feature is finished when every frontend has it, with the usual
   names and types of its language. If one frontend has to wait, add the gap and the reason to
   the [coverage table](docs/architecture.md#frontend-coverage) in the same change. Close a
   gap before you add a feature that makes it wider.
+- **Same documentation.** Every frontend's documentation is as complete and as polished
+  as the best one: a getting-started guide, task guides with executed examples and their
+  output, a reference grouped by topic with every public function, argument, return value
+  and error, and the changes of each version. A guide added for one frontend gets its
+  counterpart in the others, or the coverage table names the gap.
 - **One skill per frontend.** Maintain a distinct `SKILL.md` for R, Python,
   C++ and C with that frontend's APIs, executable examples and diagnostics.
   Link all four from the project README. Ship the R and Python skills in
@@ -139,6 +145,10 @@ and scalar, compiled and generic kernels, batches and single people, CPU and GPU
 
 ### Before you open a pull request
 
+- [ ] Every documentation file is checked against the code and is accurate: READMEs,
+      `docs/`, the R and Python sites (articles, reference, landing page), help pages,
+      the skills of every frontend, examples and NEWS. Fix or remove anything that no
+      longer describes the code.
 - [ ] R, Python, C++ and C have the new feature, or the coverage table names the gap.
 - [ ] Each fixed bug has a regression test that fails without the fix.
 - [ ] A refactor gives byte-identical generated code or bit-identical results.

@@ -183,7 +183,24 @@ inline void emit_binary_call(Asm& a, Op op, bool vec, std::int32_t arg0, std::in
   emit_call(a, binary_helper_addr(op, vec));
 }
 
-// sm_lookup() or sm_interp() in a table of the parameter block.
+inline std::uint64_t find_interval_helper_addr(int flags, bool vec) {
+  namespace d = smkov::jit::detail;
+  using Fn = void (*)(const double*, const double*, int, double*);
+  static constexpr Fn k1[8] = {
+      &d::jit_find_interval_1<0>, &d::jit_find_interval_1<1>, &d::jit_find_interval_1<2>,
+      &d::jit_find_interval_1<3>, &d::jit_find_interval_1<4>, &d::jit_find_interval_1<5>,
+      &d::jit_find_interval_1<6>, &d::jit_find_interval_1<7>,
+  };
+  static constexpr Fn k4[8] = {
+      &d::jit_find_interval_4<0>, &d::jit_find_interval_4<1>, &d::jit_find_interval_4<2>,
+      &d::jit_find_interval_4<3>, &d::jit_find_interval_4<4>, &d::jit_find_interval_4<5>,
+      &d::jit_find_interval_4<6>, &d::jit_find_interval_4<7>,
+  };
+  const int f = flags & 7;
+  return vec ? fn_addr(k4[f]) : fn_addr(k1[f]);
+}
+
+// sm_lookup(), sm_interp(), or sm_find_interval() in a table of the parameter block.
 inline void emit_table_call(Asm& a, const IrProgram& prog, const Inst& in, bool vec,
                             std::int32_t arg0, std::int32_t res) {
   namespace d = smkov::jit::detail;
@@ -192,23 +209,58 @@ inline void emit_table_call(Asm& a, const IrProgram& prog, const Inst& in, bool 
   if (ts.par_offset != 0)
     a.add_ri(kArg1, ts.par_offset * 8);
   a.lea(kArg0, kRsp, arg0);
-  a.mov_imm32(kArg2, ts.len);
+  if (ts.len < 0) {
+    a.vmovsd_xm(kTmp0, kR15, (ts.par_idx + 1) * 8);
+    a.vmovsd_xm(kTmp1, kR15, ts.par_idx * 8);
+    a.vsubsd(kTmp0, kTmp0, kTmp1);
+    a.vcvttsd2si(kArg2, kTmp0);
+    if (ts.par_offset != 0)
+      a.sub_ri(kArg2, ts.par_offset);
+  } else {
+    a.mov_imm32(kArg2, ts.len);
+  }
   a.lea(kArg3, kRsp, res);
   if (in.op == OP_LOOKUP)
     emit_call(a, vec ? fn_addr(&d::jit_lookup_4) : fn_addr(&d::jit_lookup_1));
-  else
+  else if (in.op == OP_INTERP)
     emit_call(a, vec ? fn_addr(&d::jit_interp_4) : fn_addr(&d::jit_interp_1));
+  else
+    emit_call(a, find_interval_helper_addr(in.c, vec));
 }
 
 // Inline 4-wide AVX2 sm_lookup() or sm_interp() for `x_ymm` (must not be kTmp1
 // or kTmp2; may be kTmp0). Leaves result in kTmp2 and clobbers kTmp0, kTmp1,
-// kRax, kArg1, and (for OP_INTERP with len >= 2) stack scratch kArg0Off/kArg1Off/kResOff.
-// Caller must emit `emit_par_base` BEFORE loading `x_ymm` into kTmp0 if `x_ymm == kTmp0`,
-// so `base_ready` tells whether `kArg1` already holds the table pointer.
+// kRax, kArg1, and stack scratch kArg0Off/kArg1Off/kResOff.
+// Caller must emit `emit_par_base` BEFORE loading `x_ymm` into kTmp0 if `x_ymm == kTmp0`.
+// For dynamic runtime-length OP_LOOKUP (`ts.len < 0`), loads `len - 1` from the
+// parameter block's trailing end-offset and masks empty tables to NaN branchlessly.
 inline void emit_inline_table4(Asm& a, const IrProgram& prog, const Inst& in, int x_ymm) {
   const TableSpan& ts = prog.tables[in.b];
-  if (ts.len < 1) {
+  if (ts.len == 0) {
     a.vbroadcastsd_pool(kTmp2, kPoolNaN);
+    return;
+  }
+  if (ts.len < 0) {
+    // Dynamic-length OP_LOOKUP: len = par[par_idx + 1] - par[par_idx] (par_offset == 0).
+    a.vbroadcastsd_m(kTmp2, kR15, (ts.par_idx + 1) * 8);
+    a.vbroadcastsd_m(kTmp1, kR15, ts.par_idx * 8);
+    a.vsubpd(kTmp2, kTmp2, kTmp1);  // len
+    a.vbroadcastsd_pool(kTmp1, kPoolOne);
+    a.vsubpd(kTmp2, kTmp2, kTmp1);  // len - 1.0 (>= 0 iff len >= 1)
+    a.vbroadcastsd_pool(kTmp1, kPoolZero);
+    a.vcmppd(kTmp1, kTmp2, kTmp1, kCmpGreaterEqual);  // mask: len >= 1
+    a.vmovapd_my(kRsp, kArg0Off, kTmp2);              // save len - 1.0
+    a.vcmppd(kTmp2, x_ymm, x_ymm, kCmpOrdered);       // ordered(x)
+    a.vandpd(kTmp1, kTmp1, kTmp2);                    // valid = (len >= 1) & ordered(x)
+    a.vbroadcastsd_pool(kTmp2, kPoolZero);
+    a.vmaxpd(kTmp0, x_ymm, kTmp2);        // max(x, 0.0)
+    a.vmovapd_ym(kTmp2, kRsp, kArg0Off);  // reload len - 1.0
+    a.vminpd(kTmp0, kTmp0, kTmp2);        // min(max(x, 0.0), len - 1.0)
+    a.vbroadcastsd_pool(kTmp2, kPoolZero);
+    a.vmaxpd(kTmp0, kTmp0, kTmp2);  // >= 0.0 even when len == 0
+    a.vcvttpd2dq(kTmp0, kTmp0);
+    a.vbroadcastsd_pool(kTmp2, kPoolNaN);
+    a.vgatherdpd(kTmp2, kArg1, kTmp0, kTmp1);
     return;
   }
   const int max_pool = kPoolFixed + static_cast<int>(prog.consts.size()) + in.b;
@@ -1000,8 +1052,9 @@ inline bool emit_dual_loop(Asm& a, const IrProgram& prog, bool multi_output, std
     if (in.op == OP_POW || in.op == OP_MOD || in.op == OP_IDIV) {
       pin_slot(in.a);
       pin_slot(in.b);
-    } else if (in.op == OP_LOOKUP || in.op == OP_INTERP || in.op == OP_EXPM1 || in.op == OP_LOG ||
-               in.op == OP_LOG1P || in.op == OP_SIN || in.op == OP_COS) {
+    } else if (in.op == OP_LOOKUP || in.op == OP_INTERP || in.op == OP_FIND_INTERVAL ||
+               in.op == OP_EXPM1 || in.op == OP_LOG || in.op == OP_LOG1P || in.op == OP_SIN ||
+               in.op == OP_COS) {
       pin_slot(in.a);
     } else if (in.op == OP_DOT_SPAN) {
       for (int s : prog.vec_dots[in.a].args)
@@ -1364,9 +1417,17 @@ inline bool emit_dual_loop(Asm& a, const IrProgram& prog, bool multi_output, std
         break;
       }
       case OP_LOOKUP:
-      case OP_INTERP: {
+      case OP_INTERP:
+      case OP_FIND_INTERVAL: {
         const TableSpan& ts = prog.tables[in.b];
-        if (ts.len >= 1) {
+        const bool use_call = (in.op == OP_FIND_INTERVAL) || (in.op == OP_INTERP && ts.len < 0);
+        if (use_call) {
+          for (int half = 0; half < 2; ++half) {
+            emit_table_call(a, prog, in, true, dual_off(in.a, half), dual_off(in.dst, half));
+          }
+          break;
+        }
+        if (ts.len != 0) {
           emit_par_base(a, ts.par_idx, kArg1);
           if (ts.par_offset != 0)
             a.add_ri(kArg1, ts.par_offset * 8);
@@ -1826,8 +1887,16 @@ inline bool emit_function(Asm& a, const IrProgram& prog, bool multi_output = fal
         a.vmovsd_mx(kRsp, scalar_off(in.dst), 0);
         break;
       }
+      case OP_TABLE_LEN: {
+        a.vmovsd_xm(0, kR15, (in.a + 1) * 8);
+        a.vmovsd_xm(1, kR15, in.a * 8);
+        a.vsubsd(0, 0, 1);
+        a.vmovsd_mx(kRsp, scalar_off(in.dst), 0);
+        break;
+      }
       case OP_LOOKUP:
       case OP_INTERP:
+      case OP_FIND_INTERVAL:
         emit_table_call(a, prog, in, false, scalar_off(in.a), scalar_off(in.dst));
         break;
       case OP_STAGE_TIME: {
@@ -2299,9 +2368,21 @@ inline bool emit_function(Asm& a, const IrProgram& prog, bool multi_output = fal
         break;
       }
       case OP_LOOKUP:
-      case OP_INTERP: {
+      case OP_INTERP:
+      case OP_FIND_INTERVAL: {
         const TableSpan& ts = prog.tables[in.b];
-        if (ts.len >= 1) {
+        const bool use_call = (in.op == OP_FIND_INTERVAL) || (in.op == OP_INTERP && ts.len < 0);
+        if (use_call) {
+          const int ra = load_vec(in.a, kTmp0);
+          a.vmovapd_my(kRsp, kArg0Off, ra);
+          save_live(live_after[i]);
+          emit_table_call(a, prog, in, true, kArg0Off, kResOff);
+          restore_live(live_after[i]);
+          a.vmovapd_ym(dr, kRsp, kResOff);
+          commit_dst(in.dst, dr);
+          break;
+        }
+        if (ts.len != 0) {
           emit_par_base(a, ts.par_idx, kArg1);
           if (ts.par_offset != 0)
             a.add_ri(kArg1, ts.par_offset * 8);

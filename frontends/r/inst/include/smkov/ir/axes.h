@@ -44,7 +44,7 @@ inline std::vector<Axes> axes(const Graph& g, const std::map<std::string, Axes>&
     if (o == "leaf") {
       const auto hit = leaf_axes.find(leaf_base(g.name[i]));
       out[i] = hit == leaf_axes.end() ? Axes() : ordered(order, hit->second);
-    } else if (o == "const" || o == "ext") {
+    } else if (o == "const" || o == "ext" || o == "table" || o == "ext_table") {
       out[i] = Axes();
     } else {
       Axes all;
@@ -257,7 +257,7 @@ inline StageScores stage_scores(const Graph& g, int out,
     if (!duration[i])
       continue;
     const std::string& op = g.op[i];
-    if (op == "ifelse" || op == "sm_lookup" || op == "sm_interp") {
+    if (op == "ifelse" || op == "sm_lookup" || op == "sm_interp" || op == "sm_find_interval") {
       if (!g.args[i].empty())
         mark_blocked(g.args[i][0]);
       continue;
@@ -285,10 +285,14 @@ inline StageScores stage_scores(const Graph& g, int out,
   std::vector<int> weight(n, 0);
   std::vector<char> costly(n, 0);
   for (int i = 0; i < n; ++i) {
-    weight[i] = is_any(i, {"exp", "expm1", "log", "log1p", "sin", "cos", "tanh"}) ? 1 : 0;
-    if (g.op[i] == "dot" && g.args[i].size() >= 32)
+    weight[i] =
+        is_any(i, {"exp", "expm1", "log", "log1p", "sin", "cos", "tanh", "sm_lookup", "sm_interp"})
+            ? 1
+            : 0;
+    if (g.op[i] == "sm_find_interval" || (g.op[i] == "dot" && g.args[i].size() >= 32))
       weight[i] = 2;
-    costly[i] = is_any(i, {"log", "log1p", "sin", "cos", "tanh", "dot"});
+    costly[i] = is_any(i, {"log", "log1p", "sin", "cos", "tanh", "dot", "sm_lookup", "sm_interp",
+                           "sm_find_interval"});
   }
   std::vector<std::vector<int>> work(n);
   s.score.assign(n, 0);
@@ -539,11 +543,13 @@ inline int size(const Graph& g, const std::vector<int>& out) {
     const std::string& o = g.op[i];
     const auto& a = g.args[i];
     std::vector<int> used;
-    if (o == "dot" || o == "sm_lookup" || o == "sm_interp") {
+    if (o == "dot" || o == "sm_lookup" || o == "sm_interp" || o == "sm_find_interval") {
       std::vector<std::vector<int>> parts;
       if (o == "dot") {
         auto sides = detail::dot_args(a);
         parts = {sides.first, sides.second};
+      } else if (a.size() == 2 && (g.op[a[1]] == "table" || g.op[a[1]] == "ext_table")) {
+        used = a;
       } else {
         used.push_back(a[0]);
         parts = {std::vector<int>(a.begin() + 1, a.end())};

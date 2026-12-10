@@ -73,7 +73,8 @@ ir_lower_cached <- function(tr, fn) {
     gd$op,
     gd$args,
     gd$val,
-    gd$name
+    gd$name,
+    tr$inline_tables
   )
   cache <- .sm_env$lowered_ir
   for (entry in cache) {
@@ -120,7 +121,7 @@ ir_lower <- function(tr, fn) {
         duration_cuts = as.integer(dur_cuts)
       )
     }
-    c(
+    res <- c(
       list(
         ir_key = ir_program_key(part),
         ir_graph = g_data,
@@ -129,6 +130,10 @@ ir_lower <- function(tr, fn) {
       ),
       x$rc
     )
+    if (length(tr$inline_tables)) {
+      res$inline_tables <- tr$inline_tables
+    }
+    res
   }
   stage <- function(s) {
     cuts <- as.integer(s$cuts)

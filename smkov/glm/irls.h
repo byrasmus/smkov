@@ -451,6 +451,11 @@ struct IrlsDriverState {
   int iter_done = 0;
   bool converged = false;
   bool boundary = false;
+  bool used_tsqr = false;
+  bool used_dqrdc2_chol = false;
+  bool used_iter_refinement = false;
+  bool used_full_scale_retry = false;
+  bool needs_full_scale_retry = false;
 };
 
 inline bool is_intercept_penalised(const DesignMatrix& dm, const FitOptions& opt) {
@@ -523,6 +528,162 @@ inline void init_beta_and_eta(const DesignMatrix& dm_solve, const double* y_act,
   }
 }
 
+// Verify whether all nonzero rejected columns (pivot[rank .. n_nonzero_cols - 1])
+// in dq are genuine row-wise linear combinations of dq.pivot[0 .. rank - 1] (true
+// collinearity) rather than Gram-space cancellation from kappa(X) >= 1e6.
+inline bool verify_exact_collinearity(const DesignMatrix& dm, const PivotedCholResult& dq,
+                                      const double* pw, int threads, double tol) {
+  const int p = dq.p;
+  const int r = dq.rank;
+  const int nz = dq.n_nonzero_cols;
+  if (r <= 0 || r >= nz || (nz - r) > 16 || dm.n_rows == 0) {
+    return false;
+  }
+  const int m = nz - r;
+  std::vector<std::vector<double>> c_vecs(static_cast<std::size_t>(m),
+                                          std::vector<double>(static_cast<std::size_t>(p), 0.0));
+  std::vector<std::vector<double>> u_vecs(static_cast<std::size_t>(m),
+                                          std::vector<double>(static_cast<std::size_t>(p), 0.0));
+  std::vector<EtaPlan> ep_r(static_cast<std::size_t>(m));
+  std::vector<EtaPlan> ep_u(static_cast<std::size_t>(m));
+  std::vector<double> a(static_cast<std::size_t>(r), 0.0);
+
+  for (int col = 0; col < m; ++col) {
+    const int k = r + col;
+    for (int i = r - 1; i >= 0; --i) {
+      double s = dq.r_mat[static_cast<std::size_t>(i) * p + k];
+      for (int j = i + 1; j < r; ++j) {
+        s -= dq.r_mat[static_cast<std::size_t>(i) * p + j] * a[static_cast<std::size_t>(j)];
+      }
+      const double diag = dq.r_mat[static_cast<std::size_t>(i) * p + i];
+      if (!std::isfinite(diag) || std::fabs(diag) <= 1e-30) {
+        return false;
+      }
+      a[static_cast<std::size_t>(i)] = s / diag;
+    }
+    for (int i = 0; i < r; ++i) {
+      c_vecs[static_cast<std::size_t>(col)]
+            [static_cast<std::size_t>(dq.pivot[static_cast<std::size_t>(i)])] =
+                -a[static_cast<std::size_t>(i)];
+    }
+    const int vk = dq.pivot[static_cast<std::size_t>(k)];
+    c_vecs[static_cast<std::size_t>(col)][static_cast<std::size_t>(vk)] = 1.0;
+    u_vecs[static_cast<std::size_t>(col)][static_cast<std::size_t>(vk)] = 1.0;
+    ep_r[static_cast<std::size_t>(col)] =
+        build_eta_plan(dm, c_vecs[static_cast<std::size_t>(col)].data());
+    ep_u[static_cast<std::size_t>(col)] =
+        build_eta_plan(dm, u_vecs[static_cast<std::size_t>(col)].data());
+  }
+
+  const std::size_t n = dm.n_rows;
+  const double tol2 = tol * tol;
+
+  // Phase 1: fast O(1) strided check on up to 256 rows to reject kappa(X) >= 1e8 immediately.
+  {
+    const std::size_t n_probe = std::min<std::size_t>(n, 256);
+    const std::size_t stride = std::max<std::size_t>(1, n / n_probe);
+    for (int col = 0; col < m; ++col) {
+      double s_res = 0.0;
+      double s_col = 0.0;
+      for (std::size_t row = 0; row < n; row += stride) {
+        if (pw != nullptr && pw[row] <= 0.0) {
+          continue;
+        }
+        double vr = 0.0;
+        double vu = 0.0;
+        compute_eta_planned<1>(dm, ep_r[static_cast<std::size_t>(col)],
+                               c_vecs[static_cast<std::size_t>(col)].data(), nullptr, row, 1, &vr);
+        compute_eta_planned<1>(dm, ep_u[static_cast<std::size_t>(col)],
+                               u_vecs[static_cast<std::size_t>(col)].data(), nullptr, row, 1, &vu);
+        s_res += vr * vr;
+        s_col += vu * vu;
+      }
+      if (!std::isfinite(s_res) || !std::isfinite(s_col) || s_res > tol2 * std::max(1e-30, s_col)) {
+        return false;
+      }
+    }
+  }
+
+  // Phase 2: full parallel SIMD check across all rows.
+  const int team = std::max(1, std::min(threads, n < 32768 ? 1 : static_cast<int>(n / 16384)));
+  const bool avx2 = use_avx2_dispatch();
+  std::vector<double> t_res(static_cast<std::size_t>(team) * static_cast<std::size_t>(m), 0.0);
+  std::vector<double> t_col(static_cast<std::size_t>(team) * static_cast<std::size_t>(m), 0.0);
+
+  auto eval_eta_blk = [&](const EtaPlan& ep, const double* cv, std::size_t pos, int cnt,
+                          double* dst) {
+#if SM_HAVE_SIMD && SM_X86_DISPATCH
+    if (avx2) {
+      compute_eta_avx2(dm, ep, cv, nullptr, pos, cnt, dst);
+    } else {
+      compute_eta_base(dm, ep, cv, nullptr, pos, cnt, dst);
+    }
+#elif SM_HAVE_SIMD
+    (void)avx2;
+    compute_eta_base(dm, ep, cv, nullptr, pos, cnt, dst);
+#else
+    (void)avx2;
+    compute_eta_planned<1>(dm, ep, cv, nullptr, pos, cnt, dst);
+#endif
+  };
+
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(team) if (team > 1)
+#endif
+  {
+#if defined(_OPENMP)
+    const int tid = omp_get_thread_num();
+    const int nthr = omp_get_num_threads();
+#else
+    const int tid = 0;
+    const int nthr = 1;
+#endif
+    const std::size_t beg = (n * static_cast<std::size_t>(tid)) / static_cast<std::size_t>(nthr);
+    const std::size_t end =
+        (n * static_cast<std::size_t>(tid + 1)) / static_cast<std::size_t>(nthr);
+    constexpr std::size_t kBlk = 4096;
+    std::vector<double> r_buf(kBlk);
+    std::vector<double> u_buf(kBlk);
+    double* tr = t_res.data() + static_cast<std::size_t>(tid) * static_cast<std::size_t>(m);
+    double* tc = t_col.data() + static_cast<std::size_t>(tid) * static_cast<std::size_t>(m);
+    for (std::size_t pos = beg; pos < end; pos += kBlk) {
+      const int cnt = static_cast<int>(std::min<std::size_t>(kBlk, end - pos));
+      for (int col = 0; col < m; ++col) {
+        eval_eta_blk(ep_r[static_cast<std::size_t>(col)],
+                     c_vecs[static_cast<std::size_t>(col)].data(), pos, cnt, r_buf.data());
+        eval_eta_blk(ep_u[static_cast<std::size_t>(col)],
+                     u_vecs[static_cast<std::size_t>(col)].data(), pos, cnt, u_buf.data());
+        double sr = 0.0;
+        double sc = 0.0;
+        for (int i = 0; i < cnt; ++i) {
+          if (pw != nullptr && pw[pos + static_cast<std::size_t>(i)] <= 0.0) {
+            continue;
+          }
+          const double vr = r_buf[static_cast<std::size_t>(i)];
+          const double vu = u_buf[static_cast<std::size_t>(i)];
+          sr += vr * vr;
+          sc += vu * vu;
+        }
+        tr[col] += sr;
+        tc[col] += sc;
+      }
+    }
+  }
+
+  for (int col = 0; col < m; ++col) {
+    double sr = 0.0;
+    double sc = 0.0;
+    for (int t = 0; t < team; ++t) {
+      sr += t_res[static_cast<std::size_t>(t) * static_cast<std::size_t>(m) + col];
+      sc += t_col[static_cast<std::size_t>(t) * static_cast<std::size_t>(m) + col];
+    }
+    if (!std::isfinite(sr) || !std::isfinite(sc) || sr > tol2 * std::max(1e-30, sc)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 template <class IrlsPassFn, class DevPassFn>
 inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, const double* pw_act,
                             const double* off_act, const FamilySpec& spec, const FitOptions& opt,
@@ -531,7 +692,7 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
                             const std::vector<double>* col_scales,
                             const std::vector<double>& init_beta, const double* init_eta_ptr,
                             bool use_init_eta_first, IrlsPassFn&& irls_pass, DevPassFn&& dev_pass,
-                            IrlsDriverState& out) {
+                            IrlsDriverState& out, bool allow_full_scale_retry = false) {
   const int p = dm_solve.n_cols;
   const std::size_t n_act = dm_solve.n_rows;
 
@@ -566,7 +727,37 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
   PivotedCholResult chol;
   bool converged = false;
   bool boundary = false;
+  bool used_dqrdc2_chol = false;
+  bool used_iter_refinement = false;
   int iter_done = 0;
+  out.needs_full_scale_retry = false;
+  std::vector<uint8_t> verified_exact_rej;
+  bool verified_exact_rej_valid = false;
+  auto is_dq_exact_collinear = [&](const PivotedCholResult& dq) -> bool {
+    if (has_penalty) {
+      return false;
+    }
+    if (verified_exact_rej_valid && static_cast<int>(verified_exact_rej.size()) == p) {
+      std::vector<uint8_t> cur(static_cast<std::size_t>(p), 0);
+      for (int k = dq.rank; k < dq.n_nonzero_cols; ++k) {
+        cur[static_cast<std::size_t>(dq.pivot[static_cast<std::size_t>(k)])] = 1;
+      }
+      if (cur == verified_exact_rej) {
+        return true;
+      }
+    }
+    const double col_tol =
+        std::max(1e-11, std::min(5e-10, 1e-14 / std::max(1e-10, dq.min_eq_pivot)));
+    if (!verify_exact_collinearity(dm_solve, dq, pw_act, std::max(1, opt.threads), col_tol)) {
+      return false;
+    }
+    verified_exact_rej.assign(static_cast<std::size_t>(p), 0);
+    for (int k = dq.rank; k < dq.n_nonzero_cols; ++k) {
+      verified_exact_rej[static_cast<std::size_t>(dq.pivot[static_cast<std::size_t>(k)])] = 1;
+    }
+    verified_exact_rej_valid = true;
+    return true;
+  };
 
   // Special exact 1-step shortcut for unpenalised Gaussian + identity link.
   const bool linear_gaussian =
@@ -682,11 +873,142 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
                                      l2_pen.data(), p, delta.data(), cd_scratch);
       } else {
         chol = pivoted_cholesky(h_mat.data(), p, opt.rank_tol);
-        if (tsqr_eligible && should_trigger_tsqr(chol, p)) {
+        if (it == 1 && chol.had_nonfinite && allow_full_scale_retry) {
+          out.needs_full_scale_retry = true;
+          return true;
+        }
+        bool skip_tsqr = false;
+        bool iter_refined = false;
+        if (!chol.had_nonfinite && chol.rank < chol.n_nonzero_cols && chol.min_eq_pivot >= 1e-10 &&
+            chol.max_rejected_eq_pivot <= 1e-14 &&
+            (!centred_active || dm_solve.intercept_col == 0)) {
+          PivotedCholResult dq = dqrdc2_cholesky(h_mat.data(), p, opt.rank_tol);
+          if (!dq.had_nonfinite && dq.rank == chol.rank && dq.min_eq_pivot >= 1e-10 &&
+              dq.max_rejected_eq_pivot <= 1e-14 && is_dq_exact_collinear(dq)) {
+            chol = std::move(dq);
+            used_dqrdc2_chol = true;
+            skip_tsqr = true;
+          }
+        }
+        if (!skip_tsqr && !linear_gaussian && !chol.had_nonfinite && tsqr_eligible &&
+            should_trigger_tsqr(chol, p)) {
+          PivotedCholResult ref_chol;
+          bool can_refine = false;
+          if (chol.rank == chol.n_nonzero_cols && chol.min_eq_pivot >= 1e-14 &&
+              chol.max_rejected_eq_pivot <= 1e-14) {
+            ref_chol = chol;
+            can_refine = true;
+          } else {
+            const double ref_gram_tol = std::min(opt.rank_tol, 1e-14);
+            PivotedCholResult dq = dqrdc2_cholesky(h_mat.data(), p, ref_gram_tol);
+            if (!dq.had_nonfinite && dq.min_eq_pivot >= 1e-14 &&
+                dq.max_rejected_eq_pivot <= 1e-14 &&
+                (dq.rank == chol.n_nonzero_cols ||
+                 ((!centred_active || dm_solve.intercept_col == 0) && is_dq_exact_collinear(dq)))) {
+              ref_chol = std::move(dq);
+              can_refine = true;
+            }
+          }
+          if (can_refine) {
+            const int refine_team = std::max(
+                1,
+                std::min(
+                    std::max(1, opt.threads),
+                    n_act < 4096 ? 1 : static_cast<int>(std::max<std::size_t>(1, n_act / 2048))));
+            const double* eta_ov = (use_init && init_eta_ptr != nullptr) ? init_eta_ptr : nullptr;
+            const bool use_def = use_init && (init_eta_ptr == nullptr);
+            std::vector<double> x_try(static_cast<std::size_t>(p), 0.0);
+            std::vector<double> r_grad(static_cast<std::size_t>(p), 0.0);
+            std::vector<double> corr(static_cast<std::size_t>(p), 0.0);
+            solve_pivoted_chol(ref_chol, g_vec.data(), x_try.data());
+
+            bool step_finite = true;
+            for (int j = 0; j < p; ++j) {
+              if (!std::isfinite(x_try[static_cast<std::size_t>(j)])) {
+                step_finite = false;
+                break;
+              }
+            }
+            if (step_finite) {
+              bool refined_ok = false;
+              double prev_rel = std::numeric_limits<double>::infinity();
+              for (int r_it = 0; r_it < 4; ++r_it) {
+                run_irls_residual_grad_pass(dm_solve, spec, beta.data(), x_try.data(), eta_ov,
+                                            use_def, y_act, pw_act, off_act, refine_team,
+                                            r_grad.data());
+                if (has_penalty && !has_l1) {
+                  for (int j = 0; j < p; ++j) {
+                    const double x_pen = use_init ? x_try[static_cast<std::size_t>(j)]
+                                                  : (beta[static_cast<std::size_t>(j)] +
+                                                     x_try[static_cast<std::size_t>(j)]);
+                    r_grad[static_cast<std::size_t>(j)] -=
+                        l2_pen[static_cast<std::size_t>(j)] * x_pen;
+                  }
+                }
+                solve_pivoted_chol(ref_chol, r_grad.data(), corr.data());
+                double max_num = 0.0;
+                double max_den = 0.0;
+                double max_unw = 0.0;
+                bool corr_ok = true;
+                for (int j = 0; j < p; ++j) {
+                  const double cj = corr[static_cast<std::size_t>(j)];
+                  if (!std::isfinite(cj)) {
+                    corr_ok = false;
+                    break;
+                  }
+                  const double xj_next = x_try[static_cast<std::size_t>(j)] + cj;
+                  x_try[static_cast<std::size_t>(j)] = xj_next;
+                  const double xj_full =
+                      use_init ? xj_next : (beta[static_cast<std::size_t>(j)] + xj_next);
+                  const double xj_scale = std::max(std::fabs(xj_next), std::fabs(xj_full));
+                  const double shj =
+                      std::sqrt(std::max(0.0, h_mat[static_cast<std::size_t>(j) * p + j]));
+                  max_num = std::max(max_num, shj * std::fabs(cj));
+                  max_den = std::max(max_den, shj * xj_scale);
+                  max_unw = std::max(max_unw, std::fabs(cj) / (1.0 + xj_scale));
+                }
+                if (!corr_ok) {
+                  refined_ok = false;
+                  break;
+                }
+                const double den_scale = std::max(std::sqrt(std::max(1.0, sum_w_orig)), max_den);
+                const double last_rel = (den_scale > 0.0) ? (max_num / den_scale) : max_unw;
+                if (last_rel <= 1e-10) {
+                  refined_ok = true;
+                  break;
+                }
+                if (r_it > 0 && last_rel > 0.35 * prev_rel) {
+                  refined_ok = (last_rel <= 1e-8);
+                  break;
+                }
+                prev_rel = last_rel;
+                if (r_it == 3 && last_rel <= 1e-8) {
+                  refined_ok = true;
+                }
+              }
+              if (refined_ok) {
+                chol = std::move(ref_chol);
+                delta = std::move(x_try);
+                if (use_init) {
+                  for (int j = 0; j < p; ++j) {
+                    delta[static_cast<std::size_t>(j)] -= beta[static_cast<std::size_t>(j)];
+                  }
+                }
+                used_iter_refinement = true;
+                iter_refined = true;
+                if (chol.rank < chol.n_nonzero_cols) {
+                  used_dqrdc2_chol = true;
+                }
+                skip_tsqr = true;
+              }
+            }
+          }
+        }
+        if (!skip_tsqr && tsqr_eligible && should_trigger_tsqr(chol, p)) {
           // Switch permanently to streaming Householder TSQR for kappa(X) stability.
           use_tsqr = true;
           run_tsqr_step(beta.data(), use_init, nullptr, raw_dev, pass_valid);
-        } else {
+        } else if (!iter_refined) {
           if (chol.used_svd_fallback) {
             solve_cached_svd(chol, g_vec.data(), opt.rank_tol, delta.data());
           } else {
@@ -970,9 +1292,23 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
         }
       }
       chol = pivoted_cholesky(h_mat.data(), p, opt.rank_tol);
-      if (tsqr_eligible && should_trigger_tsqr(chol, p)) {
-        use_tsqr = true;
+      bool final_skip_tsqr = false;
+      if (!chol.had_nonfinite && chol.rank < chol.n_nonzero_cols && chol.min_eq_pivot >= 1e-10 &&
+          chol.max_rejected_eq_pivot <= 1e-14 && (!centred_active || dm_solve.intercept_col == 0)) {
+        PivotedCholResult dq = dqrdc2_cholesky(h_mat.data(), p, opt.rank_tol);
+        if (!dq.had_nonfinite && dq.rank == chol.rank && dq.min_eq_pivot >= 1e-10 &&
+            dq.max_rejected_eq_pivot <= 1e-14 && is_dq_exact_collinear(dq)) {
+          chol = std::move(dq);
+          used_dqrdc2_chol = true;
+          final_skip_tsqr = true;
+        }
+      }
+      if (!final_skip_tsqr && tsqr_eligible &&
+          (used_iter_refinement || should_trigger_tsqr(chol, p))) {
         run_tsqr_step(beta.data(), false, nullptr, final_raw_dev, final_valid);
+        if (!used_iter_refinement) {
+          use_tsqr = true;
+        }
       }
       dev = final_raw_dev + dev_const;
     }
@@ -1003,6 +1339,9 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
       for (int k = r; k < p; ++k) {
         beta_pol[static_cast<std::size_t>(chol.pivot[static_cast<std::size_t>(k)])] = 0.0;
       }
+      double pol_raw_dev = 0.0;
+      bool pol_valid = true;
+      bool have_pol_dev = false;
       if (r > 0) {
         std::vector<double> rhs_proj(static_cast<std::size_t>(r), 0.0);
         for (int i = 0; i < r; ++i) {
@@ -1049,15 +1388,18 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
           }
           if (proj_valid && std::isfinite(proj_raw_dev)) {
             beta_pol.swap(cand);
+            pol_raw_dev = proj_raw_dev;
+            pol_valid = true;
+            have_pol_dev = true;
           }
         }
       }
       beta.swap(beta_pol);
 
-      double pol_raw_dev = 0.0;
-      bool pol_valid = true;
-      if (!dev_pass(beta.data(), pol_raw_dev, pol_valid)) {
-        return false;
+      if (!have_pol_dev) {
+        if (!dev_pass(beta.data(), pol_raw_dev, pol_valid)) {
+          return false;
+        }
       }
       double pol_dev = (pol_valid && std::isfinite(pol_raw_dev))
                            ? (pol_raw_dev + dev_const)
@@ -1071,10 +1413,13 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
         dev = pol_dev;
       }
 
+      const bool pol_use_tsqr =
+          use_tsqr || (used_iter_refinement && tsqr_eligible && should_trigger_tsqr(chol, p));
+      bool chol_fresh_at_beta = false;
       for (int pol = 0; pol < 15; ++pol) {
         double p_raw_dev = 0.0;
         bool p_valid = true;
-        if (use_tsqr) {
+        if (pol_use_tsqr) {
           run_tsqr_step(beta.data(), false, &fixed_zero, p_raw_dev, p_valid);
         } else {
           if (!irls_pass(beta.data(), false, h_mat.data(), g_vec.data(), p_raw_dev, p_valid)) {
@@ -1097,11 +1442,39 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
           chol = pivoted_cholesky(h_mat.data(), p, opt.rank_tol);
           solve_pivoted_chol(chol, g_vec.data(), delta.data());
         }
+        double pol_newton_dec = 0.0;
+        double pol_max_scaled_score = 0.0;
+        double pol_max_full_d = 0.0;
+        const double pol_obj_sqrt = std::sqrt(std::max(1e-30, std::fabs(pol_obj)));
         for (int j = 0; j < p; ++j) {
           if (fixed_zero[static_cast<std::size_t>(j)] ||
               !std::isfinite(delta[static_cast<std::size_t>(j)])) {
             delta[static_cast<std::size_t>(j)] = 0.0;
+            continue;
           }
+          const double gj = g_vec[static_cast<std::size_t>(j)];
+          const double dj = delta[static_cast<std::size_t>(j)];
+          if (std::isfinite(gj)) {
+            pol_newton_dec += gj * dj;
+          }
+          const double h_jj = h_mat[static_cast<std::size_t>(j) * p + j];
+          if (h_jj > 1e-30 && std::isfinite(gj)) {
+            pol_max_scaled_score = std::max(pol_max_scaled_score, std::fabs(gj) / std::sqrt(h_jj));
+          }
+          double full_err_j = std::fabs(dj) / (1.0 + std::fabs(beta[static_cast<std::size_t>(j)]));
+          if (h_jj >= 0.0 && std::isfinite(h_jj)) {
+            full_err_j = std::min(full_err_j, std::sqrt(h_jj) * std::fabs(dj) / pol_obj_sqrt);
+          }
+          pol_max_full_d = std::max(pol_max_full_d, full_err_j);
+        }
+        const double pol_obj_scale = 0.1 + std::fabs(pol_obj);
+        const double pol_rel_ndec = 0.5 * std::max(0.0, pol_newton_dec) / pol_obj_scale;
+        const double pol_rel_score = pol_max_scaled_score / std::sqrt(pol_obj_scale);
+        if (pol == 0 && !linear_gaussian && std::isfinite(pol_obj) &&
+            pol_max_full_d < std::min(param_tol, 1e-10) &&
+            pol_rel_score < std::min(score_tol, 1e-9) && pol_rel_ndec < std::min(ndec_tol, 1e-13)) {
+          chol_fresh_at_beta = true;
+          break;
         }
 
         double p_scale = 1.0;
@@ -1139,48 +1512,68 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
         if (!p_accepted) {
           break;
         }
+        const double next_obj_scale = 0.1 + std::fabs(p_next_obj);
+        const double next_obj_sqrt = std::sqrt(std::max(1e-30, std::fabs(p_next_obj)));
+        const double pol_rel_obj =
+            std::isfinite(pol_obj) ? std::fabs(p_next_obj - pol_obj) / next_obj_scale : 1.0;
         double max_d = 0.0;
+        double pol_param_err = 0.0;
         for (int j = 0; j < p; ++j) {
           if (!fixed_zero[static_cast<std::size_t>(j)]) {
             const double step_j = std::fabs(beta_try[static_cast<std::size_t>(j)] -
                                             beta[static_cast<std::size_t>(j)]);
-            max_d =
-                std::max(max_d, step_j / (1.0 + std::fabs(beta_try[static_cast<std::size_t>(j)])));
+            const double rel_j = step_j / (1.0 + std::fabs(beta_try[static_cast<std::size_t>(j)]));
+            max_d = std::max(max_d, rel_j);
+            double err_j = rel_j;
+            const double h_jj = h_mat[static_cast<std::size_t>(j) * p + j];
+            if (h_jj >= 0.0 && std::isfinite(h_jj)) {
+              err_j = std::min(err_j, std::sqrt(h_jj) * step_j / next_obj_sqrt);
+            }
+            pol_param_err = std::max(pol_param_err, err_j);
           }
         }
         beta.swap(beta_try);
         pol_dev = p_next_dev;
         pol_obj = p_next_obj;
         dev = pol_dev;
-        if (linear_gaussian || max_d < 1e-11) {
+        const bool pol_dev_ok = (pol_rel_obj < dev_tol);
+        const bool pol_param_ok = (pol_param_err < param_tol);
+        const bool pol_score_ok = (pol_rel_score < score_tol) && (pol_rel_ndec < ndec_tol);
+        const bool pol_stat_halved =
+            (pol_use_tsqr && pol_dev_ok && pol_max_full_d < param_tol &&
+             pol_rel_score < std::min(score_tol, 1e-6) && pol_rel_ndec < 1e-12);
+        if (linear_gaussian || max_d < 1e-11 ||
+            (p_scale == 1.0 && pol_dev_ok && pol_param_ok && pol_score_ok) || pol_stat_halved) {
           break;
         }
       }
-      double f_raw_dev = 0.0;
-      bool f_valid = true;
-      if (use_tsqr) {
-        run_tsqr_step(beta.data(), false, &fixed_zero, f_raw_dev, f_valid);
-        if (f_valid && std::isfinite(f_raw_dev)) {
-          dev = f_raw_dev + dev_const;
-        }
-      } else {
-        if (!irls_pass(beta.data(), false, h_mat.data(), g_vec.data(), f_raw_dev, f_valid)) {
-          return false;
-        }
-        for (int j = 0; j < p; ++j) {
-          if (has_penalty) {
-            h_mat[static_cast<std::size_t>(j) * p + j] += l2_pen[static_cast<std::size_t>(j)];
+      if (!chol_fresh_at_beta) {
+        double f_raw_dev = 0.0;
+        bool f_valid = true;
+        if (pol_use_tsqr) {
+          run_tsqr_step(beta.data(), false, &fixed_zero, f_raw_dev, f_valid);
+          if (f_valid && std::isfinite(f_raw_dev)) {
+            dev = f_raw_dev + dev_const;
           }
-          if (fixed_zero[static_cast<std::size_t>(j)]) {
-            for (int c = 0; c < p; ++c) {
-              h_mat[static_cast<std::size_t>(j) * p + c] = 0.0;
-              h_mat[static_cast<std::size_t>(c) * p + j] = 0.0;
+        } else {
+          if (!irls_pass(beta.data(), false, h_mat.data(), g_vec.data(), f_raw_dev, f_valid)) {
+            return false;
+          }
+          for (int j = 0; j < p; ++j) {
+            if (has_penalty) {
+              h_mat[static_cast<std::size_t>(j) * p + j] += l2_pen[static_cast<std::size_t>(j)];
+            }
+            if (fixed_zero[static_cast<std::size_t>(j)]) {
+              for (int c = 0; c < p; ++c) {
+                h_mat[static_cast<std::size_t>(j) * p + c] = 0.0;
+                h_mat[static_cast<std::size_t>(c) * p + j] = 0.0;
+              }
             }
           }
-        }
-        chol = pivoted_cholesky(h_mat.data(), p, opt.rank_tol);
-        if (f_valid && std::isfinite(f_raw_dev)) {
-          dev = f_raw_dev + dev_const;
+          chol = pivoted_cholesky(h_mat.data(), p, opt.rank_tol);
+          if (f_valid && std::isfinite(f_raw_dev)) {
+            dev = f_raw_dev + dev_const;
+          }
         }
       }
     }
@@ -1231,6 +1624,9 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
   out.iter_done = iter_done;
   out.converged = converged;
   out.boundary = boundary;
+  out.used_tsqr = use_tsqr;
+  out.used_dqrdc2_chol = used_dqrdc2_chol;
+  out.used_iter_refinement = used_iter_refinement;
   return true;
 }
 
@@ -1546,6 +1942,10 @@ inline FitResult finish_fit(IrlsDriverState&& state, const PreparedFitRows& rows
   res.iter = state.iter_done;
   res.converged = state.converged;
   res.boundary = state.boundary;
+  res.used_tsqr = state.used_tsqr;
+  res.used_dqrdc2_chol = state.used_dqrdc2_chol;
+  res.used_iter_refinement = state.used_iter_refinement;
+  res.used_full_scale_retry = state.used_full_scale_retry;
 
   compute_post_fit_stats(design, original.response, original.weights, original.offset, spec, opt,
                          rows.weight_sum, post_team, res);
@@ -1562,79 +1962,100 @@ inline FitResult fit_glm_fixed_family(const PreparedFitRows& rows, const FamilyS
   const double* y_act = active.response;
   const double* pw_act = active.weights;
   const double* off_act = active.offset;
+  const bool intercept_penalised = is_intercept_penalised(dm_active, opt);
+
   CentredDesignData centred;
-  const bool centred_active = maybe_centre_dense_columns(
-      dm_active, pw_act, is_intercept_penalised(dm_active, opt), centred);
-  const DesignMatrix& dm_solve = centred_active ? centred.design : dm_active;
-
-  const ContrastOneHotBridge bridge = ContrastOneHotBridge::build(dm_solve);
-  const DesignMatrix& dm_sweep = bridge.active ? bridge.dm_oh : dm_solve;
-  const int p_sweep = dm_sweep.n_cols;
-  const std::size_t n_act = dm_solve.n_rows;
-  const BlockPlan plan = build_block_plan(dm_sweep);
-
-  const int req_threads = std::max(1, opt.threads);
-  const int max_useful =
-      n_act < 4096 ? 1 : static_cast<int>(std::max<std::size_t>(1, n_act / 2048));
-  const int team = std::max(1, std::min(req_threads, max_useful));
-
-  std::vector<ThreadWorkspace> workspaces(static_cast<std::size_t>(team));
-  for (int t = 0; t < team; ++t) {
-    workspaces[static_cast<std::size_t>(t)].init(p_sweep, plan);
-  }
-  std::vector<double> beta_oh_buf;
-  std::vector<double> h_oh_buf;
-  std::vector<double> g_oh_buf;
-  std::vector<double> bridge_tmp;
-  if (bridge.active) {
-    beta_oh_buf.resize(static_cast<std::size_t>(p_sweep));
-    h_oh_buf.resize(static_cast<std::size_t>(p_sweep) * static_cast<std::size_t>(p_sweep));
-    g_oh_buf.resize(static_cast<std::size_t>(p_sweep));
-  }
-
-  std::vector<double> init_beta;
-  std::vector<double> init_eta;
-  bool use_init_eta_first = false;
-  init_beta_and_eta(dm_solve, y_act, pw_act, spec, opt, rows.compressed, centred.has_shifts,
-                    centred.has_shifts ? &centred.col_shifts : nullptr,
-                    centred.has_scales ? &centred.col_scales : nullptr, init_beta, init_eta,
-                    use_init_eta_first, false);
-
-  auto cpu_irls_pass = [&](const double* cur_beta, bool use_init, double* h_out, double* g_out,
-                           double& raw_dev_out, bool& valid_out) -> bool {
-    const double* eta_override = (use_init && !init_eta.empty()) ? init_eta.data() : nullptr;
-    const bool use_default_init = use_init && init_eta.empty();
-    if (bridge.active) {
-      bridge.forward_vec(cur_beta, beta_oh_buf.data());
-      run_irls_pass(dm_sweep, plan, spec, beta_oh_buf.data(), eta_override, use_default_init, y_act,
-                    pw_act, off_act, team, workspaces, h_oh_buf.data(), g_oh_buf.data(),
-                    raw_dev_out, valid_out);
-      bridge.adjoint_vec(g_oh_buf.data(), g_out);
-      bridge.transform_gram(h_oh_buf.data(), h_out, bridge_tmp);
-    } else {
-      run_irls_pass(dm_solve, plan, spec, cur_beta, eta_override, use_default_init, y_act, pw_act,
-                    off_act, team, workspaces, h_out, g_out, raw_dev_out, valid_out);
-    }
-    return true;
-  };
-  auto cpu_dev_pass = [&](const double* try_beta, double& raw_dev_out, bool& valid_out) -> bool {
-    if (bridge.active) {
-      bridge.forward_vec(try_beta, beta_oh_buf.data());
-      raw_dev_out = run_deviance_pass(dm_sweep, spec, beta_oh_buf.data(), y_act, pw_act, off_act,
-                                      team, workspaces, valid_out);
-    } else {
-      raw_dev_out = run_deviance_pass(dm_solve, spec, try_beta, y_act, pw_act, off_act, team,
-                                      workspaces, valid_out);
-    }
-    return true;
-  };
+  bool centred_active =
+      maybe_centre_dense_columns(dm_active, pw_act, intercept_penalised, centred, false);
 
   IrlsDriverState state;
-  run_irls_driver(dm_solve, y_act, pw_act, off_act, spec, opt, dev_const, rows.weight_sum,
-                  centred.has_shifts, centred.has_shifts ? &centred.col_shifts : nullptr,
-                  centred.has_scales ? &centred.col_scales : nullptr, init_beta,
-                  init_eta.empty() ? nullptr : init_eta.data(), use_init_eta_first, cpu_irls_pass,
-                  cpu_dev_pass, state);
+  bool used_full_scale_retry = false;
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const DesignMatrix& dm_solve = centred_active ? centred.design : dm_active;
+    const ContrastOneHotBridge bridge = ContrastOneHotBridge::build(dm_solve);
+    const DesignMatrix& dm_sweep = bridge.active ? bridge.dm_oh : dm_solve;
+    const int p_sweep = dm_sweep.n_cols;
+    const std::size_t n_act = dm_solve.n_rows;
+    const BlockPlan plan = build_block_plan(dm_sweep);
+
+    const int req_threads = std::max(1, opt.threads);
+    const int max_useful =
+        n_act < 4096 ? 1 : static_cast<int>(std::max<std::size_t>(1, n_act / 2048));
+    const int team = std::max(1, std::min(req_threads, max_useful));
+
+    std::vector<ThreadWorkspace> workspaces(static_cast<std::size_t>(team));
+    for (int t = 0; t < team; ++t) {
+      workspaces[static_cast<std::size_t>(t)].init(p_sweep, plan);
+    }
+    std::vector<double> beta_oh_buf;
+    std::vector<double> h_oh_buf;
+    std::vector<double> g_oh_buf;
+    std::vector<double> bridge_tmp;
+    if (bridge.active) {
+      beta_oh_buf.resize(static_cast<std::size_t>(p_sweep));
+      h_oh_buf.resize(static_cast<std::size_t>(p_sweep) * static_cast<std::size_t>(p_sweep));
+      g_oh_buf.resize(static_cast<std::size_t>(p_sweep));
+    }
+
+    std::vector<double> init_beta;
+    std::vector<double> init_eta;
+    bool use_init_eta_first = false;
+    init_beta_and_eta(dm_solve, y_act, pw_act, spec, opt, rows.compressed, centred.has_shifts,
+                      centred.has_shifts ? &centred.col_shifts : nullptr,
+                      centred.has_scales ? &centred.col_scales : nullptr, init_beta, init_eta,
+                      use_init_eta_first, false);
+
+    auto cpu_irls_pass = [&](const double* cur_beta, bool use_init, double* h_out, double* g_out,
+                             double& raw_dev_out, bool& valid_out) -> bool {
+      const double* eta_override = (use_init && !init_eta.empty()) ? init_eta.data() : nullptr;
+      const bool use_default_init = use_init && init_eta.empty();
+      if (bridge.active) {
+        bridge.forward_vec(cur_beta, beta_oh_buf.data());
+        run_irls_pass(dm_sweep, plan, spec, beta_oh_buf.data(), eta_override, use_default_init,
+                      y_act, pw_act, off_act, team, workspaces, h_oh_buf.data(), g_oh_buf.data(),
+                      raw_dev_out, valid_out);
+        bridge.adjoint_vec(g_oh_buf.data(), g_out);
+        bridge.transform_gram(h_oh_buf.data(), h_out, bridge_tmp);
+      } else {
+        run_irls_pass(dm_solve, plan, spec, cur_beta, eta_override, use_default_init, y_act, pw_act,
+                      off_act, team, workspaces, h_out, g_out, raw_dev_out, valid_out);
+      }
+      return true;
+    };
+    auto cpu_dev_pass = [&](const double* try_beta, double& raw_dev_out, bool& valid_out) -> bool {
+      if (bridge.active) {
+        bridge.forward_vec(try_beta, beta_oh_buf.data());
+        raw_dev_out = run_deviance_pass(dm_sweep, spec, beta_oh_buf.data(), y_act, pw_act, off_act,
+                                        team, workspaces, valid_out);
+      } else {
+        raw_dev_out = run_deviance_pass(dm_solve, spec, try_beta, y_act, pw_act, off_act, team,
+                                        workspaces, valid_out);
+      }
+      return true;
+    };
+
+    state = IrlsDriverState{};
+    run_irls_driver(dm_solve, y_act, pw_act, off_act, spec, opt, dev_const, rows.weight_sum,
+                    centred.has_shifts, centred.has_shifts ? &centred.col_shifts : nullptr,
+                    centred.has_scales ? &centred.col_scales : nullptr, init_beta,
+                    init_eta.empty() ? nullptr : init_eta.data(), use_init_eta_first, cpu_irls_pass,
+                    cpu_dev_pass, state, /*allow_full_scale_retry=*/(attempt == 0));
+
+    if (!state.needs_full_scale_retry || attempt > 0) {
+      break;
+    }
+
+    CentredDesignData centred_full;
+    const bool active_full =
+        maybe_centre_dense_columns(dm_active, pw_act, intercept_penalised, centred_full, true);
+    if (centred_full.has_scales) {
+      centred = std::move(centred_full);
+      centred_active = active_full;
+      used_full_scale_retry = true;
+    }
+  }
+  state.used_full_scale_retry = used_full_scale_retry;
 
   return finish_fit(std::move(state), rows, spec, opt);
 }

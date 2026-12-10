@@ -19,12 +19,13 @@
 # back.
 
 # The kernel for the whole-horizon solver `ptr`: NULL (the generic kernel in
-# src/kernel.cpp) or list(solve, work, check, lanes) of a generated kernel's
-# entry points, as `.sm_run_whole()` takes them, with `group`: whether individuals
-# who share everything that drives the states may be solved as one group.
-# A failed attempt instead returns a list with its reason.
-whole_kernel <- function(ptr, counters = FALSE) {
-  if (!identical(kernel_choice(), "fused")) {
+# src/kernel.cpp), list(pending = TRUE, key = ...) when a background compile
+# is running under `options(smkov.kernel = "auto")`, or list(solve, work,
+# check, lanes, group) of a compiled kernel. A failed attempt returns a list
+# with its `reason`.
+whole_kernel <- function(ptr, counters = FALSE, wait = FALSE) {
+  choice <- kernel_choice()
+  if (identical(choice, "generic")) {
     return(NULL)
   }
   structure <- .sm_structure(ptr)
@@ -58,7 +59,23 @@ whole_kernel <- function(ptr, counters = FALSE) {
       if (plain) {
         precompiled_kernel(structure)
       }
-    out <- out %||% fused_build(structure, counters)
+    async_ok <- identical(choice, "auto") &&
+      !isTRUE(wait) &&
+      !counters &&
+      is.null(force) &&
+      is.null(.sm_env$recording)
+    if (is.null(out) && async_ok) {
+      out <- fused_try_async(key, structure)
+      if (is.list(out) && isTRUE(out$pending)) {
+        return(out)
+      }
+    }
+    if (is.null(out)) {
+      if (identical(choice, "auto") && isTRUE(wait)) {
+        out <- fused_wait_bg(key, structure, counters)
+      }
+      out <- out %||% fused_build(structure, counters)
+    }
     if (!is.list(out) || !isFALSE(out$cacheable)) {
       fused_store(
         key,
@@ -82,13 +99,189 @@ whole_kernel <- function(ptr, counters = FALSE) {
   c(out, list(group = reuse_enabled()))
 }
 
-# options(smkov.kernel = "fused" | "generic"); "fused" is the default.
+# options(smkov.kernel = "auto" | "generic" | "fused"); "auto" is the default:
+# loads built-in or disk-cached kernels immediately and compiles new structures
+# on a background worker thread without blocking prepare or the first solve.
 kernel_choice <- function() {
-  k <- getOption("smkov.kernel", "fused")
-  if (!is.character(k) || length(k) != 1L || !k %in% c("fused", "generic")) {
-    sm_abort("options(smkov.kernel = ) must be \"fused\" or \"generic\".")
+  k <- getOption("smkov.kernel", "auto")
+  if (!is.character(k) || length(k) != 1L || !k %in% c("auto", "generic", "fused")) {
+    sm_abort("options(smkov.kernel = ) must be \"auto\", \"generic\", or \"fused\".")
   }
   k
+}
+
+fused_flags <- function(counters = FALSE) {
+  flags <- cpp_compile_flags()
+  if (counters) {
+    flags <- paste(flags, "-DSMKOV_COUNTERS")
+  }
+  force <- fused_outline_option()
+  if (!is.null(force)) {
+    flags <- paste0(flags, " -DSMKOV_FUSED_OUTLINE=", as.integer(force))
+  }
+  flags
+}
+
+fused_bg_result_to_kernel <- function(bg, counters = FALSE) {
+  if (identical(bg$state, "ready") && nzchar(bg$dll %||% "")) {
+    loaded <- tryCatch(fused_load(bg$dll, counters), error = identity)
+    if (!inherits(loaded, "error")) {
+      return(loaded)
+    }
+    return(list(
+      reason = report_kernel_failure(
+        "Loading the kernel compiled for this model failed",
+        conditionMessage(loaded)
+      ),
+      cacheable = TRUE
+    ))
+  }
+  if (identical(bg$state, "failed")) {
+    log <- as.character(bg$log %||% character())
+    if (identical(bg$status, "no_toolchain") || cpp_toolchain_missing(log)) {
+      .sm_env$fused_no_toolchain <- TRUE
+      return(list(reason = report_no_toolchain(), cacheable = TRUE))
+    }
+    if (identical(bg$status, "oom") || compiler_out_of_memory(log)) {
+      return(list(reason = report_kernel_memory(compiler_errors(log)), cacheable = TRUE))
+    }
+    err_text <- compiler_errors(log)
+    return(list(
+      reason = report_kernel_failure("Compiling a kernel for this model failed", err_text),
+      cacheable = nzchar(err_text)
+    ))
+  }
+  NULL
+}
+
+# Non-blocking check for `auto` mode: load from disk cache if already built,
+# check a finished background compile, or submit a background build and return
+# list(pending = TRUE, key = key) immediately.
+fused_try_async <- function(key, structure) {
+  bg <- .sm_bg_kernel_poll(key)
+  if (identical(bg$state, "ready") || identical(bg$state, "failed")) {
+    return(fused_bg_result_to_kernel(bg, FALSE))
+  }
+  if (identical(bg$state, "compiling")) {
+    return(list(pending = TRUE, key = key))
+  }
+  flags <- fused_flags(FALSE)
+  src <- fused_source(structure, flags)
+  # Fast disk-cache probe (zero compiler invocation).
+  cached <- tryCatch(build_module(src, flags, cached_only = TRUE), error = function(e) NULL)
+  if (is.list(cached) && isTRUE(cached$ok) && nzchar(cached$dll %||% "")) {
+    loaded <- tryCatch(fused_load(cached$dll, FALSE), error = identity)
+    if (!inherits(loaded, "error")) {
+      return(loaded)
+    }
+  }
+  if (isTRUE(.sm_env$fused_no_toolchain)) {
+    return(list(reason = report_no_toolchain(), cacheable = TRUE))
+  }
+  inc <- system.file("include", package = "smkov")
+  if (!nzchar(inc)) {
+    return(NULL)
+  }
+  inc_norm <- normalizePath(inc, winslash = "/")
+  spec <- cpp_direct_compile_spec(inc_norm, flags)
+  if (is.null(spec)) {
+    return(NULL)
+  }
+  src_text <- paste(as.character(src), collapse = "\n")
+  res <- .sm_bg_kernel_submit(
+    key,
+    structure,
+    src_text,
+    as.character(flags %||% "")[1L],
+    cpp_cache_dir(),
+    .Platform$dynlib.ext,
+    system.file("DESCRIPTION", package = "smkov"),
+    .sm_plugin_abi(),
+    cpp_cache_limit(),
+    spec$cxx_bin,
+    spec$cxx_bin,
+    spec$prefix_args,
+    spec$path_prefix
+  )
+  if (identical(res$state, "ready") || identical(res$state, "failed")) {
+    return(fused_bg_result_to_kernel(res, FALSE))
+  }
+  list(pending = TRUE, key = key)
+}
+
+fused_wait_bg <- function(key, structure, counters = FALSE) {
+  bg <- .sm_bg_kernel_poll(key)
+  if (identical(bg$state, "compiling")) {
+    .sm_bg_kernel_wait(key, -1L)
+    bg <- .sm_bg_kernel_poll(key)
+  }
+  if (identical(bg$state, "ready") || identical(bg$state, "failed")) {
+    return(fused_bg_result_to_kernel(bg, counters))
+  }
+  NULL
+}
+
+#' Inspect or wait for background-compiled model kernels
+#'
+#' Under the default `options(smkov.kernel = "auto")`, [sm_prepare()] and
+#' [solve_model()] return immediately with the generic kernel while new model
+#' structures compile on a background worker thread. Once ready, later solves
+#' switch automatically to the compiled kernel and reuse it from the disk cache
+#' across sessions.
+#'
+#' Call `sm_kernels(wait = TRUE)` in benchmarks or tests to wait until in-flight
+#' background compilations finish before measuring warm solves.
+#'
+#' @param wait If `TRUE`, wait until all currently compiling background kernels
+#'   finish (or until `timeout` seconds elapse).
+#' @param timeout Optional positive number of seconds to wait when `wait = TRUE`.
+#'   `NULL` waits without a time limit.
+#' @return A data frame with columns `state` (`"compiling"`, `"ready"`, or
+#'   `"failed"`), `status`, `dll`, `reason`, and `structure`.
+#' @examples
+#' sm_kernels()
+#' @export
+sm_kernels <- function(wait = FALSE, timeout = NULL) {
+  check_flag(wait, "`wait`")
+  timeout_ms <- -1L
+  if (!is.null(timeout)) {
+    if (!is_scalar_number(timeout) || !is.finite(timeout) || timeout < 0) {
+      sm_abort("`timeout` must be NULL or a finite non-negative number of seconds.")
+    }
+    timeout_ms <- as.integer(min(timeout * 1000, .Machine$integer.max))
+  }
+  if (isTRUE(wait)) {
+    .sm_bg_kernel_wait("", timeout_ms)
+  }
+  items <- .sm_bg_kernel_list()
+  if (!length(items)) {
+    return(data.frame(
+      state = character(),
+      status = character(),
+      dll = character(),
+      reason = character(),
+      structure = character(),
+      stringsAsFactors = FALSE
+    ))
+  }
+  data.frame(
+    state = vapply(items, function(x) as.character(x$state %||% ""), ""),
+    status = vapply(items, function(x) as.character(x$status %||% ""), ""),
+    dll = vapply(items, function(x) as.character(x$dll %||% ""), ""),
+    reason = vapply(
+      items,
+      function(x) {
+        if (identical(x$state, "failed") && length(x$log)) {
+          compiler_errors(x$log)
+        } else {
+          ""
+        }
+      },
+      ""
+    ),
+    structure = vapply(items, function(x) as.character(x$structure %||% ""), ""),
+    stringsAsFactors = FALSE
+  )
 }
 
 # Match strings because structures can exceed R's variable name limit.

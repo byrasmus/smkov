@@ -1,0 +1,231 @@
+#!/usr/bin/env sh
+# Local pre-push hook that mirrors all GitHub Actions PR workflows in parallel
+# so failures are caught before hitting GitHub. Installed at .git/hooks/pre-push.
+#
+# Skip on a WIP push:          git push --no-verify
+# Fast lint/type/mirror only:  SMKOV_PREPUSH_QUICK=1 git push
+
+set -eu
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+# Skip tag-only or delete-only pushes.
+has_branch_push=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$local_sha" != "0000000000000000000000000000000000000000" ]; then
+    has_branch_push=1
+  fi
+done
+if [ "$has_branch_push" -eq 0 ] && [ "${SMKOV_PREPUSH_FORCE:-0}" != "1" ]; then
+  exit 0
+fi
+
+base=$(git merge-base HEAD origin/main 2>/dev/null || git rev-parse HEAD~1 2>/dev/null || echo "")
+if [ -n "$base" ]; then
+  changed=$(git diff --name-only "$base" HEAD)
+else
+  changed=$(git ls-files)
+fi
+
+if [ -z "$changed" ]; then
+  exit 0
+fi
+
+matches() {
+  echo "$changed" | grep -Eq "$1"
+}
+
+find_rscript() {
+  if command -v Rscript >/dev/null 2>&1; then
+    command -v Rscript
+    return 0
+  fi
+  for candidate in /c/Program\ Files/R/R-*/bin/Rscript.exe; do
+    if [ -x "$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_python() {
+  if [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/Scripts/python.exe" ]; then
+    echo "$VIRTUAL_ENV/Scripts/python.exe"
+    return 0
+  fi
+  if [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python" ]; then
+    echo "$VIRTUAL_ENV/bin/python"
+    return 0
+  fi
+  for candidate in python3 python py; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      if "$candidate" --version >/dev/null 2>&1; then
+        echo "$candidate"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_dir"' EXIT
+
+job_names=""
+job_pids=""
+
+launch_job() {
+  name="$1"
+  shift
+  log="$tmp_dir/$name.log"
+  (
+    set -eu
+    "$@"
+  ) >"$log" 2>&1 &
+  pid=$!
+  job_names="$job_names $name"
+  job_pids="$job_pids $pid"
+  echo "[pre-push] Started $name (pid $pid)"
+}
+
+# --- Workflow 1: python-check.yaml ---
+run_python_check() {
+  py=$(find_python || true)
+  if command -v ruff >/dev/null 2>&1; then
+    ruff_cmd="ruff"
+  elif [ -n "$py" ] && "$py" -m ruff --version >/dev/null 2>&1; then
+    ruff_cmd="$py -m ruff"
+  else
+    echo "ERROR: ruff not found. Install ruff or push with --no-verify."
+    return 1
+  fi
+
+  $ruff_cmd format --check frontends/python
+  $ruff_cmd check frontends/python
+  $ruff_cmd format --check --config frontends/python/pyproject.toml tests/integration/cross_language
+  $ruff_cmd check --config frontends/python/pyproject.toml tests/integration/cross_language
+
+  if command -v pyright >/dev/null 2>&1; then
+    pyright --project frontends/python
+  elif [ -n "$py" ] && "$py" -m pyright --version >/dev/null 2>&1; then
+    "$py" -m pyright --pythonpath "$py" --project frontends/python
+  else
+    echo "NOTE: pyright not installed; skipping type check."
+  fi
+
+  if [ "${SMKOV_PREPUSH_QUICK:-0}" != "1" ] && [ -n "$py" ] && "$py" -m pytest --version >/dev/null 2>&1; then
+    if "$py" -c "import smkov" >/dev/null 2>&1; then
+      "$py" -m pytest frontends/python/tests -q
+    else
+      echo "NOTE: smkov not installed in $py; skipping pytest."
+    fi
+  fi
+}
+
+# --- Workflow 2: pkgdown.yaml (Python site & landing page) ---
+run_python_docs() {
+  test -f docs/site/index.html
+  py=$(find_python || true)
+  if [ -n "$py" ] && "$py" -m mkdocs --version >/dev/null 2>&1; then
+    site_out="$tmp_dir/mkdocs-site"
+    (cd frontends/python && NO_MKDOCS_2_WARNING=1 "$py" -m mkdocs build --strict -d "$site_out")
+  else
+    echo "NOTE: mkdocs not installed in active Python; skipping mkdocs build --strict."
+  fi
+}
+
+# --- Workflow 3: R-CMD-check.yaml ---
+run_r_check() {
+  rscript=$(find_rscript || true)
+  if [ -z "$rscript" ]; then
+    echo "ERROR: Rscript not found. Install R or push with --no-verify."
+    return 1
+  fi
+  "$rscript" frontends/r/tools/sync-core.R --check
+  if [ "${SMKOV_PREPUSH_QUICK:-0}" = "1" ]; then
+    "$rscript" tools/check_style.R
+  else
+    "$rscript" tools/verify.R --tests
+  fi
+}
+
+# --- Workflow 4: docs-render.yaml ---
+run_docs_render() {
+  rscript=$(find_rscript || true)
+  if [ -z "$rscript" ]; then
+    echo "ERROR: Rscript not found. Install R or push with --no-verify."
+    return 1
+  fi
+  "$rscript" --vanilla tests/docs/render.R
+}
+
+# --- Workflow 5: release-review.yaml ---
+run_release_check() {
+  if [ -z "$base" ]; then
+    return 0
+  fi
+  base_ver=$(git show "$base:frontends/r/DESCRIPTION" 2>/dev/null | sed -n 's/^Version:[[:space:]]*//p' | tr -d '\r')
+  head_ver=$(sed -n 's/^Version:[[:space:]]*//p' frontends/r/DESCRIPTION | tr -d '\r')
+  if [ -n "$base_ver" ] && [ -n "$head_ver" ] && [ "$base_ver" != "$head_ver" ]; then
+    echo "NOTE: Version bumped ($base_ver -> $head_ver)."
+    echo "Remember release-review.yaml requires PR body fields:"
+    echo "  Agent reviewer: <name>"
+    echo "  Reviewed commit: $(git rev-parse HEAD)"
+    echo "  Agent verdict: pass"
+  fi
+}
+
+echo "[pre-push] Checking changed files against all GitHub workflows in parallel..."
+
+if matches '^(frontends/python/|tests/integration/cross_language/|smkov/|frontends/c/|CMakeLists\.txt|\.github/workflows/python-check\.yaml)'; then
+  launch_job "python-check" run_python_check
+fi
+
+if matches '^(frontends/python/(docs/|mkdocs\.yml|src/|NEWS\.md|README\.md)|docs/site/|\.github/workflows/pkgdown\.yaml)'; then
+  launch_job "python-docs" run_python_docs
+fi
+
+if matches '^(smkov/|frontends/r/|frontends/c/|frontends/cpp/|CMakeLists\.txt|\.github/workflows/R-CMD-check\.yaml)'; then
+  launch_job "r-check" run_r_check
+fi
+
+if matches '(README\.md|\.[Rr]md$|\.qmd$|^docs/|^benchmarks/|^frontends/(cpp|c)/examples/|^frontends/(cpp|c)/SKILL\.md|^tests/docs/|^\.github/workflows/docs-render\.yaml)'; then
+  if [ "${SMKOV_PREPUSH_QUICK:-0}" != "1" ]; then
+    launch_job "docs-render" run_docs_render
+  fi
+fi
+
+if matches '^frontends/r/DESCRIPTION$'; then
+  launch_job "release-review" run_release_check
+fi
+
+if [ -z "$job_pids" ]; then
+  echo "[pre-push] No workflow-matching changes."
+  exit 0
+fi
+
+failed=0
+set -- $job_names
+for pid in $job_pids; do
+  name="$1"
+  shift
+  if wait "$pid"; then
+    echo "[pre-push] PASS: $name"
+  else
+    status=$?
+    echo "[pre-push] FAIL: $name (exit $status)" >&2
+    echo "----- $name log -----" >&2
+    cat "$tmp_dir/$name.log" >&2
+    echo "---------------------" >&2
+    failed=1
+  fi
+done
+
+if [ "$failed" -ne 0 ]; then
+  echo "[pre-push] One or more workflow checks failed. Fix them or use 'git push --no-verify' for WIP." >&2
+  exit 1
+fi
+
+echo "[pre-push] All parallel workflow checks passed."

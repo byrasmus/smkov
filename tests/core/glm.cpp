@@ -2002,6 +2002,485 @@ void test_extreme_scales_fractional_poisson_and_rank_polishing() {
   }
 }
 
+void test_extreme_poly9_interactions_collinearity_and_fast_paths() {
+  using namespace smkov::glm;
+
+  FamilySpec pois;
+  pois.family = FamilyKind::kPoisson;
+  pois.link = LinkKind::kLog;
+
+  // 1. Extreme ^9 combined with lower-order powers (^1,^2,^3,^6,^9), 2-way (kCatNum, kNumNum),
+  //    3-way (kInteraction), tiny scale (1e-18), empty, duplicate, and near-collinear (1e-6).
+  {
+    const std::size_t n = 1200;
+    Rng rng;
+    rng.state = 20261209ULL;
+    std::vector<double> lv1(n), lv2(n), lv3(n), lv6(n), lv9(n);
+    std::vector<double> u1(n), u2(n), u3(n), u6(n), u9(n);
+    std::vector<double> pred(n), tiny(n), empty(n, 0.0), dup(n), near_col(n), noise(n), y(n);
+    std::vector<std::int32_t> grp(n), seg(n);
+
+    for (std::size_t i = 0; i < n; ++i) {
+      const double lv = 5e4 + (15e5 - 5e4) * static_cast<double>(i) / static_cast<double>(n - 1);
+      const double s = lv * 1e-6;  // unit-scale equivalent in [0.05, 1.5]
+      lv1[i] = lv;
+      lv2[i] = lv * lv;
+      lv3[i] = lv2[i] * lv;
+      lv6[i] = lv3[i] * lv3[i];
+      lv9[i] = lv6[i] * lv3[i];
+      u1[i] = s;
+      u2[i] = s * s;
+      u3[i] = u2[i] * s;
+      u6[i] = u3[i] * u3[i];
+      u9[i] = u6[i] * u3[i];
+
+      pred[i] = -1.0 + 2.0 * rng.uniform();
+      tiny[i] = 1e-18 * (-1.0 + 2.0 * rng.uniform());
+      dup[i] = pred[i];
+      noise[i] = -1.0 + 2.0 * rng.uniform();
+      near_col[i] = pred[i] + 1e-6 * noise[i];
+      grp[i] = 1 + static_cast<std::int32_t>(i % 4);
+      seg[i] = 1 + static_cast<std::int32_t>((i / 4) % 3);
+
+      const double eta = -0.3 + 0.35 * s - 0.12 * s * s + 0.04 * u9[i] + 0.25 * pred[i] +
+                         0.08 * (grp[i] == 2 ? 1.0 : 0.0) - 0.05 * u2[i] * pred[i] * seg[i];
+      y[i] = std::floor(std::exp(eta) + 1.5 * rng.uniform());
+    }
+
+    auto make_dm = [&](const std::vector<double>& c1, const std::vector<double>& c2,
+                       const std::vector<double>& c3, const std::vector<double>& c6,
+                       const std::vector<double>& c9, const std::vector<double>& tiny_vec,
+                       const std::vector<double>& nc_vec, std::vector<double>& int_storage,
+                       bool include_defects, bool streaming_int) {
+      DesignMatrix dm;
+      dm.n_rows = n;
+      dm.has_intercept = true;
+      dm.intercept_col = 0;
+      int col = 0;
+      int term = 0;
+      DesignBlock b0;
+      b0.kind = BlockKind::kIntercept;
+      b0.col_offset = col;
+      b0.n_cols = 1;
+      col += 1;
+      dm.blocks.push_back(b0);
+
+      DesignBlock b_num;
+      b_num.kind = BlockKind::kDense;
+      b_num.col_offset = col;
+      b_num.n_cols = 7;
+      b_num.term_index = ++term;
+      b_num.num_cols = {c1.data(), c2.data(),   c3.data(),      c6.data(),
+                        c9.data(), pred.data(), tiny_vec.data()};
+      col += 7;
+      dm.blocks.push_back(b_num);
+
+      DesignBlock b_grp;
+      b_grp.kind = BlockKind::kCategorical;
+      b_grp.col_offset = col;
+      b_grp.n_cols = 3;
+      b_grp.term_index = ++term;
+      b_grp.cat_codes = grp.data();
+      b_grp.n_levels = 4;
+      b_grp.ref_level = 1;
+      col += 3;
+      dm.blocks.push_back(b_grp);
+
+      DesignBlock b_seg;
+      b_seg.kind = BlockKind::kCategorical;
+      b_seg.col_offset = col;
+      b_seg.n_cols = 2;
+      b_seg.term_index = ++term;
+      b_seg.cat_codes = seg.data();
+      b_seg.n_levels = 3;
+      b_seg.ref_level = 1;
+      col += 2;
+      dm.blocks.push_back(b_seg);
+
+      DesignBlock b_cn;
+      b_cn.kind = BlockKind::kCatNum;
+      b_cn.col_offset = col;
+      b_cn.n_cols = 3;
+      b_cn.term_index = ++term;
+      b_cn.cat_codes = grp.data();
+      b_cn.n_levels = 4;
+      b_cn.ref_level = 1;
+      b_cn.num_cols = {c9.data()};
+      col += 3;
+      dm.blocks.push_back(b_cn);
+
+      DesignBlock b_nn;
+      b_nn.kind = BlockKind::kNumNum;
+      b_nn.col_offset = col;
+      b_nn.n_cols = 1;
+      b_nn.term_index = ++term;
+      b_nn.num_cols = {c3.data()};
+      b_nn.num_cols_b = {pred.data()};
+      col += 1;
+      dm.blocks.push_back(b_nn);
+
+      InteractionPart p0;
+      p0.columns = {c2.data()};
+      InteractionPart p1;
+      p1.columns = {pred.data()};
+      InteractionPart p2;
+      p2.codes = seg.data();
+      p2.n_levels = 3;
+      p2.ref_level = 1;
+      if (streaming_int) {
+        DesignBlock b_int;
+        b_int.kind = BlockKind::kInteraction;
+        b_int.col_offset = col;
+        b_int.n_cols = 2;
+        b_int.term_index = ++term;
+        b_int.interaction_parts = {p0, p1, p2};
+        col += 2;
+        dm.blocks.push_back(b_int);
+      } else {
+        int_storage.resize(n * 2);
+        expand_interaction({p0, p1, p2}, n, nullptr, n, int_storage.data(), 1);
+        DesignBlock b_int;
+        b_int.kind = BlockKind::kDense;
+        b_int.col_offset = col;
+        b_int.n_cols = 2;
+        b_int.term_index = ++term;
+        b_int.num_cols = {int_storage.data(), int_storage.data() + n};
+        col += 2;
+        dm.blocks.push_back(b_int);
+      }
+
+      if (include_defects) {
+        DesignBlock b_def;
+        b_def.kind = BlockKind::kDense;
+        b_def.col_offset = col;
+        b_def.n_cols = 2;
+        b_def.term_index = ++term;
+        b_def.num_cols = {empty.data(), dup.data()};
+        col += 2;
+        dm.blocks.push_back(b_def);
+      }
+
+      DesignBlock b_nc;
+      b_nc.kind = BlockKind::kDense;
+      b_nc.col_offset = col;
+      b_nc.n_cols = 1;
+      b_nc.term_index = ++term;
+      b_nc.num_cols = {nc_vec.data()};
+      col += 1;
+      dm.blocks.push_back(b_nc);
+
+      dm.n_cols = col;
+      dm.n_terms = term;
+      return dm;
+    };
+
+    std::vector<double> unit_tiny(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      unit_tiny[i] = tiny[i] * 1e18;
+    }
+    std::vector<double> ref_int_buf, ext_int_buf, dummy_int_buf;
+    const DesignMatrix dm_ref =
+        make_dm(u1, u2, u3, u6, u9, unit_tiny, noise, ref_int_buf, false, false);
+    const DesignMatrix dm_ext =
+        make_dm(lv1, lv2, lv3, lv6, lv9, tiny, near_col, ext_int_buf, true, false);
+    const DesignMatrix dm_ext_stream =
+        make_dm(lv1, lv2, lv3, lv6, lv9, tiny, near_col, dummy_int_buf, true, true);
+
+    FitOptions opt1;
+    opt1.threads = 1;
+    opt1.compress = CompressMode::kOff;
+    opt1.keep_fitted = true;
+    opt1.epsilon = 1e-11;
+    FitOptions opt4 = opt1;
+    opt4.threads = 4;
+
+    const FitResult ref = fit_glm(dm_ref, y.data(), nullptr, nullptr, pois, opt1);
+    const FitResult got1 = fit_glm(dm_ext, y.data(), nullptr, nullptr, pois, opt1);
+    const FitResult got4 = fit_glm(dm_ext, y.data(), nullptr, nullptr, pois, opt4);
+    check(ref.converged && ref.rank == dm_ref.n_cols, "unit-reparameterised poly9 ref full rank");
+    check(got1.converged && got1.rank == dm_ref.n_cols,
+          "extreme poly9 + interactions + defects converges with exact rank");
+    check(got4.converged && got4.rank == got1.rank, "extreme poly9 4-thread converges identically");
+    check(std::isnan(got1.coefficients[19]) && std::isnan(got1.coefficients[20]),
+          "empty and duplicate columns aliased as NaN in extreme poly9");
+    check(near(got1.deviance, ref.deviance, 1e-8), "extreme poly9 deviance matches oracle");
+    check(near(got1.null_deviance, ref.null_deviance, 1e-10),
+          "extreme poly9 null deviance matches oracle");
+    check(near(got1.aic, ref.aic, 1e-8), "extreme poly9 AIC matches oracle");
+    check(near(got1.deviance, got4.deviance, 1e-11), "extreme poly9 1t vs 4t deviance parity");
+
+    std::vector<double> p1_fit(n), p1_se(n), ps_fit(n), ps_se(n), pr_fit(n), pr_se(n), p4_fit(n),
+        p4_se(n);
+    predict_glm(dm_ext, got1.coefficients.data(), nullptr, pois, false, got1.r_mat.data(),
+                got1.pivot.data(), got1.rank, got1.dispersion, 1, p1_fit.data(), p1_se.data());
+    predict_glm(dm_ext_stream, got1.coefficients.data(), nullptr, pois, false, got1.r_mat.data(),
+                got1.pivot.data(), got1.rank, got1.dispersion, 2, ps_fit.data(), ps_se.data());
+    predict_glm(dm_ref, ref.coefficients.data(), nullptr, pois, false, ref.r_mat.data(),
+                ref.pivot.data(), ref.rank, ref.dispersion, 1, pr_fit.data(), pr_se.data());
+    predict_glm(dm_ext, got4.coefficients.data(), nullptr, pois, false, got4.r_mat.data(),
+                got4.pivot.data(), got4.rank, got4.dispersion, 4, p4_fit.data(), p4_se.data());
+    for (std::size_t i = 0; i < n; ++i) {
+      check(near(got1.linear_predictors[i], ref.linear_predictors[i], 1e-7) &&
+                near(got1.fitted_values[i], ref.fitted_values[i], 1e-7) &&
+                near(got1.working_weights[i], ref.working_weights[i], 1e-7) &&
+                near(got1.working_residuals[i], ref.working_residuals[i], 1e-7),
+            "extreme poly9 elementwise fit/eta/weights/residuals match oracle");
+      check(near(p1_fit[i], pr_fit[i], 1e-7) && near(p1_se[i], pr_se[i], 1e-5),
+            "extreme poly9 elementwise predict fit & se match oracle");
+      check(near(ps_fit[i], p1_fit[i], 1e-11) && near(ps_se[i], p1_se[i], 1e-11),
+            "extreme poly9 streaming kInteraction predict matches expanded");
+      check(near(p1_fit[i], p4_fit[i], 1e-10) && near(p1_se[i], p4_se[i], 1e-10),
+            "extreme poly9 1t vs 4t predict fit & se parity");
+    }
+  }
+
+  // 2. Fast-path proof 1: Sparse 1e200 missed by 256-row probe triggers full-scan rescale retry
+  //    and stays off TSQR while matching pre-scaled reference elementwise.
+  {
+    const std::size_t n = 4096;
+    Rng rng;
+    rng.state = 9001ULL;
+    std::vector<double> x1(n), x_sp(n, 0.0), x_sp_unit(n, 0.0), y(n);
+    std::vector<std::int32_t> f1(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      x1[i] = -1.0 + 2.0 * rng.uniform();
+      f1[i] = 1 + static_cast<std::int32_t>(i % 6);
+      if (i >= 2049 && i < 2055 && (i % 16) != 0) {
+        x_sp[i] = 1e200 * (static_cast<double>(i - 2048));
+        x_sp_unit[i] = x_sp[i] * 1e-200;
+      }
+      y[i] = std::floor(std::exp(-0.5 + 0.3 * x1[i] + 0.2 * x_sp_unit[i]) + 1.5 * rng.uniform());
+    }
+    auto make_sp_dm = [&](const std::vector<double>& sp_col) {
+      DesignMatrix dm;
+      dm.n_rows = n;
+      dm.n_cols = 8;
+      dm.has_intercept = true;
+      dm.intercept_col = 0;
+      DesignBlock b0;
+      b0.kind = BlockKind::kIntercept;
+      b0.col_offset = 0;
+      b0.n_cols = 1;
+      DesignBlock b1;
+      b1.kind = BlockKind::kDense;
+      b1.col_offset = 1;
+      b1.n_cols = 2;
+      b1.num_cols = {sp_col.data(), x1.data()};
+      DesignBlock b2;
+      b2.kind = BlockKind::kCategorical;
+      b2.col_offset = 3;
+      b2.n_cols = 5;
+      b2.cat_codes = f1.data();
+      b2.n_levels = 6;
+      b2.ref_level = 1;
+      dm.blocks = {b0, b1, b2};
+      return dm;
+    };
+    FitOptions opt;
+    opt.threads = 2;
+    opt.compress = CompressMode::kOff;
+    opt.keep_fitted = true;
+    const FitResult ref = fit_glm(make_sp_dm(x_sp_unit), y.data(), nullptr, nullptr, pois, opt);
+    const FitResult got = fit_glm(make_sp_dm(x_sp), y.data(), nullptr, nullptr, pois, opt);
+    check(got.converged && got.rank == 8, "sparse 1e200 converges full rank");
+    check(got.used_full_scale_retry && !got.used_tsqr,
+          "sparse 1e200 uses full-scan rescale retry without TSQR fallback");
+    check(near(got.deviance, ref.deviance, 1e-11), "sparse 1e200 deviance matches unit oracle");
+    check(near(got.coefficients[1] * 1e200, ref.coefficients[1], 1e-10),
+          "sparse 1e200 slope scales inversely with 1e200");
+    for (int j = 0; j < 8; ++j) {
+      if (j != 1) {
+        check(near(got.coefficients[j], ref.coefficients[j], 1e-11),
+              "sparse 1e200 other coefficients match oracle");
+      }
+    }
+  }
+
+  // 3. Fast-path proof 2: Well-conditioned + exact duplicate uses dqrdc2_cholesky without TSQR.
+  {
+    const std::size_t n = 1000;
+    Rng rng;
+    rng.state = 9002ULL;
+    std::vector<double> x1(n), x2(n), dup(n), y(n);
+    std::vector<std::int32_t> f1(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      x1[i] = -1.0 + 2.0 * rng.uniform();
+      x2[i] = -1.0 + 2.0 * rng.uniform();
+      dup[i] = x1[i];
+      f1[i] = 1 + static_cast<std::int32_t>(i % 5);
+      y[i] = std::floor(std::exp(-0.2 + 0.3 * x1[i] - 0.2 * x2[i]) + 1.5 * rng.uniform());
+    }
+    DesignMatrix dm_red;
+    dm_red.n_rows = n;
+    dm_red.n_cols = 7;
+    dm_red.has_intercept = true;
+    dm_red.intercept_col = 0;
+    DesignBlock b0;
+    b0.kind = BlockKind::kIntercept;
+    b0.col_offset = 0;
+    b0.n_cols = 1;
+    DesignBlock b1;
+    b1.kind = BlockKind::kDense;
+    b1.col_offset = 1;
+    b1.n_cols = 2;
+    b1.num_cols = {x1.data(), x2.data()};
+    DesignBlock b2;
+    b2.kind = BlockKind::kCategorical;
+    b2.col_offset = 3;
+    b2.n_cols = 4;
+    b2.cat_codes = f1.data();
+    b2.n_levels = 5;
+    b2.ref_level = 1;
+    dm_red.blocks = {b0, b1, b2};
+
+    DesignMatrix dm_dup = dm_red;
+    DesignBlock b_dup;
+    b_dup.kind = BlockKind::kDense;
+    b_dup.col_offset = 7;
+    b_dup.n_cols = 1;
+    b_dup.num_cols = {dup.data()};
+    dm_dup.blocks.push_back(b_dup);
+    dm_dup.n_cols = 8;
+
+    FitOptions opt;
+    opt.threads = 2;
+    opt.compress = CompressMode::kOff;
+    const FitResult ref = fit_glm(dm_red, y.data(), nullptr, nullptr, pois, opt);
+    const FitResult got = fit_glm(dm_dup, y.data(), nullptr, nullptr, pois, opt);
+    check(got.converged && got.rank == 7, "well-conditioned duplicate has rank 7");
+    check(got.used_dqrdc2_chol && !got.used_tsqr,
+          "well-conditioned duplicate uses dqrdc2_cholesky without TSQR");
+    check(std::isnan(got.coefficients[7]), "duplicate column is aliased NaN");
+    check(near(got.deviance, ref.deviance, 1e-11), "dqrdc2_cholesky deviance matches reduced");
+    for (int j = 0; j < 7; ++j) {
+      check(near(got.coefficients[j], ref.coefficients[j], 1e-11),
+            "dqrdc2_cholesky coefficients match reduced");
+    }
+  }
+
+  // 4. Fast-path proof 3: Near-collinear 1e-6 (unpenalised & L2 ridge) uses Bjorck iterative
+  //    refinement on normal equations (used_iter_refinement && !used_tsqr) and matches oracle.
+  {
+    const std::size_t n = 1500;
+    Rng rng;
+    rng.state = 9003ULL;
+    std::vector<double> x1(n), u(n), x2(n), y(n);
+    std::vector<std::int32_t> f1(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      x1[i] = -1.0 + 2.0 * rng.uniform();
+      u[i] = -1.0 + 2.0 * rng.uniform();
+      x2[i] = x1[i] + 1e-6 * u[i];
+      f1[i] = 1 + static_cast<std::int32_t>(i % 8);
+      y[i] = std::floor(std::exp(-0.4 + 0.3 * x1[i] + 0.25 * u[i]) + 1.5 * rng.uniform());
+    }
+    auto make_nc_dm = [&](const std::vector<double>& c2) {
+      DesignMatrix dm;
+      dm.n_rows = n;
+      dm.n_cols = 10;
+      dm.has_intercept = true;
+      dm.intercept_col = 0;
+      DesignBlock b0;
+      b0.kind = BlockKind::kIntercept;
+      b0.col_offset = 0;
+      b0.n_cols = 1;
+      DesignBlock b1;
+      b1.kind = BlockKind::kDense;
+      b1.col_offset = 1;
+      b1.n_cols = 2;
+      b1.num_cols = {x1.data(), c2.data()};
+      DesignBlock b2;
+      b2.kind = BlockKind::kCategorical;
+      b2.col_offset = 3;
+      b2.n_cols = 7;
+      b2.cat_codes = f1.data();
+      b2.n_levels = 8;
+      b2.ref_level = 1;
+      dm.blocks = {b0, b1, b2};
+      return dm;
+    };
+    const DesignMatrix dm_unit = make_nc_dm(u);
+    const DesignMatrix dm_nc = make_nc_dm(x2);
+
+    FitOptions opt;
+    opt.threads = 2;
+    opt.compress = CompressMode::kOff;
+    opt.keep_fitted = true;
+    const FitResult ref = fit_glm(dm_unit, y.data(), nullptr, nullptr, pois, opt);
+    const FitResult got = fit_glm(dm_nc, y.data(), nullptr, nullptr, pois, opt);
+    check(got.converged && got.rank == 10, "near-collinear 1e-6 converges full rank 10");
+    check(got.used_iter_refinement && !got.used_tsqr,
+          "near-collinear 1e-6 uses Bjorck iterative refinement without full TSQR");
+    check(near(got.deviance, ref.deviance, 1e-10), "Bjorck refinement deviance matches oracle");
+    check(near(got.coefficients[2] * 1e-6, ref.coefficients[2], 1e-6),
+          "Bjorck refinement near-collinear slope matches oracle");
+    check(near(got.coefficients[1] + got.coefficients[2], ref.coefficients[1], 1e-9),
+          "Bjorck refinement x1+x2 sum matches oracle");
+
+    std::vector<double> got_fit(n), got_se(n), ref_fit(n), ref_se(n);
+    predict_glm(dm_nc, got.coefficients.data(), nullptr, pois, false, got.r_mat.data(),
+                got.pivot.data(), got.rank, got.dispersion, 2, got_fit.data(), got_se.data());
+    predict_glm(dm_unit, ref.coefficients.data(), nullptr, pois, false, ref.r_mat.data(),
+                ref.pivot.data(), ref.rank, ref.dispersion, 2, ref_fit.data(), ref_se.data());
+    for (std::size_t i = 0; i < n; ++i) {
+      check(near(got_fit[i], ref_fit[i], 1e-9) && near(got_se[i], ref_se[i], 1e-6),
+            "Bjorck refinement final R gives exact predict fit & se");
+    }
+
+    // L2 ridge with near-collinearity (penalty signs on !use_init and use_init)
+    FitOptions ropt = opt;
+    ropt.alpha = 0.0;
+    ropt.lambda = 0.05;
+    const FitResult rgot = fit_glm(dm_nc, y.data(), nullptr, nullptr, pois, ropt);
+    ropt.rank_tol = 1e-15;
+    ropt.start_beta.assign(10, 0.0);  // exercises !use_init L2 path too
+    const FitResult rgot_sb = fit_glm(dm_nc, y.data(), nullptr, nullptr, pois, ropt);
+    check(rgot.converged && rgot_sb.converged, "L2 near-collinear converges both init modes");
+    check(near(rgot.deviance, rgot_sb.deviance, 1e-10),
+          "L2 near-collinear use_init vs start_beta deviance parity");
+  }
+
+  // 5. Severe ill-conditioning (kappa(X) > 1e8): clean TSQR fallback and exact parity.
+  {
+    const std::size_t n = 1000;
+    Rng rng;
+    rng.state = 9004ULL;
+    std::vector<double> x1(n), u(n), x2(n), y(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      x1[i] = -1.0 + 2.0 * rng.uniform();
+      u[i] = -1.0 + 2.0 * rng.uniform();
+      x2[i] = x1[i] + 1e-8 * u[i];
+      y[i] = std::floor(std::exp(-0.3 + 0.4 * x1[i] + 0.25 * u[i]) + 1.5 * rng.uniform());
+    }
+    auto make_sev = [&](const std::vector<double>& c2) {
+      DesignMatrix dm;
+      dm.n_rows = n;
+      dm.n_cols = 3;
+      dm.has_intercept = true;
+      dm.intercept_col = 0;
+      DesignBlock b0;
+      b0.kind = BlockKind::kIntercept;
+      b0.col_offset = 0;
+      b0.n_cols = 1;
+      DesignBlock b1;
+      b1.kind = BlockKind::kDense;
+      b1.col_offset = 1;
+      b1.n_cols = 2;
+      b1.num_cols = {x1.data(), c2.data()};
+      dm.blocks = {b0, b1};
+      return dm;
+    };
+    FitOptions opt;
+    opt.threads = 2;
+    opt.compress = CompressMode::kOff;
+    opt.rank_tol = 1e-12;
+    const FitResult ref = fit_glm(make_sev(u), y.data(), nullptr, nullptr, pois, opt);
+    const FitResult got = fit_glm(make_sev(x2), y.data(), nullptr, nullptr, pois, opt);
+    check(got.converged && got.rank == 3 && got.used_tsqr,
+          "severe kappa(X)~1e8 triggers TSQR cleanly and keeps rank 3");
+    check(near(got.deviance, ref.deviance, 1e-9), "severe TSQR deviance matches oracle");
+  }
+}
+
 int main() {
   test_spline_polynomial();
   test_spline_knot_bounds();
@@ -2027,6 +2506,7 @@ int main() {
   test_tsqr_reconstructs_gram_in_original_column_order();
   test_tsqr_ill_conditioned_designs();
   test_extreme_scales_fractional_poisson_and_rank_polishing();
+  test_extreme_poly9_interactions_collinearity_and_fast_paths();
   std::printf("core/glm checks passed.\n");
   return 0;
 }

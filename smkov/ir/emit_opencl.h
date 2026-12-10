@@ -73,6 +73,32 @@ static sm_eval sm_interp_##suffix(sm_eval x, table_type tab, int n) { \
   const int i = (int)x; \
   const sm_eval t0 = (sm_eval)tab[i]; \
   return t0 + (x - (sm_eval)i) * ((sm_eval)tab[i + 1] - t0); \
+} \
+static sm_eval sm_find_interval_##suffix(sm_eval x, table_type vec, int n, int flags) { \
+  if (isnan(x)) return x; \
+  if (n <= 0) return SM_EC(0.0); \
+  const int rc = (flags & 1) != 0; \
+  const int ai = (flags & 2) != 0; \
+  const int lo_flag = (flags & 4) != 0; \
+  int lo = 0; \
+  int hi = n; \
+  if (!lo_flag) { \
+    while (lo < hi) { \
+      const int mid = lo + ((hi - lo) >> 1); \
+      if ((sm_eval)vec[mid] <= x) lo = mid + 1; else hi = mid; \
+    } \
+    if (rc && x == (sm_eval)vec[n - 1]) lo = n - 1; \
+  } else { \
+    while (lo < hi) { \
+      const int mid = lo + ((hi - lo) >> 1); \
+      if ((sm_eval)vec[mid] < x) lo = mid + 1; else hi = mid; \
+    } \
+    if (rc && x == (sm_eval)vec[0]) lo = 1; \
+  } \
+  if (ai && n >= 2) { \
+    if (lo < 1) lo = 1; else if (lo > n - 1) lo = n - 1; \
+  } \
+  return (sm_eval)lo; \
 }
 SM_TABLE_FUNCTIONS(d, __global const sm_real*)
 SM_TABLE_FUNCTIONS(p, const sm_eval*)
@@ -119,9 +145,10 @@ namespace gpu {
 struct GpuIrBinding {
   smkov::ir::Graph graph;
   int out = 0;
-  std::map<std::string, int> data_col;  // leaf name -> column in x
-  std::map<std::string, int> par_off;   // leaf/ext base name -> offset in par
-  std::size_t par_len = 0;              // optional override when par_len > 0
+  std::map<std::string, int> data_col;     // leaf name -> column in x
+  std::map<std::string, int> par_off;      // leaf/ext base name -> offset in par
+  std::map<std::string, int> par_len_map;  // leaf/ext base name -> runtime length in par
+  std::size_t par_len = 0;                 // optional override when par_len > 0
   smkov::ir::StageConfig stage;
   int par_head_base = 0;  // of a staged function: 0 in compiled modules, 1 in bytecode
 };
@@ -212,13 +239,22 @@ inline IrRegistry& global_ir_registry() {
   return reg;
 }
 
-// Emit an OpenCL C `static sm_real <fn_name>(...)` for `binding`.
-// Returns false with `err` populated if any leaf or IR op cannot be lowered.
-inline bool emit_opencl_ir_function(const GpuIrBinding& b, const std::string& fn_name,
-                                    std::string& out_code, std::string& err) {
-  if (b.out < 0 || b.out >= b.graph.size()) {
-    err = "IR output node out of range";
+namespace detail {
+
+// Shared OpenCL C emitter for single-output (`multi_output == false`) and multi-output
+// (`multi_output == true`) IR helper functions.
+inline bool emit_opencl_ir_impl(const GpuIrBinding& b, const std::vector<int>& outs,
+                                bool multi_output, const std::string& fn_name,
+                                std::string& out_code, std::string& err) {
+  if (outs.empty()) {
+    err = "IR output list is empty";
     return false;
+  }
+  for (const int out_id : outs) {
+    if (out_id < 0 || out_id >= b.graph.size()) {
+      err = "IR output node out of range";
+      return false;
+    }
   }
 
   const bool staged = b.stage.active;
@@ -226,9 +262,8 @@ inline bool emit_opencl_ir_function(const GpuIrBinding& b, const std::string& fn
     err = "staged GPU binding cuts and cut_varies_d lengths differ";
     return false;
   }
-  const smkov::ir::StagedGraph part = smkov::ir::staged_graph(b.graph, {b.out}, b.stage);
+  const smkov::ir::StagedGraph part = smkov::ir::staged_graph(b.graph, outs, b.stage);
   const smkov::ir::Graph& g = part.g;
-  const int opt_out = part.outs[0];
   const std::vector<int>& nodes = part.nodes;
   const int dur_par_idx = b.stage.duration_par();
   auto par_ptr = [&](int idx) {
@@ -236,9 +271,15 @@ inline bool emit_opencl_ir_function(const GpuIrBinding& b, const std::string& fn
   };
 
   std::ostringstream os;
-  os << "static sm_real " << fn_name
+  os << "static " << (multi_output ? "void " : "sm_real ") << fn_name
      << "(sm_real t, sm_real d, __global const sm_real* x, const int x_stride, "
-        "__global const sm_real* par) {\n"
+        "__global const sm_real* par";
+  if (multi_output) {
+    for (std::size_t m = 0; m < part.outs.size(); ++m) {
+      os << ", sm_real* out_" << m;
+    }
+  }
+  os << ") {\n"
      << "  (void)x_stride;\n";
 
   auto var = [](int id) { return "v" + std::to_string(id); };
@@ -315,31 +356,71 @@ inline bool emit_opencl_ir_function(const GpuIrBinding& b, const std::string& fn
     }
     const std::string& op = g.op[id];
     const auto& a = g.args[id];
-    if ((op == "sm_lookup" || op == "sm_interp") && a.size() >= 2) {
-      std::vector<int> tail(a.begin() + 1, a.end());
-      const smkov::ir::VectorSpan sp = smkov::ir::vector_span(g, tail);
-      if (sp.found) {
-        const auto po = b.par_off.find(sp.name);
-        if (po == b.par_off.end()) {
-          err = "unbound vector parameter '" + sp.name + "'";
+    if (op == "table" || op == "ext_table") {
+      ready[id] = 1;
+      continue;
+    }
+    if (op == "sm_table_len" && a.size() == 1 &&
+        (g.op[a[0]] == "table" || g.op[a[0]] == "ext_table")) {
+      const std::string& tname = g.name[a[0]];
+      const auto pl = b.par_len_map.find(tname);
+      if (pl == b.par_len_map.end()) {
+        err = "unbound table parameter length '" + tname + "'";
+        return false;
+      }
+      os << "  const sm_eval " << var(id) << " = "
+         << detail::cl_real_lit(static_cast<double>(pl->second)) << ";\n";
+      ready[id] = 1;
+      continue;
+    }
+    if ((op == "sm_lookup" || op == "sm_interp" || op == "sm_find_interval") && a.size() >= 2) {
+      const bool is_ref = a.size() == 2 && (g.op[a[1]] == "table" || g.op[a[1]] == "ext_table");
+      const int fi_flags =
+          (op == "sm_find_interval" && !std::isnan(g.val[id])) ? static_cast<int>(g.val[id]) : 0;
+      auto emit_table_op = [&](const char* suffix, const std::string& tab_expr, int len) {
+        os << "  const sm_eval " << var(id) << " = ";
+        if (op == "sm_lookup") {
+          os << "sm_lookup_" << suffix << "(" << var(a[0]) << ", " << tab_expr << ", " << len
+             << ");\n";
+        } else if (op == "sm_interp") {
+          os << "sm_interp_" << suffix << "(" << var(a[0]) << ", " << tab_expr << ", " << len
+             << ");\n";
+        } else {
+          os << "sm_find_interval_" << suffix << "(" << var(a[0]) << ", " << tab_expr << ", " << len
+             << ", " << fi_flags << ");\n";
+        }
+      };
+      if (is_ref) {
+        const std::string& tname = g.name[a[1]];
+        const auto po = b.par_off.find(tname);
+        const auto pl = b.par_len_map.find(tname);
+        if (po == b.par_off.end() || pl == b.par_len_map.end()) {
+          err = "unbound table parameter '" + tname + "'";
           return false;
         }
-        const int off = po->second + sp.offset;
-        os << "  const sm_eval " << var(id) << " = "
-           << (op == "sm_lookup" ? "sm_lookup_d(" : "sm_interp_d(") << var(a[0]) << ", par + "
-           << off << ", " << static_cast<int>(tail.size()) << ");\n";
+        emit_table_op("d", "par + " + std::to_string(po->second), pl->second);
       } else {
-        const std::string tarr = "tab_" + std::to_string(id);
-        os << "  const sm_eval " << tarr << "[" << tail.size() << "] = {";
-        for (std::size_t j = 0; j < tail.size(); ++j) {
-          if (j > 0)
-            os << ", ";
-          os << var(tail[j]);
+        std::vector<int> tail(a.begin() + 1, a.end());
+        const smkov::ir::VectorSpan sp = smkov::ir::vector_span(g, tail);
+        if (sp.found) {
+          const auto po = b.par_off.find(sp.name);
+          if (po == b.par_off.end()) {
+            err = "unbound vector parameter '" + sp.name + "'";
+            return false;
+          }
+          const int off = po->second + sp.offset;
+          emit_table_op("d", "par + " + std::to_string(off), static_cast<int>(tail.size()));
+        } else {
+          const std::string tarr = "tab_" + std::to_string(id);
+          os << "  const sm_eval " << tarr << "[" << tail.size() << "] = {";
+          for (std::size_t j = 0; j < tail.size(); ++j) {
+            if (j > 0)
+              os << ", ";
+            os << var(tail[j]);
+          }
+          os << "};\n";
+          emit_table_op("p", tarr, static_cast<int>(tail.size()));
         }
-        os << "};\n";
-        os << "  const sm_eval " << var(id) << " = "
-           << (op == "sm_lookup" ? "sm_lookup_p(" : "sm_interp_p(") << var(a[0]) << ", " << tarr
-           << ", " << static_cast<int>(tail.size()) << ");\n";
       }
       ready[id] = 1;
       continue;
@@ -529,9 +610,33 @@ inline bool emit_opencl_ir_function(const GpuIrBinding& b, const std::string& fn
     os << ";\n";
     ready[id] = 1;
   }
-  os << "  return (sm_real)" << var(opt_out) << ";\n}\n";
+  if (multi_output) {
+    for (std::size_t m = 0; m < part.outs.size(); ++m) {
+      os << "  *out_" << m << " = (sm_real)" << var(part.outs[m]) << ";\n";
+    }
+    os << "}\n";
+  } else {
+    os << "  return (sm_real)" << var(part.outs[0]) << ";\n}\n";
+  }
   out_code = os.str();
   return true;
+}
+
+}  // namespace detail
+
+// Emit an OpenCL C `static sm_real <fn_name>(...)` for `binding`.
+// Returns false with `err` populated if any leaf or IR op cannot be lowered.
+inline bool emit_opencl_ir_function(const GpuIrBinding& b, const std::string& fn_name,
+                                    std::string& out_code, std::string& err) {
+  return detail::emit_opencl_ir_impl(b, {b.out}, false, fn_name, out_code, err);
+}
+
+// Emit an OpenCL C `static void <fn_name>(..., sm_real* out_0, ...)` evaluating a shared
+// multi-output IR graph once per cell.
+inline bool emit_opencl_ir_multi_function(const GpuIrBinding& b, const std::vector<int>& outs,
+                                          const std::string& fn_name, std::string& out_code,
+                                          std::string& err) {
+  return detail::emit_opencl_ir_impl(b, outs, true, fn_name, out_code, err);
 }
 
 }  // namespace gpu

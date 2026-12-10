@@ -20,6 +20,20 @@ class Factor:
 
     ``levels`` fixes the levels and their order; the default is the sorted values.
     ``reference`` is the level that the others are compared with; the default is the first.
+    The fit has one column per level other than the reference, named ``term[level]``.
+    Text in ``terms`` becomes a factor without this class; use it for numeric codes or
+    another reference.
+
+    Examples
+    --------
+    >>> import smkov
+    >>> fit = smkov.glm(
+    ...     [1.0, 2.0, 3.0, 4.0],
+    ...     {"region": smkov.Factor(["north", "south", "north", "south"], reference="south")},
+    ...     threads=1,
+    ... )
+    >>> list(fit.coefficients)
+    ['(Intercept)', 'region[north]']
     """
 
     values: Any
@@ -33,7 +47,18 @@ class Bins:
 
     ``edges`` are the limits in increasing order. An interval contains its upper limit,
     or its lower limit with ``right=False``. The first interval is the reference. The
-    model has no prediction for numbers outside the limits.
+    model has no prediction for numbers outside the limits. In ``GLMFit.intensity()`` the
+    term takes the numbers themselves, so a rate can depend on intervals of ``d``.
+
+    Examples
+    --------
+    >>> import smkov
+    >>> fit = smkov.glm(
+    ...     [1.0, 2.0, 3.0, 5.0], {"years": smkov.Bins([0.5, 1.5, 2.5, 4.0], [0, 1, 3, 5])},
+    ...     threads=1,
+    ... )
+    >>> list(fit.coefficients)
+    ['(Intercept)', 'years[(1, 3]]', 'years[(3, 5]]']
     """
 
     values: Any
@@ -48,7 +73,16 @@ class Spline:
     Give the number of columns ``df``, which places the inner knots at quantiles of the
     values, or the inner ``knots``. ``natural=True`` makes a cubic spline linear outside
     ``boundary``, which is the range of the values by default. The columns are those of
-    R's ``splines::bs()`` and ``splines::ns()``.
+    R's ``splines::bs()`` and ``splines::ns()``. A fit with spline terms can be exported
+    with ``export_rate()`` and read in every frontend.
+
+    Examples
+    --------
+    >>> import numpy as np, smkov
+    >>> age = np.linspace(30, 80, 200)
+    >>> fit = smkov.glm(np.log(age), {"age": smkov.Spline(age, df=3, natural=True)}, threads=1)
+    >>> len(fit.coefficients)
+    4
     """
 
     values: Any

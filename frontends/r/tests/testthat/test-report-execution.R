@@ -1,6 +1,6 @@
 test_that("reports count custom probability callbacks and identify fitted intensities", {
   local_report()
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic")
+  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.allow_fallback = TRUE)
   env <- smkov:::.sm_env
   old <- env$hinted
   withr::defer(env$hinted <- old)
@@ -48,7 +48,7 @@ test_that("native hints name the transition and the suggested replacements work"
   skip_if_not(has_compiler(), "no C++ toolchain")
   local_report()
   local_test_cache()
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic")
+  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.allow_fallback = TRUE)
   env <- smkov:::.sm_env
   old <- env$hinted
   withr::defer(env$hinted <- old)
@@ -245,7 +245,7 @@ test_that("a plain function the translation cannot take is traced and compiled, 
   old <- env$hinted
   withr::defer(env$hinted <- old)
   env$hinted <- NULL
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic")
+  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.allow_fallback = TRUE)
   expect_message(res <- run(f), "N05: Intensity 'disabled -> dead'. Expression", fixed = TRUE)
   expect_message(run(f), NA)
   row <- sm_report(res)$table
@@ -272,7 +272,7 @@ test_that("a trace too large to compile unrolled stays in R with N14", {
   automatic <- smkov:::r_auto_traced(big)
   expect_null(automatic$spec)
   expect_identical(automatic$trace_failure$code, "N14")
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic")
+  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.allow_fallback = TRUE)
   env <- smkov:::.sm_env
   old <- env$hinted
   withr::defer(env$hinted <- old)

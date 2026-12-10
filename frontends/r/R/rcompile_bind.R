@@ -201,6 +201,15 @@ r_bind <- function(rc, env, data, params, fields) {
     u <- rc$used[[nm]] %||% list(plain = FALSE, index = 0L, cond = FALSE)
     cpp <- paste0("r_a", i)
     if (nm %in% names(data)) {
+      if (isTRUE(u$table)) {
+        sm_abort(
+          label,
+          ": '",
+          nm,
+          "' is a data column, one value per individual, and cannot be used as a lookup table; ",
+          "pass the table in `params` instead."
+        )
+      }
       if (u$index > 0L) {
         sm_abort(
           label,
@@ -300,8 +309,13 @@ r_bind <- function(rc, env, data, params, fields) {
   # them, and passed as values, so the compiled code does not depend on them
   for (nm in names(rc$consts)) {
     cst <- rc$consts[[nm]]
-    v <- r_const_value(nm, env)
-    if (!is.null(cst$length) && length(v) != cst$length) {
+    is_inline <- !is.null(rc$inline_tables) && nm %in% names(rc$inline_tables)
+    v <- if (is_inline) {
+      rc$inline_tables[[nm]]
+    } else {
+      r_const_value(nm, env, allow_array = isTRUE(cst$table))
+    }
+    if (!is_inline && !is.null(cst$length) && length(v) != cst$length) {
       sm_abort(label, ": '", nm, "' from the function's environment changed length after tracing.")
     }
     if (cst$plain && length(v) != 1L) {
@@ -364,6 +378,10 @@ r_bind <- function(rc, env, data, params, fields) {
     includes = .r_preamble,
     uses_t = rc$uses_t,
     uses_d = rc$uses_d,
+    used = rc$used,
+    consts = rc$consts,
+    static_params = rc$static_params,
+    static_ext = rc$static_ext,
     flags = NULL,
     module = TRUE
   )

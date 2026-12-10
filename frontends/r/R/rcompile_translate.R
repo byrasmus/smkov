@@ -237,7 +237,7 @@ r_symbol <- function(name, st, index = NULL) {
 
 # The value of a name that is not an argument: numbers only (also base R's,
 # such as `pi`). Looked up again when the model is solved (r_bind()).
-r_const_value <- function(name, env) {
+r_const_value <- function(name, env, allow_array = FALSE) {
   if (!exists(name, envir = env, inherits = TRUE)) {
     r_fail(
       "'",
@@ -250,7 +250,12 @@ r_const_value <- function(name, env) {
   if (is.function(v)) {
     r_fail("'", name, "' is a function; only calls of it can be compiled.")
   }
-  if (!(is.numeric(v) || is.logical(v)) || is.object(v) || !is.null(dim(v)) || !length(v)) {
+  if (
+    !(is.numeric(v) || is.logical(v)) ||
+      is.object(v) ||
+      (!allow_array && !is.null(dim(v))) ||
+      !length(v)
+  ) {
     r_fail(
       "'",
       name,

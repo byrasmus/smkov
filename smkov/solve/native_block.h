@@ -72,8 +72,10 @@ inline CovariateError pack_covariates(const double* const* cols, int nx, int ind
 
 // Binary parameter-block layouts read by smkov's native / JIT evaluators:
 //   * Raw:      [values..., kParGuardSize * NaN]
-//   * Module:   [n_groups offsets..., values..., kParGuardSize * NaN]
-//   * IrInterp: [bc_off, (n_groups shifted offsets)..., values..., bytecode..., kParGuardSize * NaN]
+//   * Module:   [off_0..off_{G-1}, off_G (when G>0), values..., kParGuardSize * NaN]
+//   * IrInterp: [bc_off, off_0..off_{G-1}, off_G (when G>0), values..., bytecode..., kParGuardSize * NaN]
+// The trailing end-offset `off_G` gives every parameter group `i` its exact
+// runtime length `off_{i+1} - off_i` without compile-time table expansion.
 enum class ParLayout { Raw = 0, Module = 1, IrInterp = 2 };
 
 namespace detail {
@@ -83,12 +85,19 @@ inline std::size_t checked_par_size_add(std::size_t size, std::size_t additional
   }
   return size + additional;
 }
+
+inline std::size_t par_offset_slots(ParLayout layout, std::size_t n_groups) {
+  if (layout == ParLayout::Raw || n_groups == 0u) {
+    return 0u;
+  }
+  return n_groups + 1u;
+}
 }  // namespace detail
 
 inline std::size_t par_block_size(ParLayout layout, std::size_t n_groups, std::size_t total_values,
                                   std::size_t bytecode_len) {
   const bool interpreted = layout == ParLayout::IrInterp;
-  const std::size_t parts[] = {interpreted ? 1u : 0u, layout == ParLayout::Raw ? 0u : n_groups,
+  const std::size_t parts[] = {interpreted ? 1u : 0u, detail::par_offset_slots(layout, n_groups),
                                total_values, interpreted ? bytecode_len : 0u};
   std::size_t size = kParGuardSize;
   for (const std::size_t part : parts) {
@@ -104,20 +113,25 @@ inline void pack_par_block(ParLayout layout, const double* const* groups,
   for (std::size_t g = 0; g < n_groups; ++g) {
     total_values += group_lens[g];
   }
+  const std::size_t off_slots = detail::par_offset_slots(layout, n_groups);
   std::size_t pos = 0;
   if (layout == ParLayout::IrInterp) {
-    out_par[pos++] = static_cast<double>(1u + n_groups + total_values);
-    std::size_t acc = 1u + n_groups;
+    out_par[pos++] = static_cast<double>(1u + off_slots + total_values);
+    if (n_groups > 0u) {
+      std::size_t acc = 1u + off_slots;
+      for (std::size_t g = 0; g < n_groups; ++g) {
+        out_par[pos++] = static_cast<double>(acc);
+        acc += group_lens[g];
+      }
+      out_par[pos++] = static_cast<double>(acc);
+    }
+  } else if (layout == ParLayout::Module && n_groups > 0u) {
+    std::size_t acc = off_slots;
     for (std::size_t g = 0; g < n_groups; ++g) {
       out_par[pos++] = static_cast<double>(acc);
       acc += group_lens[g];
     }
-  } else if (layout == ParLayout::Module) {
-    std::size_t acc = n_groups;
-    for (std::size_t g = 0; g < n_groups; ++g) {
-      out_par[pos++] = static_cast<double>(acc);
-      acc += group_lens[g];
-    }
+    out_par[pos++] = static_cast<double>(acc);
   }
   for (std::size_t g = 0; g < n_groups; ++g) {
     if (group_lens[g] > 0) {
@@ -295,6 +309,26 @@ inline std::vector<int> extract_par_offsets(ParLayout layout, const double* par,
   out.resize(n_params);
   for (std::size_t i = 0; i < n_params; ++i) {
     out[i] = static_cast<int>(par[base + i]);
+  }
+  return out;
+}
+
+// Extract the `n_params` runtime group lengths encoded via the trailing end-offset.
+inline std::vector<int> extract_par_lengths(ParLayout layout, const double* par,
+                                            std::size_t par_len, std::size_t n_params) {
+  std::vector<int> out;
+  if (n_params == 0u) {
+    return out;
+  }
+  const std::size_t base = static_cast<std::size_t>(par_header_base(layout));
+  if (par == nullptr || base + n_params + 1u > par_len) {
+    fail("internal: parameter block too short for header lengths");
+  }
+  out.resize(n_params);
+  for (std::size_t i = 0; i < n_params; ++i) {
+    const int start = static_cast<int>(par[base + i]);
+    const int stop = static_cast<int>(par[base + i + 1u]);
+    out[i] = stop >= start ? (stop - start) : 0;
   }
   return out;
 }

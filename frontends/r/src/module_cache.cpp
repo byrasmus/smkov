@@ -2,6 +2,7 @@
 
 #include <Rcpp.h>
 #include <smkov/ir/cpp_split.h>
+#include <smkov/module/background_compiler.h>
 #include <smkov/module/compiled_module_cache.h>
 #include <smkov/module/compiler_diagnostics.h>
 #include <smkov/module/header_dependencies.h>
@@ -256,4 +257,66 @@ std::string sm_classify_direct_build(bool ok, std::vector<std::string> log) {
     default:
       return "fallback";
   }
+}
+
+namespace {
+
+Rcpp::List bg_result_to_list(const smkov::runtime::BgCompileResult& res) {
+  return Rcpp::List::create(Rcpp::Named("state") = smkov::runtime::bg_compile_state_name(res.state),
+                            Rcpp::Named("status") = smkov::runtime::module_status_name(res.status),
+                            Rcpp::Named("key") = res.key, Rcpp::Named("structure") = res.structure,
+                            Rcpp::Named("dll") = res.dll_path, Rcpp::Named("log") = res.log);
+}
+
+}  // namespace
+
+// [[Rcpp::export(.sm_bg_kernel_poll, rng = false)]]
+Rcpp::List sm_bg_kernel_poll(std::string key) {
+  return bg_result_to_list(smkov::runtime::global_background_compiler().poll(key));
+}
+
+// [[Rcpp::export(.sm_bg_kernel_submit, rng = false)]]
+Rcpp::List sm_bg_kernel_submit(std::string key, std::string structure, std::string source,
+                               std::string flags, std::string cache_dir, std::string module_ext,
+                               std::string version_file, int plugin_abi, double cache_limit,
+                               std::string compiler_file, std::string cxx_bin,
+                               std::vector<std::string> cxx_prefix_args,
+                               std::string path_prefix = "") {
+  smkov::runtime::BgCompileJob job;
+  job.key = std::move(key);
+  job.structure = std::move(structure);
+  job.source = std::move(source);
+  job.flags = std::move(flags);
+  job.cfg.cache_dir = std::filesystem::u8path(cache_dir);
+  job.cfg.version_file =
+      version_file.empty() ? std::filesystem::path{} : std::filesystem::u8path(version_file);
+  job.cfg.compiler_file =
+      compiler_file.empty() ? std::filesystem::path{} : std::filesystem::u8path(compiler_file);
+  job.cfg.module_ext = std::move(module_ext);
+  job.cfg.plugin_abi = plugin_abi;
+  job.cfg.cache_limit_bytes = cache_limit;
+  job.cxx_bin = std::move(cxx_bin);
+  job.cxx_prefix_args = std::move(cxx_prefix_args);
+  job.path_prefix = std::move(path_prefix);
+  return bg_result_to_list(smkov::runtime::global_background_compiler().submit(std::move(job)));
+}
+
+// [[Rcpp::export(.sm_bg_kernel_wait, rng = false)]]
+bool sm_bg_kernel_wait(std::string key = "", int timeout_ms = -1) {
+  return smkov::runtime::global_background_compiler().wait(key, timeout_ms);
+}
+
+// [[Rcpp::export(.sm_bg_kernel_list, rng = false)]]
+Rcpp::List sm_bg_kernel_list() {
+  const auto items = smkov::runtime::global_background_compiler().list();
+  Rcpp::List out(static_cast<R_xlen_t>(items.size()));
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    out[static_cast<R_xlen_t>(i)] = bg_result_to_list(items[i]);
+  }
+  return out;
+}
+
+// [[Rcpp::export(.sm_bg_kernel_forget, rng = false)]]
+void sm_bg_kernel_forget(std::string key) {
+  smkov::runtime::global_background_compiler().forget(key);
 }

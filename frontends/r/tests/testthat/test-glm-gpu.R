@@ -229,4 +229,35 @@ test_that("OpenCL GLM matches CPU on ill-centred predictors and non-canonical re
   expect_identical(gpu_ill$rank, 3L)
   expect_equal(coef(gpu_ill), coef(cpu_ill), tolerance = 1e-5)
   expect_equal(gpu_ill$deviance, cpu_ill$deviance, tolerance = 1e-8)
+
+  # Extreme ^9 + interaction + duplicate + sparse 1e120 parity across GPU, CPU, and stats::glm()
+  set.seed(909L)
+  n_e <- 4096L
+  df_e <- data.frame(
+    large_value = seq(5e4, 15e5, length.out = n_e),
+    predictor = stats::runif(n_e, -1, 1),
+    grp = factor(sample(c("A", "B", "C", "D"), n_e, replace = TRUE)),
+    sparse_ext = 0
+  )
+  df_e$duplicate <- df_e$predictor
+  df_e$sparse_ext[c(2049L, 2051L)] <- c(1e120, 2e120)
+  lv_s <- df_e$large_value * 1e-6
+  df_e$y <- stats::rpois(
+    n_e,
+    exp(-0.4 + 0.12 * lv_s^2 + 0.03 * lv_s^9 + 0.3 * df_e$predictor + 0.1 * (df_e$grp == "B"))
+  )
+  f_e <- y ~ I(large_value^2) + I(large_value^9) + predictor + grp +
+    I(large_value^9):grp + duplicate + sparse_ext
+
+  ref_e <- stats::glm(f_e, family = stats::poisson(), data = df_e)
+  cpu_e <- sm_glm(f_e, family = stats::poisson(), data = df_e, device = "cpu", threads = 2L)
+  gpu_e <- sm_glm(f_e, family = stats::poisson(), data = df_e, device = "gpu", threads = 2L)
+  expect_true(gpu_e$used_gpu)
+  expect_true(cpu_e$converged && gpu_e$converged)
+  expect_identical(gpu_e$rank, ref_e$rank)
+  expect_identical(is.na(coef(gpu_e)), is.na(coef(ref_e)))
+  ok_e <- !is.na(coef(ref_e))
+  expect_lt(max(abs(coef(gpu_e)[ok_e] - coef(ref_e)[ok_e]) / pmax(abs(coef(ref_e)[ok_e]), 1e-130)), 1e-7)
+  expect_equal(gpu_e$deviance, cpu_e$deviance, tolerance = 1e-9)
+  expect_equal(gpu_e$deviance, ref_e$deviance, tolerance = 1e-9)
 })

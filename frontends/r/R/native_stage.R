@@ -192,7 +192,8 @@ native_factor <- function(leaf, ctx, ev) {
         params$offsets,
         params$par_len,
         par_key,
-        inp$stage_ir
+        inp$stage_ir,
+        params$lengths
       )
     }
     # The solver evaluates rows that several functions share together, from their graphs.
@@ -203,7 +204,8 @@ native_factor <- function(leaf, ctx, ev) {
         out = nat$gpu_ir$out,
         data = reg_nat$data %||% character(),
         par_names = params$names,
-        par_offsets = params$offsets
+        par_offsets = params$offsets,
+        par_lengths = params$lengths
       )
     }
   }
@@ -284,6 +286,7 @@ native_ir_params <- function(reg_nat, nat, par) {
   list(
     names = graph_names,
     offsets = as.integer(meta$offsets[seq_len(n_p)]),
+    lengths = as.integer(meta$lengths[seq_len(n_p)]),
     par_len = as.integer(meta$par_len)
   )
 }

@@ -67,6 +67,12 @@ r_table_leaf <- function(part, rc, leaf, env, shared_tables) {
   if (is.numeric(part)) {
     return(new_leaf(value = part, label = leaf$label))
   }
+  if (length(leaf$rc$static_params)) {
+    part$static_params <- leaf$rc$static_params
+  }
+  if (length(leaf$rc$static_ext)) {
+    part$static_ext <- leaf$rc$static_ext
+  }
   uid <- if (!is.null(shared_tables)) {
     shared_tables(part, names(rc$consts), env)
   }

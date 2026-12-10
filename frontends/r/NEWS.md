@@ -1,5 +1,42 @@
 # smkov (development version)
 
+- Rates and payments that share a 3-axis (time, duration, individual) IR
+  subexpression now reuse the shared evaluation in portable SIMD bytecode mode
+  (`options(smkov.ir_jit = "interpret")` and non-JIT platforms such as ARM64)
+  and inside OpenCL GPU kernels (`gpu:1d`, `gpu:2d`, and `gpu:cohort`), in
+  addition to x86-64 JIT CPU execution.
+- Compiled R intensities and payments now support runtime-bound O(1) table
+  references (`sm_lookup()`, `sm_interp()`, `tbl[idx]`, `tbl[i, j]`,
+  `tbl[cbind(i, j)]`), native O(log M) `findInterval()`, arbitrary-knot
+  `approx()`, and `stats::approxfun()` closures without expanding tables at
+  compile time, and automatically stage reusable `(profile, duration)` lookup
+  subexpressions across calculation steps in `fused` / `strict` mode (on both
+  CPU SIMD/JIT and OpenCL GPU).
+- `options(smkov.kernel = "auto")` is now the default: `sm_prepare()` and the
+  first `solve_model()` return immediately with the generic kernel (or a
+  built-in/disk-cached fused kernel) while unseen model structures compile in a
+  background thread and upgrade automatically once ready. Use
+  `sm_kernels(wait = TRUE)` to inspect or wait for background compilations.
+- `sm_prepare()` now enforces an explicit parameter and environment-capture
+  shape contract on reuse: fresh numeric values with matching dimensions flow
+  through, 1D runtime table parameters adapt dynamically to new lengths, and
+  incompatible matrix dimensions, fixed-shape parameter lengths, or specialized
+  static parameters are rejected with a clear error instead of silently
+  reading stale sizes.
+- `solve_model()` now rejects unintended slow multi-axis or per-step R
+  fallbacks by default (`options(smkov.allow_fallback = FALSE)`), showing the
+  offending expression, diagnostic code, rewrite advice, and opt-out
+  (`options(smkov.allow_fallback = TRUE)` or `options(smkov.auto_r = FALSE)`).
+  Explicit `intensity_from_model()`, `sm_predict()`, and custom `probability`
+  callbacks remain allowed.
+- `sm_glm()` and `sm_glm.fit()` now handle sparse extreme predictor columns
+  (via an on-demand full-scan power-of-2 rescale retry, including multi-way
+  interactions), exact rank deficiency on well-conditioned designs (via
+  left-to-right `dqrdc2_cholesky()`), and moderate ill-conditioning (via
+  Björck iterative refinement on normal equations) directly on the fast
+  Gram/OpenCL GPU path instead of falling back to dense CPU TSQR, while
+  vectorising and compacting TSQR and `pivoted_qr_solve_from_r()` and trimming
+  redundant rank-polishing passes.
 - The shared C++17 engine headers now live in flat topic directories under
   `smkov/` (mirrored into `inst/include/smkov/`), with a single `smkov` CMake
   target replacing `smkov::core`, `smkov::compiler`, `smkov::runtime`, and

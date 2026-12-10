@@ -26,7 +26,13 @@ from ._terms import check_device
 
 
 class FallbackWarning(UserWarning):
-    """A solve ran in JACT because smkov cannot run one of its functions."""
+    """A solve ran in JACT because smkov cannot run one of its functions.
+
+    The message names the function and the reason. The results are those of
+    ``jact.solve()``, without the speed of the engine. Make it an error in tests with
+    ``warnings.simplefilter("error", smkov.FallbackWarning)``, or pass ``engine="smkov"``
+    to raise ``UnsupportedFunctionError`` instead.
+    """
 
 
 def solve(
@@ -62,6 +68,35 @@ def solve(
 
     Parameters
     ----------
+    model
+        A model from ``jact.StateSpace.build()``. Its intensities are functions
+        ``f(t, d, **inputs)`` whose result broadcasts to (people, durations).
+    initial
+        Where people start: a state name, an integer array with one state index per
+        person, or a ``jact.InitialDistribution`` from ``space.initial_distribution()``.
+    horizon
+        Length of the projection in units of time.
+    steps_per_unit
+        Steps of the grid per unit of time, such as 12 for months of a year.
+    initial_duration
+        Time already spent in the initial state, a number or one per person. Use it with
+        a state name or state indices as ``initial``.
+    probability
+        What to record about the states: a ``jact.probability`` output such as
+        ``StateProbability()`` (the default), ``Density()`` or ``PointMass()``, a callback,
+        or ``None`` for no probabilities.
+    cashflows
+        Payments from ``space.cashflows()``.
+    cashflow_views
+        Named views of the payments, such as ``jact.cashflows.Total(weight=..., terminal=True)``.
+    record_every
+        Steps between two recorded times.
+    intensity_duration_limit, payment_duration_limit
+        Durations above which intensities or payments are held constant.
+    probability_duration_limit
+        Duration above which the density is kept as one continuous tail.
+    derived
+        Named fields computed once and shared by the functions of the solve.
     threads
         Number of CPU threads. The default is all processors, or fewer if
         ``OMP_NUM_THREADS`` says so.
@@ -78,6 +113,45 @@ def solve(
     device
         ``"auto"`` runs large solves on an OpenCL GPU with float64 when that is expected to
         be faster, ``"cpu"`` never does. ``"gpu"`` gives an error if the solve cannot run there.
+    **inputs
+        Solve inputs, passed by name to the functions that declare them. Arrays have one
+        value per person along their first axis; scalars are shared.
+
+    Returns
+    -------
+    jact.ModelResult
+        ``states`` in the order of the probability axis, ``probability`` with the axes
+        (time, person, state) for the default output, and ``cashflows`` with one entry per
+        view: (interval, person) for a stream, (person,) for a terminal view.
+
+    Raises
+    ------
+    ValueError
+        For an invalid option, a NaN or infinite input or rate, inputs of different lengths,
+        or ``device="gpu"`` when the solve cannot run on a GPU.
+    TypeError
+        For JACT's ``devices=``, which ``threads=`` and ``device=`` replace.
+    UnsupportedFunctionError
+        With ``engine="smkov"``, when a function cannot be translated.
+    KernelError
+        With ``kernel="compiled"``, when no kernel can be compiled.
+
+    Warns
+    -----
+    FallbackWarning
+        With ``engine="auto"``, when the model runs in JACT instead.
+
+    Examples
+    --------
+    >>> import jact, jax.numpy as jnp
+    >>> import smkov
+    >>> space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    >>> model = space.build(transitions={("alive", "dead"): lambda t, d, **_: 0.02})
+    >>> result = smkov.solve(model, "alive", horizon=10, steps_per_unit=12, record_every=60)
+    >>> result.states
+    ('alive', 'dead')
+    >>> result.probability[:, 0, 0].round(6)  # exp(-0.02 t) at t = 0, 5 and 10
+    array([1.      , 0.904837, 0.818731])
     """
     if engine not in ("auto", "smkov"):
         raise ValueError(f"engine must be 'auto' or 'smkov', got {engine!r}.")

@@ -66,26 +66,16 @@ headers_hash <- function(scope = c("all", "native", "fused", "compiled", "solver
   h
 }
 
-# Compile directly with R's configured CXX17 compiler in a single process spawn
-# (skipping R CMD SHLIB -> sh -> make -> dlltool overhead, ~1.2 s faster on
-# Windows). Returns NULL to request a transparent fallback to R CMD SHLIB on
-# unusual toolchains or non-code build failures.
-build_module_direct <- function(src_file, out_dll, inc, flags) {
+# Assemble direct compiler binary, prefix flags (before `src_file -o out_dll`),
+# and optional Windows MinGW PATH prefix. Shared by synchronous direct builds
+# and non-blocking background kernel compilation.
+cpp_direct_compile_spec <- function(inc, flags) {
   if (isFALSE(getOption("smkov.direct_compile", TRUE))) {
     return(NULL)
   }
   cfg <- tryCatch(cpp_toolchain_config(), error = function(e) NULL)
   if (is.null(cfg) || !nzchar(cfg$cxx_bin) || !length(cfg$shlib_ldflags)) {
     return(NULL)
-  }
-  # Ensure MinGW toolchain bin dir is on PATH on Windows so g++ finds `as` and `ld`.
-  if (.Platform$OS.type == "windows") {
-    bdir <- dirname(cfg$cxx_bin)
-    old_path <- Sys.getenv("PATH")
-    if (!grepl(bdir, old_path, fixed = TRUE)) {
-      Sys.setenv(PATH = paste0(bdir, ";", old_path))
-      on.exit(Sys.setenv(PATH = old_path), add = TRUE)
-    }
   }
   ftoks <- if (nzchar(flags %||% "")) {
     t <- strsplit(flags, "[[:space:]]+", perl = TRUE)[[1L]]
@@ -103,21 +93,50 @@ build_module_direct <- function(src_file, out_dll, inc, flags) {
     }
   }
   r_inc <- normalizePath(R.home("include"), winslash = "/", mustWork = FALSE)
-  args <- c(
-    cfg$cxx_extra,
-    std_args,
-    cfg$cxx_flags,
-    cfg$pic_flags,
-    ftoks,
-    paste0("-I", shQuote(r_inc)),
-    paste0("-I", shQuote(inc)),
-    cfg$shlib_ldflags,
-    shQuote(src_file),
-    "-o",
-    shQuote(out_dll)
+  list(
+    cxx_bin = cfg$cxx_bin,
+    path_prefix = if (.Platform$OS.type == "windows") dirname(cfg$cxx_bin) else "",
+    prefix_args = c(
+      cfg$cxx_extra,
+      std_args,
+      cfg$cxx_flags,
+      cfg$pic_flags,
+      ftoks,
+      paste0("-I", r_inc),
+      paste0("-I", inc),
+      cfg$shlib_ldflags
+    )
   )
+}
+
+# Compile directly with R's configured CXX17 compiler in a single process spawn
+# (skipping R CMD SHLIB -> sh -> make -> dlltool overhead, ~1.2 s faster on
+# Windows). Returns NULL to request a transparent fallback to R CMD SHLIB on
+# unusual toolchains or non-code build failures.
+build_module_direct <- function(src_file, out_dll, inc, flags) {
+  spec <- cpp_direct_compile_spec(inc, flags)
+  if (is.null(spec)) {
+    return(NULL)
+  }
+  # Ensure MinGW toolchain bin dir is on PATH on Windows so g++ finds `as` and `ld`.
+  if (nzchar(spec$path_prefix)) {
+    old_path <- Sys.getenv("PATH")
+    if (!grepl(spec$path_prefix, old_path, fixed = TRUE)) {
+      Sys.setenv(PATH = paste0(spec$path_prefix, ";", old_path))
+      on.exit(Sys.setenv(PATH = old_path), add = TRUE)
+    }
+  }
+  quoted_prefix <- vapply(
+    spec$prefix_args,
+    function(a) {
+      if (startsWith(a, "-I")) paste0("-I", shQuote(substring(a, 3L))) else a
+    },
+    character(1),
+    USE.NAMES = FALSE
+  )
+  args <- c(quoted_prefix, shQuote(src_file), "-o", shQuote(out_dll))
   out <- tryCatch(
-    suppressWarnings(system2(cfg$cxx_bin, args, stdout = TRUE, stderr = TRUE)),
+    suppressWarnings(system2(spec$cxx_bin, args, stdout = TRUE, stderr = TRUE)),
     error = function(e) NULL
   )
   if (is.null(out)) {

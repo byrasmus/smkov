@@ -109,6 +109,21 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
       }
       return true;
     });
+    for (const auto& grp : tables.ir_groups) {
+      if (grp.t.p != nullptr)
+        ++non_soa_uses[grp.t.p];
+      if (grp.d.p != nullptr)
+        ++non_soa_uses[grp.d.p];
+      if (grp.par != nullptr)
+        ++non_soa_uses[grp.par];
+      if (grp.nx > 1 && grp.x != nullptr && B_sz * static_cast<std::size_t>(grp.nx) <= (2u << 20)) {
+        const std::pair<const double*, int> xkey{grp.x, grp.nx};
+        if (soa_x_seen.emplace(xkey, 1).second)
+          soa_x_list.push_back(xkey);
+      } else if (grp.x != nullptr) {
+        ++non_soa_uses[grp.x];
+      }
+    }
   }
   for (const double* ptr : tables.order) {
     if (s.B >= 32 && non_soa_uses.find(ptr) == non_soa_uses.end() &&
@@ -291,6 +306,26 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
     }
     return true;
   });
+  for (const auto& grp : tables.ir_groups) {
+    register_coord_meta(grp.t);
+    register_coord_meta(grp.d);
+    ensure_table_meta(grp.par);
+    const std::pair<const double*, int> xkey{grp.x, grp.nx};
+    if (gk.packed.ir_x_meta_id.find(xkey) == gk.packed.ir_x_meta_id.end()) {
+      auto xsoa = gk.packed.soa_ir_x.find(xkey);
+      if (xsoa != gk.packed.soa_ir_x.end()) {
+        const std::size_t id = push_meta(xsoa->second);
+        push_meta(1u);
+        push_meta(static_cast<std::size_t>(gk.packed.soa_B));
+        gk.packed.ir_x_meta_id.emplace(xkey, id);
+      } else {
+        const std::size_t id = push_meta(gk.packed.table_offset.at(grp.x));
+        push_meta(static_cast<std::size_t>(grp.nx));
+        push_meta(1u);
+        gk.packed.ir_x_meta_id.emplace(xkey, id);
+      }
+    }
+  }
   gk.packed.ev_meta_id.assign(s.tasks.size(), 0);
   gk.packed.dur_cell_meta_id.assign(s.tasks.size(), 0);
   gk.packed.dur_trig_meta_id.assign(s.tasks.size(), 0);
@@ -379,6 +414,8 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
     os << detail::kIrOpenclHelpers << "\n";
     for (const auto& function : tables.ir_functions)
       os << function.source << "\n";
+    for (const auto& group_source : tables.ir_group_sources)
+      os << group_source << "\n";
   }
   os << "#define SM_S " << S << "\n";
   os << "#define SM_E " << std::max(1, E) << "\n";
@@ -817,6 +854,45 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
     }
   };
 
+  std::vector<std::vector<std::size_t>> state_ir_groups(static_cast<std::size_t>(std::max(0, S)));
+  for (std::size_t gi = 0; gi < tables.ir_groups.size(); ++gi) {
+    const int st_i = tables.ir_groups[gi].state;
+    if (st_i >= 0 && st_i < S)
+      state_ir_groups[static_cast<std::size_t>(st_i)].push_back(gi);
+  }
+  auto emit_state_ir_groups = [&](std::ostream& out, int state, const char* indent,
+                                  const char* n_var,
+                                  const char* k_expr) -> detail::FactorOverrides {
+    detail::FactorOverrides overrides;
+    for (const std::size_t gi : state_ir_groups[static_cast<std::size_t>(state)]) {
+      const auto& grp = tables.ir_groups[gi];
+      out << indent << "sm_real ";
+      for (int o = 0; o < grp.outputs; ++o) {
+        if (o > 0)
+          out << ", ";
+        out << "rg_" << gi << "_" << o;
+      }
+      out << ";\n";
+      const std::size_t par_id = gk.packed.table_meta_id.at(grp.par);
+      const std::size_t ir_x_id = gk.packed.ir_x_meta_id.at({grp.x, grp.nx});
+      out << indent << "sm_ir_grp_" << grp.fn_id << "("
+          << detail::emit_coord(grp.t, gk.packed, "b", n_var, k_expr) << ", "
+          << detail::emit_coord(grp.d, gk.packed, "b", n_var, k_expr) << ", tables + meta["
+          << ir_x_id << "]";
+      if (grp.nx != 0)
+        out << " + (size_t)(b) * meta[" << (ir_x_id + 1u) << "]";
+      out << ", (int)meta[" << (ir_x_id + 2u) << "], tables + meta[" << par_id << "]";
+      for (int o = 0; o < grp.outputs; ++o) {
+        out << ", &rg_" << gi << "_" << o;
+      }
+      out << ");\n";
+      for (const auto& [factor_ptr, out_idx] : grp.members) {
+        overrides.emplace(factor_ptr, "rg_" + std::to_string(gi) + "_" + std::to_string(out_idx));
+      }
+    }
+    return overrides;
+  };
+
   // The cooperative pass writes lane-private reductions and starts its row in
   // D_CUR. The 1D pass accumulates directly and reads its in-place SoA row.
   const auto emit_density_cell = [&](std::ostream& out, int state, int slot,
@@ -825,8 +901,12 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
     const char* indent = coop ? "          " : "        ";
     const char* hoist_indent = coop ? "        " : "      ";
     const char* cell = tail ? "SM_TL" : "k";
+    const detail::FactorOverrides group_overrides =
+        emit_state_ir_groups(out, state, indent, "n", cell);
+    const detail::FactorOverrides* ov = group_overrides.empty() ? nullptr : &group_overrides;
     const auto grid = [&](const auto& expression) {
-      return detail::emit_expr_hoisted(expression, gk.packed, "b", "n", cell, hoist, hoist_indent);
+      return detail::emit_expr_hoisted(expression, gk.packed, "b", "n", cell, hoist, hoist_indent,
+                                       ov);
     };
     out << indent << "const sm_real d = " << (coop ? "D_CUR(" : "D_SO(") << slot << ", " << cell
         << ");\n";
@@ -1552,11 +1632,15 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
         const int cs = topo.cohort_slot[i];
         const auto& sd = s.st[i];
         os << ind << "  {\n" << ind << "    const sm_real d = v_" << cs << ";\n";
+        const std::string c_ind = std::string(ind) + "    ";
+        const detail::FactorOverrides group_overrides =
+            emit_state_ir_groups(os, i, c_ind.c_str(), n_var, k_expr);
+        const detail::FactorOverrides* ov = group_overrides.empty() ? nullptr : &group_overrides;
         if (!sd.exits.empty()) {
           os << ind << "    sm_real tot = SM_C(0.0), em = SM_C(0.0), tf = SM_C(1.0);\n";
           for (int e : sd.exits) {
             os << ind << "    const sm_real dh_" << e << " = sm_clip(h * "
-               << detail::emit_expr(s.exits[e].grid, gk.packed, "b", n_var, k_expr) << ");\n"
+               << detail::emit_expr(s.exits[e].grid, gk.packed, "b", n_var, k_expr, ov) << ");\n"
                << ind << "    tot += dh_" << e << ";\n";
           }
           os << ind << "    sm_survival_one(tot, &em, &tf);\n";
@@ -1574,10 +1658,10 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
           const auto& tk = s.tasks[ti];
           if (tk.kind == smkov::engine::STATE_RATE) {
             os << ind << "    tc_" << ti << " = h * " << (sd.exits.empty() ? "d" : "(d * mf)")
-               << " * " << detail::emit_expr(tk.grid, gk.packed, "b", n_var, k_expr) << ";\n";
+               << " * " << detail::emit_expr(tk.grid, gk.packed, "b", n_var, k_expr, ov) << ";\n";
           } else if (tk.kind == smkov::engine::TRANSITION_LUMP) {
             os << ind << "    tc_" << ti << " = ex_" << tk.exit << " * "
-               << detail::emit_expr(tk.grid, gk.packed, "b", n_var, k_expr) << ";\n";
+               << detail::emit_expr(tk.grid, gk.packed, "b", n_var, k_expr, ov) << ";\n";
           } else if (tk.kind == smkov::engine::SCHEDULED) {
             os << ind << "    if (ev_step_" << ti << " == " << n_var << ") tc_" << ti << " = d * "
                << detail::emit_expr(tk.grid, gk.packed, "b", n_var, k_expr) << ";\n";

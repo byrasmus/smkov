@@ -111,22 +111,27 @@
 #' the function. `options(smkov.hints = FALSE)` switches hints off.
 #' @section R functions:
 #' An intensity, payment or weight written as a plain R function is split by
-#' the inputs its parts read, and a part that reads more than one kind of
-#' input (time, duration, covariates) is compiled, when the function is
-#' written in the base R that [sm_r()] translates; otherwise it is evaluated
-#' in R as it is. See the section on plain R functions in [sm_r()];
-#' `options(smkov.auto_r = FALSE)` switches this off.
+#' the inputs its parts read and compiled in process through the shared IR,
+#' including runtime table lookups ([sm_lookup()], [sm_interp()], `tbl[idx]`,
+#' `mat[i, j]`, `mat[cbind(i, j)]`), [findInterval()], [approx()], and
+#' [stats::approxfun()]. By default (`options(smkov.allow_fallback = FALSE)`),
+#' unintended slow multi-axis or per-step R fallbacks stop with an error naming
+#' the expression, diagnostic code, rewrite advice, and opt-out. Set
+#' `options(smkov.allow_fallback = TRUE)` to allow slow R fallback, or
+#' `options(smkov.auto_r = FALSE)` to disable automatic compilation. Explicit
+#' [intensity_from_model()], [sm_predict()], and custom `probability` callbacks
+#' remain allowed. See [sm_r()].
 #' @section Compiled kernels:
-#' When a C++ toolchain is available, the first solve of a model with a new
-#' structure (states, transitions, cashflows, views and the shape of every
-#' intensity and payment, but not their values, the data, the horizon or the
-#' portfolio) compiles a solver kernel for that structure, which takes a few
-#' seconds and is said once per session when it takes more than two. The
-#' kernel is cached like [sm_cpp()] functions and reused by every later solve
-#' of the same structure, also in later sessions. Results are the same as
-#' with the package's generic kernel. Without a toolchain, or if compiling
-#' fails, the generic kernel is used and a hint says why.
-#' `options(smkov.kernel = "generic")` switches compilation off.
+#' Under the default `options(smkov.kernel = "auto")`, built-in and disk-cached
+#' fused kernels load immediately while unseen model structures (states,
+#' transitions, cashflows, views and factor shapes — never data values, horizon,
+#' or portfolio size) compile on a background thread so [sm_prepare()] and the
+#' first `solve_model()` return immediately with the generic kernel and upgrade
+#' automatically once ready. Call [sm_kernels()] with `wait = TRUE` to wait for
+#' background compilations before timing warm solves. Set
+#' `options(smkov.kernel = "fused")` to compile synchronously, or
+#' `options(smkov.kernel = "generic")` to switch compilation off. Results match
+#' the generic kernel up to last-digit rounding.
 #' @section Devices:
 #' By default `device = "auto"` picks between the multi-core CPU solver and any
 #' detected strict IEEE-754 float64 OpenCL GPU, learning from measured timings

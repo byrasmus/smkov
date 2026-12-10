@@ -135,12 +135,20 @@ void register_row_ir(const smkov::FactorSpec& row, SEXP ir, Keep& keep) {
   const CharacterVector data(element(ir, "data"));
   const CharacterVector names(element(ir, "par_names"));
   const IntegerVector offsets(element(ir, "par_offsets"));
+  const SEXP lengths_sexp = element(ir, "par_lengths");
   if (binding.out < 0 || binding.out >= binding.graph.size() || names.size() != offsets.size())
     stop("internal: a compiled factor's IR does not match its graph");
   for (R_xlen_t i = 0; i < data.size(); ++i)
     binding.data_col[std::string(data[i])] = static_cast<int>(i);
   for (R_xlen_t i = 0; i < names.size(); ++i)
     binding.par_off[std::string(names[i])] = offsets[i];
+  if (!Rf_isNull(lengths_sexp)) {
+    const IntegerVector lengths(lengths_sexp);
+    if (lengths.size() == names.size()) {
+      for (R_xlen_t i = 0; i < names.size(); ++i)
+        binding.par_len_map[std::string(names[i])] = lengths[i];
+    }
+  }
   keep.rows.register_fn(row.fn, std::move(binding), row.par);
 }
 
@@ -470,7 +478,8 @@ bool sm_gpu_has_fp64() {
 // [[Rcpp::export(.sm_gpu_register_ir, rng = false)]]
 void sm_gpu_register_ir(SEXP fn_ptr, List graph, int out, CharacterVector data_cols,
                         CharacterVector par_names, IntegerVector par_offsets, int par_len,
-                        SEXP par_key = R_NilValue, SEXP stage = R_NilValue) {
+                        SEXP par_key = R_NilValue, SEXP stage = R_NilValue,
+                        SEXP par_lengths = R_NilValue) {
   if (TYPEOF(fn_ptr) != EXTPTRSXP)
     return;
   auto fn = smkov::sm_from_dl_func<smkov::sm_row_fn>(R_ExternalPtrAddrFn(fn_ptr));
@@ -487,6 +496,14 @@ void sm_gpu_register_ir(SEXP fn_ptr, List graph, int out, CharacterVector data_c
   }
   for (R_xlen_t i = 0; i < par_names.size(); ++i) {
     bind.par_off[std::string(par_names[i])] = par_offsets[i];
+  }
+  if (!Rf_isNull(par_lengths)) {
+    const IntegerVector lens(par_lengths);
+    if (lens.size() == par_names.size()) {
+      for (R_xlen_t i = 0; i < par_names.size(); ++i) {
+        bind.par_len_map[std::string(par_names[i])] = lens[i];
+      }
+    }
   }
   bind.par_len = par_len > 0 ? static_cast<std::size_t>(par_len) : 0;
   if (!Rf_isNull(stage)) {

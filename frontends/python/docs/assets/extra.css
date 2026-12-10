@@ -1,0 +1,43 @@
+/* The colours of the R site (pkgdown, primary #0284c7). */
+:root,
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #0284c7;
+  --md-primary-fg-color--light: #38bdf8;
+  --md-primary-fg-color--dark: #0369a1;
+  --md-accent-fg-color: #0369a1;
+  --md-typeset-a-color: #0284c7;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #0c4a6e;
+  --md-primary-fg-color--light: #0284c7;
+  --md-primary-fg-color--dark: #082f49;
+  --md-accent-fg-color: #38bdf8;
+  --md-typeset-a-color: #38bdf8;
+}
+
+/* Output of executed examples, as in the R articles. */
+.md-typeset .result pre,
+.md-typeset .result code {
+  background-color: var(--md-code-bg-color);
+}
+
+.md-typeset .result {
+  border-left: 3px solid var(--md-primary-fg-color);
+  margin-top: -0.6em;
+}
+
+/* Landing page cards. */
+.md-typeset .grid.cards > ul > li {
+  border-radius: 10px;
+}
+
+.md-typeset .hero {
+  font-size: 1.15rem;
+  color: var(--md-default-fg-color--light);
+}
+
+/* Reference tables wrap long type annotations. */
+.md-typeset .doc-section-item code {
+  word-break: break-word;
+}

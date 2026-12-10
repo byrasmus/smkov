@@ -791,8 +791,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // sm_gpu_register_ir
-void sm_gpu_register_ir(SEXP fn_ptr, List graph, int out, CharacterVector data_cols, CharacterVector par_names, IntegerVector par_offsets, int par_len, SEXP par_key, SEXP stage);
-RcppExport SEXP _smkov_sm_gpu_register_ir(SEXP fn_ptrSEXP, SEXP graphSEXP, SEXP outSEXP, SEXP data_colsSEXP, SEXP par_namesSEXP, SEXP par_offsetsSEXP, SEXP par_lenSEXP, SEXP par_keySEXP, SEXP stageSEXP) {
+void sm_gpu_register_ir(SEXP fn_ptr, List graph, int out, CharacterVector data_cols, CharacterVector par_names, IntegerVector par_offsets, int par_len, SEXP par_key, SEXP stage, SEXP par_lengths);
+RcppExport SEXP _smkov_sm_gpu_register_ir(SEXP fn_ptrSEXP, SEXP graphSEXP, SEXP outSEXP, SEXP data_colsSEXP, SEXP par_namesSEXP, SEXP par_offsetsSEXP, SEXP par_lenSEXP, SEXP par_keySEXP, SEXP stageSEXP, SEXP par_lengthsSEXP) {
 BEGIN_RCPP
     Rcpp::traits::input_parameter< SEXP >::type fn_ptr(fn_ptrSEXP);
     Rcpp::traits::input_parameter< List >::type graph(graphSEXP);
@@ -803,7 +803,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type par_len(par_lenSEXP);
     Rcpp::traits::input_parameter< SEXP >::type par_key(par_keySEXP);
     Rcpp::traits::input_parameter< SEXP >::type stage(stageSEXP);
-    sm_gpu_register_ir(fn_ptr, graph, out, data_cols, par_names, par_offsets, par_len, par_key, stage);
+    Rcpp::traits::input_parameter< SEXP >::type par_lengths(par_lengthsSEXP);
+    sm_gpu_register_ir(fn_ptr, graph, out, data_cols, par_names, par_offsets, par_len, par_key, stage, par_lengths);
     return R_NilValue;
 END_RCPP
 }
@@ -1308,6 +1309,67 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::vector<std::string> >::type log(logSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_classify_direct_build(ok, log));
     return rcpp_result_gen;
+END_RCPP
+}
+// sm_bg_kernel_poll
+Rcpp::List sm_bg_kernel_poll(std::string key);
+RcppExport SEXP _smkov_sm_bg_kernel_poll(SEXP keySEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_bg_kernel_poll(key));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_bg_kernel_submit
+Rcpp::List sm_bg_kernel_submit(std::string key, std::string structure, std::string source, std::string flags, std::string cache_dir, std::string module_ext, std::string version_file, int plugin_abi, double cache_limit, std::string compiler_file, std::string cxx_bin, std::vector<std::string> cxx_prefix_args, std::string path_prefix);
+RcppExport SEXP _smkov_sm_bg_kernel_submit(SEXP keySEXP, SEXP structureSEXP, SEXP sourceSEXP, SEXP flagsSEXP, SEXP cache_dirSEXP, SEXP module_extSEXP, SEXP version_fileSEXP, SEXP plugin_abiSEXP, SEXP cache_limitSEXP, SEXP compiler_fileSEXP, SEXP cxx_binSEXP, SEXP cxx_prefix_argsSEXP, SEXP path_prefixSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
+    Rcpp::traits::input_parameter< std::string >::type structure(structureSEXP);
+    Rcpp::traits::input_parameter< std::string >::type source(sourceSEXP);
+    Rcpp::traits::input_parameter< std::string >::type flags(flagsSEXP);
+    Rcpp::traits::input_parameter< std::string >::type cache_dir(cache_dirSEXP);
+    Rcpp::traits::input_parameter< std::string >::type module_ext(module_extSEXP);
+    Rcpp::traits::input_parameter< std::string >::type version_file(version_fileSEXP);
+    Rcpp::traits::input_parameter< int >::type plugin_abi(plugin_abiSEXP);
+    Rcpp::traits::input_parameter< double >::type cache_limit(cache_limitSEXP);
+    Rcpp::traits::input_parameter< std::string >::type compiler_file(compiler_fileSEXP);
+    Rcpp::traits::input_parameter< std::string >::type cxx_bin(cxx_binSEXP);
+    Rcpp::traits::input_parameter< std::vector<std::string> >::type cxx_prefix_args(cxx_prefix_argsSEXP);
+    Rcpp::traits::input_parameter< std::string >::type path_prefix(path_prefixSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_bg_kernel_submit(key, structure, source, flags, cache_dir, module_ext, version_file, plugin_abi, cache_limit, compiler_file, cxx_bin, cxx_prefix_args, path_prefix));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_bg_kernel_wait
+bool sm_bg_kernel_wait(std::string key, int timeout_ms);
+RcppExport SEXP _smkov_sm_bg_kernel_wait(SEXP keySEXP, SEXP timeout_msSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
+    Rcpp::traits::input_parameter< int >::type timeout_ms(timeout_msSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_bg_kernel_wait(key, timeout_ms));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_bg_kernel_list
+Rcpp::List sm_bg_kernel_list();
+RcppExport SEXP _smkov_sm_bg_kernel_list() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    rcpp_result_gen = Rcpp::wrap(sm_bg_kernel_list());
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_bg_kernel_forget
+void sm_bg_kernel_forget(std::string key);
+RcppExport SEXP _smkov_sm_bg_kernel_forget(SEXP keySEXP) {
+BEGIN_RCPP
+    Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
+    sm_bg_kernel_forget(key);
+    return R_NilValue;
 END_RCPP
 }
 // sm_normalise_masses
@@ -2330,7 +2392,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_gpu_last_report", (DL_FUNC) &_smkov_sm_gpu_last_report, 0},
     {"_smkov_sm_gpu_reset_cache", (DL_FUNC) &_smkov_sm_gpu_reset_cache, 0},
     {"_smkov_sm_gpu_has_fp64", (DL_FUNC) &_smkov_sm_gpu_has_fp64, 0},
-    {"_smkov_sm_gpu_register_ir", (DL_FUNC) &_smkov_sm_gpu_register_ir, 9},
+    {"_smkov_sm_gpu_register_ir", (DL_FUNC) &_smkov_sm_gpu_register_ir, 10},
     {"_smkov_sm_gpu_register_xgboost", (DL_FUNC) &_smkov_sm_gpu_register_xgboost, 1},
     {"_smkov_sm_kernel_counts", (DL_FUNC) &_smkov_sm_kernel_counts, 1},
     {"_smkov_sm_kernel_lanes", (DL_FUNC) &_smkov_sm_kernel_lanes, 1},
@@ -2372,6 +2434,11 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_resolve_compile_flags", (DL_FUNC) &_smkov_sm_resolve_compile_flags, 3},
     {"_smkov_sm_header_scope_roots", (DL_FUNC) &_smkov_sm_header_scope_roots, 1},
     {"_smkov_sm_classify_direct_build", (DL_FUNC) &_smkov_sm_classify_direct_build, 2},
+    {"_smkov_sm_bg_kernel_poll", (DL_FUNC) &_smkov_sm_bg_kernel_poll, 1},
+    {"_smkov_sm_bg_kernel_submit", (DL_FUNC) &_smkov_sm_bg_kernel_submit, 13},
+    {"_smkov_sm_bg_kernel_wait", (DL_FUNC) &_smkov_sm_bg_kernel_wait, 2},
+    {"_smkov_sm_bg_kernel_list", (DL_FUNC) &_smkov_sm_bg_kernel_list, 0},
+    {"_smkov_sm_bg_kernel_forget", (DL_FUNC) &_smkov_sm_bg_kernel_forget, 1},
     {"_smkov_sm_normalise_masses", (DL_FUNC) &_smkov_sm_normalise_masses, 1},
     {"_smkov_sm_resolve_record_every", (DL_FUNC) &_smkov_sm_resolve_record_every, 2},
     {"_smkov_sm_resolve_horizons", (DL_FUNC) &_smkov_sm_resolve_horizons, 3},

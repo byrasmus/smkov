@@ -7,10 +7,13 @@
 #include <smkov/cpu/kernel.h>
 #include <smkov/cpu/volterra.h>
 #include <smkov/gpu/kernel_types.h>
+#include <smkov/ir/row_graph.h>
 #include <smkov/table/opencl.h>
 #include <smkov/xgboost/opencl.h>
 
 #include <cstdio>
+#include <cstring>
+#include <deque>
 
 namespace smkov {
 namespace gpu {
@@ -64,6 +67,14 @@ inline std::size_t ir_par_extent(const GpuIrBinding& b) {
   std::size_t need = 1;
   const smkov::ir::Graph& g = b.graph;
   for (int id : smkov::ir::reachable(g, {b.out})) {
+    if (g.op[id] == "table" || g.op[id] == "ext_table") {
+      auto it = b.par_off.find(g.name[id]);
+      auto pl = b.par_len_map.find(g.name[id]);
+      if (it != b.par_off.end() && pl != b.par_len_map.end()) {
+        need = std::max(need, static_cast<std::size_t>(it->second + std::max(0, pl->second)));
+      }
+      continue;
+    }
     if (g.op[id] != "leaf" && g.op[id] != "ext")
       continue;
     const std::string& nm = g.name[id];
@@ -109,10 +120,27 @@ struct KernelIrFunction {
   std::size_t parameter_extent;
 };
 
+struct KernelIrGroup {
+  int state = -1;
+  int fn_id = -1;
+  smkov::engine::Coord t;
+  smkov::engine::Coord d;
+  const double* x = nullptr;
+  int nx = 0;
+  const double* par = nullptr;
+  std::size_t par_len = 0;
+  int outputs = 0;
+  std::vector<std::pair<const smkov::engine::Factor*, int>> members;
+};
+
 struct KernelFactorData {
   std::vector<const double*> order;
   std::map<const double*, std::size_t> extents;
   std::vector<KernelIrFunction> ir_functions;
+  std::vector<std::string> ir_group_sources;
+  std::map<std::string, int> ir_group_fn_ids;
+  std::vector<KernelIrGroup> ir_groups;
+  std::deque<std::vector<double>> owned_buffers;
   std::vector<std::pair<const double*, std::size_t>> xgb_pars;
   std::map<const double*, std::size_t> xgb_par_lens;
   std::vector<std::pair<const double*, int>> xgb_xs;
@@ -226,9 +254,181 @@ inline bool add_row_factor(const smkov::engine::Factor& factor, const smkov::Sol
   return true;
 }
 
+inline bool same_coord(const smkov::engine::Coord& a, const smkov::engine::Coord& b,
+                       const smkov::Solver& s) {
+  if (a.sb != b.sb || a.sn != b.sn || a.sk != b.sk)
+    return false;
+  if (a.p == b.p)
+    return true;
+  if (a.p == nullptr || b.p == nullptr)
+    return false;
+  return std::memcmp(a.p, b.p, buffer_extent(a, s) * sizeof(double)) == 0;
+}
+
+inline bool columns_match_buffer(const std::vector<std::vector<double>>& cols, const double* x,
+                                 long nx, int individuals) {
+  if (x == nullptr || nx <= 0 || cols.size() != static_cast<std::size_t>(nx))
+    return false;
+  const auto nx_u = static_cast<std::size_t>(nx);
+  const auto ind = static_cast<std::size_t>(std::max(0, individuals));
+  for (std::size_t j = 0; j < nx_u; ++j) {
+    for (std::size_t b = 0; b < ind; ++b) {
+      if (std::memcmp(&cols[j][b], &x[b * nx_u + j], sizeof(double)) != 0)
+        return false;
+    }
+  }
+  return true;
+}
+
+// Merge per-state 3-axis IR row factors that share a costly subexpression into multi-output
+// OpenCL helpers evaluated once per active density cell.
+inline void collect_gpu_row_groups(const smkov::Solver& s, const IrRegistry* reg,
+                                   KernelFactorData& layout) {
+  if (reg == nullptr || layout.ir_functions.empty())
+    return;
+  std::vector<std::vector<int>> state_tasks(static_cast<std::size_t>(std::max(0, s.S)));
+  for (int ti = 0; ti < static_cast<int>(s.tasks.size()); ++ti) {
+    const auto& tk = s.tasks[ti];
+    if (tk.kind == smkov::engine::STATE_RATE || tk.kind == smkov::engine::TRANSITION_LUMP) {
+      state_tasks[static_cast<std::size_t>(tk.state)].push_back(ti);
+    }
+  }
+  auto collect_expr = [&](const smkov::engine::Expr& expr,
+                          std::vector<const smkov::engine::Factor*>& out) {
+    for (const auto& term : expr.terms) {
+      for (const auto& factor : term) {
+        if (factor.fn != nullptr && factor.d.sk == 1 && factor.t.sk == 0 &&
+            !is_interp_table_fn(factor.fn) && !is_xgboost_forest_fn(factor.fn)) {
+          out.push_back(&factor);
+        }
+      }
+    }
+  };
+  for (int state = 0; state < s.S; ++state) {
+    if (s.st[state].empty || s.st[state].scalar)
+      continue;
+    std::vector<const smkov::engine::Factor*> candidates;
+    for (int e : s.st[state].exits) {
+      collect_expr(s.exits[e].grid, candidates);
+    }
+    for (int ti : state_tasks[static_cast<std::size_t>(state)]) {
+      collect_expr(s.tasks[ti].grid, candidates);
+    }
+    if (candidates.size() < 2u)
+      continue;
+    std::vector<std::vector<const smkov::engine::Factor*>> grids;
+    std::vector<std::vector<GpuIrBinding>> grid_irs;
+    for (const smkov::engine::Factor* factor : candidates) {
+      GpuIrBinding binding;
+      if (!reg->find(factor->fn, binding, factor->par) || binding.stage.active)
+        continue;
+      auto grid = std::find_if(grids.begin(), grids.end(), [&](const auto& rows) {
+        return same_coord(rows[0]->t, factor->t, s) && same_coord(rows[0]->d, factor->d, s);
+      });
+      if (grid == grids.end()) {
+        grids.push_back({factor});
+        grid_irs.push_back({std::move(binding)});
+      } else {
+        grid->push_back(factor);
+        grid_irs[static_cast<std::size_t>(grid - grids.begin())].push_back(std::move(binding));
+      }
+    }
+    for (std::size_t gi = 0; gi < grids.size(); ++gi) {
+      const auto& rows = grids[gi];
+      if (rows.size() < 2u)
+        continue;
+      std::vector<smkov::ir::RowInput> inputs;
+      inputs.reserve(rows.size());
+      for (const smkov::engine::Factor* row : rows) {
+        inputs.push_back({row->x, 0u, row->nx, row->par, 0u});
+      }
+      const smkov::ir::SharedRowGroups shared =
+          smkov::ir::group_shared_rows(s.B, inputs, grid_irs[gi]);
+      if (shared.groups.empty())
+        continue;
+      GpuIrBinding base_binding;
+      base_binding.graph = shared.graph;
+      for (std::size_t j = 0; j < shared.data_names.size(); ++j) {
+        base_binding.data_col.emplace(shared.data_names[j], static_cast<int>(j));
+      }
+      std::vector<double> flat_par;
+      for (std::size_t p = 0; p < shared.params.size(); ++p) {
+        base_binding.par_off.emplace(shared.param_names[p], static_cast<int>(flat_par.size()));
+        flat_par.insert(flat_par.end(), shared.params[p].begin(), shared.params[p].end());
+      }
+      if (flat_par.empty())
+        flat_par.push_back(0.0);
+      const auto& stored_par = layout.owned_buffers.emplace_back(std::move(flat_par));
+      const std::size_t nx = shared.columns.size();
+      const double* x_ptr = nullptr;
+      for (const smkov::engine::Factor* row : rows) {
+        if (columns_match_buffer(shared.columns, row->x, row->nx, s.B)) {
+          x_ptr = row->x;
+          break;
+        }
+      }
+      if (x_ptr == nullptr) {
+        const auto individuals = static_cast<std::size_t>(std::max(0, s.B));
+        auto& packed_x =
+            layout.owned_buffers.emplace_back(std::max<std::size_t>(1u, nx * individuals));
+        for (std::size_t j = 0; j < nx; ++j) {
+          for (std::size_t b = 0; b < individuals; ++b) {
+            packed_x[b * nx + j] = shared.columns[j][b];
+          }
+        }
+        x_ptr = packed_x.data();
+      }
+      for (const auto& grp : shared.groups) {
+        std::string template_src;
+        std::string err;
+        if (!emit_opencl_ir_multi_function(base_binding, grp.outs, "SM_IR_GRP_FN", template_src,
+                                           err)) {
+          continue;
+        }
+        auto fn_it = layout.ir_group_fn_ids.find(template_src);
+        int fn_id = -1;
+        if (fn_it != layout.ir_group_fn_ids.end()) {
+          fn_id = fn_it->second;
+        } else {
+          fn_id = static_cast<int>(layout.ir_group_sources.size());
+          std::string named_src = template_src;
+          const std::string placeholder = "SM_IR_GRP_FN";
+          const std::size_t pos = named_src.find(placeholder);
+          if (pos != std::string::npos) {
+            named_src.replace(pos, placeholder.size(), "sm_ir_grp_" + std::to_string(fn_id));
+          }
+          layout.ir_group_sources.push_back(std::move(named_src));
+          layout.ir_group_fn_ids.emplace(std::move(template_src), fn_id);
+        }
+        const auto covariates = static_cast<std::size_t>(s.B) * nx;
+        const smkov::engine::Factor* first = rows[grp.members[0]];
+        layout.add_buffer(first->t.p, buffer_extent(first->t, s));
+        layout.add_buffer(first->d.p, buffer_extent(first->d, s));
+        layout.add_buffer(x_ptr, std::max<std::size_t>(1u, covariates));
+        layout.add_buffer(stored_par.data(), stored_par.size());
+        KernelIrGroup entry;
+        entry.state = state;
+        entry.fn_id = fn_id;
+        entry.t = first->t;
+        entry.d = first->d;
+        entry.x = x_ptr;
+        entry.nx = static_cast<int>(nx);
+        entry.par = stored_par.data();
+        entry.par_len = stored_par.size();
+        entry.outputs = static_cast<int>(grp.outs.size());
+        entry.members.reserve(grp.members.size());
+        for (std::size_t i = 0; i < grp.members.size(); ++i) {
+          entry.members.emplace_back(rows[grp.members[i]], grp.output_of[i]);
+        }
+        layout.ir_groups.push_back(std::move(entry));
+      }
+    }
+  }
+}
+
 inline bool collect_kernel_factors(const smkov::Solver& s, const IrRegistry* reg,
                                    KernelFactorData& layout, std::string& reason) {
-  return visit_model_expressions(s, [&](const auto& expr) {
+  const bool ok = visit_model_expressions(s, [&](const auto& expr) {
     for (const auto& term : expr.terms) {
       for (const auto& factor : term) {
         if (factor.fn != nullptr) {
@@ -245,6 +445,10 @@ inline bool collect_kernel_factors(const smkov::Solver& s, const IrRegistry* reg
     }
     return true;
   });
+  if (ok) {
+    collect_gpu_row_groups(s, reg, layout);
+  }
+  return ok;
 }
 
 }  // namespace detail
@@ -276,8 +480,16 @@ inline std::string emit_coord(const smkov::engine::Coord& c, const PackedModelDa
   return os.str();
 }
 
+using FactorOverrides = std::map<const smkov::engine::Factor*, std::string>;
+
 inline std::string emit_factor(const smkov::engine::Factor& f, const PackedModelData& pd,
-                               const char* b_var, const char* n_var, const char* k_var) {
+                               const char* b_var, const char* n_var, const char* k_var,
+                               const FactorOverrides* overrides = nullptr) {
+  if (overrides != nullptr) {
+    const auto ov = overrides->find(&f);
+    if (ov != overrides->end())
+      return ov->second;
+  }
   if (f.fn != nullptr) {
     std::ostringstream os;
     if (is_xgboost_forest_fn(f.fn)) {
@@ -357,7 +569,8 @@ struct HoistScope {
 
 inline std::string emit_expr_hoisted(const smkov::engine::Expr& e, const PackedModelData& pd,
                                      const char* b_var, const char* n_var, const char* k_var,
-                                     HoistScope& scope, const char* ind) {
+                                     HoistScope& scope, const char* ind,
+                                     const FactorOverrides* overrides = nullptr) {
   if (e.terms.empty())
     return "SM_C(0.0)";
   std::ostringstream os;
@@ -371,10 +584,10 @@ inline std::string emit_expr_hoisted(const smkov::engine::Expr& e, const PackedM
       if (fi > 0)
         os << " * ";
       if (!factor_varies_k(term[fi])) {
-        const std::string raw = emit_factor(term[fi], pd, b_var, n_var, "0");
+        const std::string raw = emit_factor(term[fi], pd, b_var, n_var, "0", overrides);
         os << scope.hoist(raw, ind);
       } else {
-        os << emit_factor(term[fi], pd, b_var, n_var, k_var);
+        os << emit_factor(term[fi], pd, b_var, n_var, k_var, overrides);
       }
     }
     os << ")";
@@ -384,7 +597,8 @@ inline std::string emit_expr_hoisted(const smkov::engine::Expr& e, const PackedM
 }
 
 inline std::string emit_expr(const smkov::engine::Expr& e, const PackedModelData& pd,
-                             const char* b_var, const char* n_var, const char* k_var) {
+                             const char* b_var, const char* n_var, const char* k_var,
+                             const FactorOverrides* overrides = nullptr) {
   if (e.terms.empty())
     return "SM_C(0.0)";
   std::ostringstream os;
@@ -397,7 +611,7 @@ inline std::string emit_expr(const smkov::engine::Expr& e, const PackedModelData
     for (std::size_t fi = 0; fi < term.size(); ++fi) {
       if (fi > 0)
         os << " * ";
-      os << emit_factor(term[fi], pd, b_var, n_var, k_var);
+      os << emit_factor(term[fi], pd, b_var, n_var, k_var, overrides);
     }
     os << ")";
   }

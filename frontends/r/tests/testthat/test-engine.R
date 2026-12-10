@@ -285,6 +285,7 @@ test_that("large outputs bound across batches equal one batch, element for eleme
 })
 
 test_that("block-wise evaluation handles grouped outputs, derived fields and duration limits", {
+  withr::local_options(smkov.allow_fallback = TRUE)
   ss <- ss_id()
   exits_h <- function(t, age) cbind(f_onset(t, age), f_mort_h(t, age))
   exits_d <- function(t, d, level) {

@@ -476,7 +476,7 @@ test_that("the kernel option chooses the kernel and is validated", {
   withr::local_options(smkov.kernel = "fast")
   expect_error(
     solve_model(sep, "healthy", 2, 12, data = portfolio),
-    "options(smkov.kernel = ) must be \"fused\" or \"generic\".",
+    "options(smkov.kernel = ) must be \"auto\", \"generic\", or \"fused\".",
     fixed = TRUE
   )
 })

@@ -78,7 +78,7 @@ List cpp_list(const ir::Cpp& rc) {
     std::vector<std::string> names;
     for (const auto& u : rc.used) {
       used.push_back(List::create(_["plain"] = u.second.plain, _["index"] = u.second.index,
-                                  _["cond"] = u.second.cond));
+                                  _["cond"] = u.second.cond, _["table"] = u.second.table));
       names.push_back(u.first);
     }
     used.names() = chr(names);
@@ -87,7 +87,8 @@ List cpp_list(const ir::Cpp& rc) {
     std::vector<std::string> names;
     for (const auto& c : rc.consts) {
       consts.push_back(List::create(_["cpp"] = c.second.cpp, _["plain"] = c.second.plain,
-                                    _["index"] = c.second.index, _["length"] = c.second.length));
+                                    _["index"] = c.second.index, _["length"] = c.second.length,
+                                    _["table"] = c.second.table));
       names.push_back(c.first);
     }
     consts.names() = chr(names);

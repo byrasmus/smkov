@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>smkov · semi-Markov multi-state models for R, Python, C++ and C</title>
+  <meta name="description" content="Fit transition rates, project state probabilities and value cashflows of semi-Markov multi-state models on CPU or an OpenCL float64 GPU, with one engine for R, Python, C++ and C.">
+  <meta property="og:title" content="smkov">
+  <meta property="og:description" content="Semi-Markov multi-state models for R, Python, C++ and C on one native engine.">
+  <meta name="theme-color" content="#0284c7">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230284c7'/%3E%3Ccircle cx='10' cy='11' r='4' fill='white'/%3E%3Ccircle cx='22' cy='11' r='4' fill='white' opacity='.75'/%3E%3Ccircle cx='16' cy='23' r='4' fill='white' opacity='.5'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-soft: #f8fafc;
+      --fg: #0f172a;
+      --muted: #475569;
+      --line: #e2e8f0;
+      --brand: #0284c7;
+      --brand-strong: #0369a1;
+      --card: #ffffff;
+      --code-bg: #0f172a;
+      --code-fg: #e2e8f0;
+      --shadow: 0 1px 2px rgb(15 23 42 / 6%), 0 8px 24px rgb(15 23 42 / 6%);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --bg-soft: #111a2e;
+        --fg: #e2e8f0;
+        --muted: #94a3b8;
+        --line: #1e293b;
+        --brand: #38bdf8;
+        --brand-strong: #7dd3fc;
+        --card: #0f172a;
+        --code-bg: #020617;
+        --shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 8px 24px rgb(0 0 0 / 25%);
+      }
+    }
+    * { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.6;
+      color: var(--fg);
+      background: var(--bg);
+    }
+    a { color: var(--brand); }
+    .wrap { max-width: 1040px; margin: 0 auto; padding: 0 1.25rem; }
+
+    header.hero {
+      position: relative;
+      overflow: hidden;
+      padding: 4.5rem 0 3.5rem;
+      background:
+        radial-gradient(900px 400px at 85% -10%, rgb(56 189 248 / 22%), transparent 60%),
+        radial-gradient(700px 360px at -10% 110%, rgb(2 132 199 / 18%), transparent 60%),
+        var(--bg-soft);
+      border-bottom: 1px solid var(--line);
+    }
+    .brand { display: flex; align-items: center; gap: 0.75rem; }
+    .brand svg { width: 48px; height: 48px; flex: none; }
+    h1 { font-size: clamp(2.4rem, 7vw, 3.6rem); line-height: 1.05; margin: 0; letter-spacing: -0.03em; }
+    .tagline { font-size: clamp(1.1rem, 3.2vw, 1.35rem); color: var(--muted); max-width: 44rem; margin: 1.25rem 0 2rem; }
+    .tagline strong { color: var(--fg); font-weight: 600; }
+    .actions { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+    .button {
+      display: inline-flex; align-items: center; gap: 0.5rem;
+      padding: 0.7rem 1.15rem; border-radius: 10px; font-weight: 600; text-decoration: none;
+      border: 1px solid var(--line); color: var(--fg); background: var(--card);
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .button:hover { transform: translateY(-1px); border-color: var(--brand); }
+    .button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+    @media (prefers-color-scheme: dark) { .button.primary { color: #0b1120; } }
+    .badges { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 2rem; }
+    .badge {
+      font-size: 0.8rem; padding: 0.25rem 0.65rem; border-radius: 999px;
+      border: 1px solid var(--line); background: var(--card); color: var(--muted);
+    }
+
+    section { padding: 3.5rem 0 0; }
+    h2 { font-size: 1.6rem; letter-spacing: -0.02em; margin: 0 0 0.4rem; }
+    .lead { color: var(--muted); margin: 0 0 1.75rem; max-width: 46rem; }
+
+    .frontends { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 1rem; }
+    .frontend {
+      display: flex; flex-direction: column; gap: 0.6rem;
+      padding: 1.25rem; border: 1px solid var(--line); border-radius: 14px;
+      background: var(--card); box-shadow: var(--shadow); text-decoration: none; color: inherit;
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .frontend:hover { transform: translateY(-2px); border-color: var(--brand); }
+    .frontend .head { display: flex; align-items: center; gap: 0.65rem; }
+    .logo {
+      width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center;
+      font-weight: 800; color: #fff; font-size: 0.95rem; flex: none;
+    }
+    .logo.r { background: linear-gradient(135deg, #2563eb, #1e40af); }
+    .logo.py { background: linear-gradient(135deg, #3776ab, #ffd43b); }
+    .logo.cpp { background: linear-gradient(135deg, #00599c, #004482); }
+    .logo.c { background: linear-gradient(135deg, #5c6bc0, #283593); }
+    .frontend h3 { margin: 0; font-size: 1.15rem; }
+    .frontend p { margin: 0; color: var(--muted); font-size: 0.95rem; flex: 1; }
+    .frontend .more { font-weight: 600; color: var(--brand); font-size: 0.92rem; }
+    .frontend ul { margin: 0; padding-left: 1.1rem; color: var(--muted); font-size: 0.9rem; }
+
+    .tabs { border: 1px solid var(--line); border-radius: 14px; overflow: hidden; box-shadow: var(--shadow); }
+    .tabs input { position: absolute; opacity: 0; pointer-events: none; }
+    .tablist { display: flex; overflow-x: auto; background: var(--bg-soft); border-bottom: 1px solid var(--line); }
+    .tablist label {
+      padding: 0.75rem 1.1rem; cursor: pointer; font-weight: 600; color: var(--muted);
+      border-bottom: 2px solid transparent; white-space: nowrap;
+    }
+    .panel { display: none; }
+    pre {
+      margin: 0; padding: 1.25rem; overflow-x: auto; background: var(--code-bg); color: var(--code-fg);
+      font: 0.86rem/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .k { color: #c084fc; } .s { color: #86efac; } .c { color: #64748b; } .f { color: #7dd3fc; } .n { color: #fda4af; }
+    #tab-r:checked ~ .tablist label[for="tab-r"],
+    #tab-py:checked ~ .tablist label[for="tab-py"],
+    #tab-cpp:checked ~ .tablist label[for="tab-cpp"],
+    #tab-c:checked ~ .tablist label[for="tab-c"] { color: var(--brand); border-bottom-color: var(--brand); }
+    #tab-r:checked ~ .panels .p-r,
+    #tab-py:checked ~ .panels .p-py,
+    #tab-cpp:checked ~ .panels .p-cpp,
+    #tab-c:checked ~ .panels .p-c { display: block; }
+    .tabs input:focus-visible ~ .tablist { outline: 2px solid var(--brand); outline-offset: -2px; }
+    .same { padding: 0.8rem 1.25rem; font-size: 0.9rem; color: var(--muted); background: var(--bg-soft); border-top: 1px solid var(--line); }
+
+    .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 1rem; }
+    .feature { padding: 1.15rem 1.25rem; border: 1px solid var(--line); border-radius: 14px; background: var(--card); }
+    .feature .icon { font-size: 1.4rem; }
+    .feature h3 { margin: 0.35rem 0 0.3rem; font-size: 1.05rem; }
+    .feature p { margin: 0; color: var(--muted); font-size: 0.93rem; }
+
+    .links { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.6rem 1.5rem; padding: 0; list-style: none; margin: 0; }
+    .links a { text-decoration: none; font-weight: 500; }
+    .links a:hover { text-decoration: underline; }
+    .links span { display: block; color: var(--muted); font-size: 0.88rem; }
+
+    footer { margin-top: 4rem; padding: 2rem 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.9rem; }
+    footer .wrap { display: flex; flex-wrap: wrap; gap: 1rem; justify-content: space-between; }
+  </style>
+</head>
+<body>
+  <header class="hero">
+    <div class="wrap">
+      <div class="brand">
+        <svg viewBox="0 0 48 48" aria-hidden="true">
+          <rect width="48" height="48" rx="12" fill="#0284c7"/>
+          <path d="M15 17 L33 17 M15 17 L24 33 M33 17 L24 33" stroke="white" stroke-width="2" stroke-opacity=".55" fill="none"/>
+          <circle cx="15" cy="17" r="5.5" fill="white"/>
+          <circle cx="33" cy="17" r="5.5" fill="white" fill-opacity=".8"/>
+          <circle cx="24" cy="33" r="5.5" fill="white" fill-opacity=".6"/>
+        </svg>
+        <h1>smkov</h1>
+      </div>
+      <p class="tagline">
+        Fit transition rates, project state probabilities and value cashflows of
+        <strong>semi-Markov multi-state models</strong>, on CPU or an OpenCL float64 GPU.
+        One native engine, four equal frontends: <strong>R, Python, C++ and C</strong>.
+      </p>
+      <div class="actions">
+        <a class="button primary" href="./r/">R documentation</a>
+        <a class="button primary" href="./python/">Python documentation</a>
+        <a class="button" href="https://github.com/byrasmus/smkov">GitHub</a>
+      </div>
+      <div class="badges">
+        <span class="badge">Rates of time, duration and data</span>
+        <span class="badge">Native GLMs</span>
+        <span class="badge">Kernels compiled for your model</span>
+        <span class="badge">OpenCL float64 GPU</span>
+        <span class="badge">Windows · Linux · macOS</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section>
+      <h2>Choose your language</h2>
+      <p class="lead">Every frontend has the same features, the same numbers and the same speed,
+        written the usual way of its language.</p>
+      <div class="frontends">
+        <a class="frontend" href="./r/">
+          <div class="head"><span class="logo r">R</span><h3>R</h3></div>
+          <p>Formulas, data frames and S3 methods, with a fitted <code>sm_glm()</code> that becomes a rate.</p>
+          <ul><li>Reference and 9 articles</li><li>Executed examples and plots</li></ul>
+          <span class="more">R documentation →</span>
+        </a>
+        <a class="frontend" href="./python/">
+          <div class="head"><span class="logo py">Py</span><h3>Python</h3></div>
+          <p>A drop-in for <code>jact.solve()</code> on JAX models, with native GLMs and model exchange.</p>
+          <ul><li>Reference and 8 guides</li><li>Executed examples and plots</li></ul>
+          <span class="more">Python documentation →</span>
+        </a>
+        <a class="frontend" href="https://github.com/byrasmus/smkov/blob/main/frontends/cpp/examples/README.md">
+          <div class="head"><span class="logo cpp">C++</span><h3>C++</h3></div>
+          <p>The C++17 engine behind every frontend, as one CMake target.</p>
+          <ul><li>Quickstart and examples</li><li>Agent skill</li></ul>
+          <span class="more">C++ quickstart →</span>
+        </a>
+        <a class="frontend" href="https://github.com/byrasmus/smkov/blob/main/frontends/c/SKILL.md">
+          <div class="head"><span class="logo c">C</span><h3>C</h3></div>
+          <p>A versioned, stable C ABI for any language that can call C.</p>
+          <ul><li>ABI guide and examples</li><li>Agent skill</li></ul>
+          <span class="more">C guide →</span>
+        </a>
+      </div>
+    </section>
+
+    <section>
+      <h2>One model, four languages</h2>
+      <p class="lead">A disability model with rates that depend on age and on time since onset.</p>
+      <div class="tabs">
+        <input type="radio" name="lang" id="tab-r" checked>
+        <input type="radio" name="lang" id="tab-py">
+        <input type="radio" name="lang" id="tab-cpp">
+        <input type="radio" name="lang" id="tab-c">
+        <div class="tablist" role="tablist">
+          <label for="tab-r">R</label>
+          <label for="tab-py">Python</label>
+          <label for="tab-cpp">C++</label>
+          <label for="tab-c">C</label>
+        </div>
+        <div class="panels">
+<pre class="panel p-r"><span class="k">library</span>(smkov)
+ss <span class="k">&lt;-</span> <span class="f">state_space</span>(
+  <span class="f">c</span>(<span class="s">"healthy"</span>, <span class="s">"disabled"</span>, <span class="s">"dead"</span>),
+  <span class="f">c</span>(<span class="s">"healthy -&gt; disabled"</span>, <span class="s">"healthy -&gt; dead"</span>,
+    <span class="s">"disabled -&gt; healthy"</span>, <span class="s">"disabled -&gt; dead"</span>)
+)
+model <span class="k">&lt;-</span> <span class="f">build_model</span>(ss, transitions = <span class="f">list</span>(
+  <span class="s">"healthy -&gt; disabled"</span> = <span class="k">function</span>(age, t) <span class="n">4e-4</span> * <span class="f">exp</span>(<span class="n">0.06</span> * (age + t - <span class="n">20</span>)),
+  <span class="s">"healthy -&gt; dead"</span>     = <span class="k">function</span>(age, t) <span class="n">5e-5</span> * <span class="f">exp</span>(<span class="n">0.09</span> * (age + t - <span class="n">20</span>)),
+  <span class="s">"disabled -&gt; healthy"</span> = <span class="k">function</span>(d) <span class="n">0.8</span> * <span class="f">exp</span>(-<span class="n">0.7</span> * d) + <span class="n">0.05</span>,
+  <span class="s">"disabled -&gt; dead"</span>    = <span class="k">function</span>(age, t) <span class="n">2e-4</span> * <span class="f">exp</span>(<span class="n">0.08</span> * (age + t - <span class="n">20</span>))
+))
+result <span class="k">&lt;-</span> <span class="f">solve_model</span>(model, data = <span class="f">data.frame</span>(age = <span class="f">c</span>(<span class="n">30</span>, <span class="n">45</span>, <span class="n">60</span>)),
+                      horizon = <span class="n">30</span>, steps_per_unit = <span class="n">12</span>, initial = <span class="s">"healthy"</span>)</pre>
+<pre class="panel p-py"><span class="k">import</span> jact, jax.numpy <span class="k">as</span> jnp, smkov
+
+space = jact.<span class="f">StateSpace</span>(
+    [<span class="s">"healthy"</span>, <span class="s">"disabled"</span>, <span class="s">"dead"</span>],
+    [(<span class="s">"healthy"</span>, <span class="s">"disabled"</span>), (<span class="s">"healthy"</span>, <span class="s">"dead"</span>),
+     (<span class="s">"disabled"</span>, <span class="s">"healthy"</span>), (<span class="s">"disabled"</span>, <span class="s">"dead"</span>)],
+)
+model = space.<span class="f">build</span>(transitions={
+    (<span class="s">"healthy"</span>, <span class="s">"disabled"</span>): <span class="k">lambda</span> t, d, *, age: <span class="n">4e-4</span> * jnp.<span class="f">exp</span>(<span class="n">0.06</span> * (age[:, <span class="k">None</span>] + t - <span class="n">20</span>)),
+    (<span class="s">"healthy"</span>, <span class="s">"dead"</span>): <span class="k">lambda</span> t, d, *, age: <span class="n">5e-5</span> * jnp.<span class="f">exp</span>(<span class="n">0.09</span> * (age[:, <span class="k">None</span>] + t - <span class="n">20</span>)),
+    (<span class="s">"disabled"</span>, <span class="s">"healthy"</span>): <span class="k">lambda</span> t, d, **_: <span class="n">0.8</span> * jnp.<span class="f">exp</span>(-<span class="n">0.7</span> * d) + <span class="n">0.05</span>,
+    (<span class="s">"disabled"</span>, <span class="s">"dead"</span>): <span class="k">lambda</span> t, d, *, age: <span class="n">2e-4</span> * jnp.<span class="f">exp</span>(<span class="n">0.08</span> * (age[:, <span class="k">None</span>] + t - <span class="n">20</span>)),
+})
+result = smkov.<span class="f">solve</span>(model, <span class="s">"healthy"</span>, horizon=<span class="n">30</span>, steps_per_unit=<span class="n">12</span>,
+                     age=jnp.<span class="f">asarray</span>([<span class="n">30.0</span>, <span class="n">45.0</span>, <span class="n">60.0</span>]))</pre>
+<pre class="panel p-cpp"><span class="k">#include</span> <span class="s">&lt;smkov/solve/solve.h&gt;</span>
+<span class="k">namespace</span> model = smkov::model;
+<span class="k">using</span> model::Function;
+
+<span class="k">const</span> Function onset_rate(
+    [](<span class="k">double</span> t, <span class="k">double</span>, <span class="k">int</span> i) { <span class="k">return</span> <span class="n">4e-4</span> * std::<span class="f">exp</span>(<span class="n">0.06</span> * (age[i] + t - <span class="n">20</span>)); },
+    Function::time | Function::individual);
+<span class="k">const</span> Function recovery_rate(
+    [](<span class="k">double</span>, <span class="k">double</span> d, <span class="k">int</span>) { <span class="k">return</span> <span class="n">0.8</span> * std::<span class="f">exp</span>(-<span class="n">0.7</span> * d) + <span class="n">0.05</span>; },
+    Function::duration);
+<span class="c">// ... healthy_death_rate and disabled_death_rate alike</span>
+
+<span class="k">const</span> model::Model disability(
+    {<span class="s">"healthy"</span>, <span class="s">"disabled"</span>, <span class="s">"dead"</span>}, {onset, healthy_death, recovery, disabled_death},
+    {{onset, onset_rate}, {healthy_death, healthy_death_rate},
+     {recovery, recovery_rate}, {disabled_death, disabled_death_rate}});
+
+model::SolveRequest request;
+request.initial = {{<span class="s">"healthy"</span>}};
+request.grid.horizon = <span class="n">30</span>;
+request.grid.steps_per_unit = <span class="n">12</span>;
+request.individuals = <span class="n">3</span>;
+<span class="k">const auto</span> result = model::<span class="f">solve</span>(disability, request, flows);</pre>
+<pre class="panel p-c"><span class="k">#include</span> <span class="s">"smkov/c_api.h"</span>
+
+<span class="k">static int32_t</span> <span class="f">onset</span>(<span class="k">void</span>* user, <span class="k">double</span> t, <span class="k">double</span> d, <span class="k">int32_t</span> i, <span class="k">double</span>* value) {
+  <span class="k">const</span> person* portfolio = user;
+  *value = <span class="n">4e-4</span> * <span class="f">exp</span>(<span class="n">0.06</span> * (portfolio[i].age + t - <span class="n">20</span>));
+  <span class="k">return</span> <span class="n">0</span>;
+}
+<span class="c">/* ... healthy_death, recovery and disabled_death alike */</span>
+
+<span class="k">const</span> smkov_v1_transition transitions[] = {
+    {<span class="s">"healthy"</span>, <span class="s">"disabled"</span>, {<span class="n">0</span>, SMKOV_V1_TIME | SMKOV_V1_INDIVIDUAL, onset, portfolio}},
+    {<span class="s">"disabled"</span>, <span class="s">"healthy"</span>, {<span class="n">0</span>, SMKOV_V1_DURATION, recovery, NULL}},
+    <span class="c">/* ... */</span>};
+
+smkov_v1_request request = {<span class="n">0</span>};
+request.horizon = <span class="n">30</span>;
+request.steps_per_unit = <span class="n">12</span>;
+request.individuals = <span class="n">3</span>;
+<span class="k">int32_t</span> status = <span class="f">smkov_v1_prepare</span>(states, <span class="n">3</span>, transitions, <span class="n">4</span>, &amp;model, message, <span class="k">sizeof</span> message);
+<span class="k">if</span> (status == SMKOV_V1_OK)
+  status = <span class="f">smkov_v1_solve</span>(model, &amp;request, &amp;result, message, <span class="k">sizeof</span> message);</pre>
+        </div>
+        <div class="same">Excerpts of the <a href="https://github.com/byrasmus/smkov/blob/main/frontends/cpp/examples/README.md">shared portfolio example</a>,
+          whose four complete versions give the same probabilities and present values to 1e-12.</div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Why smkov</h2>
+      <p class="lead">Built for portfolios, and for rates that vary by person, time and duration.</p>
+      <div class="features">
+        <div class="feature"><div class="icon">⚡</div><h3>Compiled for your model</h3>
+          <p>Rates become machine code. A kernel compiled for the structure of the model takes over in the background, and is never slower.</p></div>
+        <div class="feature"><div class="icon">🖥️</div><h3>CPU and GPU</h3>
+          <p>All CPU threads by default, and an OpenCL float64 GPU for large solves, with the same numbers.</p></div>
+        <div class="feature"><div class="icon">📈</div><h3>From data to projection</h3>
+          <p>Native GLMs with factors, bins, splines and interactions, that turn into rates directly.</p></div>
+        <div class="feature"><div class="icon">💶</div><h3>Cashflows and views</h3>
+          <p>Payments in states, on transitions and at events, discounted and split by state or kind.</p></div>
+        <div class="feature"><div class="icon">🔁</div><h3>Portable fitted models</h3>
+          <p>Train a GLM, a network or an XGBoost booster once, and project it in every language.</p></div>
+        <div class="feature"><div class="icon">✅</div><h3>Checked against independent answers</h3>
+          <p>Closed forms, JACT, R's own functions and random programs guard every fast path.</p></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>More</h2>
+      <ul class="links">
+        <li><a href="https://github.com/byrasmus/smkov/blob/main/docs/fitted-models.md">Fitted model exchange</a><span>One fit in every frontend</span></li>
+        <li><a href="https://github.com/byrasmus/smkov/blob/main/docs/method.md">Method</a><span>The equations and the grid</span></li>
+        <li><a href="https://github.com/byrasmus/smkov/blob/main/docs/benchmark.md">Benchmarks</a><span>How the timings are measured</span></li>
+        <li><a href="https://github.com/byrasmus/smkov/blob/main/docs/architecture.md">Architecture</a><span>One engine, four frontends</span></li>
+        <li><a href="./r/news/">R changelog</a><span>Changes of each version</span></li>
+        <li><a href="./python/news/">Python changelog</a><span>Changes of each version</span></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <span>smkov · Apache-2.0 · © Rasmus Andersen</span>
+      <span><a href="https://github.com/byrasmus/smkov">github.com/byrasmus/smkov</a></span>
+    </div>
+  </footer>
+</body>
+</html>
