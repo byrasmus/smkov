@@ -14,8 +14,8 @@ source archive and tests the installed wheel when Python or its native
 dependencies change. The documentation check executes the R quickstarts and
 skill and renders the notebooks and vignettes when their inputs change.
 The release review check validates version bumps.
-The latest revision must pass the required checks. Drafts and merges to
-`main` use no automatic build jobs.
+The latest revision must pass the required checks. Drafts use no automatic
+build jobs. A merge to `main` builds and deploys the documentation site.
 
 Routine and extended R checks run independent test files in separate workers.
 Python wheel builds reuse compiled objects across source archive builds on each
@@ -85,7 +85,8 @@ When a coherent set of user-facing changes is ready for distribution, use a
    the review passes. CI checks the review record against the current
    commit. The maintainer verifies the review came from a separate agent,
    resolves findings, and requests a fresh review after changes.
-5. Verify the resulting commit on `main` and deploy pkgdown from that branch.
+5. Verify the resulting commit on `main` and that its documentation site was
+   deployed.
    Create the annotated `vX.Y.Z` tag on that commit and publish a GitHub
    release using the matching sections of the R and Python NEWS. Verify the tag, release notes,
    source download, and documentation in the public repository. Keep
