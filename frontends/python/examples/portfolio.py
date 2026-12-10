@@ -1,5 +1,7 @@
 """A disability portfolio: state probabilities, yearly cash flows and present values."""
 
+import sys
+
 import jact
 import jax.numpy as jnp
 from jact import cashflows as cf
@@ -54,6 +56,7 @@ views = {
     "present_value": cf.Total(weight=lambda t, **_: 1.02**-t, terminal=True),
 }
 
+aggregate = __name__ == "__main__" and "--aggregate" in sys.argv[1:]
 result = smkov.solve(
     model,
     initial="healthy",
@@ -64,11 +67,13 @@ result = smkov.solve(
     cashflow_views=views,
     age=AGE,
     salary=SALARY,
+    aggregate=aggregate,
+    portfolio_weights=[2, 1, 3] if aggregate else None,
 )
 
 if __name__ == "__main__":
     print("individual", *result.states, "yearly_cashflow", "present_value", sep=",")
-    for person in range(len(AGE)):
+    for person in range(result.probability.shape[1]):
         last_year = result.cashflows["yearly"][-1, person]
         present_value = result.cashflows["present_value"][person]
         print(person + 1, *result.probability[-1, person], last_year, present_value, sep=",")

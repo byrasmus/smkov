@@ -1,9 +1,6 @@
 # Validation
 
-The costly errors in numerical software return a plausible number. This page checks smkov
-against answers that share no code with it: closed forms, JACT, and the other frontends. The
-[R version](https://byrasmus.github.io/smkov/r/articles/validation.html) runs the same
-closed-form checks.
+The examples check smkov against closed forms, JACT and stored portfolio reference values.
 
 ```python exec="on" source="above" session="validation"
 import jact
@@ -100,11 +97,11 @@ difference = np.abs(ours.probability - np.asarray(theirs.probability))
 print(f"largest difference: {difference.max():.1e} over {difference.size} probabilities")
 ```
 
-## The shared portfolio
+## Portfolio reference values
 
-The [portfolio example](https://github.com/byrasmus/smkov/blob/main/frontends/python/examples/portfolio.py)
-has a version in every frontend, with the same model, inputs and expected values. The
-tests of each frontend check these numbers to 1e-12.
+The portfolio example checks the 30-year probabilities and present values against
+reference values with a relative tolerance of 1e-12.
+[Portfolio example](https://github.com/byrasmus/smkov/blob/main/frontends/python/examples/portfolio.py)
 
 ```python exec="on" source="above" result="text" session="validation"
 import runpy
@@ -125,14 +122,7 @@ np.testing.assert_allclose(
 )
 print("probabilities after 30 years:\n", portfolio.probability[-1].round(6))
 print("present values:", portfolio.cashflows["present_value"].round(2))
-print("equal to the R, C++ and C results to 1e-12")
 ```
-
-| Frontend | The same portfolio |
-|---|---|
-| R | [`portfolio.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/portfolio.R) |
-| C++ | [`portfolio.cpp`](https://github.com/byrasmus/smkov/blob/main/frontends/cpp/examples/portfolio.cpp) |
-| C | [`portfolio.c`](https://github.com/byrasmus/smkov/blob/main/frontends/c/examples/portfolio.c) |
 
 ## Sensitivities
 

@@ -81,7 +81,7 @@ test_that("individuals who share the states are solved as a group with the same 
   # one thread, shuffled rows and no reuse give the same numbers
   ref <- run(data)
   expect_identical(attr(ref, "device"), "cpu")
-  expect_identical(attr(ref, "kernel"), "fused")
+  expect_identical(attr(ref, "kernel"), "compiled")
   expect_identical(run(data, threads = 1L)$cashflows, ref$cashflows)
   perm <- sample(n)
   shuffled <- run(data[perm, ])
@@ -462,7 +462,7 @@ test_that("row transfers, varying payments and survivors share the input density
     for (case in cases) {
       args <- c(list(model = model), case)
       result <- do.call(run, args)
-      expect_identical(attr(result, "kernel"), "fused")
+      expect_identical(attr(result, "kernel"), "compiled")
       count <- attr(result, "kernel_counts")[[1L]]
       expect_true(all(count$density_output_cells[c("b", "dead")] > 0))
       expect_equal(count$density_flux_reads[["b"]], count$density_cells[["b"]])
@@ -504,7 +504,7 @@ test_that("density counters locate the first repeated read across individuals", 
     )
   }
   result <- run()
-  expect_identical(attr(result, "kernel"), "fused")
+  expect_identical(attr(result, "kernel"), "compiled")
   count <- attr(result, "kernel_counts")[[1L]]
   expect_equal(count$density_repeat_reads, c(a = 0, b = 2, dead = 4))
   expect_equal(count$density_first_read_step, c(a = 0, b = 4, dead = 3))
@@ -542,7 +542,7 @@ test_that("absorbing density totals retain small inflows after a large transfer"
     record_interval = 1,
     threads = 1L
   )
-  expect_identical(attr(result, "kernel"), "fused")
+  expect_identical(attr(result, "kernel"), "compiled")
   expect_lt(abs(result$probability[2, 1, "end"] - (1 - remaining / 2)), 2e-15)
 })
 
@@ -572,7 +572,7 @@ test_that("scalar density shares one read across transfers, payments and advance
     )
   }
   result <- run()
-  expect_identical(attr(result, "kernel"), "fused")
+  expect_identical(attr(result, "kernel"), "compiled")
   count <- attr(result, "kernel_counts")[[1L]]
   expect_true(all(count$density_cells[c("b", "dead")] > 0))
   expect_equal(count$density_flux_reads, count$density_cells)

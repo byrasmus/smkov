@@ -104,7 +104,8 @@ test_that("sm_predict matches intensity_from_model elementwise to 1e-12 across C
   expect_equal(r_bp$cashflows$pv, r_ref$cashflows$pv, tolerance = 1e-12)
 
   # Fused kernel + multi-thread + duration_limits (exercises tail & duration dedup!)
-  old_f <- options(smkov.kernel = "fused")
+  old_f <- options(smkov.kernel = "auto")
+  local_compiled()
   r_lim_ref <- solve_model(
     m_ref,
     "healthy",

@@ -80,13 +80,26 @@ List sm_prob_frame(NumericVector times, int individuals, CharacterVector states,
   source.time = times.begin();
   source.steps_per_unit = steps_per_unit;
   source.tail_duration = tail_duration;
-  const std::size_t values = source.times * source.individuals * source.states;
+  const std::size_t max_len = static_cast<std::size_t>(R_XLEN_T_MAX);
+  std::size_t time_ind = 0;
+  std::size_t values = 0;
+  SM_R_ERRORS({
+    time_ind = smkov::detail::checked_size_product(source.times, source.individuals, max_len,
+                                                   "internal: probability dimensions overflow");
+    values = smkov::detail::checked_size_product(time_ind, source.states, max_len,
+                                                 "internal: probability dimensions overflow");
+  })
   if (!Rf_isNull(density)) {
     SEXP dims = Rf_getAttrib(density, R_DimSymbol);
     if (TYPEOF(dims) != INTSXP || Rf_length(dims) != 4)
       stop("internal: a density needs four dimensions");
+    if (INTEGER(dims)[3] == NA_INTEGER || INTEGER(dims)[3] < 0)
+      stop("internal: density cell count must be non-negative");
     source.cells = static_cast<std::size_t>(INTEGER(dims)[3]);
-    source.density = recorded(density, values * source.cells);
+    std::size_t dens_values = 0;
+    SM_R_ERRORS(dens_values = smkov::detail::checked_size_product(
+                    values, source.cells, max_len, "internal: density dimensions overflow");)
+    source.density = recorded(density, dens_values);
   }
   if (!Rf_isNull(tail))
     source.tail = recorded(tail, values);
@@ -102,7 +115,7 @@ List sm_prob_frame(NumericVector times, int individuals, CharacterVector states,
         continue;
       SEXP start = starts[s];
       const std::size_t count = static_cast<std::size_t>(Rf_xlength(start));
-      source.point[s] = recorded(point, source.times * source.individuals);
+      source.point[s] = recorded(point, time_ind);
       source.start[s] = recorded(start, count);
       source.start_count[s] = count;
     }
@@ -166,7 +179,16 @@ List sm_state_frame(NumericVector times, int individuals, CharacterVector states
   source.individuals = static_cast<std::size_t>(individuals);
   source.states = static_cast<std::size_t>(states.size());
   source.time = times.begin();
-  source.values = recorded(values, source.times * source.individuals * source.states);
+  const std::size_t max_len = static_cast<std::size_t>(R_XLEN_T_MAX);
+  std::size_t time_ind = 0;
+  std::size_t values_len = 0;
+  SM_R_ERRORS({
+    time_ind = smkov::detail::checked_size_product(source.times, source.individuals, max_len,
+                                                   "internal: state frame dimensions overflow");
+    values_len = smkov::detail::checked_size_product(time_ind, source.states, max_len,
+                                                     "internal: state frame dimensions overflow");
+  })
+  source.values = recorded(values, values_len);
   const bool has_points = points.size() != 0;
   if (has_points) {
     if (points.size() != states.size())
@@ -175,7 +197,7 @@ List sm_state_frame(NumericVector times, int individuals, CharacterVector states
     for (R_xlen_t s = 0; s < points.size(); ++s) {
       SEXP pt = points[s];
       if (!Rf_isNull(pt))
-        source.point[s] = recorded(pt, source.times * source.individuals);
+        source.point[s] = recorded(pt, time_ind);
     }
   }
   NumericVector w_hold;

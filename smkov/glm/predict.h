@@ -1008,7 +1008,7 @@ inline void predict_glm(const DesignMatrix& dm, const double* beta, const double
   const int val_threads = std::max(1, threads);
   detail::validate_family(spec);
   detail::validate_design(dm, val_threads);
-  detail::validate_glm_offset(offset, dm.n_rows, val_threads);
+  detail::validate_glm_vector(offset, dm.n_rows, "offset", val_threads);
   if (beta == nullptr || fit_out == nullptr) {
     fail("internal: null beta or output pointer in predict_glm().");
   }

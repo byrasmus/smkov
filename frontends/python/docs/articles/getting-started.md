@@ -4,9 +4,7 @@ smkov projects who is in which state, and what that costs, for a portfolio of pe
 between states. Rates may depend on calendar time `t`, on the time `d` a person has spent in
 the current state, and on each person's own data. You write the model with
 [JACT](https://github.com/stojl/jact) and solve it with [`smkov.solve()`][smkov.solve]. To
-estimate rates from observations first, see [From data to projections](from-data.md). The
-[R version](https://byrasmus.github.io/smkov/r/articles/smkov.html) of this guide builds the
-same model.
+estimate rates from observations first, see [From data to projections](from-data.md).
 
 ```python exec="on" source="above" session="start"
 import jact
@@ -76,8 +74,9 @@ model = space.build(
 !!! tip "One formula per person and duration"
     smkov translates each function into one formula that it evaluates in native code for
     every person and duration. Write the rate as you would for one person; anything that
-    mixes people, such as a mean over the portfolio, cannot be translated and runs in JACT
-    with a [`FallbackWarning`][smkov.FallbackWarning]. See
+    mixes people, such as a mean over the portfolio, raises
+    [`UnsupportedFunctionError`][smkov.UnsupportedFunctionError]. Pass `engine="auto"`
+    to allow a JACT solve with a warning. See
     [Writing intensities](intensities.md) for what translates.
 
 ## 3. Cashflows and views
@@ -128,6 +127,26 @@ print(result.probability[-1].round(5))
 print(result.cashflows["present_value"].round(0))
 ```
 
+`smkov.check()` takes the same arguments, translates every function and returns the
+shape and memory of each output instead of solving, so that a mistake or a result too large
+for memory shows up first:
+
+```python exec="on" source="above" result="text" session="start"
+plan = smkov.check(
+    model,
+    initial="healthy",
+    horizon=30,
+    steps_per_unit=12,
+    record_every=12,
+    cashflows=cashflows,
+    cashflow_views=views,
+    age=age,
+    sex=sex,
+    salary=salary,
+)
+print(plan)
+```
+
 The grid has `steps_per_unit` steps per unit of time, here months of a year, for `horizon`
 units. `record_every` sets how often probabilities and streamed cashflows are recorded.
 
@@ -157,14 +176,18 @@ print("each row sums to one:", np.allclose(result.probability.sum(axis=-1), 1))
 ```
 
 Streamed cashflows have one row per recorded interval and no row for time 0. The arrays are
-NumPy arrays in float64, owned by the engine, in Fortran order. A table per person is one
-line of pandas or NumPy away:
+NumPy arrays in float64, owned by the engine, in Fortran order.
+
+`smkov.to_frame()` turns them into one long Polars table, per person or summed over the
+portfolio with optional weights, ready to plot, export or join. Selections by `time`,
+`state`, `person`, `view`, `component`, `start` and `end` are made by the engine before
+the table is built. It needs Polars: `pip install "smkov[polars]"`.
 
 ```python exec="on" source="above" result="text" session="start"
-final = np.column_stack([result.probability[-1], result.cashflows["present_value"]])
-print("person  healthy  disabled  dead      present value")
-for person, row in enumerate(final, start=1):
-    print(f"{person:>6}  {row[0]:.4f}   {row[1]:.4f}    {row[2]:.4f}  {row[3]:>12.0f}")
+print(smkov.to_frame(result, time=[0, 30], state="disabled"))
+policies = np.asarray([120.0, 80.0, 40.0])  # people each model point stands for
+print(smkov.to_frame(result, weights=policies, time=30))
+print(smkov.to_frame(result, "cashflows", view="present_value", weights=policies))
 ```
 
 `probability=` chooses what to record about the states. Use the smallest output that answers
@@ -196,7 +219,12 @@ print("density:", density.probability.shape)
 # The share of the 60-year-old who is disabled after 5 years, by years since onset.
 disabled = density.probability[-1, 2, 1]
 print(np.add.reduceat(disabled, np.arange(0, disabled.size, 12)).round(5))
+print(smkov.to_frame(density, time=5, state="disabled", person=2, duration=[0, 1, 2]))
 ```
+
+Duration tables use the left edge of each density cell. `Full()` also includes the
+exact duration of each initial point mass and the representative duration of the tail,
+when recorded. The table combines their probabilities wherever the durations coincide.
 
 ## 6. Recipes: common quantities as cashflows
 

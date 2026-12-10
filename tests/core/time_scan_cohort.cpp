@@ -2,6 +2,7 @@
 // overflow-free parallel block boundaries in time_scan.
 
 #include <smkov/cpu/solver.h>
+#include <smkov/model/prob_frame.h>
 
 #include <cmath>
 #include <cstdio>
@@ -597,6 +598,223 @@ void test_markov_soa_remainder_and_scratch() {
   }
 }
 
+void test_c17_nan_survival_and_prob_frame_weights() {
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+
+  // 1. Scalar survival primitives must propagate NaN (never map NaN to 0 or 1).
+  check_true(std::isnan(smkov::scheme::survive_em(1.0, qnan)), "survive_em(1, NaN) is NaN");
+  check_true(std::isnan(smkov::scheme::survive_em(qnan, -0.1)), "survive_em(NaN, -0.1) is NaN");
+  check_true(smkov::scheme::survive_em(1.0, -2.0) == 0.0, "survive_em negative clamps to 0");
+  check_true(std::isnan(smkov::scheme::transfer_factor(qnan)), "transfer_factor(NaN) is NaN");
+  check_true(smkov::scheme::transfer_factor(0.0) == 1.0, "transfer_factor(0) == 1");
+  check_true(smkov::scheme::transfer_factor(-0.5) == 1.0, "transfer_factor(-0.5) == 1");
+  {
+    double em = 0.0;
+    double tf = 0.0;
+    smkov::scheme::survival_one(qnan, em, tf);
+    check_true(std::isnan(em) && std::isnan(tf), "survival_one(NaN) sets em=NaN, tf=NaN");
+  }
+
+#if SM_HAVE_SIMD
+  // 2. markov_soa SIMD transfer_factor / survival_one must propagate NaN per lane.
+  {
+    using P = smkov::simd::pack<4>;
+    const double xv[4] = {0.0, 0.5, -0.2, qnan};
+    const P x = P::load(xv);
+    const P tf = smkov::markov_soa::detail::simd_transfer_factor(x);
+    check_true(tf[0] == 1.0 && !std::isnan(tf[1]) && tf[2] == 1.0 && std::isnan(tf[3]),
+               "markov_soa simd_transfer_factor propagates NaN lane");
+    P em_v;
+    P tf_v;
+    smkov::markov_soa::detail::simd_survival_one(x, em_v, tf_v);
+    check_true(em_v[0] == 0.0 && tf_v[0] == 1.0 && tf_v[2] == 1.0 && std::isnan(em_v[3]) &&
+                   std::isnan(tf_v[3]),
+               "markov_soa simd_survival_one propagates NaN lane");
+  }
+#endif
+
+  // 3. Surviving density in state 1 with NaN exit hazard must become NaN across
+  //    generic, cohort_cpu, and built-in fused kernel (id_acyc_prod).
+  {
+    const int B = 8;
+    const int S = 3;
+    const int N = 64;
+    const int Kr = 64;
+    const double h = 0.125;
+    std::vector<double> init(static_cast<std::size_t>(B) * S, 0.0);
+    for (int b = 0; b < B; ++b)
+      init[static_cast<std::size_t>(b) * S + 0] = 1.0;
+    std::vector<double> r01(static_cast<std::size_t>(B) * N, 0.2);
+    std::vector<double> r02(static_cast<std::size_t>(B) * N, 0.01);
+    std::vector<double> r12_t(static_cast<std::size_t>(B) * N, 1.0);
+    std::vector<double> r12_d(static_cast<std::size_t>(Kr), 0.05);
+    r12_d[10] = qnan;  // hits duration cell k=10 in SIMD loops (k=8..11)
+
+    smkov::ModelSpec spec;
+    spec.B = B;
+    spec.S = S;
+    spec.N = N;
+    spec.Wt = Kr;
+    spec.Kr = Kr;
+    spec.h = h;
+    spec.whole = true;
+    spec.has_tail = false;
+    spec.record_every = 1;
+    spec.rec_mask = 1;  // occupancy
+    spec.point_init = init.data();
+    spec.point_init_len = init.size();
+    spec.init_sb = S;
+    spec.init_ss = 1;
+    spec.states.resize(S);
+    spec.states[0].has_point = true;
+    spec.states[0].exits.push_back(
+        {1, table_expr(r01.data(), r01.size(), N, 1, 0), table_expr(r01.data(), r01.size(), N, 1, 0)});
+    spec.states[0].exits.push_back(
+        {2, table_expr(r02.data(), r02.size(), N, 1, 0), table_expr(r02.data(), r02.size(), N, 1, 0)});
+    spec.states[1].incoming = true;
+    {
+      smkov::FactorSpec ft;
+      ft.v = r12_t.data();
+      ft.len = r12_t.size();
+      ft.sb = N;
+      ft.sn = 1;
+      ft.sk = 0;
+      smkov::FactorSpec fd;
+      fd.v = r12_d.data();
+      fd.len = r12_d.size();
+      fd.sb = 0;
+      fd.sn = 0;
+      fd.sk = 1;
+      smkov::ExprSpec e12;
+      e12.terms.push_back({ft, fd});
+      spec.states[1].exits.push_back({2, e12, {}});
+    }
+    spec.states[2].incoming = true;
+
+    auto check_state1_nan = [&](const smkov::Solver& sol, const char* tag) {
+      // rec[0] layout: [R+1, B, S] column-major (time fastest)
+      const int rows = N + 1;
+      const std::size_t off_s1 = static_cast<std::size_t>(1) * B * rows;
+      // After step n=12, density at k=10 has been hit by NaN exit hazard at least once;
+      // surviving mass in state 1 must be NaN for every individual.
+      bool all_nan = true;
+      for (int b = 0; b < B; ++b) {
+        const double v = sol.rec[0][off_s1 + static_cast<std::size_t>(b) * rows + 20];
+        if (!std::isnan(v))
+          all_nan = false;
+      }
+      check_true(all_nan, tag);
+    };
+
+    smkov::Solver s_gen(spec);
+    s_gen.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+    check_state1_nan(s_gen, "C17 generic: surviving state 1 occupancy is NaN");
+
+    smkov::Solver s_coh(spec);
+    const auto ctopo = smkov::cohort_cpu::detect(s_coh);
+    check_true(ctopo.eligible, "C17 cohort_cpu eligible");
+    smkov::cohort_cpu::solve_cohort_parallel(s_coh, ctopo, 1, [] {});
+    check_state1_nan(s_coh, "C17 cohort_cpu: surviving state 1 occupancy is NaN");
+  }
+
+  // 4. markov_soa with NaN exit hazard on scalar density state (and zero inflow
+  //    on that step) must propagate NaN to surviving mass rather than zeroing it.
+  {
+    const int B = 8;
+    const int S = 4;
+    const int N = 16;
+    std::vector<double> init(static_cast<std::size_t>(B) * S, 0.0);
+    for (int b = 0; b < B; ++b)
+      init[static_cast<std::size_t>(b) * S + 0] = 1.0;
+    std::vector<double> r01(static_cast<std::size_t>(N), 0.2);
+    r01[5] = 0.0;  // isolate survival term of state 1 at step 5 (no inflow)
+    std::vector<double> r12(static_cast<std::size_t>(N), 0.1);
+    r12[5] = qnan;
+
+    smkov::ModelSpec spec;
+    spec.B = B;
+    spec.S = S;
+    spec.N = N;
+    spec.Wt = 1;
+    spec.Kr = 1;
+    spec.h = 0.25;
+    spec.whole = true;
+    spec.record_every = 1;
+    spec.rec_mask = 1;
+    spec.point_init = init.data();
+    spec.point_init_len = init.size();
+    spec.init_sb = S;
+    spec.init_ss = 1;
+    spec.states.resize(S);
+    spec.states[0].has_point = true;
+    spec.states[0].exits.push_back(
+        {1, table_expr(r01.data(), r01.size(), 0, 1, 0), table_expr(r01.data(), r01.size(), 0, 1, 0)});
+    spec.states[1].incoming = true;
+    spec.states[1].exits.push_back(
+        {2, table_expr(r12.data(), r12.size(), 0, 1, 0), table_expr(r12.data(), r12.size(), 0, 1, 0)});
+    spec.states[2].incoming = true;
+    spec.states[3].incoming = true;
+
+    smkov::Solver s_mk(spec);
+    check_true(smkov::markov_soa::eligible(s_mk, false), "C17 markov_soa eligible");
+    smkov::markov_soa::solve_parallel(s_mk, 1, [] {});
+    const int rows = N + 1;
+    const std::size_t off_s1 = static_cast<std::size_t>(1) * B * rows;
+    check_true(std::isnan(s_mk.rec[0][off_s1 + 6]),
+               "C17 markov_soa: surviving state 1 occupancy is NaN after NaN exit hazard");
+  }
+
+  // 5. prob_frame::fill_state_frame must scale point_out by weights (both all_t and filtered).
+  {
+    const double times[] = {0.0, 1.0, 2.0};
+    // [times=3, B=2, S=1] column-major
+    const double vals[] = {1.0, 0.8, 0.6, 1.0, 0.5, 0.2};
+    const double pts[] = {1.0, 0.7, 0.4, 1.0, 0.3, 0.1};
+    const double wts[] = {2.5, 4.0};
+
+    smkov::prob_frame::StateSource src;
+    src.times = 3;
+    src.individuals = 2;
+    src.states = 1;
+    src.time = times;
+    src.values = vals;
+    src.point = {pts};
+    src.weights = wts;
+    src.weight_count = 2;
+
+    std::vector<double> t_out(6), v_out(6), p_out(6);
+    smkov::prob_frame::fill_state_frame(
+        src, [](std::size_t, std::size_t) {}, [](std::size_t, std::size_t) {}, t_out.data(),
+        v_out.data(), p_out.data());
+    for (int b = 0; b < 2; ++b) {
+      for (int t = 0; t < 3; ++t) {
+        const std::size_t i = static_cast<std::size_t>(b) * 3 + t;
+        check_true(std::fabs(v_out[i] - vals[i] * wts[b]) < 1e-14,
+                   "C17 prob_frame all_t value_out scaled");
+        check_true(std::fabs(p_out[i] - pts[i] * wts[b]) < 1e-14,
+                   "C17 prob_frame all_t point_out scaled");
+      }
+    }
+
+    src.recordings = {0, 2};
+    std::vector<double> tf_out(4), vf_out(4), pf_out(4);
+    smkov::prob_frame::fill_state_frame(
+        src, [](std::size_t, std::size_t) {}, [](std::size_t, std::size_t) {}, tf_out.data(),
+        vf_out.data(), pf_out.data());
+    const std::size_t rec_idx[] = {0, 2};
+    for (int b = 0; b < 2; ++b) {
+      for (int it = 0; it < 2; ++it) {
+        const std::size_t out_i = static_cast<std::size_t>(b) * 2 + it;
+        const std::size_t in_i = static_cast<std::size_t>(b) * 3 + rec_idx[it];
+        check_true(std::fabs(vf_out[out_i] - vals[in_i] * wts[b]) < 1e-14,
+                   "C17 prob_frame filtered value_out scaled");
+        check_true(std::fabs(pf_out[out_i] - pts[in_i] * wts[b]) < 1e-14,
+                   "C17 prob_frame filtered point_out scaled");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -605,6 +823,7 @@ int main() {
   test_block_bounds_large_horizons();
   test_time_scan_gates_and_terminals();
   test_markov_soa_remainder_and_scratch();
+  test_c17_nan_survival_and_prob_frame_weights();
   if (failures != 0) {
     std::fprintf(stderr, "time_scan_cohort FAILED (%d failures)\n", failures);
     return 1;

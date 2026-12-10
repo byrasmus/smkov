@@ -200,7 +200,8 @@ expect_permuted_portfolio <- function(kernel, device, backend) {
   start <- lapply(rev(initial), function(x) lapply(x, function(v) v[rows]))
   names(start) <- unname(labels[names(start)])
   cf <- cashflows(ss, benefit = cf_state_rate(claim = benefit))
-  withr::local_options(smkov.kernel = kernel, smkov.gpu_fallback = FALSE)
+  local_kernel(kernel)
+  withr::local_options(smkov.gpu_fallback = FALSE)
   result <- solve_model(
     model,
     initial_distribution(start),
@@ -260,7 +261,7 @@ test_that("fused portfolios preserve the oracle across reordered horizon batches
   skip_on_cran()
   skip_if_not(has_toolchain(), "no C++ toolchain")
   local_test_cache()
-  expect_permuted_portfolio("fused", "cpu", "cpu")
+  expect_permuted_portfolio("compiled", "cpu", "cpu")
 })
 
 test_that("OpenCL portfolio layouts preserve the oracle across reordered horizon batches", {

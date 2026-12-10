@@ -14,12 +14,8 @@ home:
 
 navbar:
   structure:
-    left: [intro, reference, articles, python, news]
+    left: [intro, reference, articles, news]
     right: [search, github, lightswitch]
-  components:
-    python:
-      text: Python
-      href: https://byrasmus.github.io/smkov/python/
 
 reference:
   - title: State space and topology

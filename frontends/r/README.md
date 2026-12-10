@@ -21,8 +21,7 @@ results as you build the table. The [cashflow guide](https://byrasmus.github.io/
 covers formula views, interval filters, and weighted portfolio totals.
 
 If you already have rates, run the three-person portfolio included with the
-package. The same model and outputs are available in
-[Python, C++, and C](https://github.com/byrasmus/smkov#choose-your-interface).
+package.
 
 ```r
 library(smkov)
@@ -64,7 +63,7 @@ Examples are available through `system.file("examples", package = "smkov")`.
 
 | Script | Shows |
 |---|---|
-| [`portfolio.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/portfolio.R) | The three-person portfolio shared with Python, C++, and C |
+| [`portfolio.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/portfolio.R) | Project cashflows and probabilities for a three-person portfolio |
 | [`glm.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/glm.R) | Fit rates with `sm_glm()` and `stats::glm()` and project with both |
 | [`gpu.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/gpu.R) | Inspect devices, require a GPU, and check agreement with the CPU |
 | [`neural-net.R`](https://github.com/byrasmus/smkov/blob/main/frontends/r/inst/examples/neural-net.R) | Use or tabulate predictions from a fitted network |

@@ -7,7 +7,8 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from functools import lru_cache
-from typing import Any
+from numbers import Integral
+from typing import Any, NamedTuple
 
 import jact
 import jax
@@ -18,27 +19,35 @@ from jact.cashflows import CashflowDeclaration, CashflowView
 from jact.probability import StateProbability
 
 from . import _core, _jact
+from ._devices import SolveDevice
 from ._execution import result_structure, run_program
 from ._interpreter import UnsupportedFunctionError
-from ._program import EventSource, Grid, Program, SolveArrays, event_sources, lower_solve
+from ._program import (
+    PROBABILITY_TYPES,
+    EventSource,
+    Grid,
+    Program,
+    SolveArrays,
+    event_sources,
+    lower_solve,
+)
 from ._program_cache import cached_program, inputs_key, is_concrete_array
-from ._terms import check_device
+from ._table_input import Table
 
 
 class FallbackWarning(UserWarning):
     """A solve ran in JACT because smkov cannot run one of its functions.
 
     The message names the function and the reason. The results are those of
-    ``jact.solve()``, without the speed of the engine. Make it an error in tests with
-    ``warnings.simplefilter("error", smkov.FallbackWarning)``, or pass ``engine="smkov"``
-    to raise ``UnsupportedFunctionError`` instead.
+    ``jact.solve()``. This warning is possible when you pass ``engine="auto"``.
+    The default ``engine="smkov"`` raises ``UnsupportedFunctionError`` for the same model.
     """
 
 
 def solve(
     model: jact.Model,
     initial: Any,
-    horizon: int,
+    horizon: int | Sequence[float] | np.ndarray | jax.Array,
     steps_per_unit: int,
     initial_duration: Any = 0.0,
     probability: Any = StateProbability(),  # noqa: B008
@@ -51,9 +60,15 @@ def solve(
     probability_duration_limit: float | None = None,
     derived: jact.typing.Derived | None = None,
     threads: int | None = None,
-    engine: str = "auto",
+    engine: str = "smkov",
     kernel: str = "auto",
     device: str = "auto",
+    gpu_device: int | None = None,
+    gpu_precision: str = "float64",
+    gpu_max_chunk: int = 0,
+    gpu_fallback: bool = True,
+    aggregate: bool = False,
+    portfolio_weights: float | Sequence[float] | np.ndarray | jax.Array | None = None,
     **inputs: Any,
 ) -> jact.ModelResult[Any]:
     """Solve a JACT model on the native smkov engine.
@@ -75,7 +90,13 @@ def solve(
         Where people start: a state name, an integer array with one state index per
         person, or a ``jact.InitialDistribution`` from ``space.initial_distribution()``.
     horizon
-        Length of the projection in units of time.
+        A positive integer projection length in time units, or a one-dimensional array
+        with one length per person. Every length must span a whole number of steps. For individual
+        horizons, probabilities after each person's horizon are NaN, streaming cashflows
+        include any partial final interval, and terminal views end at each person's horizon.
+        An array can set the number of people when the other inputs are scalars. Under
+        ``jax.jit``, these lengths must be known during tracing. Derivatives and custom
+        probability callbacks are available for a shared integer horizon.
     steps_per_unit
         Steps of the grid per unit of time, such as 12 for months of a year.
     initial_duration
@@ -101,21 +122,40 @@ def solve(
         Number of CPU threads. The default is all processors, or fewer if
         ``OMP_NUM_THREADS`` says so.
     engine
-        ``"auto"`` runs the model in JACT, with a ``FallbackWarning``, when one of its
-        functions cannot be translated to a formula per individual and duration.
-        ``"smkov"`` raises ``UnsupportedFunctionError`` instead.
+        ``"smkov"`` (default) raises ``UnsupportedFunctionError`` when a function
+        cannot be translated to a formula per individual and duration. ``"auto"`` allows
+        a shared integer horizon solve to run in JACT with a ``FallbackWarning``.
     kernel
         With ``"auto"`` a background thread compiles the solver for the structure of the
         model when its solves have taken half a second, and later solves use it. It can
-        change the last digits of the results. ``"compiled"`` compiles it now and raises
-        ``KernelError`` if that fails. ``"generic"`` never compiles. ``kernels()`` shows
-        what happened.
+        change the last digits of the results. A failed compilation is no error: solves keep
+        the generic kernel. ``"generic"`` never compiles. ``kernels(wait=True)`` waits for
+        the kernel and shows what happened, and ``report()`` which kernel ran.
     device
-        ``"auto"`` runs large solves on an OpenCL GPU with float64 when that is expected to
-        be faster, ``"cpu"`` never does. ``"gpu"`` gives an error if the solve cannot run there.
+        ``"auto"`` uses OpenCL when predicted to be faster. ``"cpu"`` runs on the CPU.
+        ``"gpu"`` requests OpenCL, optionally with ``"gpu:1d"``, ``"gpu:2d"`` or
+        ``"gpu:cohort"`` to select a layout.
+    gpu_device
+        A zero-based index from ``devices()``. ``None`` selects the strongest compatible GPU.
+    gpu_precision
+        ``"float64"``, ``"mixed"`` (float32 functions and float64 accumulation), or
+        ``"float32"`` (single precision throughout the OpenCL calculation).
+    gpu_max_chunk
+        Maximum people per GPU launch. Zero lets the engine choose using available memory.
+    gpu_fallback
+        Allow a failed GPU solve to run on CPU with a warning. Set to ``False`` to raise an error.
+    aggregate
+        Return exact portfolio totals with one column on the person axis. The engine merges
+        equivalent people before solving and sums their trajectories. Probabilities after
+        each person's horizon contribute zero. Use a built-in probability output or ``None``.
+        Aggregated projections work inside ``jax.jit`` without a derivative rule.
+    portfolio_weights
+        With ``aggregate=True``, a finite nonnegative weight or an array with one weight per
+        person. The default assigns unit weights.
     **inputs
         Solve inputs, passed by name to the functions that declare them. Arrays have one
-        value per person along their first axis; scalars are shared.
+        value per person along their first axis; scalars and ``smkov.Table`` values are
+        shared by everyone.
 
     Returns
     -------
@@ -128,18 +168,18 @@ def solve(
     ------
     ValueError
         For an invalid option, a NaN or infinite input or rate, inputs of different lengths,
-        or ``device="gpu"`` when the solve cannot run on a GPU.
+        or a failed GPU solve with ``gpu_fallback=False``.
     TypeError
         For JACT's ``devices=``, which ``threads=`` and ``device=`` replace.
     UnsupportedFunctionError
         With ``engine="smkov"``, when a function cannot be translated.
-    KernelError
-        With ``kernel="compiled"``, when no kernel can be compiled.
 
     Warns
     -----
     FallbackWarning
         With ``engine="auto"``, when the model runs in JACT instead.
+    RuntimeWarning
+        With ``gpu_fallback=True``, when a requested GPU solve runs on the CPU after failure.
 
     Examples
     --------
@@ -155,29 +195,28 @@ def solve(
     """
     if engine not in ("auto", "smkov"):
         raise ValueError(f"engine must be 'auto' or 'smkov', got {engine!r}.")
-    if kernel not in ("auto", "compiled", "generic"):
-        raise ValueError(f"kernel must be 'auto', 'compiled' or 'generic', got {kernel!r}.")
-    check_device(device)
-    if device == "gpu" and kernel == "compiled":
-        raise ValueError("kernel='compiled' is for solves on the CPU. Use one of the two.")
-    if "devices" in inputs:
-        raise TypeError("smkov.solve() takes threads= and device= instead of devices=.")
-    threads = _core.default_threads() if threads is None else threads
-    _jact.check_positive_integer("threads", threads)
-    grid = _make_grid(
+    settings = checked_settings(
+        model,
         horizon,
         steps_per_unit,
         record_every,
-        probability_duration_limit,
-        intensity_duration_limit,
-        payment_duration_limit,
+        (probability_duration_limit, intensity_duration_limit, payment_duration_limit),
+        probability,
+        cashflows,
+        cashflow_views,
+        derived,
+        threads,
+        kernel,
+        SolveDevice.checked(device, gpu_device, gpu_precision, gpu_max_chunk, gpu_fallback),
+        aggregate,
+        portfolio_weights,
+        inputs,
     )
-    _check_cashflows(model, cashflows, cashflow_views)
-    fields = _jact.FieldGraph.build(
-        model.derived, None if cashflows is None else cashflows.derived, derived, inputs
-    )
+    grid, horizons, weights, threads, backend, fields = settings
+    # A requested GPU solve never runs in JACT, which has no GPU path.
+    gpu_requested = backend.mode.startswith("gpu")
 
-    traced = _is_traced((inputs, initial, initial_duration))
+    traced = _is_traced((inputs, initial, initial_duration, weights))
     captured: tuple[Any, ...] = ()
     # Numbers keep their own precision. Traced values follow the precision of their trace.
     # Numbers are computed at once, also inside an outer trace that the solve does not read.
@@ -187,19 +226,18 @@ def solve(
     with nullcontext() if traced else jax.enable_x64(True):
         states = tuple(model.state_space.states)
         with now():
-            if not traced and type(initial) is str and type(initial_duration) in (int, float):
-                sign = math.copysign(1.0, initial_duration)
-                distribution, start = _start_at_number(states, initial, initial_duration, sign)
-            else:
+            if traced:
                 distribution, start = _start(states, initial, initial_duration)
+            else:
+                distribution, start = concrete_start(states, initial, initial_duration)
             convert = _jact.as_field_value if traced else _concrete_field_value
             values = {name: convert(value, name) for name, value in inputs.items()}
         reason = ""  # why the model runs in JACT
         try:
             distribution.validate_for_model(states)
             initial_states = tuple(distribution.active_initial_states(states))
-            individuals = _individuals(start, values)
-            static = (probability, cashflows, cashflow_views, grid, threads, kernel, device)
+            individuals = _individuals(start, values, horizons)
+            static = (probability, cashflows, cashflow_views, grid, threads, kernel, backend)
 
             def lower() -> Program:
                 nonlocal captured
@@ -213,20 +251,30 @@ def solve(
                 if not captured:
                     events = event_sources(program, cashflows)
                     with now():
-                        return run_program(program, _arrays(start, values, fields, events))
+                        return run_program(
+                            program,
+                            _arrays(start, values, fields, events),
+                            horizons=horizons,
+                            portfolio_weights=weights,
+                        )
             else:
                 program = lower()
         except UnsupportedFunctionError as error:
-            if engine == "smkov" or device == "gpu":
+            if engine == "smkov" or gpu_requested or horizons is not None or aggregate:
                 raise
             reason = f"{error}."
             program = None
 
     def reference(values: dict[str, Any], distribution: jact.InitialDistribution) -> Any:
+        shared = {
+            name: _table_field(value) for name, value in values.items() if isinstance(value, Table)
+        }
+        if shared:
+            values = {name: value for name, value in values.items() if name not in shared}
         return jact.solve(
             model,
             distribution,
-            horizon,
+            grid.steps // grid.steps_per_unit,
             steps_per_unit,
             probability=probability,
             cashflows=cashflows,
@@ -235,15 +283,28 @@ def solve(
             intensity_duration_limit=intensity_duration_limit,
             payment_duration_limit=payment_duration_limit,
             probability_duration_limit=probability_duration_limit,
-            derived=derived,
+            derived={**(derived or {}), **shared} if shared else derived,
             **values,
         )
 
     if program is not None:
+        if horizons is not None or aggregate:
+            events = event_sources(program, cashflows)
+            return _solve_traced(
+                program,
+                model,
+                distribution,
+                values,
+                fields,
+                events,
+                (None, captured),
+                horizons,
+                weights,
+            )
         try:
             in_jact = _in_jact(reference, captured, values, distribution)
         except UnsupportedFunctionError as error:
-            if engine == "smkov" or device == "gpu":
+            if engine == "smkov" or gpu_requested:
                 raise
             reason = f"{error}."
         else:
@@ -257,18 +318,103 @@ def solve(
     return reference(inputs, _jact.initial_distribution(initial, initial_duration))
 
 
-def _make_grid(horizon: int, steps_per_unit: int, record_every: int, *limits: float | None) -> Grid:
-    horizon = _jact.check_positive_integer("horizon", horizon)
+class Settings(NamedTuple):
+    """The checked options of a solve, shared by `solve()` and `check()`."""
+
+    grid: Grid
+    horizons: np.ndarray | None
+    weights: Any
+    threads: int
+    backend: SolveDevice
+    fields: _jact.FieldGraph
+
+
+def checked_settings(
+    model: jact.Model,
+    horizon: Any,
+    steps_per_unit: int,
+    record_every: int,
+    limits: tuple[float | None, float | None, float | None],
+    probability: Any,
+    cashflows: Any,
+    cashflow_views: Any,
+    derived: Any,
+    threads: int | None,
+    kernel: str,
+    backend: SolveDevice,
+    aggregate: bool,
+    portfolio_weights: Any,
+    inputs: dict[str, Any],
+) -> Settings:
+    """Validate the options of a solve. `limits`: probability, intensity, payment."""
+    if kernel not in ("auto", "generic"):
+        raise ValueError(f"kernel must be 'auto' or 'generic', got {kernel!r}.")
+    if "devices" in inputs:
+        raise TypeError("smkov.solve() takes threads= and device= instead of devices=.")
+    threads = _core.default_threads() if threads is None else threads
+    _jact.check_positive_integer("threads", threads)
+    horizons = _projection_horizons(horizon)
+    weights = _portfolio_weights(aggregate, portfolio_weights)
+    if probability is not None and type(probability) not in PROBABILITY_TYPES:
+        if aggregate:
+            raise ValueError("aggregate=True requires a built-in probability output or None.")
+        if horizons is not None:
+            raise ValueError("A custom probability function requires a shared integer horizon.")
+    grid = _make_grid(horizon, steps_per_unit, record_every, *limits, horizons=horizons)
+    _check_cashflows(model, cashflows, cashflow_views)
+    fields = _jact.FieldGraph.build(
+        model.derived, None if cashflows is None else cashflows.derived, derived, inputs
+    )
+    return Settings(grid, horizons, weights, threads, backend, fields)
+
+
+def _projection_horizons(horizon: Any) -> np.ndarray | None:
+    if isinstance(horizon, Integral) and not isinstance(horizon, bool):
+        return None
+    if _is_traced(horizon):
+        raise ValueError("horizon must be known during tracing. Pass it as a static value.")
+    values = np.asarray(horizon)
+    if values.ndim != 1 or values.size == 0 or values.dtype.kind not in "iuf":
+        raise ValueError("horizon must be a positive integer or a nonempty 1-D array of numbers.")
+    return np.array(values, dtype=np.float64, order="C")
+
+
+def _portfolio_weights(aggregate: bool, weights: Any) -> Any:
+    if not isinstance(aggregate, (bool, np.bool_)):
+        raise ValueError("aggregate must be True or False.")
+    if not aggregate:
+        if weights is not None:
+            raise ValueError("portfolio_weights requires aggregate=True.")
+        return None
+    if weights is None:
+        return np.ones(1)
+    values = jnp.asarray(weights) if _is_traced(weights) else np.asarray(weights)
+    if values.ndim > 1 or values.size == 0 or values.dtype.kind not in "iuf":
+        raise ValueError("portfolio_weights must be a number or a nonempty 1-D array of numbers.")
+    return values
+
+
+def _make_grid(
+    horizon: Any,
+    steps_per_unit: int,
+    record_every: int,
+    *limits: float | None,
+    horizons: np.ndarray | None,
+) -> Grid:
     steps_per_unit = _jact.check_positive_integer("steps_per_unit", steps_per_unit)
     record_every = _jact.check_positive_integer("record_every", record_every)
-    if horizon * steps_per_unit % record_every != 0:
-        raise ValueError("record_every must divide horizon * steps_per_unit.")
+    if horizons is None:
+        steps = _jact.check_positive_integer("horizon", horizon) * steps_per_unit
+        if steps % record_every != 0:
+            raise ValueError("record_every must divide horizon * steps_per_unit.")
+    else:
+        steps = _core.horizon_steps(horizons, steps_per_unit)
     names = ("probability", "intensity", "payment")
     checked = (
         _jact.check_duration_limit(f"{name}_duration_limit", limit)
         for name, limit in zip(names, limits, strict=True)
     )
-    return Grid(horizon, steps_per_unit, record_every, *checked)
+    return Grid(steps, steps_per_unit, record_every, *checked)
 
 
 def _check_cashflows(model: jact.Model, cashflows: Any, cashflow_views: Any) -> None:
@@ -284,6 +430,14 @@ def _check_cashflows(model: jact.Model, cashflows: Any, cashflow_views: Any) -> 
 
 def _is_traced(tree: Any) -> bool:
     return any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree.leaves(tree))
+
+
+def concrete_start(states: tuple[str, ...], initial: Any, initial_duration: Any) -> tuple[Any, Any]:
+    """The start of a solve with concrete inputs. One state at a number shares a cached start."""
+    if type(initial) is str and type(initial_duration) in (int, float):
+        sign = math.copysign(1.0, initial_duration)
+        return _start_at_number(states, initial, initial_duration, sign)
+    return _start(states, initial, initial_duration)
 
 
 def _start(
@@ -303,7 +457,7 @@ def _start_at_number(
     return _start(states, initial, duration)
 
 
-def _individuals(start: Any, values: dict[str, Any]) -> int:
+def _individuals(start: Any, values: dict[str, Any], horizons: np.ndarray | None) -> int:
     from_initial = start.batch_size
     from_inputs = _input_individuals(values)
     if 0 in (from_initial, from_inputs):
@@ -313,7 +467,12 @@ def _individuals(start: Any, values: dict[str, Any]) -> int:
             f"The initial distribution has {from_initial} individuals, "
             f"but the solve inputs have {from_inputs}."
         )
-    return from_initial or from_inputs or 1
+    size = from_initial or from_inputs
+    if horizons is not None and horizons.size > 1:
+        if size is not None and size != horizons.size:
+            raise ValueError(f"horizon must have length 1 or {size} (one per individual).")
+        return horizons.size
+    return size or 1
 
 
 def _concrete_field_value(value: Any, name: str) -> Any:
@@ -328,13 +487,23 @@ def _input_individuals(values: dict[str, Any]) -> int | None:
     """The individuals of the inputs, as JACT counts them. Its error names a mismatch."""
     sizes = set()
     for value in values.values():
+        if isinstance(value, Table):
+            continue
         if not isinstance(value, jax.Array):
-            return _jact.input_batch_size(values)
+            break
         if value.ndim:
             sizes.add(value.shape[0])
-    if len(sizes) > 1:
-        return _jact.input_batch_size(values)
-    return next(iter(sizes), None)
+    else:
+        if len(sizes) <= 1:
+            return next(iter(sizes), None)
+    return _jact.input_batch_size(
+        {name: value for name, value in values.items() if not isinstance(value, Table)}
+    )
+
+
+def _table_field(value: Table) -> Callable[[], Table]:
+    # JACT resolves input-only derived fields after it sets the number of people.
+    return lambda: value
 
 
 def _arrays(
@@ -364,7 +533,9 @@ def _solve_traced(
     values: dict[str, Any],
     fields: _jact.FieldGraph,
     sources: tuple[EventSource, ...],
-    in_jact: tuple[Callable[..., Any], tuple[Any, ...]],
+    in_jact: tuple[Callable[..., Any] | None, tuple[Any, ...]],
+    horizons: np.ndarray | None = None,
+    portfolio_weights: Any = None,
 ) -> jact.ModelResult[Any]:
     """A call of the engine inside a JAX computation.
 
@@ -373,30 +544,42 @@ def _solve_traced(
     """
     solve_in_jact, captured = in_jact
     dtype = jnp.result_type(float)
-    structure = result_structure(program, dtype)
+    structure = result_structure(program, dtype, aggregate=portfolio_weights is not None)
 
     def host(arrays: tuple[Any, ...]) -> Any:
-        result = run_program(program, SolveArrays(*arrays), row_major=True)
+        result = run_program(
+            program,
+            SolveArrays(*arrays[:4]),
+            horizons=horizons,
+            portfolio_weights=arrays[4],
+            row_major=True,
+        )
         return jax.tree.map(lambda array: np.asarray(array, dtype=dtype, order="C"), result)
 
-    @jax.custom_jvp
     def run(
-        values: dict[str, Any], distribution: jact.InitialDistribution, numbers: list[Any]
+        values: dict[str, Any],
+        distribution: jact.InitialDistribution,
+        numbers: list[Any],
+        weights: Any,
     ) -> Any:
         start = distribution.canonicalize(model.state_space.states)
         arrays = _arrays(start, values, fields, sources)
         inputs = (*arrays.inputs, *map(jnp.ravel, numbers))
-        parts = (inputs, arrays.masses, arrays.durations, arrays.events)
+        parts = (inputs, arrays.masses, arrays.durations, arrays.events, weights)
         return jax.pure_callback(host, structure, parts, vmap_method="sequential")
 
-    @run.defjvp
+    if solve_in_jact is None:
+        return run(values, distribution, list(captured), portfolio_weights)
+    differentiable = jax.custom_jvp(run)
+
+    @differentiable.defjvp
     def differentiate(primals: Any, tangents: Any) -> Any:
         def in_dtype(*arguments: Any) -> Any:
-            return jax.tree.map(lambda x: x.astype(dtype), solve_in_jact(*arguments))
+            return jax.tree.map(lambda x: x.astype(dtype), solve_in_jact(*arguments[:3]))
 
         return jax.jvp(in_dtype, primals, tangents)
 
-    return run(values, distribution, list(captured))
+    return differentiable(values, distribution, list(captured), None)
 
 
 def _in_jact(

@@ -236,3 +236,17 @@ test_that("power links keep the exponent that stats::power() rounds in the link 
   expect_equal(predict(fit, df, type = "response"), fitted(ref), tolerance = 1e-9)
   expect_equal(glm_to_r(ref)(x = df$x), unname(fitted(ref)), tolerance = 1e-12)
 })
+test_that("the native GLM rejects nonfinite observation starts", {
+  design <- cbind(1, c(-1, 0, 1))
+  response <- c(2, 5, 8)
+  expect_error(
+    sm_glm.fit(design, response, etastart = c(0, NaN, 1), device = "cpu", threads = 1L),
+    "`etastart` must be finite",
+    fixed = TRUE
+  )
+  expect_error(
+    sm_glm.fit(design, response, mustart = c(2, 5, Inf), device = "cpu", threads = 1L),
+    "`mustart` must be finite",
+    fixed = TRUE
+  )
+})

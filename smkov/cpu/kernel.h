@@ -324,42 +324,40 @@ SM_INLINE const double* group_rows(const sm_kernel_group& g, long b, long n, int
   return cache.rows;
 }
 
-// Small-argument threshold for the polynomial expm1. For 0 <= x < 0.5 the
-// degree-13 Taylor series truncated after x^13 / 14! has relative error < 6e-17
-// (< 0.3 ULP in IEEE-754 float64), while eliminating exp()/expm1() for all
-// typical step hazards up to 0.5 per step.
-constexpr double kPolyMax = 0.5;
+// Small-argument threshold for the polynomial expm1. For 0 <= x < 0.25 the
+// degree-11 Taylor series truncated after x^11 / 12! has relative error < 1.2e-17
+// (< 0.06 ULP in IEEE-754 float64), while eliminating exp()/expm1() for all
+// typical step hazards up to 0.25 per step (e.g. 3.0/yr at monthly steps).
+constexpr double kPolyMax = 0.25;
 
 // For x in [0, kPolyMax): -expm1(-x) / x = sum_j (-x)^j / (j + 1)!, evaluated
 // branch-free with Estrin's scheme to shorten the dependency chain
-// (truncation error < 6e-17 relative over [0, 0.5)).
+// (truncation error < 1.2e-17 relative over [0, 0.25)).
 template <class T>
 SM_INLINE T transfer_poly(const T& x) {
   const T y = -x;
   const T y2 = y * y;
   const T y4 = y2 * y2;
   const T y8 = y4 * y4;
-  const T y12 = y8 * y4;
   const T p01 = T(1.0) + y * 0.5;
   const T p23 = T(1.0 / 6.0) + y * (1.0 / 24.0);
   const T p45 = T(1.0 / 120.0) + y * (1.0 / 720.0);
   const T p67 = T(1.0 / 5040.0) + y * (1.0 / 40320.0);
   const T p89 = T(1.0 / 362880.0) + y * (1.0 / 3628800.0);
   const T pab = T(1.0 / 39916800.0) + y * (1.0 / 479001600.0);
-  const T pcd = T(1.0 / 6227020800.0) + y * (1.0 / 87178291200.0);
   const T q0 = p01 + y2 * p23;
   const T q1 = p45 + y2 * p67;
   const T q2 = p89 + y2 * pab;
-  return ((q0 + y4 * q1) + y8 * q2) + y12 * pcd;
+  return (q0 + y4 * q1) + y8 * q2;
 }
 
 // Transfer factor (1 - exp(-x)) / x of a total hazard x over one step (1 at 0).
 SM_INLINE double transfer_factor(double total) {
   if (total >= 0.0 && total < kPolyMax)
     return transfer_poly(total);
-  if (total > 0)
-    return -math::expm1(-total) / total;
-  return 1.0;
+  if (total <= 0.0)
+    return 1.0;
+  return -math::expm1(-total) / total;
 }
 
 // em = expm1(-x) and tf = -em / x (1 at zero) for one total.
@@ -370,7 +368,7 @@ SM_INLINE void survival_one(double x, double& em, double& tf) {
   } else {
     // outside the polynomial's range: large, negative or NaN
     em = math::expm1(-x);
-    tf = x > 0 ? -em / x : 1.0;
+    tf = x <= 0.0 ? 1.0 : -em / x;
   }
 }
 
@@ -508,7 +506,7 @@ SM_INLINE void half_survival_terms(const double* tot, const double* em, double* 
 // Mass surviving one step, given em = expm1(-total hazard); never negative.
 SM_INLINE double survive_em(double value, double em) {
   double s = value + value * em;
-  return s >= 0 ? s : 0.0;
+  return s < 0.0 ? 0.0 : s;
 }
 
 }  // namespace scheme

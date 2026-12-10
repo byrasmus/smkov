@@ -6,241 +6,6 @@
 # - A -> B -> A prepared plan reuse against fresh plans + explicit dimension/static rejection
 # - Boundary indices, NaN/Inf/empty inputs, default fallback guard + opt-out, CPU vs GPU parity
 
-make_danish_fsa_20state <- function(n_profiles = 8L, horizon = 40L, steps_per_unit = 12L) {
-  states <- c(
-    "active", "free_policy", "surrender", "dead",
-    "disabled_1", "disabled_2", "disabled_3", "rehab",
-    "retired_early", "retired_normal", "retired_deferred", "critical_illness",
-    "ltc_1", "ltc_2", "spouse_pension", "orphan_pension",
-    "waiver_active", "deferred_annuity", "unemployed_waiver", "terminal_care"
-  )
-  edges <- c(
-    "active -> dead", "active -> disabled_1", "active -> free_policy",
-    "active -> surrender", "active -> retired_early", "active -> retired_normal",
-    "active -> critical_illness", "active -> waiver_active", "active -> unemployed_waiver",
-    "waiver_active -> active", "waiver_active -> disabled_1", "waiver_active -> dead",
-    "unemployed_waiver -> active", "unemployed_waiver -> free_policy", "unemployed_waiver -> dead",
-    "free_policy -> dead", "free_policy -> surrender", "free_policy -> deferred_annuity",
-    "free_policy -> retired_normal", "deferred_annuity -> retired_normal", "deferred_annuity -> dead",
-    "disabled_1 -> active", "disabled_1 -> disabled_2", "disabled_1 -> rehab", "disabled_1 -> dead",
-    "disabled_2 -> disabled_3", "disabled_2 -> rehab", "disabled_2 -> dead",
-    "disabled_3 -> ltc_1", "disabled_3 -> dead",
-    "rehab -> active", "rehab -> disabled_2", "rehab -> dead",
-    "critical_illness -> disabled_2", "critical_illness -> terminal_care", "critical_illness -> dead",
-    "retired_early -> retired_normal", "retired_early -> ltc_1", "retired_early -> dead",
-    "retired_normal -> retired_deferred", "retired_normal -> ltc_1",
-    "retired_normal -> spouse_pension", "retired_normal -> dead",
-    "retired_deferred -> ltc_1", "retired_deferred -> dead",
-    "ltc_1 -> ltc_2", "ltc_1 -> dead", "ltc_2 -> terminal_care", "ltc_2 -> dead",
-    "terminal_care -> dead", "spouse_pension -> orphan_pension", "spouse_pension -> dead",
-    "orphan_pension -> dead"
-  )
-  ss <- state_space(states, edges)
-
-  # 481-knot Danish-FSA-style mortality improvement curve (approxfun closure)
-  t_knots <- seq(0, horizon, length.out = horizon * steps_per_unit + 1L)
-  mort_impr_vals <- exp(-0.012 * t_knots) * (1 + 0.03 * sin(0.25 * t_knots))
-  mort_impr_fn <- stats::approxfun(t_knots, mort_impr_vals, method = "linear", rule = 2)
-
-  # 600-knot attained-age disability onset curve (exceeds kMaxCompiled = 400 if expanded!)
-  age_knots <- seq(18, 110, length.out = 600L)
-  onset_vals <- 0.0005 + 0.018 / (1 + exp(-0.11 * (age_knots - 54)))
-  infl_vals <- exp(0.018 * t_knots)
-  infl_fn <- stats::approxfun(t_knots, infl_vals, method = "linear", rule = 2)
-
-  # Duration breaks for findInterval() in recovery & step-down payments
-  dur_breaks <- c(0, 0.25, 0.5, 1, 2, 3, 5, 10, 20, 40)
-
-  # Runtime tables passed in params
-  recovery_tbl <- 0.55 * exp(-0.45 * seq(0, horizon * steps_per_unit) / steps_per_unit) + 0.04
-  surrender_tbl <- 0.015 + 0.025 * exp(-0.18 * seq(0, 80))
-
-  # Profile data
-  idx <- seq_len(n_profiles)
-  df <- data.frame(
-    profile_idx = as.double(idx),
-    age = seq(28, 62, length.out = n_profiles),
-    salary = seq(320000, 950000, length.out = n_profiles),
-    risk_mult = seq(0.85, 1.35, length.out = n_profiles),
-    waiting_y = rep(c(0.25, 0.5, 1.0, 0.25), length.out = n_profiles),
-    cap_ratio = seq(0.55, 0.80, length.out = n_profiles),
-    bonus_tier = as.double(rep(c(1, 2, 3, 2), length.out = n_profiles))
-  )
-
-  # Exact (profile, duration) payment schedule matrix on solver midpoint grid:
-  # cell k has midpoint d = (k + 0.5) / steps_per_unit, indexed by floor(d * 12) + 1.
-  n_dur <- horizon * steps_per_unit + 1L
-  d_grid <- (seq_len(n_dur) - 0.5) / steps_per_unit
-  benefit_mat <- matrix(0, nrow = n_profiles, ncol = n_dur)
-  for (i in seq_len(n_profiles)) {
-    w <- df$waiting_y[i]
-    sal <- df$salary[i]
-    cap <- df$cap_ratio[i]
-    tier <- df$bonus_tier[i]
-    step_down <- ifelse(d_grid < 2, 1.0, ifelse(d_grid < 5, 0.88, 0.76))
-    tier_add <- 1 + 0.04 * tier * exp(-0.2 * d_grid)
-    benefit_mat[i, ] <- ifelse(d_grid >= w, sal * cap * step_down * tier_add, 0)
-  }
-
-  # Transitions mixing approxfun (481 knots), approx (600 knots), sm_interp, sm_lookup, findInterval
-  trans <- list(
-    "active -> dead" = function(t, age, risk_mult) {
-      risk_mult * 0.0003 * exp(0.085 * (age + t - 30)) * mort_impr_fn(t)
-    },
-    "active -> disabled_1" = function(t, age, risk_mult) {
-      risk_mult * stats::approx(age_knots, onset_vals, xout = age + t, rule = 2)$y
-    },
-    "active -> free_policy" = function(t, age, surrender_tbl) {
-      0.012 + 0.4 * sm_lookup(surrender_tbl, age + t - 20)
-    },
-    "active -> surrender" = function(t, age, surrender_tbl) {
-      sm_lookup(surrender_tbl, age + t - 20) * (1 + 0.05 * exp(-0.1 * t))
-    },
-    "active -> retired_early" = function(t, age) ifelse(age + t >= 60, 0.08, 0.0),
-    "active -> retired_normal" = function(t, age) ifelse(age + t >= 67, 0.45, 0.0),
-    "active -> critical_illness" = function(t, age) 0.0012 * exp(0.045 * (age + t - 30)),
-    "active -> waiver_active" = 0.006,
-    "active -> unemployed_waiver" = 0.010,
-    "waiver_active -> active" = function(d) 0.65 * exp(-0.5 * d) + 0.10,
-    "waiver_active -> disabled_1" = 0.025,
-    "waiver_active -> dead" = function(t, age) 0.0006 * exp(0.085 * (age + t - 30)),
-    "unemployed_waiver -> active" = 0.45,
-    "unemployed_waiver -> free_policy" = 0.08,
-    "unemployed_waiver -> dead" = function(t, age) 0.0005 * exp(0.085 * (age + t - 30)),
-    "free_policy -> dead" = function(t, age) 0.00035 * exp(0.085 * (age + t - 30)),
-    "free_policy -> surrender" = 0.02,
-    "free_policy -> deferred_annuity" = 0.03,
-    "free_policy -> retired_normal" = function(t, age) ifelse(age + t >= 67, 0.5, 0.0),
-    "deferred_annuity -> retired_normal" = function(t, age) ifelse(age + t >= 67, 0.6, 0.0),
-    "deferred_annuity -> dead" = function(t, age) 0.0004 * exp(0.085 * (age + t - 30)),
-    "disabled_1 -> active" = function(d, recovery_tbl) sm_interp(recovery_tbl, d * 12),
-    "disabled_1 -> disabled_2" = function(d) 0.12 + 0.04 * findInterval(d, dur_breaks),
-    "disabled_1 -> rehab" = 0.09,
-    "disabled_1 -> dead" = function(t, d, age) {
-      0.004 * exp(0.06 * (age + t - 30)) * (1 + 0.8 * exp(-0.8 * d))
-    },
-    "disabled_2 -> disabled_3" = 0.10,
-    "disabled_2 -> rehab" = 0.05,
-    "disabled_2 -> dead" = function(t, d, age) {
-      0.008 * exp(0.055 * (age + t - 30)) * (1 + 0.5 * exp(-0.5 * d))
-    },
-    "disabled_3 -> ltc_1" = 0.06,
-    "disabled_3 -> dead" = function(t, age) 0.015 * exp(0.05 * (age + t - 30)),
-    "rehab -> active" = 0.40,
-    "rehab -> disabled_2" = 0.12,
-    "rehab -> dead" = function(t, age) 0.002 * exp(0.07 * (age + t - 30)),
-    "critical_illness -> disabled_2" = 0.25,
-    "critical_illness -> terminal_care" = 0.08,
-    "critical_illness -> dead" = 0.09,
-    "retired_early -> retired_normal" = function(t, age) ifelse(age + t >= 67, 0.7, 0.0),
-    "retired_early -> ltc_1" = 0.015,
-    "retired_early -> dead" = function(t, age) 0.0005 * exp(0.085 * (age + t - 30)),
-    "retired_normal -> retired_deferred" = 0.01,
-    "retired_normal -> ltc_1" = 0.025,
-    "retired_normal -> spouse_pension" = 0.012,
-    "retired_normal -> dead" = function(t, age) 0.0005 * exp(0.085 * (age + t - 30)),
-    "retired_deferred -> ltc_1" = 0.03,
-    "retired_deferred -> dead" = function(t, age) 0.0006 * exp(0.085 * (age + t - 30)),
-    "ltc_1 -> ltc_2" = 0.14,
-    "ltc_1 -> dead" = 0.07,
-    "ltc_2 -> terminal_care" = 0.18,
-    "ltc_2 -> dead" = 0.16,
-    "terminal_care -> dead" = 0.85,
-    "spouse_pension -> orphan_pension" = 0.005,
-    "spouse_pension -> dead" = function(t, age) 0.0004 * exp(0.08 * (age + t - 30)),
-    "orphan_pension -> dead" = 0.02
-  )
-
-  model <- build_model(ss, transitions = trans)
-
-  # Payment Formulation A: direct 3-axis R expression (auto-staged by IR)
-  cf_direct <- cashflows(
-    ss,
-    disability_benefit = cf_state_rate(
-      disabled_1 = function(t, d, salary, waiting_y, cap_ratio, bonus_tier) {
-        step_down <- ifelse(d < 2, 1.0, ifelse(d < 5, 0.88, 0.76))
-        tier_add <- 1 + 0.04 * bonus_tier * exp(-0.2 * d)
-        base_pay <- ifelse(d >= waiting_y, salary * cap_ratio * step_down * tier_add, 0)
-        base_pay * infl_fn(t)
-      },
-      disabled_2 = function(t, d, salary, cap_ratio) {
-        0.9 * salary * cap_ratio * infl_fn(t) * (1 + 0.02 * findInterval(d, dur_breaks))
-      }
-    ),
-    premium = cf_state_rate(
-      active = function(t, age, salary) {
-        band <- findInterval(age + t, c(25, 35, 45, 55, 65))
-        -salary * (0.08 + 0.01 * band) * (1 + 0.005 * t)
-      }
-    ),
-    retirement = cf_state_rate(
-      retired_normal = function(t, d, salary) 0.55 * salary * infl_fn(t) * (1 + 0.01 * pmin(d, 15))
-    ),
-    death_lump = cf_transition_lump(
-      "active -> dead" = function(salary) 2.5 * salary,
-      "disabled_1 -> dead" = function(salary) 1.5 * salary
-    )
-  )
-
-  # Payment Formulation B: runtime (profile, duration) matrix lookup + native time factor
-  cf_table <- cashflows(
-    ss,
-    disability_benefit = cf_state_rate(
-      disabled_1 = function(t, d, profile_idx, benefit_mat) {
-        dur_idx <- floor(d * 12) + 1
-        benefit_mat[cbind(profile_idx, dur_idx)] * infl_fn(t)
-      },
-      disabled_2 = function(t, d, salary, cap_ratio) {
-        0.9 * salary * cap_ratio * infl_fn(t) * (1 + 0.02 * findInterval(d, dur_breaks))
-      }
-    ),
-    premium = cf_state_rate(
-      active = function(t, age, salary) {
-        band <- findInterval(age + t, c(25, 35, 45, 55, 65))
-        -salary * (0.08 + 0.01 * band) * (1 + 0.005 * t)
-      }
-    ),
-    retirement = cf_state_rate(
-      retired_normal = function(t, d, salary) 0.55 * salary * infl_fn(t) * (1 + 0.01 * pmin(d, 15))
-    ),
-    death_lump = cf_transition_lump(
-      "active -> dead" = function(salary) 2.5 * salary,
-      "disabled_1 -> dead" = function(salary) 1.5 * salary
-    )
-  )
-
-  params <- list(
-    recovery_tbl = recovery_tbl,
-    surrender_tbl = surrender_tbl,
-    benefit_mat = benefit_mat
-  )
-  views <- list(
-    yearly = view_raw(),
-    pv_low = view_pv(0.015),
-    pv_high = view_pv(0.04)
-  )
-  list(
-    ss = ss,
-    model = model,
-    cf_direct = cf_direct,
-    cf_table = cf_table,
-    data = df,
-    params = params,
-    views = views,
-    horizon = horizon,
-    steps_per_unit = steps_per_unit
-  )
-}
-
-max_stream_dev <- function(a, b) {
-  out <- numeric(length(a))
-  names(out) <- names(a)
-  for (nm in names(a)) {
-    out[[nm]] <- max(abs(a[[nm]] - b[[nm]]))
-  }
-  out
-}
-
 test_that("20-state 40y x 12/yr Danish-FSA model runs optimal fused/strict with exact direct vs table-lookup parity", {
   old <- options(
     smkov.kernel = "auto",
@@ -284,8 +49,8 @@ test_that("20-state 40y x 12/yr Danish-FSA model runs optimal fused/strict with 
   rep_table <- sm_report(res_table)
   expect_true(isTRUE(rep_direct$optimal))
   expect_true(isTRUE(rep_table$optimal))
-  expect_identical(attr(res_direct, "kernel"), "fused")
-  expect_identical(attr(res_table, "kernel"), "fused")
+  expect_identical(attr(res_direct, "kernel"), "compiled")
+  expect_identical(attr(res_table, "kernel"), "compiled")
   expect_true(all(rep_direct$table$tier == "A"))
   expect_true(all(rep_table$table$tier == "A"))
   expect_true(all(rep_table$table$code == ""))
@@ -460,7 +225,13 @@ test_that("sm_prepare() A -> B -> A reuse matches fresh plans and enforces shape
 })
 
 test_that("findInterval, approx, approxfun, and runtime table lookups handle boundary indices and edge cases", {
-  old <- options(smkov.kernel = "generic", smkov.device = "cpu", smkov.allow_fallback = FALSE)
+  old <- options(
+    smkov.kernel = "generic",
+    smkov.device = "cpu",
+    smkov.allow_fallback = FALSE,
+    smkov.auto_r = TRUE,
+    smkov.report = FALSE
+  )
   on.exit(options(old), add = TRUE)
 
   # Test all 8 flag combinations of findInterval via trace_eval + trace_function
@@ -584,4 +355,138 @@ test_that("20-state model with runtime tables and approxfun matches between CPU 
     scale <- max(abs(r_cpu$cashflows$yearly[[nm]]), 1)
     expect_lt(max(abs(r_cpu$cashflows$yearly[[nm]] - r_gpu$cashflows$yearly[[nm]])) / scale, 1e-11)
   }
+})
+
+test_that("IR table splitting handles exp overflow safely, shares hoisted ifelse tables, and lowers uniform approx", {
+  old <- options(
+    smkov.kernel = "generic",
+    smkov.device = "cpu",
+    smkov.allow_fallback = FALSE,
+    smkov.auto_r = TRUE,
+    smkov.report = TRUE
+  )
+  on.exit(options(old), add = TRUE)
+
+  # 1. Adversarial exp(u + v) where individual factors overflow double (~exp(1000)),
+  #    must retry unsplit compiled leaf cleanly without falling back to R.
+  ss_ov <- state_space(c("a", "b"), c("a -> b"))
+  m_ov <- build_model(ss_ov, transitions = list(
+    "a -> b" = function(t, age) 0.05 * exp((age + 1000) + (t - 1000) - 40)
+  ))
+  df_ov <- data.frame(age = c(35, 45, 55))
+  options(smkov.auto_r = FALSE)
+  ref_ov <- solve_model(m_ov, "a", horizon = 2, steps_per_unit = 6, data = df_ov, threads = 1)
+  options(smkov.auto_r = TRUE)
+  got_ov <- solve_model(m_ov, "a", horizon = 2, steps_per_unit = 6, data = df_ov, threads = 1)
+  expect_true(all(is.finite(got_ov$probability)))
+  expect_lt(max(abs(got_ov$probability - ref_ov$probability)), 1e-13)
+  expect_true(all(sm_report(got_ov)$table$tier == "A"))
+
+  # 2. Uniform-grid stats::approx() and stats::approxfun() lower to O(1) sm_interp
+  #    with exact parity across rule = 2, custom yleft/yright, and boundary values.
+  xs <- seq(20, 80, length.out = 61L)
+  ys <- 0.002 + 0.015 / (1 + exp(-0.12 * (xs - 55)))
+  af_r2 <- stats::approxfun(xs, ys, rule = 2)
+  af_custom <- stats::approxfun(xs, ys, yleft = 0.001, yright = 0.03)
+  ss_ap <- state_space(c("a", "b", "c"), c("a -> b", "a -> c", "b -> c"))
+  m_ap <- build_model(ss_ap, transitions = list(
+    "a -> b" = function(t, age) stats::approx(xs, ys, xout = age + t, rule = 2)$y,
+    "a -> c" = function(t, age) af_r2(age + t),
+    "b -> c" = function(t, age) af_custom(age + t)
+  ))
+  # Include below-range (15), exact knot (20, 80), interior, and above-range (85)
+  df_ap <- data.frame(age = c(15, 20, 42.3, 79.5, 85))
+  options(smkov.auto_r = FALSE)
+  ref_ap <- solve_model(m_ap, "a", horizon = 2, steps_per_unit = 6, data = df_ap, threads = 1)
+  options(smkov.auto_r = TRUE)
+  got_ap <- solve_model(m_ap, "a", horizon = 2, steps_per_unit = 6, data = df_ap, threads = 1)
+  expect_lt(max(abs(got_ap$probability - ref_ap$probability)), 1e-13)
+  expect_true(all(sm_report(got_ap)$table$tier == "A"))
+
+  # 3. Multiple ifelse(age + t >= 65, c, 0) transitions hoist positive constants and share one table
+  ss_sh <- state_space(c("a", "b", "c", "d"), c("a -> b", "a -> c", "b -> d", "c -> d"))
+  m_sh <- build_model(ss_sh, transitions = list(
+    "a -> b" = function(t, age) ifelse(age + t >= 65, 0.35, 0.0),
+    "a -> c" = function(t, age) ifelse(age + t >= 65, 0.50, 0.0),
+    "b -> d" = function(t, age) ifelse(age + t >= 65, 0.65, 0.0),
+    "c -> d" = function(t, age) 0.001 * exp(0.08 * (age + t - 30))
+  ))
+  df_sh <- data.frame(age = c(63, 64.5, 66))
+  options(smkov.auto_r = FALSE)
+  ref_sh <- solve_model(m_sh, "a", horizon = 3, steps_per_unit = 6, data = df_sh, threads = 1)
+  options(smkov.auto_r = TRUE)
+  got_sh <- solve_model(m_sh, "a", horizon = 3, steps_per_unit = 6, data = df_sh, threads = 1)
+  expect_lt(max(abs(got_sh$probability - ref_sh$probability)), 1e-13)
+  expect_true(all(sm_report(got_sh)$table$tier == "A"))
+})
+
+test_that("20-state model with B >= 32 exercises tiled GPU SoA 1D kernel across float64, mixed, and float32", {
+  if (!isTRUE(tryCatch(has_fp64_test_gpu(), error = function(e) FALSE))) {
+    skip("No OpenCL FP64 GPU device available")
+  }
+  old <- options(
+    smkov.kernel = "generic",
+    smkov.gpu_fallback = FALSE,
+    smkov.allow_fallback = FALSE,
+    smkov.gpu_precision = "float64"
+  )
+  on.exit(options(old), add = TRUE)
+
+  sc <- make_danish_fsa_20state(n_profiles = 64L, horizon = 3L, steps_per_unit = 12L)
+  dlim <- duration_limits(2, 2, 2)
+  r_cpu <- solve_model(
+    sc$model, "active",
+    horizon = 3, steps_per_unit = 12,
+    data = sc$data, params = sc$params,
+    cashflows = sc$cf_direct, views = list(pv = view_pv(0.02)),
+    duration_limits = dlim, record_interval = 1, threads = 1, device = "cpu"
+  )
+
+  # GPU float64 (tiled FP64 SoA + register-reduced 1D kernel)
+  options(smkov.gpu_precision = "float64")
+  r_g64 <- solve_model(
+    sc$model, "active",
+    horizon = 3, steps_per_unit = 12,
+    data = sc$data, params = sc$params,
+    cashflows = sc$cf_direct, views = list(pv = view_pv(0.02)),
+    duration_limits = dlim, record_interval = 1, threads = 1, device = "gpu"
+  )
+  expect_true(startsWith(attr(r_g64, "device"), "gpu"))
+  expect_lt(max(abs(r_cpu$probability - r_g64$probability)), 1e-12)
+  expect_lt(
+    max(abs(r_cpu$cashflows$pv - r_g64$cashflows$pv)) / max(1, max(abs(r_cpu$cashflows$pv))),
+    1e-12
+  )
+
+  # GPU mixed (FP32 survival/half-survival polynomial + FP64 state/PV accumulation)
+  options(smkov.gpu_precision = "mixed")
+  r_gmx <- solve_model(
+    sc$model, "active",
+    horizon = 3, steps_per_unit = 12,
+    data = sc$data, params = sc$params,
+    cashflows = sc$cf_direct, views = list(pv = view_pv(0.02)),
+    duration_limits = dlim, record_interval = 1, threads = 1, device = "gpu"
+  )
+  expect_true(startsWith(attr(r_gmx, "device"), "gpu"))
+  expect_lt(max(abs(r_cpu$probability - r_gmx$probability)), 1e-6)
+  expect_lt(
+    max(abs(r_cpu$cashflows$pv - r_gmx$cashflows$pv)) / max(1, max(abs(r_cpu$cashflows$pv))),
+    1e-6
+  )
+
+  # GPU float32 (direct FP32 tiled SoA pack)
+  options(smkov.gpu_precision = "float32")
+  r_g32 <- solve_model(
+    sc$model, "active",
+    horizon = 3, steps_per_unit = 12,
+    data = sc$data, params = sc$params,
+    cashflows = sc$cf_direct, views = list(pv = view_pv(0.02)),
+    duration_limits = dlim, record_interval = 1, threads = 1, device = "gpu"
+  )
+  expect_true(startsWith(attr(r_g32, "device"), "gpu"))
+  expect_lt(max(abs(r_cpu$probability - r_g32$probability)), 1e-4)
+  expect_lt(
+    max(abs(r_cpu$cashflows$pv - r_g32$cashflows$pv)) / max(1, max(abs(r_cpu$cashflows$pv))),
+    1e-4
+  )
 })

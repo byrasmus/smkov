@@ -256,7 +256,7 @@ def _freeze_rate(interpreter: Interpreter, output: int) -> tuple[Graph, int]:
         elif op == "leaf":
             remap[index] = frozen.leaf(leaf)
         else:
-            remap[index] = frozen.add(op, *(remap[arg] for arg in args))
+            remap[index] = frozen.add(op, *(remap[arg] for arg in args), value=value)
     return frozen, remap[output]
 
 

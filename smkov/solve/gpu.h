@@ -14,6 +14,20 @@
 namespace smkov {
 namespace gpu {
 
+inline const char* launch_mode_name(LaunchMode mode) {
+  switch (mode) {
+    case LaunchMode::Gpu1D:
+      return "gpu-1d";
+    case LaunchMode::Gpu2DCoop:
+      return "gpu-2d-coop";
+    case LaunchMode::GpuCohort:
+      return "gpu-cohort";
+    case LaunchMode::Cpu:
+    default:
+      return "cpu";
+  }
+}
+
 // Lets model::solve() choose between the CPU and a GPU, as `options` say. `report` is set by
 // each solve and must outlive `execution`. Compiled programs are kept in `program_directory`.
 inline void use_device(model::Execution& execution, SolveOptions options, SolveReport& report,
@@ -35,6 +49,17 @@ inline void use_device(model::Execution& execution, SolveOptions options, SolveR
       if (interrupt)
         interrupt();
     });
+  };
+  execution.sync_report = [&report](model::ExecutionReport& out) {
+    out.device = launch_mode_name(report.executed_mode);
+    out.device_name = report.device_name;
+    out.precision = precision_label(report.precision);
+    out.fallback_reason = report.fallback_reason;
+    out.chunks = report.chunks;
+    out.row_groups = report.row_groups;
+    if (report.executed_mode != LaunchMode::Cpu) {
+      out.kernel = "gpu";
+    }
   };
 }
 

@@ -133,7 +133,8 @@ struct SoaTableEntry {
 };
 
 struct PackedModelData {
-  std::vector<double> tables;       // packed read-only factor/coord/covariate/param tables
+  std::vector<double> tables;       // packed read-only factor/coord/covariate/param tables (FP64/Mixed)
+  std::vector<float> tables_f32;    // direct FP32 packed tables (avoids double alloc + downcast)
   std::vector<int> ints;            // packed per-individual event indices (at least 1 int)
   std::vector<std::uint64_t> meta;  // runtime offsets and strides indexed via meta[IDX]
   std::map<const double*, std::size_t> table_offset;
@@ -187,6 +188,7 @@ struct GeneratedKernel {
   int n_cohort_term_slots = 0;
   bool supports_2d = false;
   bool supports_cohort = false;
+  int row_groups = 0;
   PackedModelData packed;
 };
 

@@ -1,8 +1,12 @@
 # Solving
 
-[`smkov.solve()`][smkov.solve] is a drop-in for `jact.solve()`: the same arguments, the same
-result, computed by the native engine. The guides
-[Getting started](../articles/getting-started.md) and [Performance](../articles/performance.md)
-show it in use.
+[`smkov.solve()`][smkov.solve] accepts the model, initial conditions, and outputs of
+`jact.solve()` and returns the same result type. It also accepts per-person horizons.
+See [Getting started](../articles/getting-started.md) and
+[Performance](../articles/performance.md) for worked examples.
 
 ::: smkov.solve
+
+::: smkov.devices
+
+::: smkov.Device

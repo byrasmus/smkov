@@ -171,7 +171,7 @@ test_that("fused point, row and scalar paths preserve individual horizons", {
       list(smkov.fused_outline = path == "scalar"),
       run_mixed_horizons(fixture, rows, 1, 9L, 2L, "cpu", probability = prob)
     )
-    expect_identical(attr(result, "kernel"), "fused", info = path)
+    expect_identical(attr(result, "kernel"), "compiled", info = path)
     expect_true(n_fused() > before, info = path)
     if (smkov:::.sm_simd_available()) {
       modules <- sm_env()$fused$values

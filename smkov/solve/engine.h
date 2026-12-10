@@ -36,6 +36,7 @@ struct Solution {
   std::unique_ptr<batch::Batch> batch;
   runtime::RowGroupStore row_groups;  // before the solver, which reads it
   std::unique_ptr<Solver> solver;
+  ExecutionReport report;
 };
 
 // The IR graph behind each compiled row, by its function and parameter pointers.
@@ -50,6 +51,8 @@ inline void register_rows(const std::vector<RowFunction>& rows, gpu::IrRegistry&
     binding.par_off = row.par_offsets;
     binding.par_len_map = row.par_lengths;
     binding.par_len = row.par_len;
+    binding.stage = row.stage;
+    binding.par_head_base = row.par_head_base;
     functions.register_fn(row.fn, std::move(binding), row.par);
   }
 }
@@ -89,7 +92,7 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
     m.states[e.source].exit_target.push_back(e.target);
   for (std::size_t t = 0; t < p.cf.tasks.size(); ++t) {
     const Task& tk = p.cf.tasks[t];
-    const bool event = tk.kind == SCHEDULED_EVENT || tk.kind == DURATION_EVENT;
+    const bool event = is_event(tk.kind);
     m.tasks.push_back({tk.kind, tk.state, tk.exit, event ? static_cast<int>(t) : -1});
   }
   for (const Attachment& a : p.cf.atts)
@@ -144,12 +147,15 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
   }
   batch::Options o;
   o.whole = true;
-  o.slots = execution.threads;
+  o.slots = std::max(1, std::min(std::max(1, execution.threads), B));
   if (output >= 0) {
     o.rec_mask = plan::record_mask(output, grid.probability.set);
     o.need_density = plan::needs_density(output);
   }
   ModelSpec spec = b.assemble(state_answers, task_answers, o);
+  const int effective_threads = (B == 1 && spec.N < 2 * threading::kMinStepsPerWorker)
+                                    ? 1
+                                    : std::max(1, execution.threads);
   if (!rows.empty()) {
     gpu::IrRegistry functions;
     register_rows(rows, functions);
@@ -157,16 +163,25 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
   }
   spec.stop_step = stop_steps;
   s.solver = std::make_unique<Solver>(spec);
+  s.report.device = "cpu";
+  s.report.device_name = "CPU (" + std::to_string(effective_threads) + " threads)";
+  s.report.precision = "float64";
+  s.report.row_groups = static_cast<int>(s.solver->groups.size());
   const auto run_cpu = [&](int threads) {
-    const KernelEntry* resolved = execution.kernel;
+    const KernelEntry* resolved = nullptr;
     KernelEntry provided{};
-    if (resolved == nullptr && execution.kernel_provider && s.solver->io.structure != nullptr) {
-      if (const KernelEntry* found = execution.kernel_provider(s.solver->io.structure)) {
-        provided = *found;
-        provided.group = execution.group;
-        resolved = &provided;
+    if (execution.kernel_mode == KernelMode::Auto) {
+      resolved = execution.kernel;
+      if (resolved == nullptr && execution.kernel_provider && s.solver->io.structure != nullptr) {
+        if (const KernelEntry* found = execution.kernel_provider(s.solver->io.structure)) {
+          provided = *found;
+          provided.group = execution.group;
+          resolved = &provided;
+        }
       }
     }
+    s.report.kernel = resolved != nullptr ? "compiled" : "generic";
+    s.report.device_name = "CPU (" + std::to_string(threads) + " threads)";
     const auto solve = [&](int used) {
       return solve_whole(*s.solver, used, resolved, [&execution] {
         if (execution.interrupt)
@@ -184,8 +199,11 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
   };
   if (execution.device) {
     execution.device(*s.solver, rows, run_cpu);
+    if (execution.sync_report) {
+      execution.sync_report(s.report);
+    }
   } else {
-    run_cpu(execution.threads);
+    run_cpu(effective_threads);
   }
   return s;
 }
@@ -257,7 +275,8 @@ inline void check_weight(const Function& weight, const std::string& name) {
   }
 }
 
-inline void check_initial(const std::vector<InitialState>& initial, int individuals) {
+inline void check_initial(const std::vector<InitialState>& initial, int individuals,
+                          bool unit_mass) {
   for (const InitialState& start : initial) {
     for (const auto* values : {&start.mass, &start.duration}) {
       if ((values->size() != 1 && values->size() != static_cast<std::size_t>(individuals)) ||
@@ -270,6 +289,8 @@ inline void check_initial(const std::vector<InitialState>& initial, int individu
       }
     }
   }
+  if (!unit_mass)
+    return;
   for (int i = 0; i < individuals; ++i) {
     double total = 0;
     for (const InitialState& start : initial)
@@ -293,7 +314,7 @@ inline void describe_cashflows(Description& description, const Cashflows& cashfl
            component.name.c_str());
     }
     NamedComponent named{component.name, component.kind, {}};
-    const bool event = component.kind == SCHEDULED_EVENT || component.kind == DURATION_EVENT;
+    const bool event = is_event(component.kind);
     for (const CashflowPayment& payment : component.payments) {
       NamedPayment p{payment.where, -1, false, ""};
       if (!payment.shared_core.empty()) {
@@ -324,6 +345,7 @@ inline Result collect(Solution& solved, const Description& d, const SolveRequest
                       const plan::Grid& grid, int threads) {
   Solver& s = *solved.solver;
   Result result;
+  result.report = std::move(solved.report);
   const int intervals = plan::recording_intervals(grid.N, grid.record_every);
   // Probabilities after a horizon are NaN, and so are those of an unfinished interval.
   const bool complete = !s.has_stop_step && grid.N % grid.record_every == 0;

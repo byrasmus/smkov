@@ -839,17 +839,24 @@ SM_INLINE double sm_interp(const double* table, double x, int n) {
   return table[i] + (x - i) * (table[i + 1] - table[i]);
 }
 
-// Binary-search interval index matching R's base::findInterval(x, vec,
-// rightmost.closed = flags & 1, all.inside = flags & 2, left.open = flags & 4).
-// Returns NaN for NaN input and 0 for an empty table.
+enum IntervalFlag : int {
+  kIntervalClosedEnd = 1,
+  kIntervalInside = 2,
+  kIntervalLowerBound = 4,
+  kIntervalNanLast = 8,
+  kIntervalFlagMask = kIntervalClosedEnd | kIntervalInside | kIntervalLowerBound | kIntervalNanLast
+};
+
+// Binary-search interval index with optional endpoint conventions. NaN propagates
+// unless the caller uses total ordering and puts it after every finite entry.
 SM_INLINE double sm_find_interval(const double* vec, double x, int n, int flags) {
   if (x != x)
-    return x;
+    return (flags & kIntervalNanLast) ? static_cast<double>(n > 0 ? n : 0) : x;
   if (n <= 0)
     return 0.0;
-  const bool rightmost_closed = (flags & 1) != 0;
-  const bool all_inside = (flags & 2) != 0;
-  const bool left_open = (flags & 4) != 0;
+  const bool rightmost_closed = (flags & kIntervalClosedEnd) != 0;
+  const bool all_inside = (flags & kIntervalInside) != 0;
+  const bool left_open = (flags & kIntervalLowerBound) != 0;
   int lo = 0;
   int hi = n;
   if (!left_open) {

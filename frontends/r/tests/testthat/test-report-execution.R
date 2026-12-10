@@ -170,13 +170,13 @@ test_that("optimal needs the compiled kernel", {
     "no toolchain"
   )
   local_test_cache()
-  fused <- withr::with_options(
-    list(smkov.kernel = "fused"),
+  fused <- with_compiled(
     sm_report(solve_model(m, "alive", 3, 4, data = report_data))
   )
-  expect_identical(fused$kernel, "fused")
+  expect_identical(fused$kernel, "compiled")
   expect_true(fused$optimal)
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "fused")
+  local_compiled()
+  withr::local_options(smkov.hints = TRUE)
   expect_message(solve_model(m, "alive", 3, 4, data = report_data), NA)
 })
 
@@ -195,9 +195,9 @@ test_that("results show the kernel and strict mode requires the fused path", {
     "no toolchain"
   )
   local_test_cache()
-  withr::local_options(smkov.kernel = "fused")
+  local_compiled()
   result <- run()
-  expect_output(print(result), "kernel: fused", fixed = TRUE)
+  expect_output(print(result), "kernel: compiled", fixed = TRUE)
   expect_true(sm_report(result)$optimal)
 })
 

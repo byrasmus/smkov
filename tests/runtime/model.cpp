@@ -21,6 +21,80 @@ void check(bool ok, const char* message) {
     throw std::runtime_error(message);
 }
 
+void check_weighted_portfolio() {
+  const model::Transition death{"alive", "dead"};
+  const double rates[] = {0.1, 0.1, 0.1, 0.2, 0.1, 0.1, 0.1, 0.1};
+  const double offsets[] = {0, 0, 0, 0, 0, 0, 0.03, 0};
+  smkov::ir::Graph graph;
+  const int rate = graph.add("leaf", {}, 0, "rate");
+  const int offset = graph.add("leaf", {}, 0, "offset");
+  const int out = graph.add("+", {rate, offset});
+  const auto intensity =
+      model::Function::from_ir(std::move(graph), out, {"rate", "offset"}, {rates, offsets}, 8);
+  const model::Model model({"alive", "dead"}, {death}, {{death, intensity}});
+  model::SolveRequest request;
+  request.individuals = 8;
+  request.grid.steps_per_unit = request.grid.record_every = 4;
+  request.grid.probability = {true, 0.5};
+  request.horizons = {2.5, 2.5, 1, 2.5, 2.5, 2.5, 2.5, 2.5};
+  request.initial = {{"alive", {1}, {0, 0, 0, 0, 0, 0.25, 0, 0}}};
+  request.outputs = {model::ProbabilityOutput{"probability", smkov::plan::OUTPUT_FULL},
+                     model::CashflowOutput{"stream", model::VIEW_TOTAL, {}, false},
+                     model::CashflowOutput{"total", model::VIEW_TOTAL, {}, true}};
+  model::CashflowPayment payment;
+  payment.where = std::string("alive");
+  payment.amount = 10.0;
+  payment.event = {0.5, 0.5, 0.5, 0.5, 0.25, 0.5, 0.5, 0.5};
+  const model::Cashflows cashflows{{{"bonus", model::SCHEDULED_EVENT, {payment}}}, {}};
+  const std::vector<double> weights{1, 2, 3, 0, 5, 6, 7, 8};
+  const auto expected = model::solve(model, request, cashflows, model::Execution(1));
+  model::Execution execution(1);
+  execution.batch_size = 2;
+  int solved = 0;
+  execution.device = [&](auto& solver, const auto&, const auto& cpu) {
+    solved += solver.B;
+    cpu(1);
+  };
+  request.aggregation = model::Aggregation{weights};
+  const auto totals = model::solve(model, request, cashflows, execution);
+  check(totals.aggregation && totals.aggregation->groups == 6 && solved == 6,
+        "solver projects only equivalent rows, respecting both data columns, horizons, events and "
+        "durations");
+  for (std::size_t oi = 0; oi < totals.outputs.size(); ++oi) {
+    for (std::size_t ai = 0; ai < totals.outputs[oi].arrays.size(); ++ai) {
+      const auto& sum = totals.outputs[oi].arrays[ai];
+      const auto& per_person = expected.outputs[oi].arrays[ai];
+      const int width = sum.dimensions.size() == 1 ? 1 : sum.dimensions[0];
+      for (std::size_t i = 0; i < sum.values.size(); ++i) {
+        double want = 0;
+        for (int person = 0; person < request.individuals; ++person) {
+          const std::size_t idx = (i / width * request.individuals + person) * width + i % width;
+          const double value = per_person.values[idx];
+          if (!std::isnan(value))
+            want += weights[person] * value;
+        }
+        if (sum.name == "tail_duration")
+          want = 0.5;
+        check(std::fabs(sum.values[i] - want) < 1e-12, "weighted output agrees elementwise");
+      }
+    }
+  }
+  request.aggregation.reset();
+  request.individuals = 9;
+  request.initial = {{"alive"}};
+  request.horizons.clear();
+  request.outputs = {model::ProbabilityOutput{}};
+  request.grid.horizon = 1;
+  bool short_column_rejected = false;
+  try {
+    (void)model::solve(model, request, {}, execution);
+  } catch (const smkov::error& error) {
+    short_column_rejected = std::string(error.what()).find("Bound covariates") != std::string::npos;
+  }
+  check(short_column_rejected,
+        "a batched solve rejects shorter bound columns before selecting rows");
+}
+
 // Probability by duration: two recording times, one individual, one state and
 // three cells. The point mass starting at 0 sits on a cell and is added to it;
 // the one starting at 0.75 sits between cells and has its own row.
@@ -348,6 +422,7 @@ int main() {
   check(frame_refused(keyed), "table column key name");
 
   check_probability_frame();
+  check_weighted_portfolio();
   check_view_frame_selection();
 
   // Verify IR (JIT + axis splitting, bytecode + inseparable native) and

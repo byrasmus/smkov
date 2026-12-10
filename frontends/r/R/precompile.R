@@ -84,7 +84,7 @@ sm_precompile <- function(path, code) {
       "sm_precompile(): the solves in `code` compiled nothing, so there is nothing to ",
       "precompile. Only models with compiled code (sm_cpp(), sm_r(), R functions of more than ",
       "one kind of input) and solves over the whole horizon with options(smkov.kernel = ",
-      "\"fused\"), the default, compile something."
+      "\"auto\"), the default, compile something."
     )
   }
   files <- precompile_write(pkg, rec)
@@ -499,14 +499,15 @@ precompile_makevars <- function(src) {
     character()
   }
   why <- "# flags of smkov's run-time modules (see smkov::sm_precompile())"
+  base_flags <- cpp_base_flags()
   c(
-    one(file.path(src, "Makevars"), .cpp_base_flags, why),
+    one(file.path(src, "Makevars"), base_flags, why),
     one(
       file.path(src, "Makevars.win"),
-      paste(.cpp_base_flags, "$(SM_WIN_AVX2)"),
+      paste(base_flags, "$(SM_WIN_AVX2)"),
       paste(why, "and AVX2 copies chosen at run time"),
       extra = .win_avx2_lines,
-      need = paste(.cpp_base_flags, "-DSMKOV_WIN_AVX2")
+      need = paste(base_flags, "-DSMKOV_WIN_AVX2")
     )
   )
 }

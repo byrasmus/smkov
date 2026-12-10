@@ -56,8 +56,25 @@ VIEWS = {
 }
 
 
+def test_devices_lists_the_host_and_opencl_gpu_capabilities():
+    cpu, *gpus = smkov.devices()
+    assert cpu.index is None
+    assert cpu.name.startswith("CPU (")
+    assert cpu.compute_units > 0
+    assert cpu.supports_float64 and cpu.supports_float32
+    assert cpu.memory_bytes is None
+    assert cpu.float64_reason == cpu.float32_reason == ""
+    assert len({gpu.index for gpu in gpus}) == len(gpus)
+    for gpu in gpus:
+        assert gpu.index is not None and gpu.index >= 0
+        assert gpu.name
+        assert gpu.memory_bytes is not None and gpu.memory_bytes >= 0
+        assert gpu.supports_float64 == (gpu.float64_reason == "")
+        assert gpu.supports_float32 == (gpu.float32_reason == "")
+
+
 def solve(device, model, age=AGE, **options):
-    options = {"cashflows": CASHFLOWS, "cashflow_views": VIEWS, **options}
+    options = {"cashflows": CASHFLOWS, "cashflow_views": VIEWS, "gpu_fallback": False, **options}
     return smkov.solve(
         model, "healthy", 10, 12, record_every=12, engine="smkov", device=device, age=age, **options
     )
@@ -89,11 +106,30 @@ def test_gpu_gives_the_numbers_of_the_cpu(gpu, same_result, options):
     same_result(solve("gpu", model, **options), solve("cpu", model, **options))
 
 
+def test_cpu_lookup_with_shared_attained_age_matches_jact():
+    model = make_model()
+    options = dict(age=AGE, record_every=12)
+    expected = jact.solve(model, "healthy", 10, 12, **options).probability
+    for threads in (1, 4, 1, 4):
+        actual = smkov.solve(
+            model,
+            "healthy",
+            10,
+            12,
+            engine="smkov",
+            device="cpu",
+            kernel="generic",
+            threads=threads,
+            **options,
+        ).probability
+        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
 def test_a_field_of_rates_and_payments_gives_the_numbers_of_the_cpu(
     gpu, shared_field, field_payment, same_result
 ):
     same_result(
-        shared_field(smkov.solve, field_payment, device="gpu"),
+        shared_field(smkov.solve, field_payment, device="gpu", gpu_fallback=False),
         shared_field(smkov.solve, field_payment, device="cpu"),
     )
 
@@ -103,6 +139,29 @@ def test_gpu_solves_under_jit(gpu, same_result):
     run = jax.jit(lambda age: solve("gpu", model, age))
     for shift in (0.0, 5.0):
         same_result(run(jnp.asarray(AGE + shift)), solve("cpu", model, AGE + shift))
+
+
+@pytest.mark.parametrize("aggregate", [False, True])
+def test_gpu_solves_each_person_to_their_own_horizon(gpu, same_result, aggregate):
+    model = make_model()
+    options = dict(
+        horizon=[2.5, 1.0, 0.25],
+        steps_per_unit=4,
+        record_every=4,
+        age=AGE[:3],
+        cashflows=CASHFLOWS,
+        cashflow_views=VIEWS,
+        probability=prob.Full(),
+        probability_duration_limit=0.5,
+        kernel="generic",
+        threads=1,
+        aggregate=aggregate,
+        portfolio_weights=[2, 1, 3] if aggregate else None,
+    )
+    same_result(
+        smkov.solve(model, "healthy", device="gpu", gpu_fallback=False, **options),
+        smkov.solve(model, "healthy", device="cpu", **options),
+    )
 
 
 def test_solves_at_the_same_time_keep_their_own_functions(gpu, same_result):
@@ -124,8 +183,60 @@ def test_a_large_solve_chooses_a_device(same_result):
 def test_the_device_is_checked():
     with pytest.raises(ValueError, match="device must be"):
         solve("tpu", make_model())
-    with pytest.raises(ValueError, match="kernel='compiled'"):
+    with pytest.raises(ValueError, match="kernel must be 'auto' or 'generic'"):
         solve("gpu", make_model(), kernel="compiled")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"gpu_device": -1},
+        {"gpu_device": 2**31},
+        {"gpu_device": np.nan},
+        {"gpu_precision": "float16"},
+        {"gpu_max_chunk": np.inf},
+        {"gpu_max_chunk": [2]},
+        {"gpu_fallback": None},
+    ],
+)
+def test_gpu_options_are_checked(options):
+    with pytest.raises(ValueError, match=next(iter(options))):
+        solve("cpu", make_model(), **options)
+
+
+def test_unavailable_gpu_is_reported_or_raises(same_result):
+    model = make_model()
+    options = {"gpu_device": 2**31 - 1}
+    with pytest.warns(RuntimeWarning, match="GPU did not finish"):
+        fallback = solve("gpu:1d", model, gpu_fallback=True, **options)
+    same_result(fallback, solve("cpu", model))
+    with pytest.raises(ValueError, match="GPU execution unavailable"):
+        solve("gpu:1d", model, **options)
+
+
+@pytest.mark.parametrize("layout", ["gpu:1d", "gpu:2d", "gpu:cohort"])
+def test_opencl_layouts_use_the_selected_device_and_chunk_limit(gpu, same_result, layout):
+    model = make_model()
+    device = next(
+        device for device in smkov.devices() if device.index is not None and device.supports_float64
+    )
+    age = AGE[:5]
+    same_result(
+        solve(layout, model, age, gpu_device=device.index, gpu_max_chunk=2, kernel="generic"),
+        solve("cpu", model, age, kernel="generic"),
+    )
+
+
+@pytest.mark.parametrize("precision", ["mixed", "float32"])
+def test_gpu_precision_against_closed_form(gpu, precision):
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    model = space.build(transitions={("alive", "dead"): lambda t, d: 0.1})
+    result = smkov.solve(
+        model, "alive", 2, 4, device="gpu:1d", gpu_precision=precision, gpu_fallback=False
+    )
+    hazard = 0.1 * np.arange(9) / 4
+    expected = np.stack((np.exp(-hazard), -np.expm1(-hazard)), axis=1)
+    np.testing.assert_allclose(result.probability[:, 0], expected, rtol=3e-6, atol=1e-8)
 
 
 def test_a_model_for_jact_does_not_run_on_a_gpu():

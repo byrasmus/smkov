@@ -218,7 +218,14 @@ report_kernel_failure <- function(message, detail) {
 
 # The record a result carries (attr "report"): no functions' values, only the
 # functions themselves for the classification later.
-report_finish <- function(r, kernel, layout = NULL, device = "cpu", device_name = NULL) {
+report_finish <- function(
+  r,
+  kernel,
+  layout = NULL,
+  device = "cpu",
+  device_name = NULL,
+  row_groups = 0L
+) {
   if (is.null(r)) {
     return(NULL)
   }
@@ -236,6 +243,7 @@ report_finish <- function(r, kernel, layout = NULL, device = "cpu", device_name 
       kernel_layout = layout,
       device = device %||% "cpu",
       device_name = device_name,
+      row_groups = as.integer(row_groups %||% 0L),
       leaves = leaves,
       kernel_reason = r$kernel_reason,
       gpu_fallback_reason = r$gpu_fallback_reason,
@@ -277,14 +285,16 @@ report_finish <- function(r, kernel, layout = NULL, device = "cpu", device_name 
 #' path and does not measure speed or prove that every operation is necessary.
 #'
 #' @param x A result of [solve_model()].
-#' @return An object of class `sm_report`: a list with `kernel` (`"fused"`,
+#' @return An object of class `sm_report`: a list with `kernel` (`"compiled"`,
 #'   `"generic"` or `"mixed"` if batches used both), `kernel_layout` (for a
 #'   fused kernel, `"inlined"`, or `"separate"` for a model with more than 32
 #'   states, whose kernel compiles each state's code as a function of its own
 #'   so that compile time grows about linearly with the model; `NULL` for the
 #'   generic kernel), `device` (`"cpu"`, `"gpu-1d"`, `"gpu-2d-coop"`,
 #'   `"gpu-cohort"`, or `"mixed"`), `device_name` (human-readable device
-#'   description), `optimal` (`TRUE` when
+#'   description), `row_groups` (how many groups of compiled rows that share a
+#'   subexpression of time, duration and individual the solver evaluated
+#'   together; 0 when there were none), `optimal` (`TRUE` when
 #'   every batch used the fused kernel and the report found no per-step R
 #'   functions or tracing limitations), and
 #'   `table`, a data frame with one row per function: `leaf`, `tier`, `axes`,
@@ -379,6 +389,7 @@ sm_report <- function(x) {
       kernel_layout = rec$kernel_layout,
       device = rec$device %||% "cpu",
       device_name = rec$device_name,
+      row_groups = as.integer(rec$row_groups %||% 0L),
       optimal = classification$optimal,
       table = table,
       kernel_reason = rec$kernel_reason,
@@ -390,7 +401,7 @@ sm_report <- function(x) {
 }
 
 report_classification <- function(kernel, table) {
-  .sm_report_classify(identical(kernel, "fused"), table$tier == "D" | nzchar(table$code))
+  .sm_report_classify(identical(kernel, "compiled"), table$tier == "D" | nzchar(table$code))
 }
 
 report_require_optimal <- function(x) {
@@ -429,12 +440,17 @@ print.sm_report <- function(x, ...) {
     " (each state compiled separately)"
   }
   dev <- x$device_name %||% x$device %||% "cpu"
+  rg <- as.integer(x$row_groups %||% 0L)
+  rg_txt <- if (rg > 0L) {
+    paste0(" | row groups: ", rg)
+  }
   cat(
     "Kernel: ",
     x$kernel,
     layout,
     " | device: ",
     dev,
+    rg_txt,
     if (isTRUE(x$optimal)) {
       " | optimal"
     } else {

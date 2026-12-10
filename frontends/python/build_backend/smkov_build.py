@@ -34,7 +34,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 REPOSITORY = PROJECT.parents[1]
 PACKAGE = PROJECT / "src" / "smkov"
 SKILL = Path("agents/smkov-python/SKILL.md")
-SOURCES = ("module.cpp", "solve.cpp", "kernels.cpp", "glm.cpp", "xgboost.cpp")
+SOURCES = ("module.cpp", "solve.cpp", "kernels.cpp", "glm.cpp", "xgboost.cpp", "frame.cpp")
 INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', re.MULTILINE)
 LIMITED_API = "0x030C0000"
 EXTENSION = "_core.pyd" if sys.platform == "win32" else "_core.abi3.so"
@@ -103,6 +103,52 @@ def _kernel_headers() -> dict[str, Path]:
     return found
 
 
+_BASE_SIMD_FLAGS = (
+    "-ftree-vectorize",
+    "-fopenmp-simd",
+    "-fno-math-errno",
+    "-fno-trapping-math",
+    "-ffp-contract=fast",
+)
+
+
+def _probe_simd_flags(compiler: list[str], environment: dict[str, str]) -> list[str]:
+    """Probe IEEE-754-safe SIMD vectorization flags supported by `compiler` (no -fopenmp)."""
+    with tempfile.TemporaryDirectory() as work:
+        probe_src = Path(work) / "probe.cpp"
+        probe_obj = Path(work) / "probe.o"
+        probe_src.write_text("int smkov_probe() { return 0; }\n", encoding="utf-8")
+
+        def accepts(flags: list[str]) -> bool:
+            res = subprocess.run(
+                [
+                    *compiler,
+                    "-std=c++17",
+                    "-O2",
+                    *flags,
+                    "-c",
+                    str(probe_src),
+                    "-o",
+                    str(probe_obj),
+                ],
+                capture_output=True,
+                env=environment,
+            )
+            return res.returncode == 0
+
+        if accepts(list(_BASE_SIMD_FLAGS)):
+            return [*_BASE_SIMD_FLAGS, "-DSMKOV_OPENMP_SIMD"]
+        kept: list[str] = []
+        for flag in _BASE_SIMD_FLAGS:
+            if accepts([flag]):
+                kept.append(flag)
+            elif flag == "-ftree-vectorize" and accepts(["-fvectorize"]):
+                kept.append("-fvectorize")
+        if "-fopenmp-simd" in kept:
+            kept.append("-DSMKOV_OPENMP_SIMD")
+        return kept
+
+
 def _platform_flags(compiler: list[str]) -> tuple[list[str], list[str]]:
     """Compiler and linker options of this platform."""
     if sys.platform == "win32":
@@ -153,6 +199,7 @@ def compile_extension(directory: Path, record_compiler: bool = True) -> Path:
         environment["PATH"] = os.pathsep.join(
             (str(Path(compiler_path).parent), environment.get("PATH", os.defpath))
         )
+    simd_flags = _probe_simd_flags(compiler, environment)
     includes = [
         f"-I{path}" for path in (*_include_directories(), Path(sysconfig.get_path("include")))
     ]
@@ -164,6 +211,7 @@ def compile_extension(directory: Path, record_compiler: bool = True) -> Path:
         f"-DPy_LIMITED_API={LIMITED_API}",
         _build_compiler_define(compiler, record_compiler),
         *compile_flags,
+        *simd_flags,
         *includes,
         *shlex.split(os.environ.get("CXXFLAGS", "")),
     ]

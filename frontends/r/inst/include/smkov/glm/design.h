@@ -586,8 +586,9 @@ SM_INLINE std::size_t first_nonfinite(const double* values, std::size_t size) {
   return first_invalid_value(values, size, [](double value) { return std::isfinite(value); });
 }
 
-inline void validate_glm_offset(const double* offset, std::size_t size, int threads = 1) {
-  if (offset == nullptr) {
+inline void validate_glm_vector(const double* values, std::size_t size, const char* name,
+                                int threads) {
+  if (values == nullptr) {
     return;
   }
   const int team =
@@ -596,7 +597,7 @@ inline void validate_glm_offset(const double* offset, std::size_t size, int thre
   // runs a team of one in the calling thread.
   std::vector<std::size_t> t_bad(static_cast<std::size_t>(team), size);
   smkov::threading::for_static(team, size, [&](int tid, std::size_t beg, std::size_t end) {
-    const std::size_t rel = first_nonfinite(offset + beg, end - beg);
+    const std::size_t rel = first_nonfinite(values + beg, end - beg);
     if (rel != (end - beg)) {
       t_bad[static_cast<std::size_t>(tid)] = beg + rel;
     }
@@ -606,7 +607,7 @@ inline void validate_glm_offset(const double* offset, std::size_t size, int thre
     best = std::min(best, b);
   }
   if (best != size) {
-    fail("`offset` must be finite at observation %.0f.", static_cast<double>(best + 1));
+    fail("`%s` must be finite at observation %.0f.", name, static_cast<double>(best + 1));
   }
 }
 

@@ -268,6 +268,11 @@ assemble_result <- function(plan, parts, id, allow_post_horizon_na = FALSE) {
   } else {
     unique(vapply(parts, `[[`, "", "device_name"))
   }
+  row_groups <- if (length(parts) == 1L) {
+    as.integer(parts[[1L]]$row_groups %||% 0L)
+  } else {
+    max(vapply(parts, function(p) as.integer(p$row_groups %||% 0L), 0L))
+  }
   structure(
     list(states = plan$states, times = times, probability = prob, cashflows = cf_out),
     class = "sm_result",
@@ -286,6 +291,7 @@ assemble_result <- function(plan, parts, id, allow_post_horizon_na = FALSE) {
     } else {
       "mixed"
     },
+    row_groups = row_groups,
     individuals = plan$n
   )
 }

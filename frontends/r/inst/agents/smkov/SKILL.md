@@ -147,7 +147,7 @@ that your formula is written in the fastest mathematical form.
    - Check element-wise max deviation per cashflow stream and per profile
      (including first/last valid table indices and boundary durations), not only
      a global `all.equal()`. Confirm `sm_report(res)$optimal` and
-     `attr(res, "kernel") == "fused"` with zero fallback.
+     `attr(res, "kernel") == "compiled"` with zero fallback.
    - Run paired, interleaved A/B timings on identical profiles, grid, and
      outputs. Report input/table preparation, cold and cached `sm_prepare()`,
      first `solve_model()`, warm `solve_model()` median and spread (IQR), and
@@ -166,10 +166,14 @@ that your formula is written in the fastest mathematical form.
   `options(smkov.gpu_fallback = FALSE)` when comparing backends and verify
   the actual device in `fit$used_gpu` or `attr(res, "device")`. Compare
   numerical values before drawing speed conclusions. Time first and warm
-  calls separately.
+  calls separately. Supply a fixed negative-binomial theta for GPU fitting.
+- Check that `start` follows coefficient order and that `etastart` and
+  `mustart` are finite and aligned with the observations. To inspect the final
+  working quantities, fit with `keep_fitted = TRUE`.
 - Avoid solving once per person, discount basis, or report. Use
   `aggregate = TRUE` with optional `weights` when you need exact portfolio
-  totals and inputs repeat. Use `sm_prepare()` to reuse a fixed plan with
+  totals and inputs repeat. The `portfolio.R` example accepts `--aggregate` for
+  the shared weighted portfolio. Use `sm_prepare()` to reuse a fixed plan with
   fresh data or parameters. Use `duration_limits()` only when a verified
   approximation is acceptable.
 - Supported R expressions compile in process (`sm_r()` requires translation at
@@ -191,7 +195,6 @@ When working outside the repository, these paths are relative to
 | Question | Read |
 |---|---|
 | Overview, installation, and refreshing the skill | `README.md`, `frontends/r/README.md` |
-| JAX models and GLMs in Python | `frontends/python/README.md` |
 | Fitted models across frontends | `docs/fitted-models.md` |
 | Run cross-language fitted model checks | `tests/integration/cross_language/README.md` |
 | Build frontend packages, check a routine change, or select an extended CI check | `docs/releasing.md` |

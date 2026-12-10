@@ -32,7 +32,11 @@ namespace gpu {
 
 namespace detail {
 
-inline const char* kIrOpenclHelpers = R"CL(
+inline const std::string kIrOpenclHelpers =
+    "#define SM_INTERVAL_CLOSED_END " + std::to_string(math::kIntervalClosedEnd) +
+    "\n#define SM_INTERVAL_INSIDE " + std::to_string(math::kIntervalInside) +
+    "\n#define SM_INTERVAL_LOWER " + std::to_string(math::kIntervalLowerBound) +
+    "\n#define SM_INTERVAL_NAN_LAST " + std::to_string(math::kIntervalNanLast) + R"CL(
 static sm_eval sm_pmin(sm_eval a, sm_eval b) { return (isnan(a) || isnan(b)) ? (a + b) : fmin(a, b); }
 static sm_eval sm_pmax(sm_eval a, sm_eval b) { return (isnan(a) || isnan(b)) ? (a + b) : fmax(a, b); }
 static sm_eval sm_mod(sm_eval a, sm_eval b) {
@@ -75,11 +79,11 @@ static sm_eval sm_interp_##suffix(sm_eval x, table_type tab, int n) { \
   return t0 + (x - (sm_eval)i) * ((sm_eval)tab[i + 1] - t0); \
 } \
 static sm_eval sm_find_interval_##suffix(sm_eval x, table_type vec, int n, int flags) { \
-  if (isnan(x)) return x; \
+  if (isnan(x)) return (flags & SM_INTERVAL_NAN_LAST) ? (sm_eval)max(n, 0) : x; \
   if (n <= 0) return SM_EC(0.0); \
-  const int rc = (flags & 1) != 0; \
-  const int ai = (flags & 2) != 0; \
-  const int lo_flag = (flags & 4) != 0; \
+  const int rc = (flags & SM_INTERVAL_CLOSED_END) != 0; \
+  const int ai = (flags & SM_INTERVAL_INSIDE) != 0; \
+  const int lo_flag = (flags & SM_INTERVAL_LOWER) != 0; \
   int lo = 0; \
   int hi = n; \
   if (!lo_flag) { \

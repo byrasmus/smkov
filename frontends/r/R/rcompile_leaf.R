@@ -21,6 +21,9 @@ r_table_interner <- function() {
       native$flags,
       native$uses_t,
       native$uses_d,
+      native$static_params,
+      native$static_ext,
+      native$scale %||% 1,
       constants,
       env
     )
@@ -180,20 +183,26 @@ r_compile_leaf <- function(
     }
   }
   env <- environment(leaf$fn)
-  tables <- if (separate && native$uses_t && native$uses_d && length(native$data)) {
+  tables <- if (separate && length(leaf$rc$tables)) {
     tryCatch(r_compile_tables(leaf$rc$tables, env, data, params, fields), error = function(e) NULL)
   }
-  if (is.null(tables)) {
+  compile_whole <- function() {
     jit_mod <- ir_jit_module(rc$ir_graph, rc$ir_out, native, rc)
     if (!is.null(jit_mod)) {
-      native <- cpp_loaded(native, jit_mod)
-    } else {
-      mod <- tryCatch(native_module(native, NA), error = function(e) e)
-      if (inherits(mod, "error")) {
-        return(r_compile_fallback(plain, report_r_compilation(mod, leaf$fn)))
-      }
-      native <- cpp_loaded(native, mod)
+      return(cpp_loaded(native, jit_mod))
     }
+    mod <- tryCatch(native_module(native, NA), error = function(e) e)
+    if (inherits(mod, "error")) {
+      return(mod)
+    }
+    cpp_loaded(native, mod)
+  }
+  if (is.null(tables)) {
+    loaded <- compile_whole()
+    if (inherits(loaded, "error")) {
+      return(r_compile_fallback(plain, report_r_compilation(loaded, leaf$fn)))
+    }
+    native <- loaded
   }
   bad <- r_check(
     leaf$fn,
@@ -207,6 +216,28 @@ r_compile_leaf <- function(
     output = leaf$output,
     outputs = leaf$outputs
   )
+  # If factored tables diverge (e.g. exp(u + v) where a single factor overflows
+  # while the unsplit sum stays finite), retry the unsplit compiled leaf cleanly.
+  if (!is.null(bad) && !is.null(tables)) {
+    tables <- NULL
+    loaded <- compile_whole()
+    if (inherits(loaded, "error")) {
+      return(r_compile_fallback(plain, report_r_compilation(loaded, leaf$fn)))
+    }
+    native <- loaded
+    bad <- r_check(
+      leaf$fn,
+      native,
+      data,
+      params,
+      grid,
+      n,
+      batch_size,
+      parts = NULL,
+      output = leaf$output,
+      outputs = leaf$outputs
+    )
+  }
   if (!is.null(bad)) {
     expr <- body(leaf$fn)
     return(r_compile_fallback(
@@ -261,6 +292,13 @@ r_compile_leaf <- function(
   }
   out_uid <- if (!is.null(leaf$output)) {
     new_identity()
+  } else if (
+    !is.null(shared_tables) &&
+      is.null(native$stage) &&
+      !isTRUE(native$xgboost) &&
+      nzchar(native$code %||% native$ir_key %||% "")
+  ) {
+    shared_tables(native, names(rc$consts), env)
   } else {
     leaf$uid
   }

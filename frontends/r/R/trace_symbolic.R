@@ -98,7 +98,10 @@ sym_ids <- function(x) {
     }
     if (!is.null(x$table_ref)) {
       tr <- x$table_ref
-      limit <- engine_const("max_compiled")
+      # Allow moderate weight matrices/vectors (e.g. 32x32 = 1024 inside %*%, which
+      # collapses into dot nodes) while rejecting large lookup tables that should
+      # use sm_lookup(), sm_interp(), findInterval(), approx(), or tbl[idx].
+      limit <- max(4096L, as.integer(engine_const("max_compiled")))
       if (tr$len > limit) {
         stop(
           sprintf(

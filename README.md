@@ -199,8 +199,8 @@ of being disabled at year five.
 
 ## CPU and GPU
 
-R and Python accept `"auto"`, `"cpu"`, and `"gpu"` for fitting and projections.
-C++ exposes the device selection in its native API. The C ABI runs on CPU.
+All four frontends support automatic, CPU and OpenCL device selection for
+projections and GLM fitting.
 A suitable OpenCL float64 GPU can help with large, parallel workloads.
 CPU vectorization, multithreading, and exact cohort reduction can make small
 or structured portfolios faster on CPU. Compare with your own inputs, output

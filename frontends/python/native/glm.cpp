@@ -21,10 +21,11 @@ struct Design {
 };
 
 template <class T>
-const T* borrow(PyObject* object, std::size_t rows, std::vector<ArrayView<T>>& held) {
+const T* borrow(PyObject* object, std::size_t rows, std::vector<ArrayView<T>>& held,
+                const char* name = "a GLM column") {
   held.emplace_back(object);
   if (held.back().size() != rows) {
-    smkov::fail("internal: a GLM column does not have one value per row.");
+    smkov::fail("Expected one value per observation for %s.", name);
   }
   return held.back().data();
 }
@@ -111,17 +112,19 @@ Design read_design(PyObject* object) {
   return design;
 }
 
-// (family, link, variance power or None, theta or None, estimate theta)
+// (family, link, variance power or None, theta or None, estimate theta[, quasi variance])
 glm::FamilySpec read_family(PyObject* object) {
   const TupleView parts(object);
   const bool has_power = !is_none(parts[2]);
   const bool has_theta = !is_none(parts[3]);
-  return glm::parse_family_spec(to_string(parts[0]), to_string(parts[1]), "constant", has_power,
+  const std::string quasi =
+      parts.size() > 5 && !is_none(parts[5]) ? to_string(parts[5]) : "constant";
+  return glm::parse_family_spec(to_string(parts[0]), to_string(parts[1]), quasi, has_power,
                                 has_power ? to_double(parts[2]) : 0.0, has_theta,
                                 has_theta ? to_double(parts[3]) : 1.0, to_bool(parts[4]));
 }
 
-// (max iterations, tolerance, threads, alpha, lambda, penalty factor or None)
+// (max iterations, tolerance, threads, alpha, lambda, penalty factor or None, weight scaling)
 glm::FitOptions read_options(PyObject* object) {
   const TupleView parts(object);
   glm::FitOptions options;
@@ -133,6 +136,7 @@ glm::FitOptions read_options(PyObject* object) {
   if (!is_none(parts[5])) {
     options.penalty_factor = ArrayView<double>(parts[5]).copy();
   }
+  options.scale_penalty_by_n = to_bool(parts[6]);
   return options;
 }
 
@@ -154,8 +158,31 @@ smkov::gpu::GlmGpuOptions read_device(PyObject* object) {
   return options;
 }
 
-const double* optional_rows(PyObject* object, Design& design) {
-  return is_none(object) ? nullptr : borrow(object, design.matrix.n_rows, design.columns);
+const double* optional_rows(PyObject* object, Design& design, const char* name = "a GLM column") {
+  return is_none(object) ? nullptr : borrow(object, design.matrix.n_rows, design.columns, name);
+}
+
+// (compression, keep fitted, rank tolerance or None, coefficient, eta and mean starts)
+void read_fit_controls(PyObject* object, Design& design, glm::FitOptions& options) {
+  const TupleView parts(object);
+  options.compress = glm::parse_compress_mode(to_string(parts[0]));
+  if (PyUnicode_Check(parts[1])) {
+    if (to_string(parts[1]) != "auto")
+      smkov::fail("`keep_fitted` must be True, False or 'auto'.");
+    options.keep_fitted = design.matrix.n_rows <= glm::kKeepFittedAutoMaxRows;
+  } else {
+    options.keep_fitted = to_bool(parts[1]);
+  }
+  if (!is_none(parts[2]))
+    options.rank_tol = to_double(parts[2]);
+  if (!is_none(parts[3])) {
+    const ArrayView<double> coefficients(parts[3]);
+    if (coefficients.size() != static_cast<std::size_t>(design.matrix.n_cols))
+      smkov::fail("`start` must have one value per design column (%d).", design.matrix.n_cols);
+    options.start_beta = coefficients.copy();
+  }
+  options.etastart = optional_rows(parts[4], design, "`etastart`");
+  options.mustart = optional_rows(parts[5], design, "`mustart`");
 }
 
 // What the standard errors of predictions need.
@@ -210,6 +237,14 @@ Ref fit_to_python(glm::FitResult fit, const smkov::gpu::GlmGpuReport& device) {
   set_entry(out, "coefficients", to_python(std::move(fit.coefficients)));
   set_entry(out, "column_means", to_python(std::move(fit.col_means)));
   set_entry(out, "observations", Ref(PyLong_FromSize_t(fit.n_obs_positive)));
+  set_entry(out, "effective_rows", Ref(PyLong_FromSize_t(fit.n_effective_rows)));
+  set_entry(out, "was_compressed", Ref(PyBool_FromLong(fit.was_compressed)));
+  if (!fit.fitted_values.empty()) {
+    set_entry(out, "linear_predictors", to_python(std::move(fit.linear_predictors)));
+    set_entry(out, "fitted_values", to_python(std::move(fit.fitted_values)));
+    set_entry(out, "working_weights", to_python(std::move(fit.working_weights)));
+    set_entry(out, "working_residuals", to_python(std::move(fit.working_residuals)));
+  }
   set_entry(out, "r_matrix", to_python(std::move(fit.r_mat)));
   set_entry(out, "rank", Ref(PyLong_FromLong(fit.rank)));
   set_entry(out, "iterations", Ref(PyLong_FromLong(fit.iter)));
@@ -223,6 +258,7 @@ Ref fit_to_python(glm::FitResult fit, const smkov::gpu::GlmGpuReport& device) {
   set_entry(out, "df_null", Ref(PyFloat_FromDouble(fit.df_null)));
   set_entry(out, "theta", Ref(PyFloat_FromDouble(fit.theta)));
   set_entry(out, "used_gpu", Ref(PyBool_FromLong(device.used_gpu ? 1 : 0)));
+  set_entry(out, "fell_back_to_cpu", Ref(PyBool_FromLong(device.fell_back_to_cpu ? 1 : 0)));
   set_entry(out, "device", to_python(device.device_name));
   set_entry(out, "device_reason", to_python(device.reason));
   return out;
@@ -230,7 +266,7 @@ Ref fit_to_python(glm::FitResult fit, const smkov::gpu::GlmGpuReport& device) {
 
 }  // namespace
 
-// (design, response, weights or None, offset or None, family, options, device)
+// (design, response, weights or None, offset or None, family, options, device[, controls])
 PyObject* fit_glm(PyObject*, PyObject* args) noexcept {
   return translate_errors([args] {
     const TupleView parts(args);
@@ -241,6 +277,8 @@ PyObject* fit_glm(PyObject*, PyObject* args) noexcept {
     const glm::FamilySpec family = read_family(parts[4]);
     glm::FitOptions options = read_options(parts[5]);
     const smkov::gpu::GlmGpuOptions device = read_device(parts[6]);
+    if (parts.size() > 7)
+      read_fit_controls(parts[7], design, options);
 
     glm::FitResult fit;
     smkov::gpu::GlmGpuReport report;

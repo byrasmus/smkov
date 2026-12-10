@@ -7,8 +7,14 @@ class Buffer:
     """A one-dimensional float64 buffer that owns a native result."""
 
 BUILD_COMPILER: str
+INTERVAL_LOWER_BOUND: int
+INTERVAL_NAN_LAST: int
 
 def default_threads() -> int: ...
+def devices() -> tuple[
+    str, int, list[tuple[int, str, str, str, int, int, bool, bool, str, str]]
+]: ...
+def horizon_steps(horizons: Any, steps_per_unit: int, /) -> int: ...
 def rate_limits() -> tuple[int, int]: ...
 def encode_rate(nodes: tuple[Any, ...], output: int, /) -> bytes: ...
 def encode_rate_network(
@@ -32,6 +38,7 @@ def fit_glm(
     family: tuple[Any, ...],
     options: tuple[Any, ...],
     device: tuple[Any, ...],
+    controls: tuple[Any, ...] = ...,
     /,
 ) -> dict[str, Any]: ...
 def ir_function(
@@ -100,8 +107,61 @@ def solve(
     outputs: tuple[Any, ...],
     threads: int,
     use_kernels: bool,
-    device: str,
+    device: tuple[str, int | None, str, int, bool],
     program_directory: str,
     row_major: bool,
+    horizons: Any,
+    portfolio_weights: Any,
     /,
-) -> tuple[Any, Any, tuple[tuple[str, float], ...], str | None]: ...
+) -> tuple[
+    Any,
+    Any,
+    tuple[tuple[str, float], ...],
+    str | None,
+    tuple[str, str, str, str, str, int, int],
+]: ...
+def state_frame(
+    times: Any,
+    wanted_times: Any,
+    steps_per_unit: float,
+    individuals: int,
+    states: int,
+    values: Any,
+    weights: Any,
+    portfolio: bool,
+    people: Any,
+    state_selection: Any,
+    points: tuple[Any, ...],
+    /,
+) -> tuple[Any, bytes | None, bytes, Any, Any]: ...
+def duration_frame(
+    times: Any,
+    wanted_times: Any,
+    durations: Any,
+    steps_per_unit: float,
+    individuals: int,
+    states: int,
+    cells: int,
+    density: Any,
+    tail: Any,
+    tail_duration: float | None,
+    points: tuple[Any, ...],
+    starts: tuple[Any, ...],
+    people: Any,
+    state_selection: Any,
+    /,
+) -> tuple[Any, bytes, bytes, Any, Any]: ...
+def cashflow_frame(
+    times: Any,
+    horizons: Any,
+    steps_per_unit: float,
+    individuals: int,
+    leaves: tuple[Any, ...],
+    streamed: tuple[bool, ...],
+    weights: Any,
+    portfolio: bool,
+    start: float | None,
+    end: float | None,
+    people: Any,
+    /,
+) -> tuple[bytes, bytes | None, Any, Any, Any]: ...

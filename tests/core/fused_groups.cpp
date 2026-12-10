@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -321,6 +322,144 @@ bool check_dur_group_weighted_views() {
   return grouped.shared_states && close_vec(ref.terminal, grouped.terminal, 1e-12);
 }
 
+// 5 states sharing identical duration-dependent exit hazards (> kMaxCoStepStates = 4,
+// exercising leads_share/follows) with a tail cell and staggered activation: leader (state 1)
+// starts empty while follower (state 3) activates at step 0, then leader activates at step 12,
+// and follower (state 5) activates at step 20. Must track support and match generic solver.
+struct SharedFiveModel
+    : model<1, 23, 1, 1, 0,
+            list<state<0, 1, 0, 0,
+                       list<exit_<0, 1, expr<>, expr<term<tab<0, 0>>>>,
+                            exit_<1, 3, expr<>, expr<term<tab<1, 0>>>>,
+                            exit_<2, 5, expr<>, expr<term<tab<2, 0>>>>>>,
+                 state<1, 0, 1, 0, list<exit_<3, 6, expr<term<tab<3, 1>>>, expr<>>>>,
+                 state<2, 0, 1, 0, list<exit_<4, 6, expr<term<tab<3, 1>>>, expr<>>>>,
+                 state<3, 0, 1, 0, list<exit_<5, 6, expr<term<tab<3, 1>>>, expr<>>>>,
+                 state<4, 0, 1, 0, list<exit_<6, 6, expr<term<tab<3, 1>>>, expr<>>>>,
+                 state<5, 0, 1, 0, list<exit_<7, 6, expr<term<tab<3, 1>>>, expr<>>>>,
+                 state<6, 0, 1, 0, list<>>>,
+            list<task<STATE_RATE, 1, -1, expr<term<tab<4, 0>>>, expr<>, expr<term<tab<4, 0>>>,
+                      expr<>, expr<>>,
+                 task<STATE_RATE, 3, -1, expr<term<tab<4, 0>>>, expr<>, expr<term<tab<4, 0>>>,
+                      expr<>, expr<>>>,
+            list<att<0, 0, expr<>>, att<1, 0, expr<>>>,
+            list<view<0, 0, expr<>, expr<>, src<0, 1>>, view<1, 0, expr<>, expr<>, src<0, 1>>>> {};
+
+bool check_shared_five_track_support() {
+  using K5 = kernel<SharedFiveModel>;
+#ifndef SMKOV_COUNTERS
+  static_assert(K5::leads_share<1>, "5-state shared class must use leads_share");
+  static_assert(K5::follows<2> && K5::follows<5>, "followers must be marked follows");
+  static_assert(K5::track_support<1> && K5::track_support<3> && K5::track_support<5>,
+                "leads_share and followers must track support");
+#endif
+  constexpr int kInd = 4;
+  constexpr int kN = 28;
+  constexpr int kKr = 8;
+  constexpr int kWt = kKr + 1;
+  std::vector<double> r_late(kN, 0.0);
+  std::vector<double> r_early(kN, 0.08);
+  std::vector<double> r_latest(kN, 0.0);
+  for (int n = 12; n < kN; ++n)
+    r_late[n] = 0.06;
+  for (int n = 20; n < kN; ++n)
+    r_latest[n] = 0.05;
+  std::vector<double> r_exit(kWt);
+  for (int k = 0; k < kWt; ++k)
+    r_exit[k] = 0.04 + 0.015 * k;
+  const double pay = 2.5;
+  std::vector<double> init(static_cast<std::size_t>(kInd) * 7, 0.0);
+  for (int b = 0; b < kInd; ++b)
+    init[static_cast<std::size_t>(b) * 7 + 0] = 1.0;
+
+  auto tab_n = [](const std::vector<double>& v) {
+    smkov::FactorSpec f;
+    f.v = v.data();
+    f.len = v.size();
+    f.sn = 1;
+    return smkov::ExprSpec{{{f}}};
+  };
+  smkov::ModelSpec spec;
+  spec.B = kInd;
+  spec.S = 7;
+  spec.N = kN;
+  spec.Kr = kKr;
+  spec.Wt = kWt;
+  spec.has_tail = true;
+  spec.h = 0.25;
+  spec.whole = true;
+  spec.record_every = 4;
+  spec.rec_mask = SharedFiveModel::rec_mask;
+  spec.need_density = true;
+  spec.point_init = init.data();
+  spec.point_init_len = init.size();
+  spec.init_sb = 7;
+  spec.init_ss = 1;
+  spec.states.resize(7);
+  spec.states[0].has_point = true;
+  spec.states[0].exits.push_back({1, {}, tab_n(r_late)});
+  spec.states[0].exits.push_back({3, {}, tab_n(r_early)});
+  spec.states[0].exits.push_back({5, {}, tab_n(r_latest)});
+  const auto ex_d = Fixture::table(r_exit.data(), r_exit.size(), 0, 1);
+  for (int s = 1; s <= 5; ++s) {
+    spec.states[s].incoming = true;
+    spec.states[s].exits.push_back({6, ex_d, {}});
+  }
+  spec.states[6].incoming = true;
+  const auto pay_e = Fixture::table(&pay, 1, 0, 0);
+  for (int st : {1, 3}) {
+    smkov::TaskSpec tk;
+    tk.kind = STATE_RATE;
+    tk.state = st;
+    tk.grid = pay_e;
+    tk.inflow = pay_e;
+    spec.tasks.push_back(std::move(tk));
+  }
+  spec.atts = {{0, false, {}}, {1, false, {}}};
+  spec.views = {{{}, {}, false, {{0, 1}}}, {{}, {}, true, {{0, 1}}}};
+
+  const auto ke = entry<K5>(false);
+  smkov::Solver ref(spec);
+  smkov::Solver fus(spec);
+  smkov::solve_whole(ref, 1, nullptr, [] {});
+  smkov::solve_whole(fus, 1, &ke, [] {});
+  for (int t = 0; t < 5; ++t) {
+    if (!close_vec(ref.rec[t], fus.rec[t], 1e-12))
+      return false;
+  }
+  return close_vec(ref.stream_rec, fus.stream_rec, 1e-12) &&
+         close_vec(ref.terminal, fus.terminal, 1e-12);
+}
+
+// NaN exit hazard on state 1 must propagate NaN to state 1's surviving occupancy
+// in both SIMD row-lane and grouped/co-stepped fused execution, matching generic.
+bool check_fused_nan_survival() {
+  Fixture fixture(8, false, false);
+  fixture.exit_rates[6] = std::numeric_limits<double>::quiet_NaN();
+  const auto lanes = entry<GroupKernel>(false);
+  const auto groups = entry<GroupKernel>(true);
+
+  smkov::Solver gen(fixture.spec);
+  gen.run_whole(0, fixture.spec.B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+  smkov::Solver fus_lanes(fixture.spec);
+  fus_lanes.run_whole(0, fixture.spec.B, 1, lanes.solve, lanes.work(&fus_lanes.io), false,
+                      lanes.lanes(), true);
+  smkov::Solver fus_group(fixture.spec);
+  fus_group.run_whole(0, fixture.spec.B, 1, groups.solve, groups.work(&fus_group.io), true,
+                      groups.lanes(), true);
+
+  const int rows = kSteps / kRecordEvery + 1;
+  const std::size_t off_s1 = static_cast<std::size_t>(1) * fixture.spec.B * rows;
+  for (int b = 0; b < fixture.spec.B; ++b) {
+    const std::size_t idx = off_s1 + static_cast<std::size_t>(b) * rows + (rows - 1);
+    if (!std::isnan(gen.rec[0][idx]) || !std::isnan(fus_lanes.rec[0][idx]) ||
+        !std::isnan(fus_group.rec[0][idx])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +489,14 @@ int main() {
   }
   if (!check_dur_group_weighted_views()) {
     std::fputs("dur_group_step weighted view outputs differ from generic solver\n", stderr);
+    return 1;
+  }
+  if (!check_fused_nan_survival()) {
+    std::fputs("fused NaN survival mass was silently zeroed instead of propagating NaN\n", stderr);
+    return 1;
+  }
+  if (!check_shared_five_track_support()) {
+    std::fputs("5-state shared class track_support differs from generic solver\n", stderr);
     return 1;
   }
   return 0;

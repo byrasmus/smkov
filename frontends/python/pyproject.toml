@@ -32,7 +32,8 @@ classifiers = [
 keywords = ["actuarial", "multi-state models", "semi-Markov", "JAX", "GLM"]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "xgboost>=2"]
+polars = ["polars>=1.31"]
+test = ["polars>=1.31", "pytest>=8", "xgboost>=2"]
 torch = ["torch"]
 
 [project.urls]

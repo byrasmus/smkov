@@ -29,7 +29,7 @@
 #include <string>
 #include <utility>
 #include <vector>
-#ifdef _OPENMP
+#if defined(_OPENMP) || defined(SMKOV_OPENMP_SIMD)
 #define SM_SIMD _Pragma("omp simd")
 #define SM_SIMD_SUM(v) _Pragma(SM_STR(omp simd reduction(+ : v)))
 #else
@@ -257,6 +257,15 @@ struct Expr {
       }
     return true;
   }
+  bool tconst_tables() const {
+    if (terms.empty())
+      return false;
+    for (const auto& t : terms)
+      for (const Factor& f : t)
+        if (f.fn != nullptr || f.dyn >= 0 || f.sn != 0)
+          return false;
+    return true;
+  }
 };
 
 struct ExitDef {
@@ -272,6 +281,7 @@ struct StateDef {
   bool incoming = false;
   bool empty = false;   // no incoming transition: the density is always zero
   bool kconst = false;  // all exit hazards are constant over duration
+  bool tconst = false;  // all exit hazards are time-invariant pure tables (sn == 0)
   bool scalar = false;  // duration distribution irrelevant: track total mass only
 };
 
@@ -513,6 +523,12 @@ struct Scratch {
   dvec mid_sum;
   cvec mf_done;
   cvec mid_done;
+  // per-individual cache for time-invariant pure-table exit hazards (tconst)
+  ivec tconst_hi;
+  cvec tconst_tail;
+  cvec tconst_entry;
+  ivec tconst_mf_hi;
+  cvec tconst_mf_tail;
   // native row cache: values for cells [0, A) of slot i, valid for (b, n, A)
   dvec ncache;
   ivec ncache_b;

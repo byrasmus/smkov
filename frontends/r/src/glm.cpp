@@ -269,16 +269,21 @@ Rcpp::List sm_glm_fit_defaults() {
       Rcpp::IntegerVector::create(Rcpp::_["auto"] = static_cast<int>(GlmDeviceMode::kAuto),
                                   Rcpp::_["cpu"] = static_cast<int>(GlmDeviceMode::kCpu),
                                   Rcpp::_["gpu"] = static_cast<int>(GlmDeviceMode::kGpu));
-  const auto compression =
-      Rcpp::IntegerVector::create(Rcpp::_["auto"] = static_cast<int>(CompressMode::kAuto),
-                                  Rcpp::_["on"] = static_cast<int>(CompressMode::kOn),
-                                  Rcpp::_["off"] = static_cast<int>(CompressMode::kOff));
+  const auto& compression_modes = smkov::glm::kCompressModeNames;
+  Rcpp::IntegerVector compression(compression_modes.size());
+  Rcpp::CharacterVector compression_names(compression_modes.size());
+  for (std::size_t i = 0; i < compression_modes.size(); ++i) {
+    compression[i] = static_cast<int>(i);
+    compression_names[i] = std::string(compression_modes[i]);
+  }
+  compression.names() = compression_names;
   const auto binomial_families = Rcpp::IntegerVector::create(
       static_cast<int>(FamilyKind::kBinomial), static_cast<int>(FamilyKind::kQuasiBinomial));
   return Rcpp::List::create(
       Rcpp::_["epsilon"] = opt.epsilon, Rcpp::_["maxit"] = opt.maxit,
       Rcpp::_["rank_tol"] = opt.rank_tol, Rcpp::_["devices"] = devices,
       Rcpp::_["compression"] = compression, Rcpp::_["binomial_families"] = binomial_families,
+      Rcpp::_["keep_fitted_auto_max_rows"] = static_cast<int>(smkov::glm::kKeepFittedAutoMaxRows),
       Rcpp::_["negative_binomial"] = static_cast<int>(FamilyKind::kNegBinomial));
 }
 

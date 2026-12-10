@@ -3,7 +3,8 @@
 #include "fixture.h"
 #include "smkov/c_api.h"
 
-static int project(const char* bytes, size_t count, const exchange_reference* reference) {
+static int project(const char* bytes, size_t count, const exchange_reference* reference,
+                   int use_gpu) {
   char message[256] = "Projection differs from the training predictions and exact survival.";
   smkov_v1_ir* fitted = NULL;
   smkov_v1_xgboost* xgb = NULL;
@@ -38,9 +39,18 @@ static int project(const char* bytes, size_t count, const exchange_reference* re
   }
   if (ok) {
     const smkov_v1_transition mortality = {"alive", "dead", smkov_v1_bound_function(intensity)};
+    const smkov_v1_execution_options options = {.device = use_gpu ? "gpu" : "cpu",
+                                                .require_device = 1};
     ok = smkov_v1_prepare(states, 2, &mortality, 1, &projection, message, sizeof(message)) ==
              SMKOV_V1_OK &&
-         smkov_v1_solve(projection, &request, &result, message, sizeof(message)) == SMKOV_V1_OK;
+         smkov_v1_solve_with_options(projection, &request, &options, &result, message,
+                                     sizeof(message)) == SMKOV_V1_OK;
+    if (ok && use_gpu) {
+      smkov_v1_execution_report report;
+      ok = smkov_v1_get_execution(result, 0, &report) && strcmp(report.mode, "cpu") != 0;
+      if (!ok)
+        snprintf(message, sizeof(message), "The requested OpenCL projection did not run.");
+    }
   }
   if (ok) {
     const smkov_v1_result_info info = smkov_v1_info(result);
@@ -64,8 +74,9 @@ static int project(const char* bytes, size_t count, const exchange_reference* re
 
 int main(int argc, char** argv) {
   setlocale(LC_NUMERIC, "C");
-  if (argc != 3) {
-    fprintf(stderr, "Use %s model.{smrate|json} reference.csv.\n", argv[0]);
+  const int use_gpu = argc == 4 && strcmp(argv[3], "--gpu") == 0;
+  if (argc != 3 && !use_gpu) {
+    fprintf(stderr, "Use %s model.{smrate|json} reference.csv [--gpu].\n", argv[0]);
     return 1;
   }
   size_t count = 0;
@@ -74,7 +85,7 @@ int main(int argc, char** argv) {
   const int readable = bytes && read_reference(argv[2], &reference);
   if (!readable)
     fputs("Read a small model file and its three-row reference.csv.\n", stderr);
-  const int ok = readable && project(bytes, count, &reference);
+  const int ok = readable && project(bytes, count, &reference, use_gpu);
   free(bytes);
   return ok ? 0 : 1;
 }

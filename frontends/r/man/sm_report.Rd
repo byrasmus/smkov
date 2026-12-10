@@ -10,14 +10,16 @@ sm_report(x)
 \item{x}{A result of \code{\link[=solve_model]{solve_model()}}.}
 }
 \value{
-An object of class \code{sm_report}: a list with \code{kernel} (\code{"fused"},
+An object of class \code{sm_report}: a list with \code{kernel} (\code{"compiled"},
 \code{"generic"} or \code{"mixed"} if batches used both), \code{kernel_layout} (for a
 fused kernel, \code{"inlined"}, or \code{"separate"} for a model with more than 32
 states, whose kernel compiles each state's code as a function of its own
 so that compile time grows about linearly with the model; \code{NULL} for the
 generic kernel), \code{device} (\code{"cpu"}, \code{"gpu-1d"}, \code{"gpu-2d-coop"},
 \code{"gpu-cohort"}, or \code{"mixed"}), \code{device_name} (human-readable device
-description), \code{optimal} (\code{TRUE} when
+description), \code{row_groups} (how many groups of compiled rows that share a
+subexpression of time, duration and individual the solver evaluated
+together; 0 when there were none), \code{optimal} (\code{TRUE} when
 every batch used the fused kernel and the report found no per-step R
 functions or tracing limitations), and
 \code{table}, a data frame with one row per function: \code{leaf}, \code{tier}, \code{axes},

@@ -163,10 +163,11 @@ solve_whole_batch <- function(ptr, plan, ev, rows, ir_modules, threads) {
     kernel = if (is.null(kernel)) {
       "generic"
     } else {
-      "fused"
+      "compiled"
     },
     device = dev_rep$mode %||% "cpu",
     device_name = dev_rep$device %||% paste0("CPU (", used, " threads)"),
+    row_groups = as.integer(dev_rep$row_groups %||% 0L),
     probability = if (!is.null(plan$probability)) {
       recorded_probability(ptr, plan)
     },

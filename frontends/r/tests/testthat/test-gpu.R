@@ -195,7 +195,7 @@ test_that("multi-output exits and groups lower through IR to Tier A and GPU", {
   )
   expect_equal(cpu_a$probability, ref_r$probability, tolerance = 1e-12)
   rep_a <- sm_report(cpu_a)
-  if (!is.null(rep_a$table) && nrow(rep_a$table) > 0L && identical(rep_a$kernel, "fused")) {
+  if (!is.null(rep_a$table) && nrow(rep_a$table) > 0L && identical(rep_a$kernel, "compiled")) {
     expect_true(all(rep_a$table$tier == "A"))
   }
 

@@ -418,7 +418,13 @@ inline void fill_state_frame(const StateSource& source, WriteId&& write_id,
         }
         if (point_out != nullptr) {
           if (point_state != nullptr) {
-            std::memcpy(point_out + row, point_state + source.times * b, ax.n_t * sizeof(double));
+            const double* pcol = point_state + source.times * b;
+            if (!weighted) {
+              std::memcpy(point_out + row, pcol, ax.n_t * sizeof(double));
+            } else {
+              for (std::size_t t = 0; t < ax.n_t; ++t)
+                point_out[row + t] = pcol[t] * w;
+            }
           } else {
             for (std::size_t t = 0; t < ax.n_t; ++t)
               point_out[row + t] = std::isnan(col[t]) ? col[t] : 0.0;
@@ -436,8 +442,10 @@ inline void fill_state_frame(const StateSource& source, WriteId&& write_id,
           const double v = col[t];
           time_out[row] = source.time[t];
           value_out[row] = weighted ? v * w : v;
-          if (point_out != nullptr)
-            point_out[row] = pcol != nullptr ? pcol[t] : (std::isnan(v) ? v : 0.0);
+          if (point_out != nullptr) {
+            point_out[row] =
+                pcol != nullptr ? (weighted ? pcol[t] * w : pcol[t]) : (std::isnan(v) ? v : 0.0);
+          }
           write_id(row, b);
           write_state(row, s);
         }

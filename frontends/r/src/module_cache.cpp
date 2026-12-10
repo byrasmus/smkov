@@ -320,3 +320,8 @@ Rcpp::List sm_bg_kernel_list() {
 void sm_bg_kernel_forget(std::string key) {
   smkov::runtime::global_background_compiler().forget(key);
 }
+
+// [[Rcpp::export(.sm_cpp_base_flags, rng = false)]]
+std::string sm_cpp_base_flags() {
+  return smkov::runtime::precompile_base_flags();
+}

@@ -168,9 +168,13 @@ class Solver {
         exits.push_back(def);
       }
       bool kc = !st[s].exits.empty() && !st[s].empty;
-      for (int e : st[s].exits)
+      bool tc = !st[s].exits.empty() && !st[s].empty;
+      for (int e : st[s].exits) {
         kc = kc && exits[e].grid.kconst();
+        tc = tc && exits[e].grid.tconst_tables();
+      }
       st[s].kconst = kc;
+      st[s].tconst = !kc && tc;
     }
 
     for (const TaskSpec& x : spec.tasks) {
@@ -637,6 +641,11 @@ class Solver {
     sc.att_c.assign(atts.size(), 0.0);
     sc.mf_done.assign(S, 0);
     sc.mid_done.assign(S, 0);
+    sc.tconst_hi.assign(S, 0);
+    sc.tconst_tail.assign(S, 0);
+    sc.tconst_entry.assign(S, 0);
+    sc.tconst_mf_hi.assign(S, 0);
+    sc.tconst_mf_tail.assign(S, 0);
     sc.exit_sum.assign(E, 0.0);
     sc.mid_sum.assign(S, 0.0);
     sc.ncache.assign(static_cast<size_t>(n_cache) * Wt, 0.0);
@@ -648,6 +657,29 @@ class Solver {
     sc.gpacked.assign(static_cast<std::size_t>(group_width) * (Wt + 1), 0.0);
     sc.stream_buf.assign(n_stream, 0.0);
     sc.term_buf.assign(n_terminal, 0.0);
+  }
+
+  // Evaluate pure-table time-invariant (sn == 0) expression `e` on cells [k_from, k_to).
+  SM_INLINE void fill_row_range_tconst(const Expr& e, long b, int k_from, int k_to, double* out,
+                                       double scale = 1.0) const {
+    for (int k = k_from; k < k_to; ++k) {
+      double acc = 0.0;
+      for (const auto& term : e.terms) {
+        double p = scale;
+        for (const Factor& f : term)
+          p *= f.p[b * f.sb + static_cast<long>(k) * f.sk];
+        acc += p;
+      }
+      out[k] = acc;
+    }
+  }
+
+  SM_INLINE void reset_tconst(Scratch& sc) const {
+    std::fill(sc.tconst_hi.begin(), sc.tconst_hi.end(), 0);
+    std::fill(sc.tconst_tail.begin(), sc.tconst_tail.end(), 0);
+    std::fill(sc.tconst_entry.begin(), sc.tconst_entry.end(), 0);
+    std::fill(sc.tconst_mf_hi.begin(), sc.tconst_mf_hi.end(), 0);
+    std::fill(sc.tconst_mf_tail.begin(), sc.tconst_mf_tail.end(), 0);
   }
 
   // ---- one midpoint step for individual b -----------------------------------
@@ -730,6 +762,81 @@ class Solver {
             tot[tl] = total;
             em[tl] = em0;
             tf[tl] = tf0;
+          }
+        }
+        sc.ptf[s] = transfer_factor(sc.ptotal[s]);
+        continue;
+      }
+      if (sd.tconst && !sd.scalar) {
+        // Time-invariant pure-table exit hazards: compute each cell once per individual.
+        if (!has_dens) {
+          if (!sc.tconst_entry[s]) {
+            tot[0] = 0.0;
+            for (int e : sd.exits) {
+              double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
+              fill_row_range_tconst(exits[e].grid, b, 0, 1, dh, h);
+              const double v = dh[0] < 0 ? 0.0 : dh[0];
+              dh[0] = v;
+              tot[0] += v;
+            }
+            sc.tconst_entry[s] = 1;
+          }
+          if (sd.has_point) {
+            for (int e : sd.exits) {
+              double pv = h * eval_point(exits[e].point, b, n);
+              sc.ph[e] = pv < 0 ? 0.0 : pv;
+              sc.ptotal[s] += sc.ph[e];
+            }
+          }
+          sc.ptf[s] = transfer_factor(sc.ptotal[s]);
+          continue;
+        }
+        double* tf = &sc.tf[static_cast<size_t>(s) * Wt];
+        double* em = &sc.em[static_cast<size_t>(s) * Wt];
+        const int cur = sc.tconst_hi[s];
+        if (hi > cur) {
+          for (int k = cur; k < hi; ++k)
+            tot[k] = 0.0;
+          for (int e : sd.exits) {
+            double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
+            fill_row_range_tconst(exits[e].grid, b, cur, hi, dh, h);
+            for (int k = cur; k < hi; ++k) {
+              const double v = dh[k] < 0 ? 0.0 : dh[k];
+              dh[k] = v;
+              tot[k] += v;
+            }
+          }
+          survival_terms(tot + cur, em + cur, tf + cur, hi - cur);
+          sc.tconst_hi[s] = hi;
+          sc.tconst_entry[s] = 1;
+        } else if (!sc.tconst_entry[s]) {
+          tot[0] = 0.0;
+          for (int e : sd.exits) {
+            double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
+            fill_row_range_tconst(exits[e].grid, b, 0, 1, dh, h);
+            const double v = dh[0] < 0 ? 0.0 : dh[0];
+            dh[0] = v;
+            tot[0] += v;
+          }
+          sc.tconst_entry[s] = 1;
+        }
+        if (tail_nz && !sc.tconst_tail[s]) {
+          tot[tl] = 0.0;
+          for (int e : sd.exits) {
+            double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
+            fill_row_range_tconst(exits[e].grid, b, tl, tl + 1, dh, h);
+            const double v = dh[tl] < 0 ? 0.0 : dh[tl];
+            dh[tl] = v;
+            tot[tl] += v;
+          }
+          survival_terms(tot + tl, em + tl, tf + tl, 1);
+          sc.tconst_tail[s] = 1;
+        }
+        if (sd.has_point) {
+          for (int e : sd.exits) {
+            double pv = h * eval_point(exits[e].point, b, n);
+            sc.ph[e] = pv < 0 ? 0.0 : pv;
+            sc.ptotal[s] += sc.ph[e];
           }
         }
         sc.ptf[s] = transfer_factor(sc.ptotal[s]);
@@ -917,6 +1024,16 @@ class Solver {
                   mf[k] = m0;
                 if (tail_nz)
                   mf[tl] = m0;
+              } else if (st[s].tconst && !st[s].scalar) {
+                const int mcur = sc.tconst_mf_hi[s];
+                if (hi > mcur) {
+                  half_survival_terms(tot + mcur, em + mcur, mf + mcur, hi - mcur);
+                  sc.tconst_mf_hi[s] = hi;
+                }
+                if (tail_nz && !sc.tconst_mf_tail[s]) {
+                  mf[tl] = half_survival(tot[tl], em[tl]);
+                  sc.tconst_mf_tail[s] = 1;
+                }
               } else {
                 if (hi > lo)
                   half_survival_terms(tot + lo, em + lo, mf + lo, hi - lo);
@@ -1051,7 +1168,7 @@ class Solver {
         const int j = k - 4;
         const P d = P::load(Ds + j);
         const P s = d + d * P::load(em + j);
-        smkov::simd::select(s >= zero, s, zero).store(Ds + j + 1);
+        smkov::simd::select(s < zero, zero, s).store(Ds + j + 1);
       }
 #endif
       for (; k > lo; --k) {
@@ -1206,6 +1323,7 @@ class Solver {
           for (int b = b_beg; b < b_end; ++b) {
             sc.acc_stream = stream.data() + static_cast<size_t>(b) * n_stream;
             sc.acc_term = terminal.data() + static_cast<size_t>(b) * n_terminal;
+            reset_tconst(sc);
             try {
               const int n_lim = has_stop_step ? std::min(n_to, stop_step[b]) : n_to;
               for (int n = n_from; n < n_lim; ++n)
@@ -1282,6 +1400,7 @@ class Solver {
     }
     // cashflows are accumulated in thread-local buffers and written out at
     // the recording times
+    reset_tconst(sc);
     sc.acc_stream = sc.stream_buf.data();
     sc.acc_term = sc.term_buf.data();
     std::fill(sc.stream_buf.begin(), sc.stream_buf.end(), 0.0);
@@ -1889,8 +2008,9 @@ double solve_whole(Solver& s, int threads, const KernelEntry* kernel, Interrupt&
     return smkov::detail::wall_time() - t0;
   }
   // Register-resident SIMD characteristic sweep for acyclic duration-density
-  // models when running the generic solver (eliminates density array traffic).
-  if (regular_grid && kernel == nullptr && counter_size == 0) {
+  // models (eliminates density array traffic for both generic and compiled
+  // ungrouped solves; grouped shared-state solves stay in the fused kernel).
+  if (regular_grid && !group && counter_size == 0) {
     const auto ctopo = smkov::cohort_cpu::detect(s);
     if (ctopo.eligible) {
       const double t0 = smkov::detail::wall_time();

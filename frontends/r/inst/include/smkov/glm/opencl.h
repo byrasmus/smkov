@@ -747,6 +747,11 @@ inline glm::FitResult fit_glm_device(const glm::DesignMatrix& dm, const double* 
     return glm::fit_glm(dm, y, prior_weights, offset, spec, opt);
   }
 
+  const bool estimate_theta = spec.family == glm::FamilyKind::kNegBinomial && spec.estimate_theta;
+  if (estimate_theta && gpu_opt.mode == GlmDeviceMode::kGpu && !gpu_opt.allow_cpu_fallback) {
+    smkov::fail("A GPU cannot estimate theta. Supply theta or allow the CPU fit.");
+  }
+
   DeviceInfo dev;
   std::string why;
   const bool have_gpu = detail::pick_glm_gpu_device(gpu_opt.device_index, dev, why);
@@ -770,7 +775,7 @@ inline glm::FitResult fit_glm_device(const glm::DesignMatrix& dm, const double* 
 
   // NegBin with estimated theta alternates IRLS + theta MLE; use CPU for outer theta loop
   // when small or dispatch fixed-theta fits cleanly.
-  if (spec.family == glm::FamilyKind::kNegBinomial && spec.estimate_theta) {
+  if (estimate_theta) {
     rep.fell_back_to_cpu = (gpu_opt.mode == GlmDeviceMode::kGpu);
     rep.reason = "NegBin profile-MLE theta loop runs on CPU";
     if (report)
@@ -785,7 +790,7 @@ inline glm::FitResult fit_glm_device(const glm::DesignMatrix& dm, const double* 
   detail::GlmClState* st = detail::glm_cl_cache().get_or_init(dev, gpu_opt.binary_cache_dir);
   if (!st || !st->ok) {
     const std::string err_msg = st ? st->err : "OpenCL init failed";
-    if (gpu_opt.mode == GlmDeviceMode::kGpu && !gpu_opt.allow_cpu_fallback) {
+    if (!gpu_opt.allow_cpu_fallback) {
       smkov::fail("The GPU cannot fit this GLM: %s.", err_msg.c_str());
     }
     rep.fell_back_to_cpu = true;
@@ -808,7 +813,7 @@ inline glm::FitResult fit_glm_device(const glm::DesignMatrix& dm, const double* 
     return gpu_res;
   }
 
-  if (gpu_opt.mode == GlmDeviceMode::kGpu && !gpu_opt.allow_cpu_fallback) {
+  if (!gpu_opt.allow_cpu_fallback) {
     smkov::fail("The GPU cannot fit this GLM: %s.", fail_msg.c_str());
   }
   rep.fell_back_to_cpu = true;

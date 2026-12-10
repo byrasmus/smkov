@@ -158,7 +158,8 @@ test_that("compiled boosters preserve split boundaries and distinguish changed t
   ss <- state_space(c("active", "disabled"), c("active -> disabled", "disabled -> active"))
   data <- data.frame(salary = c(40, 45, 50, NA), age = c(52, NA, 59, 70))
   run <- function(model, kernel) {
-    withr::with_options(list(smkov.kernel = kernel), {
+    local_kernel(kernel)
+    local({
       solve_model(
         model,
         "disabled",
@@ -183,8 +184,8 @@ test_that("compiled boosters preserve split boundaries and distinguish changed t
       transitions = list("active -> disabled" = 0.2, "disabled -> active" = hazard)
     )
     generic <- run(model, "generic")
-    fused <- run(model, "fused")
-    expect_identical(attr(fused, "kernel"), "fused")
+    fused <- run(model, "compiled")
+    expect_identical(attr(fused, "kernel"), "compiled")
     expect_equal(fused$probability, generic$probability, tolerance = 1e-14)
     native <- hazard$terms[[1L]][[1L]]$native
     sources <- smkov:::.sm_env$native_src$keys

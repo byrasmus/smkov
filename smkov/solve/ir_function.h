@@ -30,6 +30,24 @@ enum AxisMask : unsigned { kTimeAxis = 1, kDurationAxis = 2, kIndividualAxis = 4
 // several solves at once. The first solve that needs the machine code compiles it.
 class IrFunction {
  public:
+  // A staged subexpression cut below a 3-axis output, tabulated once on fewer axes.
+  struct StageCut {
+    int node = -1;
+    unsigned axes = 0;
+    bool uses_d = false;
+    std::shared_ptr<smkov::jit::CompiledIr> module;
+  };
+  struct StageVariant {
+    std::vector<StageCut> cuts;
+    smkov::jit::StageConfig config;
+    std::shared_ptr<smkov::jit::CompiledIr> module;
+    bool any_duration = false;
+  };
+  struct StagePlan {
+    StageVariant base;
+    std::shared_ptr<StageVariant> extended;
+  };
+
   // One factor of a product: `scale`, times the value of `module` unless that is null.
   // The module evaluates node `out` of the graph.
   struct Factor {
@@ -38,6 +56,7 @@ class IrFunction {
     std::shared_ptr<smkov::jit::CompiledIr> module;
     std::shared_ptr<const ir::Graph> graph;
     int out = -1;
+    std::shared_ptr<StagePlan> stage;
   };
   using Terms = std::vector<std::vector<Factor>>;
 
@@ -97,8 +116,9 @@ class IrFunction {
     const ir::OptimizedGraph optimized = ir::optimize(graph_, {out_});
     ir::Graph graph = optimized.g;
     const int out = optimized.outs[0];
+    const auto la = leaf_axes();
     if (split_axes_) {
-      const auto parts = ir::split(graph, out, leaf_axes());
+      const auto parts = ir::split(graph, out, la);
       const bool smaller = !parts.empty() && std::all_of(parts.begin(), parts.end(), [](auto& t) {
         return !t.empty() &&
                std::all_of(t.begin(), t.end(), [](auto& part) { return part.axes.size() < 3u; });
@@ -120,9 +140,106 @@ class IrFunction {
         }
         return share_graph(std::move(terms), std::move(graph));
       }
+      // Fallback: axis-aware table splitting for separable exp(a + b), nested products,
+      // and ifelse(cond, c, 0) constant hoisting that ir::split() does not rewrite.
+      ir::Graph split_graph = graph;
+      const auto table_roots = ir::split_table_roots(split_graph, out, la);
+      if (!table_roots.empty()) {
+        const auto ax = ir::axes(split_graph, la, {"b", "n", "k"});
+        Terms terms;
+        terms.reserve(table_roots.size());
+        for (const auto& root_term : table_roots) {
+          std::vector<Factor> factors;
+          factors.reserve(root_term.size());
+          for (int id : root_term) {
+            if (split_graph.op[id] == "const" && std::isfinite(split_graph.val[id])) {
+              factors.push_back(constant(split_graph.val[id]));
+            } else {
+              factors.push_back(compile(split_graph, id, mask(ax[static_cast<std::size_t>(id)])));
+            }
+          }
+          terms.push_back(std::move(factors));
+        }
+        return share_graph(std::move(terms), std::move(split_graph));
+      }
     }
-    Terms terms{{compile(graph, out, axes_)}};
+    Factor single = compile(graph, out, axes_);
+    if (split_axes_ && axes_ == kAllAxes && single.module != nullptr) {
+      single.stage = build_stage(graph, out, la);
+    }
+    Terms terms{{std::move(single)}};
     return share_graph(std::move(terms), std::move(graph));
+  }
+
+  std::shared_ptr<StageVariant> compile_stage_variant(
+      const ir::Graph& graph, int out, const std::vector<int>& cut_ids,
+      const std::vector<ir::Axes>& ax) const {
+    if (cut_ids.empty()) {
+      return nullptr;
+    }
+    auto variant = std::make_shared<StageVariant>();
+    variant->config.active = true;
+    variant->config.stage_par_start = static_cast<int>(param_names_.size());
+    variant->config.b_data_col = static_cast<int>(data_names_.size());
+    for (int id : cut_ids) {
+      if (graph.op[id] == "const") {
+        return nullptr;
+      }
+      const unsigned cut_axes = mask(ax[static_cast<std::size_t>(id)]);
+      const Factor compiled = compile(graph, id, cut_axes);
+      if (!compiled.module || !compiled.module->ok()) {
+        return nullptr;
+      }
+      StageCut cut;
+      cut.node = id;
+      cut.axes = cut_axes;
+      cut.uses_d = (cut_axes & kDurationAxis) != 0;
+      cut.module = compiled.module;
+      variant->any_duration = variant->any_duration || cut.uses_d;
+      variant->config.cuts.push_back(id);
+      variant->config.cut_varies_d.push_back(cut.uses_d ? 1 : 0);
+      variant->cuts.push_back(std::move(cut));
+    }
+    std::string key =
+        runtime::ir_compile_cache_key(graph, out, data_names_, param_names_, allow_jit_);
+    key += "|stage:" + std::to_string(variant->config.stage_par_start) + ":" +
+           std::to_string(variant->config.b_data_col);
+    for (std::size_t i = 0; i < variant->config.cuts.size(); ++i) {
+      key += (i == 0 ? ":" : ",");
+      key += std::to_string(variant->config.cuts[i]);
+      key += variant->config.cut_varies_d[i] ? "d" : "s";
+    }
+    variant->module = runtime::compile_ir_cached(graph, out, data_names_, param_names_, allow_jit_,
+                                                 variant->config, key);
+    if (!variant->module || !variant->module->ok()) {
+      return nullptr;
+    }
+    return variant;
+  }
+
+  std::shared_ptr<StagePlan> build_stage(const ir::Graph& graph, int out,
+                                         const std::map<std::string, ir::Axes>& la) const {
+    const ir::StageRoots cuts = ir::stage_roots(graph, out, la);
+    if (cuts.roots.empty()) {
+      return nullptr;
+    }
+    const auto ax = ir::axes(graph, la, {"b", "n", "k"});
+    std::vector<int> required;
+    for (int id : cuts.roots) {
+      if (std::find(cuts.optional.begin(), cuts.optional.end(), id) == cuts.optional.end()) {
+        required.push_back(id);
+      }
+    }
+    const auto base = compile_stage_variant(graph, out, required, ax);
+    if (!base) {
+      return nullptr;
+    }
+    auto plan = std::make_shared<StagePlan>();
+    plan->base = std::move(*base);
+    if (!cuts.optional.empty()) {
+      plan->extended = compile_stage_variant(graph, out, cuts.roots, ax);
+    }
+    return plan;
   }
 
   static Terms share_graph(Terms terms, ir::Graph graph) {

@@ -194,6 +194,275 @@ inline std::vector<std::vector<int>> table_roots(const Graph& g, int root,
   return factors;
 }
 
+// Recursive axis-aware table splitting for both 2-axis and 3-axis outputs:
+// flattens top-level `+` and nested `*` products, hoists positive constants out
+// of `ifelse(cond, c, 0)`, and factors separable `exp(a + b)` (including
+// distributed `c * (a + b)`) into products of 1-axis `exp()` tables.
+// May append derived factor nodes to `g`.
+inline std::vector<std::vector<int>> split_table_roots(
+    Graph& g, int root, const std::map<std::string, Axes>& leaf_axes) {
+  check_id(g, root);
+  std::vector<Axes> ax = axes(g, leaf_axes);
+  const std::size_t root_dim = ax[root].size();
+  if (root_dim < 2)
+    return {};
+
+  auto refresh_axes = [&]() { ax = axes(g, leaf_axes); };
+
+  constexpr std::size_t kMaxSplitItems = 32u;
+  auto flatten_sum = [&](int id, std::vector<int>& out, auto&& self) -> void {
+    if (out.size() > kMaxSplitItems)
+      return;
+    if (g.op[id] == "+" && g.args[id].size() == 2 && ax[id].size() == root_dim) {
+      self(g.args[id][0], out, self);
+      self(g.args[id][1], out, self);
+    } else {
+      out.push_back(id);
+    }
+  };
+  auto flatten_prod = [&](int id, std::vector<int>& out, auto&& self) -> void {
+    if (out.size() > kMaxSplitItems)
+      return;
+    if (g.op[id] == "*" && g.args[id].size() == 2 && ax[id].size() >= 2) {
+      self(g.args[id][0], out, self);
+      self(g.args[id][1], out, self);
+    } else {
+      out.push_back(id);
+    }
+  };
+  // Collect signed additive terms inside exp(), distributing 0D scalar multipliers/divisors.
+  auto collect_exp_terms = [&](int id, bool neg, std::vector<std::pair<int, bool>>& out,
+                               auto&& self) -> void {
+    if (out.size() > kMaxSplitItems)
+      return;
+    const std::string& o = g.op[id];
+    const auto& a = g.args[id];
+    if (o == "+" && a.size() == 2) {
+      self(a[0], neg, out, self);
+      self(a[1], neg, out, self);
+    } else if (o == "-" && a.size() == 2) {
+      self(a[0], neg, out, self);
+      self(a[1], !neg, out, self);
+    } else if (o == "neg" && a.size() == 1) {
+      self(a[0], !neg, out, self);
+    } else if (o == "*" && a.size() == 2 && (ax[a[0]].empty() || ax[a[1]].empty())) {
+      const int sc = ax[a[0]].empty() ? a[0] : a[1];
+      const int inner = ax[a[0]].empty() ? a[1] : a[0];
+      std::vector<std::pair<int, bool>> sub;
+      self(inner, false, sub, self);
+      if (sub.size() > 1 && sub.size() <= kMaxSplitItems) {
+        for (const auto& st : sub) {
+          const int prod = g.add("*", {sc, st.first});
+          out.emplace_back(prod, neg ^ st.second);
+        }
+        return;
+      }
+      out.emplace_back(id, neg);
+    } else if (o == "/" && a.size() == 2 && ax[a[1]].empty()) {
+      std::vector<std::pair<int, bool>> sub;
+      self(a[0], false, sub, self);
+      if (sub.size() > 1 && sub.size() <= kMaxSplitItems) {
+        for (const auto& st : sub) {
+          const int quot = g.add("/", {st.first, a[1]});
+          out.emplace_back(quot, neg ^ st.second);
+        }
+        return;
+      }
+      out.emplace_back(id, neg);
+    } else {
+      out.emplace_back(id, neg);
+    }
+  };
+
+  auto try_expand_factor = [&](int id, std::vector<int>& expanded) -> bool {
+    const std::size_t dim = ax[id].size();
+    if (dim < 2)
+      return false;
+    // 1. ifelse(cond, positive_const, 0.0) -> const * ifelse(cond, 1.0, 0.0)
+    if (g.op[id] == "ifelse" && g.args[id].size() == 3) {
+      const int c_id = g.args[id][1];
+      const int z_id = g.args[id][2];
+      if (g.op[c_id] == "const" && g.op[z_id] == "const" && std::isfinite(g.val[c_id]) &&
+          g.val[c_id] > 0.0 && g.val[c_id] != 1.0 && !std::isnan(g.val[z_id]) &&
+          g.val[z_id] == 0.0) {
+        const int one = g.add("const", {}, 1.0);
+        const int zero = g.add("const", {}, 0.0);
+        const int ind = g.add("ifelse", {g.args[id][0], one, zero});
+        refresh_axes();
+        expanded.push_back(c_id);
+        expanded.push_back(ind);
+        return true;
+      }
+    }
+    // 2. exp(u(ax1) + v(ax2) + ...) -> exp(u(ax1)) * exp(v(ax2)) * ...
+    //    Only factor when every summand is at most 1D, so multi-axis inner
+    //    subexpressions like exp(f(b, n) + g(k)) stay intact for stage_roots().
+    if (g.op[id] == "exp" && g.args[id].size() == 1) {
+      std::vector<std::pair<int, bool>> eterms;
+      collect_exp_terms(g.args[id][0], false, eterms, collect_exp_terms);
+      refresh_axes();
+      if (eterms.size() < 2 || eterms.size() > kMaxSplitItems)
+        return false;
+      std::vector<std::string> keys;
+      keys.reserve(eterms.size());
+      for (const auto& et : eterms) {
+        if (ax[et.first].size() > 1)
+          return false;
+        keys.push_back(axes_key(ax[et.first]));
+      }
+      // Fold 0D constants into the first non-empty axis group (keeps magnitudes centered).
+      auto first_nz =
+          std::find_if(keys.begin(), keys.end(), [](const std::string& k) { return k != "{}"; });
+      if (first_nz == keys.end())
+        return false;
+      const std::string fill = *first_nz;
+      for (auto& k : keys) {
+        if (k == "{}")
+          k = fill;
+      }
+      std::vector<std::string> groups;
+      for (const std::string& k : keys) {
+        if (std::find(groups.begin(), groups.end(), k) == groups.end())
+          groups.push_back(k);
+      }
+      if (groups.size() < 2)
+        return false;
+      for (const std::string& gk : groups) {
+        int acc = -1;
+        for (std::size_t j = 0; j < eterms.size(); ++j) {
+          if (keys[j] != gk)
+            continue;
+          const int tid = eterms[j].first;
+          const bool neg = eterms[j].second;
+          if (acc < 0) {
+            acc = neg ? g.add("neg", {tid}) : tid;
+          } else {
+            acc = g.add(neg ? "-" : "+", {acc, tid});
+          }
+        }
+        expanded.push_back(g.add("exp", {acc}));
+      }
+      refresh_axes();
+      return true;
+    }
+    return false;
+  };
+
+  auto is_costly_subtree = [&](int id) -> bool {
+    const std::vector<int> nodes = reachable(g, {id});
+    for (int nd : nodes) {
+      const std::string& o = g.op[nd];
+      if (o == "exp" || o == "expm1" || o == "log" || o == "log1p" || o == "log2" ||
+          o == "log10" || o == "sin" || o == "cos" || o == "tanh" || o == "sm_lookup" ||
+          o == "sm_interp" || o == "sm_find_interval" || o == "dot") {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::vector<int> terms;
+  if (root_dim == 3) {
+    flatten_sum(root, terms, flatten_sum);
+    if (terms.size() > kMaxSplitItems)
+      return {};
+  } else {
+    terms.push_back(root);
+  }
+  std::vector<std::vector<int>> result;
+  bool any_split = (terms.size() > 1);
+  bool any_benefit = false;
+  for (int term : terms) {
+    std::vector<int> raw_parts;
+    flatten_prod(term, raw_parts, flatten_prod);
+    if (raw_parts.size() > kMaxSplitItems)
+      return {};
+    std::vector<int> parts;
+    for (int p : raw_parts) {
+      std::vector<int> exp_p;
+      if (try_expand_factor(p, exp_p)) {
+        any_split = true;
+        parts.insert(parts.end(), exp_p.begin(), exp_p.end());
+      } else {
+        parts.push_back(p);
+      }
+    }
+    if (parts.size() > 1)
+      any_split = true;
+    // Fold any 0D factors into a single 1D factor (preferring non-'b' axes like 'n' or 'k'
+    // so large per-individual 'b' vectors stay shared across transitions, and so factored
+    // products keep minimal factor counts matching built-in fused kernels).
+    {
+      int target_1d = -1;
+      for (std::size_t idx = 0; idx < parts.size(); ++idx) {
+        if (ax[parts[idx]].size() == 1) {
+          if (target_1d < 0 || *ax[parts[idx]].begin() != "b") {
+            target_1d = static_cast<int>(idx);
+            if (*ax[parts[idx]].begin() != "b")
+              break;
+          }
+        }
+      }
+      if (target_1d >= 0) {
+        std::vector<int> merged;
+        merged.reserve(parts.size());
+        int acc = parts[static_cast<std::size_t>(target_1d)];
+        bool folded = false;
+        for (std::size_t idx = 0; idx < parts.size(); ++idx) {
+          if (static_cast<int>(idx) == target_1d)
+            continue;
+          if (ax[parts[idx]].empty()) {
+            acc = g.add("*", {parts[idx], acc});
+            folded = true;
+          } else {
+            merged.push_back(parts[idx]);
+          }
+        }
+        if (folded) {
+          merged.push_back(acc);
+          parts.swap(merged);
+          refresh_axes();
+        }
+      }
+    }
+    int full_dim_count = 0;
+    bool has_costly_1d = false;
+    bool has_1d = false;
+    bool has_0d = false;
+    for (int p : parts) {
+      const std::size_t d = ax[p].size();
+      if (d == 3)
+        return {};
+      if (d == root_dim) {
+        ++full_dim_count;
+      } else if (d == 1) {
+        has_1d = true;
+        if (is_costly_subtree(p))
+          has_costly_1d = true;
+      } else if (d == 0) {
+        has_0d = true;
+      }
+    }
+    if (root_dim == 3) {
+      if (full_dim_count > 0)
+        return {};
+      any_benefit = true;
+    } else {
+      if (full_dim_count == 0) {
+        any_benefit = true;
+      } else if (full_dim_count == 1 && (has_costly_1d || (parts.size() > 1 && (has_1d || has_0d)))) {
+        any_benefit = true;
+      } else {
+        return {};
+      }
+    }
+    result.push_back(std::move(parts));
+  }
+  if (!any_split || !any_benefit)
+    return {};
+  return result;
+}
+
 // The most staged roots of one function; each is a table of its own.
 constexpr int kMaxStageRoots = 32;
 // The arithmetic (additions, multiplications, divisions, products of a dot

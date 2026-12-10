@@ -194,6 +194,13 @@ inline bool is_compiler_oom(const std::vector<std::string>& log) {
 // Preprocessor macro enabling explicit OpenMP SIMD loops in generated kernels.
 inline constexpr const char* kOpenmpSimdDefine = "-DSMKOV_OPENMP_SIMD";
 
+// Portable base vectorization/IEEE-754-safe math flags shared by runtime modules
+// and precompiled packages. Clang fuses a * b + c only within one source expression
+// by default, so the SIMD types' operators never give a fused multiply-add without
+// -ffp-contract=fast (GCC's default; changes nothing there).
+inline constexpr const char* kBaseFlags[] = {"-ftree-vectorize", "-fopenmp-simd", "-fno-math-errno",
+                                             "-fno-trapping-math", "-ffp-contract=fast"};
+
 // Whether a compiler probe log warns about an unsupported flag (Clang exits 0).
 inline bool is_unknown_flag_warning(const std::vector<std::string>& log) {
   static constexpr std::string_view kPatterns[] = {
@@ -254,6 +261,18 @@ inline bool log_has_exact_error(const std::vector<std::string>& log) {
 }
 
 }  // namespace detail
+
+// Space-separated base flags for precompiled user packages, including the
+// SMKOV_OPENMP_SIMD define that enables SM_SIMD / SM_FUSED_SIMD without -fopenmp.
+inline std::string precompile_base_flags() {
+  std::vector<std::string> tokens;
+  tokens.reserve(std::size(kBaseFlags) + 1u);
+  for (const char* fl : kBaseFlags) {
+    tokens.emplace_back(fl);
+  }
+  tokens.emplace_back(kOpenmpSimdDefine);
+  return detail::join_space(tokens);
+}
 
 // Append -DSMKOV_OPENMP_SIMD whenever -fopenmp-simd is present as a token.
 inline std::string ensure_openmp_simd_define(std::string_view flags) {
@@ -368,11 +387,6 @@ inline std::string resolve_compile_flags_for_isa(std::string_view isa, bool nati
     }
   }
 
-  // Clang fuses a * b + c only within one source expression by default, so the SIMD types'
-  // operators never give a fused multiply-add. `fast` is GCC's default and changes nothing there.
-  static constexpr const char* kBaseFlags[] = {"-ftree-vectorize", "-fopenmp-simd",
-                                               "-fno-math-errno", "-fno-trapping-math",
-                                               "-ffp-contract=fast"};
   std::vector<std::string> bundle;
   bundle.reserve(std::size(kBaseFlags) + isa_tokens.size());
   for (const char* fl : kBaseFlags) {

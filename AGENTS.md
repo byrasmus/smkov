@@ -43,6 +43,21 @@ features, speed, error messages, examples, documentation and tests.
   names and types of its language. If one frontend has to wait, add the gap and the reason to
   the [coverage table](docs/architecture.md#frontend-coverage) in the same change. Close a
   gap before you add a feature that makes it wider.
+- **Independent packages.** Each frontend builds, installs, and runs with its own
+  runtime and dependencies. Use the idioms and types of each language. Share algorithms
+  through the native engine and exchange fitted models through documented file formats.
+  R and Python fit and project models with their own public APIs and dependencies.
+  Frontends may read each other's exchange artifacts without loading the producing runtime.
+  Keep frontend documentation and skills focused on their own APIs. Document other
+  runtimes where users exchange artifacts, and keep comparisons in shared project docs.
+- **Native to its language.** Every frontend's API and code read as if the language's best
+  libraries had written them, never as a port of another frontend. Python accepts formulas and
+  Polars tables, returns dataclasses, NumPy arrays and Polars tables where appropriate, and has
+  typed keyword arguments. R has formulas, data frames, S3 methods and `print()`/`summary()`.
+  C++ has RAII types and the standard library; C has an explicit, versioned ABI. Reach
+  the same functionality through each language's own idioms, and review a new API against
+  the most used libraries of that language before it lands. An API that is correct but
+  awkward in its language is unfinished.
 - **Same documentation.** Every frontend's documentation is as complete and as polished
   as the best one: a getting-started guide, task guides with executed examples and their
   output, a reference grouped by topic with every public function, argument, return value

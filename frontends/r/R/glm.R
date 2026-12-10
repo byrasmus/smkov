@@ -39,10 +39,10 @@
 #' @param na.action Function indicating how to handle `NA`s (default from
 #'   `getOption("na.action")`, usually [stats::na.omit()]).
 #' @param start Optional finite starting value for each design column.
-#' @param etastart Optional numeric vector of starting values for the linear
+#' @param etastart Optional finite starting values for the linear
 #'   predictor, evaluated in `data` with one value per observation before
 #'   applying `subset` and `na.action`.
-#' @param mustart Optional numeric vector of starting values for the mean,
+#' @param mustart Optional finite starting values for the mean,
 #'   evaluated and selected in the same way as `etastart`.
 #' @param offset Optional numeric vector specifying an a priori known component
 #'   included in the linear predictor.
@@ -61,8 +61,10 @@
 #'   option or all available cores).
 #' @param device Execution device: `"auto"` (default, uses `smkov.device`
 #'   option and picks OpenCL FP64 GPU automatically when beneficial), `"cpu"`,
-#'   or `"gpu"` (forces OpenCL FP64 GPU with transparent CPU fallback unless
-#'   `options(smkov.gpu_fallback = FALSE)`).
+#'   or `"gpu"` (requests OpenCL FP64 GPU). Set
+#'   `options(smkov.gpu_fallback = FALSE)` to turn GPU failures into errors.
+#'   Estimating negative-binomial theta requires the CPU. Supply a fixed
+#'   theta to fit that family on a GPU.
 #' @param compress Exact sufficient-statistics row compression: `"auto"`
 #'   (default, probes uniqueness cheaply and compresses exact duplicate
 #'   covariate rows including arbitrary offsets for log-link Poisson), `"on"`,

@@ -1,3 +1,15 @@
+test_that("a strict GPU fit rejects negative-binomial theta estimation", {
+  withr::local_options(smkov.gpu_fallback = FALSE)
+  expect_error(
+    sm_glm.fit(
+      cbind(1, c(-1, 0, 1)), c(2, 5, 8), family = sm_negbin(),
+      device = "gpu", threads = 1L
+    ),
+    "A GPU cannot estimate theta",
+    fixed = TRUE
+  )
+})
+
 test_that("sm_glm OpenCL FP64 GPU backend matches CPU elementwise", {
   devs <- sm_devices()
   has_gpu <- any(devs$type == "gpu" & devs$usable)

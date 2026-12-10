@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import warnings
+import weakref
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import jact
@@ -33,14 +36,135 @@ KIND_NAMES = ("state_rate", "transition_lump", "scheduled_event", "duration_even
 EVENT_TOLERANCE = {4: math.sqrt(np.finfo(np.float32).eps), 8: math.sqrt(np.finfo(np.float64).eps)}
 
 
+@dataclass(frozen=True)
+class SolveReport:
+    """How a native solve ran, from ``smkov.report()``.
+
+    Attributes
+    ----------
+    kernel
+        ``"compiled"`` for the kernel compiled for the model, or ``"generic"``.
+    device
+        ``"cpu"``, or the OpenCL layout that ran: ``"gpu:1d"``, ``"gpu:2d"`` or
+        ``"gpu:cohort"``.
+    device_name
+        The name of the processor or GPU.
+    precision
+        ``"float64"``, ``"mixed"`` or ``"float32"``.
+    fallback_reason
+        Why a requested GPU solve ran on the CPU, or ``""``.
+    chunks
+        GPU launches, or 0 on the CPU.
+    row_groups
+        Groups of people that the engine solved once because they share every input.
+    """
+
+    kernel: str
+    device: str
+    device_name: str
+    precision: str
+    fallback_reason: str
+    chunks: int
+    row_groups: int
+
+
+@dataclass(frozen=True)
+class ResultGrid:
+    """The grid and initial point locations a JACT result does not carry."""
+
+    times: np.ndarray  # recording times, the first axis of the probabilities
+    horizons: np.ndarray  # one horizon, or one per person
+    steps_per_unit: int
+    aggregated: bool
+    probability: int | None
+    tail_duration: float | None
+    point_starts: dict[str, np.ndarray | None]
+
+
+# What smkov knows about the results it returned, while they are alive. A JACT result
+# has no room for it. The weak reference tells a live result from a new object that
+# reuses the id of a collected one.
+_lock = threading.Lock()
+_last_report: SolveReport | None = None
+_results: dict[int, tuple[weakref.ref[Any], SolveReport, ResultGrid]] = {}
+
+
+def _remember(result: jact.ModelResult[Any], rep: SolveReport, grid: ResultGrid) -> None:
+    global _last_report
+    key = id(result)
+
+    def forget(ref: weakref.ref[Any]) -> None:
+        with _lock:
+            entry = _results.get(key)
+            if entry is not None and entry[0] is ref:
+                del _results[key]
+
+    with _lock:
+        _last_report = rep
+        _results[key] = (weakref.ref(result, forget), rep, grid)
+
+
+def _entry(result: Any) -> tuple[weakref.ref[Any], SolveReport, ResultGrid] | None:
+    with _lock:
+        entry = _results.get(id(result))
+    return entry if entry is not None and entry[0]() is result else None
+
+
+def result_grid(result: jact.ModelResult[Any]) -> ResultGrid | None:
+    """The grid of a live result of `run_program()`, else None."""
+    entry = _entry(result)
+    return None if entry is None else entry[2]
+
+
+def report(result: jact.ModelResult[Any] | None = None) -> SolveReport | None:
+    """How a solve ran: the kernel, the device, the precision and any GPU fallback.
+
+    Parameters
+    ----------
+    result
+        A result of ``smkov.solve()`` outside ``jax.jit``. Without it, the report of the
+        most recent native solve in this process.
+
+    Returns
+    -------
+    SolveReport or None
+        None for a result that ``smkov.solve()`` did not return, or that ran in JACT or
+        inside ``jax.jit``, and when no solve has run.
+
+    Examples
+    --------
+    >>> import jact, smkov
+    >>> space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    >>> model = space.build(transitions={("alive", "dead"): lambda t, d, **_: 0.02})
+    >>> result = smkov.solve(model, "alive", 10, 12, kernel="generic", device="cpu")
+    >>> smkov.report(result).kernel
+    'generic'
+    """
+    if result is None:
+        with _lock:
+            return _last_report
+    entry = _entry(result)
+    return None if entry is None else entry[1]
+
+
 def run_program(
-    program: Program, arrays: SolveArrays, *, row_major: bool = False
+    program: Program,
+    arrays: SolveArrays,
+    *,
+    horizons: np.ndarray | None = None,
+    portfolio_weights: Any = None,
+    row_major: bool = False,
 ) -> jact.ModelResult[Any]:
     """Solve with numbers. The result holds float64 NumPy arrays.
 
     They are the engine's own arrays in Fortran order, or copies in C order if `row_major`.
     """
-    masses, totals = _unit_masses(program, arrays.masses)
+    if portfolio_weights is None:
+        masses, totals = _unit_masses(program, arrays.masses)
+    else:
+        masses = [np.ascontiguousarray(mass, dtype=np.float64) for mass in arrays.masses]
+        totals = None
+        portfolio_weights = np.ascontiguousarray(portfolio_weights, dtype=np.float64)
     durations = [_snap_duration(program, duration) for duration in arrays.durations]
     events = [_snap_event(program, event) for event in arrays.events]
     native = _native_functions(program, arrays.inputs)
@@ -48,7 +172,7 @@ def run_program(
     arguments = (
         (program.states, tuple((a, b, native(rate)) for a, b, rate in program.transitions)),
         (
-            grid.horizon,
+            grid.steps,
             grid.steps_per_unit,
             grid.record_every,
             grid.probability_limit,
@@ -73,39 +197,82 @@ def run_program(
         ),
         program.threads,
         program.kernel != "generic",
-        "cpu" if program.kernel == "compiled" else program.device,
+        program.device,
         _kernels.program_directory(os.environ.get("SMKOV_CACHE_DIR")),
         row_major,
+        horizons,
+        portfolio_weights,
     )
-    states, outputs, missing, gpu_failure = _core.solve(*arguments)
+    states, outputs, missing, gpu_failure, raw_report = _core.solve(*arguments)
     if gpu_failure is not None:
         warnings.warn(
             f"The GPU did not finish a solve, so it ran on the CPU. {gpu_failure}",
             RuntimeWarning,
             stacklevel=2,
         )
-    if missing and program.kernel == "compiled":
-        for structure in dict(missing):
-            _kernels.compile_kernel(structure)
-        states, outputs, missing, _ = _core.solve(*arguments)
-        if missing:
-            raise _kernels.KernelError("internal: the engine did not use the compiled kernel.")
     for structure, seconds in missing:
         _kernels.note_solve(structure, seconds)
-    return _collect(program, states, outputs, totals, "C" if row_major else "F")
+    collected = _collect(program, states, outputs, totals, "C" if row_major else "F")
+    shared = np.array([grid.steps / grid.steps_per_unit])
+    _remember(
+        collected,
+        SolveReport(*raw_report),
+        ResultGrid(
+            grid.recorded_times,
+            shared if horizons is None else horizons,
+            grid.steps_per_unit,
+            portfolio_weights is not None,
+            program.probability if program.callback is None else None,
+            grid.probability_limit,
+            _point_starts(program, arrays, durations, portfolio_weights) if not row_major else {},
+        ),
+    )
+    return collected
+
+
+def _point_starts(
+    program: Program,
+    arrays: SolveArrays,
+    durations: list[np.ndarray],
+    weights: np.ndarray | None,
+) -> dict[str, np.ndarray | None]:
+    if program.callback is not None or program.probability not in (
+        PROBABILITY_TYPES[prob.PointMass],
+        PROBABILITY_TYPES[prob.Full],
+    ):
+        return {}
+    starts: dict[str, np.ndarray | None] = {}
+    for state, mass, original, duration in zip(
+        program.initial_states, arrays.masses, arrays.durations, durations, strict=True
+    ):
+        if np.ndim(original) == 0:
+            starts[state] = duration[:1].copy()
+        elif weights is None:
+            starts[state] = duration.copy()
+        else:
+            active = (np.asarray(mass) > 0) & (weights != 0)
+            used = duration[np.broadcast_to(active, duration.shape)]
+            first = used[:1] if used.size else np.zeros(1)
+            starts[state] = None if np.any(used != first[0]) else first
+    return starts
 
 
 # ---- inputs ---------------------------------------------------------------------
 
 
 def _native_functions(program: Program, inputs: tuple[Any, ...]) -> Callable[[Amount], Any]:
-    columns: dict[tuple[int, tuple[int, ...], bool], np.ndarray] = {}
+    columns: dict[tuple[int, tuple[int, ...] | None, bool], np.ndarray] = {}
 
-    def column(position: int, index: tuple[int, ...], allow_missing: bool = False) -> np.ndarray:
+    def column(
+        position: int, index: tuple[int, ...] | None, allow_missing: bool = False
+    ) -> np.ndarray:
         key = (position, index, allow_missing)
         if key not in columns:
             values = np.asarray(inputs[position])
-            values = values[(slice(None), *index)] if values.ndim else values.reshape(1)
+            if index is None:
+                values = values.ravel()
+            else:
+                values = values[(slice(None), *index)] if values.ndim else values.reshape(1)
             columns[key] = np.ascontiguousarray(values, dtype=np.float64)
             if not allow_missing and not np.isfinite(columns[key]).all():
                 raise ValueError(
@@ -174,7 +341,8 @@ def _snap_event(program: Program, event: Any) -> np.ndarray:
     if np.isnan(values).any():
         raise ValueError("Event times and durations must not be NaN.")
     # An infinite event never happens. The engine wants a finite time after the horizon.
-    values = np.clip(values, -1.0, program.grid.horizon + 1.0)
+    end = program.grid.steps / program.grid.steps_per_unit
+    values = np.clip(values, -1.0, end + 1.0)
     steps = values * program.grid.steps_per_unit
     nearest = np.round(steps)
     tolerance = EVENT_TOLERANCE[4 if raw.dtype == np.float32 else 8]
@@ -277,11 +445,14 @@ def _view_value(program: Program, view: View, arrays: dict[str, Any]) -> Any:
     return {name: arrays[name] for name in names}
 
 
-def result_structure(program: Program, dtype: Any) -> jact.ModelResult[Any]:
+def result_structure(
+    program: Program, dtype: Any, aggregate: bool = False
+) -> jact.ModelResult[Any]:
     """The shapes of a result, for callers that need them before the solve."""
     grid = program.grid
-    marginal = (grid.intervals + 1, program.individuals, len(program.reachable))
-    stream = (grid.intervals, program.individuals)
+    individuals = 1 if aggregate else program.individuals
+    marginal = (grid.intervals + 1, individuals, len(program.reachable))
+    stream = (grid.intervals, individuals)
 
     def blank(*shape: int) -> np.ndarray:
         return np.broadcast_to(np.float64(0), shape)

@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.extend import core as jax_core
 
+from . import _core
 from ._expression import Graph
 
 # A longer loop makes an expression that takes longer to build than to solve elsewhere.
@@ -198,7 +199,12 @@ class Interpreter:
         if not floating or self._captured is None:
             return _concrete(value)
         position = self._captured.position(value)
-        leaves = [self.graph.leaf(("scalar", position, i)) for i in range(math.prod(value.shape))]
+        size = math.prod(value.shape)
+        leaves = (
+            [self.graph.leaf(("table_entry", position, i, size)) for i in range(size)]
+            if value.ndim
+            else [self.graph.leaf(("scalar", position, 0))]
+        )
         return object_array(leaves, value.shape)
 
     def _evaluate(self, equation: Any, inputs: list[np.ndarray]) -> list[np.ndarray]:
@@ -243,7 +249,11 @@ class Interpreter:
 
     def _run_expanded(self, primitive: Any, inputs: list[np.ndarray]) -> list[np.ndarray]:
         """An operation that JAX defines by a function of simpler operations."""
-        if type(primitive).__name__ == "SearchSorted" and any(map(is_symbolic, inputs)):
+        if (
+            type(primitive).__name__ == "SearchSorted"
+            and len(inputs) == 2
+            and any(map(is_symbolic, inputs))
+        ):
             return [self._search(primitive, *inputs)]
 
         def expand(*leaves: Any) -> Any:
@@ -479,8 +489,23 @@ class Interpreter:
     # ---- tables ---------------------------------------------------------------
 
     def _search(self, primitive: Any, table: np.ndarray, queries: np.ndarray) -> np.ndarray:
-        """The number of table entries below each query, by a binary search without branches."""
-        if table.ndim != 1 or is_symbolic(table):
+        """The insertion index of each query in a shared sorted table."""
+        if table.ndim != 1:
+            raise UnsupportedFunctionError("searches a table that is not one-dimensional")
+        if not len(table):
+            return self.lift(np.zeros(queries.shape))
+        if is_symbolic(table):
+            reference = self._table_reference(table)
+            if reference is not None:
+                flags = _core.INTERVAL_NAN_LAST
+                if primitive.side == "left":
+                    flags |= _core.INTERVAL_LOWER_BOUND
+                return _map(
+                    lambda query: self.graph.add(
+                        "sm_find_interval", query, reference, value=float(flags)
+                    ),
+                    self.lift(queries),
+                )
             raise UnsupportedFunctionError("searches a table that depends on the individual")
         # Entries after the end keep every position inside the table.
         steps = [1 << level for level in reversed(range(len(table).bit_length()))]
@@ -504,7 +529,8 @@ class Interpreter:
         return self.graph.add(op, left, self.graph.constant(float(right)))
 
     def _lower_dynamic_slice(self, params, _dtypes, operand, *starts):
-        return self._read_window(operand, starts, params["slice_sizes"])[0]
+        reference = self._table_reference(operand.ravel()) if is_symbolic(operand) else None
+        return self._read_window(operand, starts, params["slice_sizes"], reference)[0]
 
     def _lower_gather(self, params, dtypes, operand, indices):
         numbers = params["dimension_numbers"]
@@ -515,13 +541,14 @@ class Interpreter:
         window_shape = [size for axis, size in enumerate(sizes) if axis not in dropped]
         batch_shape = indices.shape[:-1]
         result = np.empty((*batch_shape, *window_shape), dtype=object)
+        reference = self._table_reference(operand.ravel()) if is_symbolic(operand) else None
         for position in np.ndindex(batch_shape):
             starts = [np.asarray(0)] * operand.ndim
             for axis, source in zip(operand_batch, index_batch, strict=True):
                 starts[axis] = np.asarray(position[source])
             for column, axis in enumerate(numbers.start_index_map):
                 starts[axis] = np.asarray(indices[(*position, column)], dtype=indices.dtype)
-            window, inside = self._read_window(operand, starts, sizes)
+            window, inside = self._read_window(operand, starts, sizes, reference)
             if params["mode"] == jax.lax.GatherScatterMode.FILL_OR_DROP:
                 window = self.select(inside, _fill_value(params, dtypes[0]), window)
             result[(*position, ...)] = window.reshape(window_shape)
@@ -529,7 +556,11 @@ class Interpreter:
         return np.moveaxis(result, tuple(window_axes), tuple(numbers.offset_dims))
 
     def _read_window(
-        self, operand: np.ndarray, starts: Sequence[np.ndarray], sizes: Sequence[int]
+        self,
+        operand: np.ndarray,
+        starts: Sequence[np.ndarray],
+        sizes: Sequence[int],
+        reference: int | None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """operand[start : start + size] on each axis, with the starts limited to the array.
 
@@ -553,19 +584,26 @@ class Interpreter:
         table = operand[tuple(known)]
         if not computed:
             return self.lift(table), inside
-        return self._lookup_window(table, computed, sizes), inside
+        whole = reference if len(computed) == operand.ndim else None
+        return self._lookup_window(table, computed, sizes, whole), inside
 
     def _lookup_window(
-        self, table: np.ndarray, computed: dict[int, np.ndarray], sizes: Sequence[int]
+        self,
+        table: np.ndarray,
+        computed: dict[int, np.ndarray],
+        sizes: Sequence[int],
+        reference: int | None,
     ) -> np.ndarray:
         axes = tuple(computed)
         known = [axis for axis in range(table.ndim) if axis not in computed]
         lengths = [table.shape[axis] for axis in axes]
-        rows = np.transpose(table, (*known, *axes)).reshape(
-            *(table.shape[axis] for axis in known), -1
-        )
-        # Machine code reads a row from memory only if its numbers are adjacent.
-        rows = rows if is_symbolic(rows) else self.vector(rows)
+        rows = None
+        if reference is None:
+            rows = np.transpose(table, (*known, *axes)).reshape(
+                *(table.shape[axis] for axis in known), -1
+            )
+            # Machine code reads a row from memory only if its numbers are adjacent.
+            rows = rows if is_symbolic(rows) else self.vector(rows)
         strides = [math.prod(lengths[position + 1 :]) for position in range(len(axes))]
         terms = [
             self.map("*", start, stride) if stride > 1 else start
@@ -576,9 +614,28 @@ class Interpreter:
         for cell in np.ndindex(*sizes):
             step = sum(cell[axis] * stride for axis, stride in zip(axes, strides, strict=True))
             index = self.map("+", first, step) if step else first
-            row = rows[tuple(cell[axis] for axis in known)]
-            result[cell] = self.graph.add("sm_lookup", index.item(), *row)
+            if reference is not None:
+                entries = (reference,)
+            else:
+                assert rows is not None
+                entries = rows[tuple(cell[axis] for axis in known)]
+            result[cell] = self.graph.add("sm_lookup", index.item(), *entries)
         return result
+
+    def _table_reference(self, row: np.ndarray) -> int | None:
+        """A whole solve parameter in its original row-major order."""
+        if not len(row):
+            return None
+        leaf = self.graph.nodes[row[0]].leaf
+        if leaf is None or leaf[0] != "table_entry" or leaf[2:] != (0, len(row)):
+            return None
+        _, position, _, size = leaf
+        if all(
+            self.graph.nodes[node].leaf == ("table_entry", position, i, size)
+            for i, node in enumerate(row)
+        ):
+            return self.graph.leaf(("whole_table", position))
+        return None
 
 
 def _map(function: Callable[..., int], *arrays: np.ndarray) -> np.ndarray:

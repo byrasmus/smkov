@@ -63,6 +63,17 @@ def verify(cpp, c, rscript, gpu, jobs):
         "r-nnet": ([*r, "train", "nnet"], "mortality.smrate"),
         "r-xgboost": ([*r, "train", "xgboost"], "mortality.json"),
     }
+    native_producers = {
+        "cpp-glm": [cpp.with_name("smkov_fit_rate" + cpp.suffix)],
+        "c-glm": [c.with_name("smkov_fit_rate_c" + c.suffix)],
+    }
+    if gpu:
+        native_producers.update(
+            {
+                f"{origin}-opencl": [*command, "--gpu"]
+                for origin, command in native_producers.items()
+            }
+        )
     with tempfile.TemporaryDirectory(prefix="smkov-cross-language-") as temporary:
         work = Path(temporary)
         summary = partial(rows_from_csv, columns=SURVIVAL_COLUMNS)
@@ -71,9 +82,16 @@ def verify(cpp, c, rscript, gpu, jobs):
             output = work / origin
             environment = {**os.environ, "SMKOV_CACHE_DIR": str(work / "cache" / origin)}
             invoke = partial(run, env=environment)
-            command, artifact = producers[origin]
-            invoke(command, OBSERVATIONS, output)
-            model, reference = (output / name for name in (artifact, "reference.csv"))
+            reference = output / "reference.csv"
+            if origin in native_producers:
+                output.mkdir()
+                model = output / "mortality.smrate"
+                command, *options = native_producers[origin]
+                invoke([command], OBSERVATIONS, model, reference, *options)
+            else:
+                command, artifact = producers[origin]
+                model = output / artifact
+                invoke(command, OBSERVATIONS, output)
             results = {
                 name: summary(invoke(consumer, model, reference))
                 for name, consumer in consumers.items()
@@ -83,12 +101,17 @@ def verify(cpp, c, rscript, gpu, jobs):
                     invoke(consumers["Python/JACT"], model, reference, "--device", "gpu")
                 )
                 results["R OpenCL"] = summary(invoke(consumers["R"], model, reference, "gpu"))
+                for frontend in ("C", "C++"):
+                    results[f"{frontend} OpenCL"] = summary(
+                        invoke(consumers[frontend], model, reference, "--gpu")
+                    )
             for name, rows in results.items():
                 check_agreement(f"{origin} in {name}", rows, results["Python/JACT"])
             return f"{origin}: {', '.join(results)} passed the fitted-rate survival check."
 
-        with ThreadPoolExecutor(max_workers=min(jobs, len(producers))) as pool:
-            for result in pool.map(verify_model, producers):
+        origins = (*producers, *native_producers)
+        with ThreadPoolExecutor(max_workers=min(jobs, len(origins))) as pool:
+            for result in pool.map(verify_model, origins):
                 print(result, flush=True)
 
         invalid = work / "future-version.smrate"
@@ -105,13 +128,11 @@ def verify(cpp, c, rscript, gpu, jobs):
             encoding="utf-8",
         )
         reference = work / "python-glm/reference.csv"
-        r_reference = work / "r-glm/reference.csv"
         rate_columns = ["age_score", "rate"]
-        check_agreement(
-            "Python and R GLMs fitted to the same observations",
-            rows_from_csv(reference.read_text(encoding="utf-8"), rate_columns),
-            rows_from_csv(r_reference.read_text(encoding="utf-8"), rate_columns),
-        )
+        python_rates = rows_from_csv(reference.read_text(encoding="utf-8"), rate_columns)
+        for origin in ("r-glm", *native_producers):
+            rates = (work / origin / "reference.csv").read_text(encoding="utf-8")
+            check_agreement(origin, rows_from_csv(rates, rate_columns), python_rates)
         for command in consumers.values():
             run(command, invalid, reference, env=os.environ, rejected="version")
             run(command, invalid_xgb, reference, env=os.environ, rejected="objective")
@@ -125,7 +146,9 @@ if __name__ == "__main__":
     parser.add_argument("--cpp", required=True, type=Path)
     parser.add_argument("--c", required=True, type=Path)
     parser.add_argument("--rscript", default="Rscript")
-    parser.add_argument("--gpu", action="store_true", help="Also require OpenCL from R and Python.")
+    parser.add_argument(
+        "--gpu", action="store_true", help="Require OpenCL for native training and all projections."
+    )
     parser.add_argument("--jobs", default=1, type=int, help="Maximum concurrent model fits.")
     args = parser.parse_args()
     if args.jobs < 1:

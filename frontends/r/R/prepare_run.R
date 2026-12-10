@@ -342,7 +342,7 @@ solve_prepared <- function(
           kernel = if (is.null(kernel)) {
             "generic"
           } else {
-            "fused"
+            "compiled"
           },
           device = raw$device %||% "cpu",
           device_name = raw$device_name %||% paste0("CPU (", threads, " threads)"),

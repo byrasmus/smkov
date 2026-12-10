@@ -4,10 +4,8 @@
 durations and expected cashflows of semi-Markov models on CPU or an OpenCL float64 GPU.</p>
 
 smkov runs [JACT](https://github.com/stojl/jact) models on its native C++ engine. You write
-the model with JACT's `StateSpace`, `Model` and `cashflows`, and replace `jact.solve()` by
-`smkov.solve()`. The results are those of JACT, to 1e-12. The same engine serves the
-[R package](https://byrasmus.github.io/smkov/r/) and the C++ and C libraries, so a model gives
-the same numbers in every language.
+the model with JACT's `StateSpace`, `Model` and `cashflows`, and call `smkov.solve()`.
+The validation examples compare its results with JACT to 1e-12.
 
 <div class="grid cards" markdown>
 
@@ -128,18 +126,12 @@ print("present value of the benefit:", result.cashflows["pv"].round(2))
 - **Same numbers as JACT.** The equations, the grid and the results are those of
   `jact.solve()`. The tests compare every probability output, cashflow type, view and
   duration limit element by element in float64.
-- **Same numbers as R, C++ and C.** The [shared portfolio](articles/validation.md#the-shared-portfolio)
-  gives the same probabilities and present values in every frontend.
-- **float64 everywhere.** The engine computes in float64, also when JAX is set to float32.
-- **No silent approximation.** A function that the engine cannot run exactly runs in JACT,
-  with a [`FallbackWarning`][smkov.FallbackWarning] that names the function and the reason.
-- **`jax.jit`, `jax.grad` and `jax.vmap` work.** Derivatives come from `jact.solve()`.
+- **Default float64.** The engine computes in float64 by default. Choose mixed or single
+  precision for OpenCL projections with `gpu_precision`.
+- **No silent approximation.** A function that the engine cannot run exactly raises
+  [`UnsupportedFunctionError`][smkov.UnsupportedFunctionError]. With `engine="auto"`, a
+  JACT solve can run with a [`FallbackWarning`][smkov.FallbackWarning].
+- **JAX transformations.** Derivatives of unaggregated solves with a shared integer horizon
+  come from `jact.solve()`.
 
-## Other languages
-
-| Frontend | Documentation |
-|---|---|
-| R | [Reference, articles and examples](https://byrasmus.github.io/smkov/r/) |
-| C++ | [Quickstart and examples](https://github.com/byrasmus/smkov/blob/main/frontends/cpp/examples/README.md) |
-| C | [ABI and examples](https://github.com/byrasmus/smkov/blob/main/frontends/c/SKILL.md) |
-| Python agent skill | [`SKILL.md`](https://github.com/byrasmus/smkov/blob/main/frontends/python/src/smkov/agents/smkov-python/SKILL.md), shipped in the wheel |
+The wheel includes the [Python agent skill](https://github.com/byrasmus/smkov/blob/main/frontends/python/src/smkov/agents/smkov-python/SKILL.md).

@@ -300,7 +300,7 @@ jobs:
           path: ${{ runner.temp }}
       - name: Verify the instrumented library and run the compiled tests
         env:
-          SM_TEST_KERNEL: fused
+          SM_TEST_KERNEL: compiled
           SM_SANITIZER_FILE: ${{ matrix.file }}
         run: |
           if command -v dnf > /dev/null; then dnf install -y libuv; else apt-get update && apt-get install -y libuv1; fi

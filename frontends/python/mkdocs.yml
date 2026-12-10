@@ -71,10 +71,13 @@ nav:
   - Reference:
       - reference/index.md
       - Solving: reference/solving.md
+      - Results: reference/results.md
       - GLMs: reference/glm.md
       - GLM terms: reference/terms.md
+      - Rate tables: reference/tables.md
       - Fitted rates: reference/rates.md
       - Compiled kernels: reference/kernels.md
+      - Agent skill: reference/agents.md
       - Errors and warnings: reference/errors.md
   - News: news.md
   - R: https://byrasmus.github.io/smkov/r/

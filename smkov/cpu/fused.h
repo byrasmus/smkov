@@ -558,7 +558,7 @@ struct kernel {
     const std::size_t dur_group_extra =
         kDurGroupEligible ? static_cast<std::size_t>(T) * (w + static_cast<std::size_t>(io->N)) : 0;
     const std::size_t one_at_a_time =
-        (3 * S - kEntryRows + E + NC + 2 * kDurationRows + kShareRows + 3) * w +
+        (3 * S - kEntryRows + E + NC + 2 * kDurationRows + kShareRows + kStaticKRows + 3) * w +
         2 * (S - kEntryRows) + 2 * (w + 1) + kScheduleRows * schedule_words(io->N) + M::n_stream +
         M::n_terminal + dur_group_extra + base_stream_doubles(io) + group_doubles(io) + 8;
 #if SM_HAVE_SIMD
@@ -781,6 +781,11 @@ struct kernel {
     // occupancy per state (monotonic up to Kr, so untouched ping-pong cells stay 0).
     std::array<int, S> act_hi;
     std::array<char, S> act_tail;
+    // Precomputed (b, n)-invariant duration hazard sums A(k) and expm1(-A(k))
+    // for co-stepped classes whose duration-varying exits depend on k only.
+    std::array<double*, S> static_k_A;
+    std::array<double*, S> static_k_em;
+    std::array<char, S> static_k_ok;
   };
 
   static SM_INLINE const sm_kernel_factor& fac(const ctx& c, int i) {
@@ -1341,7 +1346,7 @@ struct kernel {
   // With a constant hazard the exit totals need only the row sum. Use the
   // same loads for that sum, rate and lump masses, and the next row.
   template <class SD>
-  static SM_INLINE double constant_density(ctx& c, int A_) {
+  static SM_INLINE double constant_density(ctx& c, int A_, bool run_tail = kHasTail) {
     constexpr int s = SD::index;
     using Payments = task_kinds<s, typename M::tasks>;
     const int Wt = c.Wt;
@@ -1357,7 +1362,7 @@ struct kernel {
         Payments::rate_total || Payments::rate_row ? half_survival(c.start_total[s], em) : 1.0;
     const bool dur_bulk = Payments::duration && kDurGroupEligible && c.dur_fast;
     if constexpr (Payments::duration && kDurGroupEligible) {
-      if (dur_bulk)
+      if (dur_bulk && A_ > 0)
         std::copy_n(row, A_, c.duration[s] + Wt);
     }
     auto cell = [&](int k, double& mass_sum, double& rate_sum) __attribute__((always_inline)) {
@@ -1379,18 +1384,24 @@ struct kernel {
           });
       return survive_em(d, em);
     };
-    c.visits.row(kDensityFluxReads, s, A_, Wt - 1);
-    next.first = cell(0, total, mid_sum);
-    const int interior = end - 1;
-    c.visits.mark(kDensityWrites, s, 2, interior);
-    double* dest = next.row;
-    SM_FUSED_SIMD_SUM(total, mid_sum)
-    for (int k = 1; k < end; ++k)
-      dest[k + 1] = cell(k, total, mid_sum);
-    for (int k = end; k < A_; ++k)
-      next.save(k, cell(k, total, mid_sum));
-    const double tail = kHasTail ? cell(Wt - 1, total, mid_sum) : 0.0;
-    finish_density(c, A_, next, tail);
+    if (A_ > 0) {
+      c.visits.row(kDensityFluxReads, s, A_, Wt - 1);
+      next.first = cell(0, total, mid_sum);
+      const int interior = end - 1;
+      c.visits.mark(kDensityWrites, s, 2, interior);
+      double* dest = next.row;
+      SM_FUSED_SIMD_SUM(total, mid_sum)
+      for (int k = 1; k < end; ++k)
+        dest[k + 1] = cell(k, total, mid_sum);
+      for (int k = end; k < A_; ++k)
+        next.save(k, cell(k, total, mid_sum));
+    }
+    const double tail = (kHasTail && run_tail) ? cell(Wt - 1, total, mid_sum) : 0.0;
+    if (A_ == 0 && kHasTail && run_tail && Wt == 2) {
+      c.first_survivor[s] = tail;
+    } else {
+      finish_density(c, A_, next, tail);
+    }
     if constexpr (Payments::rate_total)
       c.mid_sum[s] = mid_sum;
     if constexpr (Payments::scheduled_total)
@@ -1415,8 +1426,8 @@ struct kernel {
       const quad pf = transfer_poly(ts);
       const quad pe = -ts * pf;
       const quad ex_e = math::expm1(-t);
-      const quad safe_t = select(t > 0.0, t, 1.0);
-      const quad ex_f = select(t > 0.0, (-ex_e) / safe_t, 1.0);
+      const quad safe_t = select(t <= 0.0, 1.0, t);
+      const quad ex_f = select(t <= 0.0, 1.0, (-ex_e) / safe_t);
       e = select(fast, pe, ex_e);
       f = select(fast, pf, ex_f);
       if constexpr (WantMid) {
@@ -1575,8 +1586,38 @@ struct kernel {
                 constexpr bool kLeader = leads_share<s>;
                 constexpr bool kWantMid = kRate || (kLeader && class_rate<s>);
                 constexpr bool kTrackSup = track_support<s>;
-                if constexpr (kTrackSup) {
-                  if (c.act_hi[s] == 0 && !c.act_tail[s]) {
+                int class_hi = c.act_hi[s];
+                bool class_tail = c.act_tail[s] != 0;
+                if constexpr (kLeader && kTrackSup) {
+                  each(
+                      class_states<s>{}, [&](auto msd, auto) __attribute__((always_inline)) {
+                        constexpr int ms = decltype(msd)::index;
+                        if (c.act_hi[ms] > class_hi)
+                          class_hi = c.act_hi[ms];
+                        if (c.act_tail[ms] != 0)
+                          class_tail = true;
+                      });
+                }
+                const bool self_empty = kTrackSup && (c.act_hi[s] == 0 && !c.act_tail[s]);
+                const bool skip_all =
+                    kTrackSup && (kLeader ? (class_hi == 0 && !class_tail) : self_empty);
+                if (skip_all) {
+                  if constexpr (kFollower) {
+                    each(
+                        typename SD::exits{}, [&](auto x, auto xi) __attribute__((always_inline)) {
+                          using X = decltype(x);
+                          using LX =
+                              typename nth<decltype(xi)::value, typename state_at<L>::exits>::type;
+                          c.entry_dh[X::index] = c.entry_dh[LX::index];
+                          c.exit_sum[X::index] = 0.0;
+                          if constexpr (SD::has_point) {
+                            const double pv = h * eval_point<typename X::point>(c);
+                            c.ph[X::index] = pv < 0 ? 0.0 : pv;
+                            c.ptotal[s] += c.ph[X::index];
+                          }
+                        });
+                    c.start_total[s] = c.start_total[L];
+                  } else {
                     double tot0 = 0.0;
                     each(
                         typename SD::exits{}, [&](auto x, auto) __attribute__((always_inline)) {
@@ -1593,17 +1634,24 @@ struct kernel {
                           }
                         });
                     c.start_total[s] = tot0;
-                    c.first_survivor[s] = 0.0;
-                    if constexpr (kSumRate)
-                      c.mid_sum[s] = 0.0;
-                    if constexpr (needs_schedule<SD>)
-                      c.pre_sum[s] = 0.0;
-                    if constexpr (need_ptf<s>)
-                      c.ptf[s] = transfer_factor(c.ptotal[s]);
-                    return;
                   }
+                  c.first_survivor[s] = 0.0;
+                  if constexpr (kSumRate)
+                    c.mid_sum[s] = 0.0;
+                  if constexpr (needs_schedule<SD>)
+                    c.pre_sum[s] = 0.0;
+                  if constexpr (need_ptf<s>)
+                    c.ptf[s] = transfer_factor(c.ptotal[s]);
+                  return;
                 }
-                const int A_eff = kTrackSup ? (c.act_hi[s] > 0 ? c.act_hi[s] : 1) : A_;
+                const int A_fill = kTrackSup
+                                       ? (kLeader ? (class_hi > 0 ? class_hi : 1)
+                                                  : (c.act_hi[s] > 0 ? c.act_hi[s] : 1))
+                                       : A_;
+                const int A_eff =
+                    self_empty ? 0 : (kTrackSup ? (c.act_hi[s] > 0 ? c.act_hi[s] : 1) : A_);
+                const bool fill_tail =
+                    kHasTail && (!kTrackSup || (kLeader ? class_tail : (c.act_tail[s] != 0)));
                 const bool run_tail = kHasTail && (!kTrackSup || c.act_tail[s] != 0);
                 [[maybe_unused]] double* sh = nullptr;
                 if constexpr (kLeader)
@@ -1617,7 +1665,7 @@ struct kernel {
                       double* dh = row_of(c.dh, X::index, Wt);
                       dhp[decltype(xi)::value] = dh;
                       if constexpr (!kFollower)
-                        fill_row<typename X::grid>(c, A_eff, dh, h);
+                        fill_row<typename X::grid>(c, A_fill, dh, h);
                       if constexpr (SD::has_point) {
                         const double v = h * eval_point<typename X::point>(c);
                         c.ph[X::index] = v < 0 ? 0.0 : v;
@@ -1696,7 +1744,7 @@ struct kernel {
                       mid_mass<kSumRate, kStoreRate>(d * mid, mid_pack, mf + k);
                     exit_masses<SD>(d, f, v, acc, dhp, k);
                     const quad sv = d + d * e;
-                    next.save(k, select(sv >= 0.0, sv, 0.0));
+                    next.save(k, select(sv < 0.0, 0.0, sv));
                   }
                   each(
                       typename SD::exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
@@ -1760,6 +1808,38 @@ struct kernel {
                   exit_masses<SD>(d, f, v, accs, dhp, k);
                   next.save(k, survive_em(d, e));
                 }
+                if constexpr (kLeader) {
+                  // Populate remaining shared rows [A_eff, A_fill) for wider followers
+                  // without touching this leader's inactive density cells.
+#if SM_HAVE_SIMD
+                  for (; k + kQuad <= A_fill; k += kQuad) {
+                    quad v[NX];
+                    quad e;
+                    quad f;
+                    [[maybe_unused]] quad mid;
+                    const quad t = total_hazard<SD>(c, dhp, v, k);
+                    quad_survival<kWantMid>(t, e, f, mid);
+                    if (k == 0)
+                      c.start_total[s] = t[0];
+                    each(
+                        typename SD::exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
+                          constexpr int j = decltype(xi)::value;
+                          v[j].store(sh + j * Wt + k);
+                        });
+                    e.store(sh + NX * Wt + k);
+                    f.store(sh + (NX + 1) * Wt + k);
+                    if constexpr (class_rate<s>)
+                      mid.store(sh + (NX + 2) * Wt + k);
+                  }
+#endif
+                  for (; k < A_fill; ++k) {
+                    double v[NX];
+                    double e;
+                    double f;
+                    double mid = 0.0;
+                    terms_one(k, v, e, f, mid);
+                  }
+                }
                 double tail = 0.0;
                 if (run_tail) {
                   double v[NX];
@@ -1775,8 +1855,20 @@ struct kernel {
                     mid_mass<kSumRate, kStoreRate>(d * mid, mid_sum, mf + tl);
                   exit_masses<SD>(d, f, v, accs, dhp, tl);
                   tail = survive_em(d, e);
+                } else if constexpr (kLeader) {
+                  if (fill_tail) {
+                    double v[NX];
+                    double e;
+                    double f;
+                    double mid = 0.0;
+                    terms_one(tl, v, e, f, mid);
+                  }
                 }
-                finish_density(c, A_eff, next, tail);
+                if (!self_empty) {
+                  finish_density(c, A_eff, next, tail);
+                } else {
+                  c.first_survivor[s] = 0.0;
+                }
                 each(
                     typename SD::exits{}, [&](auto x, auto xi) __attribute__((always_inline)) {
                       c.exit_sum[decltype(x)::index] = accs[decltype(xi)::value];
@@ -1815,7 +1907,20 @@ struct kernel {
                   c.mid_sum[s] = dsum * half_survival(c.start_total[s], c.k_em[s]);
               }
             } else if constexpr (SD::kconst) {
-              dsum = constant_density<SD>(c, A_all);
+              if constexpr (track_support<s>) {
+                if (c.act_hi[s] == 0 && !c.act_tail[s]) {
+                  dsum = 0.0;
+                  c.first_survivor[s] = 0.0;
+                  if constexpr (task_kinds<s, typename M::tasks>::rate_total)
+                    c.mid_sum[s] = 0.0;
+                  if constexpr (task_kinds<s, typename M::tasks>::scheduled_total)
+                    c.pre_sum[s] = 0.0;
+                } else {
+                  dsum = constant_density<SD>(c, c.act_hi[s], kHasTail && c.act_tail[s] != 0);
+                }
+              } else {
+                dsum = constant_density<SD>(c, A_all);
+              }
             }
           }
           if constexpr (!SD::none && live<s>) {
@@ -2360,8 +2465,9 @@ struct kernel {
   // class evaluates its rows over the widest support of its members.
 #ifndef SMKOV_COUNTERS
   template <int s>
-  static constexpr bool track_support = row_pass<s> && !by_entry<state_at<s>> &&
-                                        (co_step_member<s> || (!leads_share<s> && !follows<s>));
+  static constexpr bool track_support =
+      !state_at<s>::empty && !state_at<s>::scalar && !by_entry<state_at<s>> &&
+      (state_at<s>::kconst || row_pass<s>);
 #else
   template <int s>
   static constexpr bool track_support = false;
@@ -2372,6 +2478,50 @@ struct kernel {
     return ((leads_share<SD::index> ? SD::exits::size + 3 : 0) + ... + 0);
   }
   static constexpr int kShareRows = share_rows(typename M::states{});
+
+  template <class... SD>
+  static constexpr int static_k_rows(list<SD...>) {
+    return ((co_step_class<SD::index> ? 2 : 0) + ... + 0);
+  }
+  static constexpr int kStaticKRows = static_k_rows(typename M::states{});
+
+  template <int e, class FTasks>
+  struct exit_has_fused_lump : std::false_type {};
+  template <int e, int... I>
+  struct exit_has_fused_lump<e, list<ic<I>...>>
+      : std::bool_constant<((task_at<I>::kind == TRANSITION_LUMP && task_at<I>::exit == e) || ... ||
+                            false)> {};
+
+  template <int j, bool G, class FTasks, class... MS>
+  static constexpr bool co_class_exit_lump(list<MS...>) {
+    return ((lump_row_for<MS::index, nth<j, typename MS::exits>::type::index, G> ||
+             exit_has_fused_lump<nth<j, typename MS::exits>::type::index, FTasks>::value) ||
+            ... || false);
+  }
+
+  template <int L, int j, bool G, class FTasks>
+  static constexpr bool co_hoist_exit =
+      (nth<j, typename state_at<L>::exits>::type::grid::n_rows == 0) &&
+      !co_class_exit_lump<j, G, FTasks>(class_states<L>{});
+
+  template <int L, bool G, class FTasks, int... J>
+  static constexpr bool co_any_hoist_impl(std::integer_sequence<int, J...>) {
+    return (co_hoist_exit<L, J, G, FTasks> || ... || false);
+  }
+
+  template <int L, bool G, class FTasks>
+  static constexpr bool co_any_hoist =
+      co_any_hoist_impl<L, G, FTasks>(std::make_integer_sequence<int, state_at<L>::exits::size>{});
+
+  template <int L, bool G, class FTasks, int... J>
+  static constexpr int co_non_hoist_count_impl(std::integer_sequence<int, J...>) {
+    return ((co_hoist_exit<L, J, G, FTasks> ? 0 : 1) + ... + 0);
+  }
+
+  template <int L, bool G, class FTasks>
+  static constexpr int co_non_hoist_count =
+      co_non_hoist_count_impl<L, G, FTasks>(
+          std::make_integer_sequence<int, state_at<L>::exits::size>{});
 
   template <class... MS>
   static SM_INLINE std::array<density_destination, sizeof...(MS)> make_destinations(list<MS...>,
@@ -2408,16 +2558,25 @@ struct kernel {
     constexpr int NFt = NF > 0 ? NF : 1;
     constexpr int NPay = NP > 0 ? NP : 1;
     constexpr bool kWantMid = class_rate<L>;
+    constexpr bool kAnyHoist = co_any_hoist<L, G, FTasks>;
+    constexpr int kNonHoist = co_non_hoist_count<L, G, FTasks>;
     const int n = c.n;
     const int Wt = c.Wt;
     const int tl = Wt - 1;
     const double h = c.h;
 
     typename expr_plan_tuple<typename exit_grids<Exits>::type>::template apply<expr_plan> haz_plans;
+    double flat_v[NX]{};
+    double t_flat = 0.0;
     each(
         Exits{}, [&](auto x, auto xi) __attribute__((always_inline)) {
           constexpr int j = decltype(xi)::value;
           std::get<j>(haz_plans).init(c, c.b, n, A_, h, row_of(c.dh, decltype(x)::index, Wt));
+          if constexpr (co_hoist_exit<L, j, G, FTasks>) {
+            const double raw = std::get<j>(haz_plans).flat;
+            flat_v[j] = raw < 0.0 ? 0.0 : raw;
+            t_flat += flat_v[j];
+          }
         });
     typename expr_plan_tuple<PayExprs>::template apply<expr_plan> pay_plans;
     each(
@@ -2460,21 +2619,51 @@ struct kernel {
 #endif
     std::array<double, NM> mid_sum{};
     std::array<double, NM> pre_sum{};
+    std::array<double, NM> df_sum{};
     std::array<std::array<double, NX>, NM> accs{};
     std::array<double, NFt> t_acc{};
     int k = 0;
 
 #if SM_HAVE_SIMD
     if (A_ >= kQuad) {
+      // Record cell 0 entry hazards once before the SIMD loop so the inner loop
+      // has no `if (k == 0)` branch.
+      {
+        double t0 = t_flat;
+        double v0[NX];
+        each(
+            Exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
+              constexpr int j = decltype(xi)::value;
+              if constexpr (co_hoist_exit<L, j, G, FTasks>) {
+                v0[j] = flat_v[j];
+              } else {
+                const double raw = std::get<j>(haz_plans).template eval_at<double>(0);
+                v0[j] = raw < 0.0 ? 0.0 : raw;
+                t0 += v0[j];
+              }
+            });
+        each(
+            Members{}, [&](auto msd, auto) __attribute__((always_inline)) {
+              using MS = decltype(msd);
+              c.start_total[MS::index] = t0;
+              each(
+                  typename MS::exits{}, [&](auto x, auto xi) __attribute__((always_inline)) {
+                    c.entry_dh[decltype(x)::index] = v0[decltype(xi)::value];
+                  });
+            });
+      }
+
       std::array<std::array<quad, NX>, NM> acc_pack;
       std::array<quad, NM> mid_pack;
       std::array<quad, NM> pre_pack;
+      std::array<quad, NM> df_pack;
       std::array<quad, NFt> t_pack;
       each(
           Members{}, [&](auto, auto msi) __attribute__((always_inline)) {
             constexpr int mi = decltype(msi)::value;
             mid_pack[mi] = quad(0.0);
             pre_pack[mi] = quad(0.0);
+            df_pack[mi] = quad(0.0);
             each(
                 Exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
                   acc_pack[mi][decltype(xi)::value] = quad(0.0);
@@ -2485,114 +2674,169 @@ struct kernel {
             t_pack[decltype(fti)::value] = quad(0.0);
           });
 
-      for (; k + kQuad <= A_; k += kQuad) {
-        quad v[NX];
-        quad t(0.0);
-        each(
-            Exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
-              constexpr int j = decltype(xi)::value;
-              const quad raw = std::get<j>(haz_plans).template eval_at<quad>(k);
-              v[j] = select(raw < 0.0, 0.0, raw);
-              t = (j == 0) ? v[j] : t + v[j];
-            });
-        if (k == 0) {
+      const bool use_static_k = (c.static_k_ok[L] != 0);
+      const double* A_k_ptr = c.static_k_A[L];
+      const double* em_k_ptr = c.static_k_em[L];
+      const double em_flat = use_static_k ? math::expm1(-t_flat) : 0.0;
+      const double s_flat = 1.0 + em_flat;
+
+      const auto run_simd_loop = [&](auto static_tag) __attribute__((always_inline)) {
+        constexpr bool kStaticK = decltype(static_tag)::value;
+        const quad q_tflat(t_flat);
+        const quad q_sflat(s_flat);
+        const quad q_emflat(em_flat);
+        for (; k + kQuad <= A_; k += kQuad) {
+          quad v[NX];
+          quad t = q_tflat;
+          quad e;
+          quad f;
+          [[maybe_unused]] quad mid;
+          if constexpr (kStaticK) {
+            const quad ak = quad::load(A_k_ptr + k);
+            t = ak + q_tflat;
+            e = quad::load(em_k_ptr + k) * q_sflat + q_emflat;
+            const quad safe_t = select(t <= 0.0, quad(1.0), t);
+            f = select(t <= 0.0, quad(1.0), (-e) / safe_t);
+            if constexpr (kWantMid) {
+              const auto fast = t < kPolyMax;
+              if (__builtin_expect(simd::all(fast), 1))
+                mid = sqrt_nonneg(1.0 + e);
+              else
+                mid = select(fast, sqrt_nonneg(1.0 + select(fast, e, quad(0.0))),
+                             math::exp(quad(-0.5) * t));
+            }
+            if constexpr (kNonHoist == 1) {
+              each(
+                  Exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
+                    constexpr int j = decltype(xi)::value;
+                    if constexpr (!co_hoist_exit<L, j, G, FTasks>)
+                      v[j] = ak;
+                  });
+            } else {
+              each(
+                  Exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
+                    constexpr int j = decltype(xi)::value;
+                    if constexpr (!co_hoist_exit<L, j, G, FTasks>) {
+                      const quad raw = std::get<j>(haz_plans).template eval_at<quad>(k);
+                      v[j] = select(raw < 0.0, 0.0, raw);
+                    }
+                  });
+            }
+          } else {
+            each(
+                Exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
+                  constexpr int j = decltype(xi)::value;
+                  if constexpr (!co_hoist_exit<L, j, G, FTasks>) {
+                    const quad raw = std::get<j>(haz_plans).template eval_at<quad>(k);
+                    v[j] = select(raw < 0.0, 0.0, raw);
+                    t = t + v[j];
+                  }
+                });
+            quad_survival<kWantMid>(t, e, f, mid);
+          }
+          std::array<quad, NX> vf;
+          if constexpr (NX == 1) {
+            if constexpr (!co_hoist_exit<L, 0, G, FTasks>)
+              vf[0] = -e;
+          } else {
+            each(
+                Exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
+                  constexpr int j = decltype(xi)::value;
+                  if constexpr (!co_hoist_exit<L, j, G, FTasks>)
+                    vf[j] = v[j] * f;
+                });
+          }
+          std::array<quad, NPay> pay_v;
           each(
-              Members{}, [&](auto msd, auto) __attribute__((always_inline)) {
+              PayExprs{}, [&](auto, auto ui) __attribute__((always_inline)) {
+                constexpr int u = decltype(ui)::value;
+                pay_v[u] = std::get<u>(pay_plans).template eval_at<quad>(k);
+              });
+
+          each(
+              Members{}, [&](auto msd, auto msi) __attribute__((always_inline)) {
                 using MS = decltype(msd);
-                c.start_total[MS::index] = t[0];
+                constexpr int mi = decltype(msi)::value;
+                constexpr int ms = MS::index;
+                using Payments = task_kinds<ms, typename M::tasks>;
+                c.visits.mark(kDensityFluxReads, ms, k, kQuad);
+                const quad d = quad::load(Ds[mi] + k);
+                if (sum_event[mi])
+                  pre_pack[mi] += d;
+                if constexpr (Payments::duration)
+                  remember_duration(c.duration[ms], Wt, k, d);
+                if constexpr (rate_of<ms>) {
+                  const quad dm = d * mid;
+                  if constexpr (Payments::rate_total)
+                    mid_pack[mi] += dm;
+                  if constexpr (store_rate_for<ms, G>)
+                    store_mass(dm, mf[mi] + k);
+                  each(
+                      FTasks{}, [&](auto ti_ic, auto fti) __attribute__((always_inline)) {
+                        using TK = task_at<decltype(ti_ic)::value>;
+                        if constexpr (TK::state == ms && TK::kind == STATE_RATE) {
+                          constexpr int fi = decltype(fti)::value;
+                          constexpr int pi = index_of_type<typename TK::grid, PayExprs>::value;
+                          t_pack[fi] += dm * pay_v[pi];
+                        }
+                      });
+                }
+                if constexpr (kAnyHoist) {
+                  df_pack[mi] += d * f;
+                }
                 each(
                     typename MS::exits{}, [&](auto x, auto xi) __attribute__((always_inline)) {
-                      c.entry_dh[decltype(x)::index] = v[decltype(xi)::value][0];
-                    });
-              });
-        }
-        quad e;
-        quad f;
-        [[maybe_unused]] quad mid;
-        quad_survival<kWantMid>(t, e, f, mid);
-        std::array<quad, NX> vf;
-        if constexpr (NX == 1) {
-          vf[0] = -e;
-        } else {
-          each(
-              Exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
-                constexpr int j = decltype(xi)::value;
-                vf[j] = v[j] * f;
-              });
-        }
-        std::array<quad, NPay> pay_v;
-        each(
-            PayExprs{}, [&](auto, auto ui) __attribute__((always_inline)) {
-              constexpr int u = decltype(ui)::value;
-              pay_v[u] = std::get<u>(pay_plans).template eval_at<quad>(k);
-            });
-
-        each(
-            Members{}, [&](auto msd, auto msi) __attribute__((always_inline)) {
-              using MS = decltype(msd);
-              constexpr int mi = decltype(msi)::value;
-              constexpr int ms = MS::index;
-              using Payments = task_kinds<ms, typename M::tasks>;
-              c.visits.mark(kDensityFluxReads, ms, k, kQuad);
-              const quad d = quad::load(Ds[mi] + k);
-              if (sum_event[mi])
-                pre_pack[mi] += d;
-              if constexpr (Payments::duration)
-                remember_duration(c.duration[ms], Wt, k, d);
-              if constexpr (rate_of<ms>) {
-                const quad dm = d * mid;
-                if constexpr (Payments::rate_total)
-                  mid_pack[mi] += dm;
-                if constexpr (store_rate_for<ms, G>)
-                  store_mass(dm, mf[mi] + k);
-                each(
-                    FTasks{}, [&](auto ti_ic, auto fti) __attribute__((always_inline)) {
-                      using TK = task_at<decltype(ti_ic)::value>;
-                      if constexpr (TK::state == ms && TK::kind == STATE_RATE) {
-                        constexpr int fi = decltype(fti)::value;
-                        constexpr int pi = index_of_type<typename TK::grid, PayExprs>::value;
-                        t_pack[fi] += dm * pay_v[pi];
+                      constexpr int j = decltype(xi)::value;
+                      if constexpr (!co_hoist_exit<L, j, G, FTasks>) {
+                        constexpr int kExId = decltype(x)::index;
+                        const quad ex = d * vf[j];
+                        acc_pack[mi][j] += ex;
+                        if constexpr (lump_row_for<ms, kExId, G>)
+                          store_mass(ex, dhp_m[mi][j] + k);
+                        each(
+                            FTasks{}, [&](auto ti_ic, auto fti) __attribute__((always_inline)) {
+                              using TK = task_at<decltype(ti_ic)::value>;
+                              if constexpr (TK::state == ms && TK::kind == TRANSITION_LUMP &&
+                                            TK::exit == kExId) {
+                                constexpr int fi = decltype(fti)::value;
+                                constexpr int pi = index_of_type<typename TK::grid, PayExprs>::value;
+                                t_pack[fi] += ex * pay_v[pi];
+                              }
+                            });
                       }
                     });
-              }
-              each(
-                  typename MS::exits{}, [&](auto x, auto xi) __attribute__((always_inline)) {
-                    constexpr int j = decltype(xi)::value;
-                    constexpr int kExId = decltype(x)::index;
-                    const quad ex = d * vf[j];
-                    acc_pack[mi][j] += ex;
-                    if constexpr (lump_row_for<ms, kExId, G>)
-                      store_mass(ex, dhp_m[mi][j] + k);
-                    each(
-                        FTasks{}, [&](auto ti_ic, auto fti) __attribute__((always_inline)) {
-                          using TK = task_at<decltype(ti_ic)::value>;
-                          if constexpr (TK::state == ms && TK::kind == TRANSITION_LUMP &&
-                                        TK::exit == kExId) {
-                            constexpr int fi = decltype(fti)::value;
-                            constexpr int pi = index_of_type<typename TK::grid, PayExprs>::value;
-                            t_pack[fi] += ex * pay_v[pi];
-                          }
-                        });
-                  });
-              const quad sv = d + d * e;
+                const quad sv = d + d * e;
 #ifdef SMKOV_COUNTERS
-              next[mi].save(k, select(sv >= 0.0, sv, 0.0));
+                next[mi].save(k, select(sv < 0.0, 0.0, sv));
 #else
-          select(sv >= 0.0, sv, 0.0).store(Dq_m[mi] + k + 1);
+                select(sv < 0.0, 0.0, sv).store(Dq_m[mi] + k + 1);
 #endif
-            });
-      }
+              });
+        }
+      };
+
+      if (use_static_k)
+        run_simd_loop(std::true_type{});
+      else
+        run_simd_loop(std::false_type{});
 
       each(
           Members{}, [&](auto msd, auto msi) __attribute__((always_inline)) {
             using MS = decltype(msd);
             constexpr int mi = decltype(msi)::value;
             constexpr int ms = MS::index;
+            if constexpr (kAnyHoist) {
+              df_sum[mi] = (df_pack[mi][0] + df_pack[mi][1]) + (df_pack[mi][2] + df_pack[mi][3]);
+            }
             each(
                 Exits{}, [&](auto, auto xi) __attribute__((always_inline)) {
                   constexpr int j = decltype(xi)::value;
-                  accs[mi][j] = (acc_pack[mi][j][0] + acc_pack[mi][j][1]) +
-                                (acc_pack[mi][j][2] + acc_pack[mi][j][3]);
+                  if constexpr (co_hoist_exit<L, j, G, FTasks>) {
+                    accs[mi][j] = df_sum[mi] * flat_v[j];
+                  } else {
+                    accs[mi][j] = (acc_pack[mi][j][0] + acc_pack[mi][j][1]) +
+                                  (acc_pack[mi][j][2] + acc_pack[mi][j][3]);
+                  }
                 });
             if constexpr (task_kinds<ms, typename M::tasks>::rate_total) {
               mid_sum[mi] =
@@ -2866,7 +3110,7 @@ struct kernel {
   static constexpr bool kPointOnly = all_points(kLiveStates, typename M::states{});
 #ifndef SMKOV_COUNTERS
   static constexpr bool kUseRowLanes =
-      !kPointOnly && !kOutline && S <= 32 && count_dur_rows(typename M::states{}) <= 8 &&
+      !kPointOnly && !kOutline && (any_dur_row(typename M::states{}) ? (S <= 8) : (S <= 32)) &&
       states_row_lanes(typename M::states{}) && tasks_row_lanes(typename M::tasks{}) &&
       classes_fit_row_lanes(typename M::states{});
 #else
@@ -3731,15 +3975,27 @@ struct kernel {
       const row_pack ts = select(fast, t, 0.0);
       const row_pack pf = transfer_poly(ts);
       const row_pack pe = -ts * pf;
-      const row_pack ex_e = math::expm1(-t);
-      const row_pack safe_t = select(t > 0.0, t, 1.0);
-      const row_pack ex_f = select(t > 0.0, (-ex_e) / safe_t, 1.0);
-      e = select(fast, pe, ex_e);
-      f = select(fast, pf, ex_f);
+      alignas(32) double tv[kRowLanes], ev[kRowLanes], fv[kRowLanes];
+      t.store(tv);
+      for (int l = 0; l < kRowLanes; ++l) {
+        const double tl = tv[l];
+        if (tl >= 0.0 && tl < kPolyMax) {
+          ev[l] = 0.0;
+          fv[l] = 1.0;
+        } else {
+          ev[l] = std::expm1(-tl);
+          fv[l] = tl <= 0.0 ? 1.0 : (-ev[l] / tl);
+        }
+      }
+      e = select(fast, pe, row_pack::load(ev));
+      f = select(fast, pf, row_pack::load(fv));
       if constexpr (WantMid) {
-        const row_pack pm = sqrt_nonneg(1.0 + pe);
-        const row_pack ex_m = math::exp(row_pack(-0.5) * t);
-        mid = select(fast, pm, ex_m);
+        alignas(32) double mv[kRowLanes];
+        for (int l = 0; l < kRowLanes; ++l) {
+          const double tl = tv[l];
+          mv[l] = (tl >= 0.0 && tl < kPolyMax) ? 1.0 : std::exp(-0.5 * tl);
+        }
+        mid = select(fast, sqrt_nonneg(1.0 + pe), row_pack::load(mv));
       }
     }
   }
@@ -3804,13 +4060,6 @@ struct kernel {
     return first;
   }
 
-  template <int e, class FTasks>
-  struct exit_has_fused_lump : std::false_type {};
-  template <int e, int... I>
-  struct exit_has_fused_lump<e, list<ic<I>...>>
-      : std::bool_constant<((task_at<I>::kind == TRANSITION_LUMP && task_at<I>::exit == e) || ... ||
-                            false)> {};
-
   template <int j, class FTasks, class... MS>
   static constexpr bool class_exit_has_fused_lump(list<MS...>) {
     return (exit_has_fused_lump<nth<j, typename MS::exits>::type::index, FTasks>::value || ... ||
@@ -3833,7 +4082,8 @@ struct kernel {
           std::make_integer_sequence<int, state_at<L>::exits::size>{});
 
   template <int L>
-  static SM_INLINE void row_lane_co_step(row_lanes_ctx& g, int n, int A_, bool run_tail) {
+  static __attribute__((noinline)) void row_lane_co_step(row_lanes_ctx& g, int n, int A_,
+                                                         bool run_tail) {
     using LeaderSD = state_at<L>;
     using Exits = typename LeaderSD::exits;
     using Members = class_states<L>;
@@ -4039,7 +4289,7 @@ struct kernel {
                     }
                   });
               const row_pack sv = d + d * e;
-              const row_pack keep = select(sv >= 0.0, sv, 0.0);
+              const row_pack keep = select(sv < 0.0, 0.0, sv);
               if constexpr (kIsTail)
                 tail_v[mi] = keep;
               else
@@ -4109,7 +4359,8 @@ struct kernel {
   // and survival factors once per step and fuses any duration-dependent payments
   // into the density shift pass.
   template <int s>
-  static SM_INLINE void row_lane_kconst_step(row_lanes_ctx& g, int n, int A_, bool run_tail) {
+  static __attribute__((noinline)) void row_lane_kconst_step(row_lanes_ctx& g, int n, int A_,
+                                                             bool run_tail) {
     using SD = state_at<s>;
     using Exits = typename SD::exits;
     using FTasks = state_krow_tasks<s>;
@@ -4225,7 +4476,7 @@ struct kernel {
         row_pack keep = d;
         if constexpr (!SD::none) {
           const row_pack sv = d + d * e;
-          keep = select(sv >= 0.0, sv, 0.0);
+          keep = select(sv < 0.0, 0.0, sv);
         }
         if constexpr (kIsTail)
           tail_v = keep;
@@ -4325,7 +4576,7 @@ struct kernel {
               if constexpr (kWantMid)
                 g.mid_sum[s] = d * mid;
               const row_pack sv = d + d * e;
-              g.scalar_mass[s] = select(sv >= 0.0, sv, 0.0);
+              g.scalar_mass[s] = select(sv < 0.0, 0.0, sv);
               row_lane_state_point_hazards<s>(g, n, h, v, t, f);
             } else if constexpr (SD::kconst) {
               row_lane_kconst_step<s>(g, n, g.act_hi[s], kHasTail && g.act_tail[s] != 0);
@@ -4552,6 +4803,17 @@ struct kernel {
         });
   }
 
+  static __attribute__((noinline)) void row_lane_step_outlined(row_lanes_ctx& g, int n) {
+    row_lane_step(g, n);
+  }
+
+  static SM_INLINE void row_lane_step_dispatch(row_lanes_ctx& g, int n) {
+    if constexpr (S > 8)
+      row_lane_step_outlined(g, n);
+    else
+      row_lane_step(g, n);
+  }
+
   static SM_INLINE void solve_row_lanes(const sm_kernel_io* io, const int* members, int count,
                                         double* work) {
     const int Wt = io->Wt;
@@ -4621,7 +4883,7 @@ struct kernel {
       LaneBlock<kRowLanes, row_lanes_ctx> blocks[]{{g, active, {}}};
       solve_lane_steps<false>(
           blocks, [](row_lanes_ctx & state, int step)
-                      __attribute__((always_inline)) { row_lane_step(state, step); });
+                      __attribute__((always_inline)) { row_lane_step_dispatch(state, step); });
     }
   }
 #else
@@ -4654,9 +4916,20 @@ struct kernel {
                 v = Ds[0];
               else if constexpr (by_entry<SD>)
                 v = c.pre_sum[s];
-              else
+              else if constexpr (track_support<s>) {
+                const int hi = c.act_hi[s];
+                SM_FUSED_SIMD_SUM(v)
+                for (int k = 0; k < hi; ++k)
+                  v += Ds[k];
+                if constexpr (kHasTail) {
+                  if (c.act_tail[s])
+                    v += Ds[Wt - 1];
+                }
+              } else {
+                SM_FUSED_SIMD_SUM(v)
                 for (int k = 0; k < Wt; ++k)
                   v += Ds[k];
+              }
             }
             // For a group, record member 0 sequentially during the time loop and
             // copy its contiguous column to the other members after the loop.
@@ -5190,8 +5463,54 @@ struct kernel {
     }
     each(typename M::states{}, [&](auto sd, auto) {
       using SD = decltype(sd);
-      if constexpr (leads_share<SD::index>)
-        c.share[SD::index] = take((SD::exits::size + 3) * w);
+      constexpr int s = SD::index;
+      if constexpr (leads_share<s>)
+        c.share[s] = take((SD::exits::size + 3) * w);
+      c.static_k_A[s] = nullptr;
+      c.static_k_em[s] = nullptr;
+      c.static_k_ok[s] = 0;
+      if constexpr (co_step_class<s>) {
+        c.static_k_A[s] = take(w);
+        c.static_k_em[s] = take(w);
+        using FTasks = std::conditional_t<fuse_class<s, G>, class_candidate_tasks<s>, list<>>;
+        bool all_k_only = true;
+        int n_var = 0;
+        each(typename SD::exits{}, [&](auto x, auto xi) {
+          constexpr int j = decltype(xi)::value;
+          if constexpr (!co_hoist_exit<s, j, G, FTasks>) {
+            ++n_var;
+            using Grid = typename decltype(x)::grid;
+            if constexpr (!expr_tables(Grid{})) {
+              all_k_only = false;
+            } else {
+              each_term(Grid{}, [&](auto tm, auto) {
+                each_factor(tm, [&](auto f, auto) {
+                  const sm_kernel_factor& fa = io->factors[decltype(f)::index];
+                  if (fa.sn != 0)
+                    all_k_only = false;
+                });
+              });
+            }
+          }
+        });
+        if (all_k_only && n_var > 0) {
+          double* ak = c.static_k_A[s];
+          double* ek = c.static_k_em[s];
+          for (int k = 0; k < c.Wt; ++k) {
+            double sum = 0.0;
+            each(typename SD::exits{}, [&](auto x, auto xi) {
+              constexpr int j = decltype(xi)::value;
+              if constexpr (!co_hoist_exit<s, j, G, FTasks>) {
+                const double raw = c.h * eval<typename decltype(x)::grid>(c, c.b, 0, k, false);
+                sum += raw < 0.0 ? 0.0 : raw;
+              }
+            });
+            ak[k] = sum;
+            ek[k] = math::expm1(-sum);
+          }
+          c.static_k_ok[s] = 1;
+        }
+      }
     });
     if constexpr (kDurationRows > 0 || kScheduleRows > 0) {
       const std::size_t words = schedule_words(c.N);

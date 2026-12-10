@@ -1,5 +1,7 @@
 // The smkov._core extension module: method table and the result buffer type.
 
+#include <smkov/base/fastmath.h>
+
 #include "python_support.h"
 
 // The command that compiled this module. It can compile kernels on the same computer.
@@ -46,6 +48,8 @@ PyMethodDef methods[] = {
     {"solve", solve, METH_VARARGS, "Solve a model given as names, IR nodes and arrays."},
     {"default_threads", default_threads, METH_NOARGS,
      "All processors, or the limit that OMP_NUM_THREADS and OMP_THREAD_LIMIT set."},
+    {"devices", devices, METH_NOARGS, "Return CPU and OpenCL hardware information."},
+    {"horizon_steps", horizon_steps, METH_VARARGS, "Convert a horizon to solver steps."},
     {"ir_function", ir_function, METH_VARARGS,
      "Prepare an IR function, given as nodes and names, for use in many solves."},
     {"rate_limits", rate_limits, METH_NOARGS, "Return the rate file byte and node limits."},
@@ -71,6 +75,9 @@ PyMethodDef methods[] = {
     {"read_xgboost", read_xgboost, METH_VARARGS, "Read a portable XGBoost model."},
     {"xgboost_json_limit", xgboost_json_limit, METH_NOARGS, "Return the XGBoost model size limit."},
     {"parse_link", parse_link, METH_VARARGS, "The (name, power) of a link."},
+    {"state_frame", state_frame, METH_VARARGS, "A long table of state probabilities."},
+    {"duration_frame", duration_frame, METH_VARARGS, "A long table of duration probabilities."},
+    {"cashflow_frame", cashflow_frame, METH_VARARGS, "A long table of cashflow views."},
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef definition = {PyModuleDef_HEAD_INIT,
@@ -120,6 +127,9 @@ PyMODINIT_FUNC PyInit__core() {
   PyObject* module = PyModule_Create(&smkov_python::definition);
   if (module != nullptr &&
       (smkov_python::add_buffer_type(module) != 0 ||
+       PyModule_AddIntConstant(module, "INTERVAL_LOWER_BOUND", smkov::math::kIntervalLowerBound) !=
+           0 ||
+       PyModule_AddIntConstant(module, "INTERVAL_NAN_LAST", smkov::math::kIntervalNanLast) != 0 ||
        PyModule_AddStringConstant(module, "BUILD_COMPILER", SMKOV_BUILD_COMPILER) != 0)) {
     Py_DECREF(module);
     return nullptr;

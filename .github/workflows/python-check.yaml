@@ -132,7 +132,7 @@ jobs:
           cmake -S . -B "$RUNNER_TEMP/exchange-build" -DBUILD_TESTING=OFF \
             -DSMKOV_BUILD_C_API=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build "$RUNNER_TEMP/exchange-build" --parallel 2 \
-            --target smkov_project_rate smkov_project_rate_c
+            --target smkov_project_rate smkov_project_rate_c smkov_fit_rate smkov_fit_rate_c
           python -m pip install xgboost
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python tests/integration/cross_language/verify_fitted_rates.py \

@@ -1,10 +1,11 @@
 #include <smkov/ir/rate_file.h>
-#include <smkov/solve/solve.h>
+#include <smkov/solve/gpu.h>
 #include <smkov/solve/xgboost.h>
 #include <smkov/xgboost/json.h>
 
 #include <clocale>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <stdexcept>
@@ -15,9 +16,11 @@
 
 int main(int argc, char** argv) {
   namespace model = smkov::model;
+  namespace gpu = smkov::gpu;
   std::setlocale(LC_NUMERIC, "C");
-  if (argc != 3) {
-    std::fprintf(stderr, "Use %s model.{smrate|json} reference.csv.\n", argv[0]);
+  const bool use_gpu = argc == 4 && std::strcmp(argv[3], "--gpu") == 0;
+  if (argc != 3 && !use_gpu) {
+    std::fprintf(stderr, "Use %s model.{smrate|json} reference.csv [--gpu].\n", argv[0]);
     return 1;
   }
   try {
@@ -47,7 +50,17 @@ int main(int argc, char** argv) {
     request.grid.steps_per_unit = EXCHANGE_STEPS_PER_YEAR;
     request.grid.record_every = 1;
     request.individuals = EXCHANGE_PEOPLE;
-    const auto result = model::solve(projection, request);
+    model::Execution execution(1);
+    gpu::SolveReport report;
+    if (use_gpu) {
+      gpu::SolveOptions options;
+      options.preference = gpu::DevicePreference::Gpu;
+      options.allow_cpu_fallback = false;
+      gpu::use_device(execution, options, report);
+    }
+    const auto result = model::solve(projection, request, {}, execution);
+    if (use_gpu && report.executed_mode == gpu::LaunchMode::Cpu)
+      throw std::runtime_error("The requested OpenCL projection did not run.");
     const auto& occupancy = result.at("occupancy").arrays.at(0);
     if (result.times.size() != EXCHANGE_RECORDS ||
         occupancy.dimensions != std::vector<int>{EXCHANGE_RECORDS, EXCHANGE_PEOPLE, 2} ||

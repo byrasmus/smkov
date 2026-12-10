@@ -72,9 +72,9 @@ class Spline:
 
     Give the number of columns ``df``, which places the inner knots at quantiles of the
     values, or the inner ``knots``. ``natural=True`` makes a cubic spline linear outside
-    ``boundary``, which is the range of the values by default. The columns are those of
-    R's ``splines::bs()`` and ``splines::ns()``. A fit with spline terms can be exported
-    with ``export_rate()`` and read in every frontend.
+    ``boundary``, which is the range of the values by default. The columns form a
+    B-spline basis or, for a natural spline, a natural cubic basis. A fit with spline
+    terms can be exported with ``export_rate()`` and read in every frontend.
 
     Examples
     --------
@@ -299,12 +299,6 @@ class BinsTerm(FactorTerm):
         return np.concatenate([outside, basis, outside])
 
 
-def check_device(device: Any) -> None:
-    """Validate the shared device mode option across Python entry points."""
-    if device not in ("auto", "cpu", "gpu"):
-        raise ValueError(f"device must be 'auto', 'cpu' or 'gpu', got {device!r}.")
-
-
 def make_term(name: str, values: Any, rows: int, *, threads: int | None = None) -> Term:
     """A term of the data that the model is fitted to."""
     if isinstance(values, Spline):
@@ -312,7 +306,16 @@ def make_term(name: str, values: Any, rows: int, *, threads: int | None = None) 
     elif isinstance(values, Bins):
         term = _make_bins(name, values)
     else:
-        array = np.asarray(values.values if isinstance(values, Factor) else values)
+        column = values.values if isinstance(values, Factor) else values
+        categories = getattr(getattr(column, "dtype", None), "categories", None)
+        array = np.asarray(column)
+        if categories is not None:
+            # Keep declared category order, dropping levels without observations.
+            if not isinstance(values, Factor) or values.levels is None:
+                observed = set(array.tolist())
+                levels = [level for level in np.asarray(categories).tolist() if level in observed]
+                reference = values.reference if isinstance(values, Factor) else None
+                values = Factor(array, levels=levels, reference=reference)
         if isinstance(values, Factor) or array.dtype.kind not in "biuf":
             factor = values if isinstance(values, Factor) else Factor(array)
             term = _make_factor(name, factor, one_dimensional(array, name))

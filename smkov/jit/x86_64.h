@@ -13,6 +13,9 @@
 
 #include <smkov/jit/x86_64_asm.h>
 
+#include <array>
+#include <utility>
+
 #if SMKOV_HAVE_X86_64_JIT
 
 namespace smkov {
@@ -183,20 +186,17 @@ inline void emit_binary_call(Asm& a, Op op, bool vec, std::int32_t arg0, std::in
   emit_call(a, binary_helper_addr(op, vec));
 }
 
+template <bool Vector, int... Flags>
+constexpr auto interval_helpers(std::integer_sequence<int, Flags...>) {
+  return std::array{
+      (Vector ? &detail::jit_find_interval_4<Flags> : &detail::jit_find_interval_1<Flags>)...};
+}
+
 inline std::uint64_t find_interval_helper_addr(int flags, bool vec) {
-  namespace d = smkov::jit::detail;
-  using Fn = void (*)(const double*, const double*, int, double*);
-  static constexpr Fn k1[8] = {
-      &d::jit_find_interval_1<0>, &d::jit_find_interval_1<1>, &d::jit_find_interval_1<2>,
-      &d::jit_find_interval_1<3>, &d::jit_find_interval_1<4>, &d::jit_find_interval_1<5>,
-      &d::jit_find_interval_1<6>, &d::jit_find_interval_1<7>,
-  };
-  static constexpr Fn k4[8] = {
-      &d::jit_find_interval_4<0>, &d::jit_find_interval_4<1>, &d::jit_find_interval_4<2>,
-      &d::jit_find_interval_4<3>, &d::jit_find_interval_4<4>, &d::jit_find_interval_4<5>,
-      &d::jit_find_interval_4<6>, &d::jit_find_interval_4<7>,
-  };
-  const int f = flags & 7;
+  using Flags = std::make_integer_sequence<int, math::kIntervalFlagMask + 1>;
+  static constexpr auto k1 = interval_helpers<false>(Flags{});
+  static constexpr auto k4 = interval_helpers<true>(Flags{});
+  const int f = flags & math::kIntervalFlagMask;
   return vec ? fn_addr(k4[f]) : fn_addr(k1[f]);
 }
 

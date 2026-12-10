@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -13,7 +14,13 @@ import numpy as np
 import scipy.special
 
 from . import _core, _design, _kernels
-from ._terms import FactorTerm, Term, check_device, make_term, numbers
+from ._devices import check_device, check_gpu_device, check_gpu_fallback
+from ._formula import parse
+from ._frame import require_polars
+from ._terms import FactorTerm, Term, make_term, numbers
+
+if TYPE_CHECKING:
+    import polars as pl
 
 DEFAULT_LINKS = {
     "gaussian": "identity",
@@ -23,6 +30,7 @@ DEFAULT_LINKS = {
     "inverse.gaussian": "1/mu^2",
     "tweedie": "log",
     "negbin": "log",
+    "quasi": "identity",
     "quasibinomial": "logit",
     "quasipoisson": "log",
 }
@@ -48,7 +56,7 @@ class GLMFit:
     """A fitted model, as returned by ``smkov.glm()``.
 
     ``print(fit)`` shows the estimates with standard errors, z or t values and p-values,
-    followed by the deviance and the AIC, as R's ``summary.glm()`` does.
+    followed by the deviance and the AIC.
 
     Attributes
     ----------
@@ -60,8 +68,8 @@ class GLMFit:
     deviance, null_deviance
         Deviance of the fit and of the model with the intercept (and offset) alone.
     aic
-        Akaike's information criterion, as in R. Infinite for a Poisson fit of a
-        non-integer response and NaN for a quasi family.
+        Akaike's information criterion. Infinite for a Poisson fit of a non-integer
+        response and NaN for a quasi family.
     dispersion
         Estimated dispersion, or 1 for the binomial, Poisson and negative binomial families.
     df_residual, df_null
@@ -70,10 +78,21 @@ class GLMFit:
         The negative binomial parameter, or None for other families.
     observations
         Number of observations with a positive weight.
+    effective_rows, was_compressed
+        Number of rows used by the fitter and whether exact compression reduced the design.
     iterations, converged
         Iterations of iteratively reweighted least squares, and whether they converged.
+    boundary
+        Whether the fit reached a boundary.
+    quasi_variance
+        Variance function for a quasi fit, or ``None`` for other families.
+    linear_predictors, fitted_values, working_weights, working_residuals
+        Per-observation diagnostics in input order. Each is ``None`` unless the fit
+        retained the diagnostics with ``keep_fitted``.
     device
         Name of the GPU that ran the fit, or ``"cpu"``.
+    device_reason, fell_back_to_cpu
+        The engine's device decision and whether it retried on the CPU.
     """
 
     coefficients: dict[str, float]
@@ -98,6 +117,16 @@ class GLMFit:
     _decomposition: tuple[np.ndarray, tuple[int, ...], int] = field(repr=False)
     _column_means: np.ndarray = field(repr=False)
     _estimated_theta: bool = field(repr=False)
+    device_reason: str = ""
+    fell_back_to_cpu: bool = False
+    effective_rows: int = 0
+    was_compressed: bool = False
+    boundary: bool = False
+    quasi_variance: str | None = None
+    linear_predictors: np.ndarray | None = field(default=None, repr=False, compare=False)
+    fitted_values: np.ndarray | None = field(default=None, repr=False, compare=False)
+    working_weights: np.ndarray | None = field(default=None, repr=False, compare=False)
+    working_residuals: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     @property
     def log_likelihood(self) -> float:
@@ -132,6 +161,68 @@ class GLMFit:
         covariance[np.ix_(kept, kept)] = self.dispersion * inverse @ inverse.T
         return covariance
 
+    def _inference(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+        """Standard errors, test statistics, p-values, and whether z rather than t is used."""
+        values = np.asarray(list(self.coefficients.values()), dtype=float)
+        errors = np.sqrt(np.diag(self.covariance))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratios = np.where(errors > 0, values / errors, math.nan)
+        normal = self.family in ("binomial", "poisson", "negbin")
+        tail = -np.abs(ratios)
+        if normal:
+            p_values = 2 * scipy.special.ndtr(tail)
+        else:
+            p_values = 2 * scipy.special.stdtr(self.df_residual, tail)
+        return errors, ratios, p_values, normal
+
+    def to_frame(self, level: float = 0.95) -> pl.DataFrame:
+        """The coefficients as a Polars table with inference, one row per design column.
+
+        Parameters
+        ----------
+        level
+            Confidence level of the Wald intervals, between 0 and 1.
+
+        Returns
+        -------
+        polars.DataFrame
+            Columns ``term``, ``estimate``, ``std_error``, ``statistic``
+            (z for binomial, Poisson and negative binomial fits, else t), ``p_value``,
+            ``lower`` and ``upper``. A penalised fit has only ``term`` and ``estimate``.
+            Columns without an estimate are NaN.
+
+        Examples
+        --------
+        >>> import numpy as np, smkov
+        >>> fit = smkov.glm(np.array([1.0, 2.0, 2.0, 4.0]), {"x": np.arange(4.0)}, threads=1)
+        >>> fit.to_frame()["std_error"].round(3).to_list()
+        [0.495, 0.265]
+        """
+        if not isinstance(level, (int, float)) or not 0 < level < 1:
+            raise ValueError(f"level must be a number between 0 and 1, got {level!r}.")
+        pl = require_polars("GLMFit.to_frame()")
+        values = np.asarray(list(self.coefficients.values()), dtype=float)
+        columns: dict[str, Any] = {"term": list(self.coefficients), "estimate": values}
+        if self._penalised:
+            return pl.DataFrame(columns)
+        errors, ratios, p_values, normal = self._inference()
+        upper = 0.5 + level / 2
+        if normal:
+            quantile = scipy.special.ndtri(upper)
+        else:
+            quantile = scipy.special.stdtrit(self.df_residual, upper)
+        width = quantile * errors
+        return pl.DataFrame(
+            {
+                **columns,
+                "std_error": errors,
+                "statistic": ratios,
+                "p_value": p_values,
+                "lower": values - width,
+                "upper": values + width,
+            }
+        )
+
     def __str__(self) -> str:
         family = f"{self.family} family, {self.link} link, {self.observations} observations"
         rows = [["", "estimate"]]
@@ -139,17 +230,9 @@ class GLMFit:
         if not self._penalised:
             normal = self.family in ("binomial", "poisson", "negbin")
             rows[0] += ["std. error", "z" if normal else "t", "p-value"]
-            for row, value, error in zip(
-                rows[1:], self.coefficients.values(), self.standard_errors.values(), strict=True
-            ):
-                ratio = value / error if error > 0 else math.nan
-                tail = -abs(ratio)
-                probability = (
-                    scipy.special.ndtr(tail)
-                    if normal
-                    else scipy.special.stdtr(self.df_residual, tail)
-                )
-                row += [f"{error:.4g}", f"{ratio:.3f}", f"{2 * probability:.4g}"]
+            errors, ratios, p_values, _ = self._inference()
+            for row, error, ratio, p_value in zip(rows[1:], errors, ratios, p_values, strict=True):
+                row += [f"{error:.4g}", f"{ratio:.3f}", f"{p_value:.4g}"]
         widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
         lines = [
             "  ".join(
@@ -167,7 +250,7 @@ class GLMFit:
 
     def predict(
         self,
-        terms: Mapping[str, Any],
+        terms: Mapping[str, Any] | pl.DataFrame,
         *,
         offset: Any = None,
         scale: str = "response",
@@ -179,7 +262,7 @@ class GLMFit:
         Parameters
         ----------
         terms
-            One array per term of the fit, by name, in the form used for the fit: text or
+            A Polars DataFrame or one array per term, by name, in the form used for the fit: text or
             codes for a factor, and the numbers themselves for bins and splines.
         offset
             Known part of the linear predictor, such as the log of the exposure.
@@ -232,7 +315,7 @@ class GLMFit:
         estimates = np.asarray(list(self.coefficients.values()), dtype=np.float64)
         uncertainty = (*self._decomposition, self.dispersion) if standard_errors else None
         if scale == "terms":
-            # As in R, the parts are relative to a mean only if an intercept takes it up.
+            # Center terms when the intercept can absorb their means.
             means = self._column_means if self._intercept else np.zeros_like(estimates)
             found = _core.predict_glm_terms(design.native, estimates, means, uncertainty, threads)
         else:
@@ -316,38 +399,61 @@ class GLMFit:
 
 def glm(
     y: Any,
-    terms: Mapping[str, Any],
+    terms: Mapping[str, Any] | None = None,
     family: str = "gaussian",
     link: str | None = None,
     *,
+    data: Any = None,
+    exposure: Any = None,
     interactions: Sequence[Sequence[str]] = (),
     intercept: bool = True,
     weights: Any = None,
     offset: Any = None,
     var_power: float | None = None,
     theta: float | None = None,
+    quasi_variance: str | None = None,
     alpha: float = 0.0,
     penalty: float = 0.0,
+    penalty_factor: Sequence[float] | np.ndarray | None = None,
+    scale_penalty_by_weight: bool = True,
     max_iterations: int = 25,
     tolerance: float = 1e-8,
+    rank_tolerance: float | None = None,
+    start: Any = None,
+    etastart: Any = None,
+    mustart: Any = None,
+    compress: Literal["auto", "on", "off"] = "auto",
+    keep_fitted: bool | Literal["auto"] = False,
     threads: int | None = None,
     device: str = "auto",
+    gpu_device: int | None = None,
+    gpu_fallback: bool = True,
 ) -> GLMFit:
     """Fit a generalised linear model.
 
     Parameters
     ----------
     y
-        The response. For the binomial family it is the observed share, with the number
-        of trials as ``weights``.
+        The response, or a formula such as ``"deaths ~ bs(age, df=4) + C(sex) + sex:age"``
+        whose names are columns of ``data``. For the binomial family the response is the
+        observed share, with the number of trials as ``weights``.
+
+        Write a formula as ``response ~ terms``. Terms are separated by ``+``;
+        ``a:b`` is the product of two terms, ``a*b`` is ``a + b + a:b``, and ``- 1`` drops the
+        intercept. A text column or a Polars ``Enum`` is a factor, in the order of
+        its categories. ``C(x, reference=..., levels=[...])`` makes a factor of any column,
+        ``bs(x, df=..., knots=[...], degree=3)`` a B-spline, ``cr(x, df=...)`` a natural cubic
+        spline and ``bins(x, [edges], right=True)`` intervals of a number. Options are
+        literals; compute any other expression as a column of ``data``.
     terms
-        One array per explanatory variable. Text becomes a factor with sorted levels and
-        the first level as reference. Use ``smkov.Factor`` for numeric codes or another
-        reference level, ``smkov.Bins`` for intervals of a number and ``smkov.Spline`` for a
-        smooth function of it. An array with two axes gives one column per second index.
+        Without a formula: one array per explanatory variable. Text becomes a factor with
+        sorted levels and the first level as reference. Use ``smkov.Factor`` for numeric
+        codes or another reference level, ``smkov.Bins`` for intervals of a number and
+        ``smkov.Spline`` for a smooth function of it. An array with two axes gives one
+        column per second index.
     family
         ``"gaussian"``, ``"binomial"``, ``"poisson"``, ``"gamma"``, ``"inverse.gaussian"``,
-        ``"tweedie"``, ``"negbin"``, ``"quasibinomial"`` or ``"quasipoisson"``.
+        ``"tweedie"``, ``"negbin"``, ``"quasi"``, ``"quasibinomial"`` or ``"quasipoisson"``.
     link
         Such as ``"log"``, ``"logit"``, ``"identity"`` or ``"mu^0.3"``. The default is the
         log link for count and Tweedie models and the canonical link elsewhere.
@@ -356,23 +462,58 @@ def glm(
         goes with the products of two that it contains.
     intercept
         Without an intercept, the first factor has a coefficient for every level.
+    data
+        A Polars ``DataFrame``, or any mapping from column names to arrays. Needed with a
+        formula. ``weights``, ``offset`` and ``exposure`` may then name its columns.
+    exposure
+        Positive time at risk or other exposure per observation. Its log is added to the
+        offset, so a Poisson or Tweedie model of counts gives rates per unit of exposure.
     offset
-        Known part of the linear predictor, such as the log of the exposure.
+        Known part of the linear predictor.
     var_power, theta
         Variance power of the Tweedie family and parameter of the negative binomial family.
         ``theta=None`` estimates the latter.
+    quasi_variance
+        For ``family="quasi"``, one of ``"constant"`` (the default), ``"mu(1-mu)"``,
+        ``"mu"``, ``"mu^2"`` or ``"mu^3"``.
     alpha, penalty
         Mixture and strength of an elastic net penalty. ``alpha=0`` is ridge and 1 is lasso.
         A penalised fit has no standard errors.
+    penalty_factor
+        Finite, nonnegative penalty multipliers in the order of the fitted coefficients,
+        including the intercept when present. The default is zero for the intercept and
+        one for every other column. Set a multiplier to zero to leave a term unpenalised.
+    scale_penalty_by_weight
+        Multiply the penalty by the total prior weight. With unit weights this is the
+        observation count. Set to ``False`` to use the supplied penalty directly.
     weights
         Prior weight per observation, such as the number of trials of a binomial share.
     max_iterations, tolerance
         Limit and relative deviance tolerance of iteratively reweighted least squares.
+    rank_tolerance
+        Nonnegative tolerance for detecting aliased columns. ``None`` uses the engine default.
+    start
+        Initial coefficients in fitted column order, including the intercept.
+    etastart, mustart
+        One initial linear predictor or response mean per observation. Coefficients take
+        precedence over linear predictors, which take precedence over response means.
+    compress
+        Exact row compression. ``"auto"`` probes for repeated rows, ``"on"`` attempts
+        compression where supported, and ``"off"`` uses original rows. Observation starts
+        require original rows unless overridden by a coefficient start.
+    keep_fitted
+        Retain the fitted values, linear predictors, working weights and working residuals.
+        ``"auto"`` retains them for up to 10,000 rows.
     threads
         Number of CPU threads; all processors by default.
     device
         ``"auto"`` uses an OpenCL GPU when that should be faster, ``"cpu"`` and ``"gpu"``
-        choose the device. ``"gpu"`` gives an error if the fit cannot run there.
+        choose the device.
+    gpu_device
+        A zero-based index from ``devices()``. ``None`` selects the strongest FP64 GPU.
+    gpu_fallback
+        Allow the fit to retry on the CPU if it cannot run on the GPU. An explicit GPU
+        request warns on fallback. Set to ``False`` to raise an error instead.
 
     Returns
     -------
@@ -382,9 +523,14 @@ def glm(
     Raises
     ------
     ValueError
-        For an unknown family or link, ``var_power`` or ``theta`` with another family,
+        For an unknown family or link, family-specific options with another family,
         terms or weights of the wrong length, NaN or infinite data, an unknown interaction,
-        or ``device="gpu"`` when the fit cannot run on a GPU.
+        or a failed GPU fit with ``gpu_fallback=False``.
+
+    Warns
+    -----
+    RuntimeWarning
+        With ``device="gpu"`` and ``gpu_fallback=True``, when the fit runs on the CPU.
 
     Examples
     --------
@@ -394,7 +540,26 @@ def glm(
     {'(Intercept)': 0.7611, 'age': 0.3629}
     >>> fit.converged, fit.device
     (True, 'cpu')
+
+    A formula on a table:
+
+    >>> import polars as pl
+    >>> table = pl.DataFrame({
+    ...     "deaths": [2, 4, 3, 7, 1, 5],
+    ...     "years": [10.0, 12.0, 9.0, 11.0, 8.0, 10.0],
+    ...     "age": [40.0, 50.0, 60.0, 70.0, 45.0, 65.0],
+    ...     "sex": ["f", "m", "f", "m", "f", "m"],
+    ... })
+    >>> fit = smkov.glm("deaths ~ age + sex", data=table, family="poisson", exposure="years",
+    ...                 threads=1)
+    >>> list(fit.coefficients)
+    ['(Intercept)', 'age', 'sex[m]']
     """
+    y, terms, interactions, intercept = _model_terms(y, terms, data, interactions, intercept)
+    weights = _column(data, weights, "weights")
+    offset = _with_exposure(
+        _column(data, offset, "offset"), _column(data, exposure, "exposure"), len(numbers(y, "y"))
+    )
     family = family.lower()
     if family not in DEFAULT_LINKS:
         raise ValueError(f"family must be one of {', '.join(DEFAULT_LINKS)}, got {family!r}.")
@@ -402,10 +567,22 @@ def glm(
         raise ValueError(f"var_power is only used with family='tweedie', got family={family!r}.")
     if theta is not None and family != "negbin":
         raise ValueError(f"theta is only used with family='negbin', got family={family!r}.")
+    if quasi_variance is not None:
+        if family != "quasi":
+            raise ValueError(
+                f"quasi_variance is only used with family='quasi', got family={family!r}."
+            )
+        if not isinstance(quasi_variance, str):
+            raise ValueError("quasi_variance must name a variance function.")
+    if not isinstance(keep_fitted, (bool, np.bool_)):
+        if not isinstance(keep_fitted, str) or keep_fitted != "auto":
+            raise ValueError("keep_fitted must be True, False or 'auto'.")
+    if not isinstance(scale_penalty_by_weight, (bool, np.bool_)):
+        raise ValueError("scale_penalty_by_weight must be True or False.")
     resolved_var_power = 1.5 if var_power is None else float(var_power)
     check_device(device)
-    if device == "gpu" and family == "negbin" and theta is None:
-        raise ValueError("A GPU cannot estimate theta. Pass theta, or use device='auto'.")
+    gpu_device = check_gpu_device(gpu_device)
+    check_gpu_fallback(gpu_fallback)
     link, power = _core.parse_link(DEFAULT_LINKS[family] if link is None else link)
     if link == "power":
         link = f"mu^{power!r}"
@@ -417,27 +594,41 @@ def glm(
     products = _design.check_interactions(known, interactions)
     design = _design.build(known, products, intercept, len(response), threads)
     estimate_theta = family == "negbin" and theta is None
+    variance = (quasi_variance or "constant") if family == "quasi" else None
     fit = _core.fit_glm(
         design.native,
         response,
         None if weights is None else numbers(weights, "weights", len(response)),
         None if offset is None else numbers(offset, "offset", len(response)),
-        (family, link, resolved_var_power, theta, estimate_theta),
+        (family, link, resolved_var_power, theta, estimate_theta, variance),
         (
             max_iterations,
             tolerance,
             threads,
             alpha,
             penalty,
-            None,
+            None if penalty_factor is None else numbers(penalty_factor, "penalty_factor"),
+            scale_penalty_by_weight,
         ),
         (
             device,
-            None,
-            device == "auto",
+            gpu_device,
+            gpu_fallback,
             "" if device == "cpu" else _kernels.program_directory(None),
         ),
+        (
+            compress,
+            "auto" if keep_fitted == "auto" else bool(keep_fitted),
+            rank_tolerance,
+            None if start is None else _coefficient_start(start),
+            None if etastart is None else numbers(etastart, "etastart", len(response)),
+            None if mustart is None else numbers(mustart, "mustart", len(response)),
+        ),
     )
+    if device == "gpu" and fit["fell_back_to_cpu"]:
+        warnings.warn(
+            f"The GLM ran on the CPU. {fit['device_reason']}", RuntimeWarning, stacklevel=2
+        )
     theta = fit["theta"] if family == "negbin" else None
     estimates = np.frombuffer(fit["coefficients"], dtype=np.float64).tolist()
     return GLMFit(
@@ -446,11 +637,17 @@ def glm(
         link=link,
         theta=theta,
         device=fit["device"] if fit["used_gpu"] else "cpu",
+        device_reason=fit["device_reason"],
+        fell_back_to_cpu=fit["fell_back_to_cpu"],
+        effective_rows=fit["effective_rows"],
+        was_compressed=fit["was_compressed"],
+        boundary=fit["boundary"],
+        quasi_variance=variance,
         _terms=tuple(term.without_data() for term in known),
         _interactions=products,
         _intercept=intercept,
         _penalised=penalty > 0,
-        _native_family=(family, link, resolved_var_power, theta, False),
+        _native_family=(family, link, resolved_var_power, theta, False, variance),
         _decomposition=(
             np.frombuffer(fit["r_matrix"], dtype=np.float64),
             fit["pivot"],
@@ -458,6 +655,16 @@ def glm(
         ),
         _column_means=np.frombuffer(fit["column_means"], dtype=np.float64),
         _estimated_theta=estimate_theta,
+        **{
+            name: np.frombuffer(fit[name], dtype=np.float64)
+            for name in (
+                "linear_predictors",
+                "fitted_values",
+                "working_weights",
+                "working_residuals",
+            )
+            if name in fit
+        },
         **{
             name: fit[name]
             for name in (
@@ -473,6 +680,64 @@ def glm(
             )
         },
     )
+
+
+def _model_terms(
+    y: Any, terms: Any, data: Any, interactions: Any, intercept: Any
+) -> tuple[Any, Mapping[str, Any], Any, Any]:
+    """The response, terms, products and intercept of a formula, or as given."""
+    if not isinstance(y, str):
+        if terms is None:
+            raise TypeError("glm() needs terms, or a formula such as 'y ~ x' with data=.")
+        if data is not None:
+            raise TypeError("data= goes with a formula. Pass terms or a formula, not both.")
+        return y, terms, interactions, intercept
+    if terms is not None:
+        raise TypeError("With a formula, pass the columns as data=, not as terms.")
+    if data is None:
+        raise ValueError(f"The formula {y!r} needs data=, a table with its columns.")
+    if tuple(interactions) or intercept is not True:
+        raise ValueError("With a formula, write products as 'a:b' and '- 1' in the formula.")
+    formula = parse(y)
+    columns = {name: make(_column(data, name, "column")) for name, make in formula.terms.items()}
+    return (
+        _column(data, formula.response, "response"),
+        columns,
+        formula.interactions,
+        formula.intercept,
+    )
+
+
+def _column(data: Any, value: Any, role: str) -> Any:
+    """`value`, or the column of `data` that it names."""
+    if not isinstance(value, str):
+        return value
+    if data is None:
+        raise ValueError(f"The {role} {value!r} names a column, but there is no data=.")
+    columns = getattr(data, "columns", data)
+    if value not in columns:
+        known = ", ".join(map(str, list(columns)[:20]))
+        raise ValueError(f"data has no column {value!r} for the {role}; it has {known}.")
+    return data[value]
+
+
+def _with_exposure(offset: Any, exposure: Any, rows: int) -> Any:
+    if exposure is None:
+        return offset
+    amounts = numbers(exposure, "exposure", rows)
+    if not np.all(amounts > 0):
+        raise ValueError("exposure must be positive. Remove rows without exposure.")
+    logs = np.log(amounts)
+    return logs if offset is None else logs + numbers(offset, "offset", rows)
+
+
+def _coefficient_start(start: Any) -> np.ndarray:
+    # The engine checks the length against the design; an empty start has no design column.
+    if np.ndim(start) != 1 or np.size(start) == 0:
+        raise ValueError(
+            f"'start' must have one value per design column, got shape {np.shape(start)}."
+        )
+    return numbers(start, "start")
 
 
 def _inverse_link(link: str) -> Callable[[Any], Any]:

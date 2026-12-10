@@ -440,10 +440,11 @@ test_that("emitted IR counts operations separately in tables and shared kernel r
   skip_on_cran()
   skip_if_not(has_compiler(), "no toolchain")
   local_test_cache()
+  local_compiled()
   withr::local_options(
-    smkov.kernel = "fused",
     smkov.cpp_native_isa = FALSE,
-    smkov.kernel_counters = TRUE
+    smkov.kernel_counters = TRUE,
+    smkov.allow_fallback = TRUE
   )
   nonlinear <- function(x) x * x + x
   rate <- function(t, d, age) 0.001 + 0.001 * nonlinear((t + d + 0.01 * age) / 10)
@@ -464,7 +465,7 @@ test_that("emitted IR counts operations separately in tables and shared kernel r
     )
   }
   result <- run()
-  expect_identical(attr(result, "kernel"), "fused")
+  expect_identical(attr(result, "kernel"), "compiled")
   count <- attr(result, "ir_counts")[[1L]]
   expect_length(count$kernel, 1L)
   expect_length(count$tables, 2L)

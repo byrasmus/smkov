@@ -37,10 +37,14 @@ endif()
 
 if(TARGET smkov_c)
   smkov_add_test(c_api abi/c_api.c smkov_c)
+  smkov_add_test(c_glm abi/c_glm.c smkov_c)
+  target_compile_features(smkov_c_glm PRIVATE c_std_99)
   if(UNIX)
     target_link_libraries(smkov_c_api PRIVATE m)
+    target_link_libraries(smkov_c_glm PRIVATE m)
   endif()
-  set_target_properties(smkov_c_api PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+  set_target_properties(smkov_c_api smkov_c_glm PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 endif()
 
 if(SMKOV_BUILD_GPU_EXAMPLES)

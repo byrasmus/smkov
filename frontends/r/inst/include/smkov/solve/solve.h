@@ -12,7 +12,7 @@
 #ifndef SMKOV_SOLVE_H
 #define SMKOV_SOLVE_H
 
-#include <smkov/solve/portfolio.h>
+#include <smkov/solve/aggregate.h>
 
 namespace smkov {
 namespace model {
@@ -30,7 +30,7 @@ inline Result solve(const Model& model, const SolveRequest& request,
   }
   if (request.outputs.empty())
     fail("Request at least one output.");
-  detail::check_initial(request.initial, request.individuals);
+  detail::check_initial(request.initial, request.individuals, !request.aggregation);
   detail::Problem problem{model, request, cashflows, execution, {}, {}};
   Description& description = problem.description;
   description.ss = model.state_space();
@@ -69,16 +69,20 @@ inline Result solve(const Model& model, const SolveRequest& request,
     everybody.grid.steps = *std::max_element(steps.begin(), steps.end());
     everybody.grid.allow_partial_record = true;
   }
-  if (steps.empty() && request.individuals <= execution.batch_size &&
+  if (!request.aggregation && steps.empty() && request.individuals <= execution.batch_size &&
       (request.initial.size() < 2 || request.individuals < 2))
     return detail::solve_people(problem, everybody);
-  plan_model(description);  // reports unknown and repeated states
-  const plan::Grid grid = plan::make_grid(everybody.grid);
-  const auto division = detail::divide(problem, everybody.grid, grid.N, std::move(steps));
+  const auto planned = plan_model(description);
+  const plan::Grid grid = plan::describe_grid(everybody.grid);
+  if (request.aggregation) {
+    return detail::solve_aggregate(problem, planned, std::move(everybody), std::move(steps),
+                                   grid.N);
+  }
+  const auto division = detail::divide(problem, everybody, grid.N, std::move(steps));
   const auto& buckets = division.plan.buckets;
   if (buckets.size() == 1 && buckets[0].uniform_horizon && grid.N % grid.record_every == 0)
     return detail::solve_people(problem, everybody);
-  return detail::solve_division(problem, division, everybody.grid);
+  return detail::solve_division(problem, planned, everybody, division);
 }
 
 }  // namespace model

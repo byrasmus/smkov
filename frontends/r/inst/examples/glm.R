@@ -28,8 +28,10 @@ onset_fit <- glm(
 mortality_fit <- sm_glm(
   events ~ attained_age + exp(-duration) + offset(log(exposure)),
   family = poisson(),
-  data = disabled
+  data = disabled,
+  keep_fitted = TRUE
 )
+stopifnot(length(mortality_fit$fitted.values) == nrow(disabled))
 
 # The model needs rates per year: fix exposure at one and say where the other
 # predictors come from. `age` is the age at the start of the projection.

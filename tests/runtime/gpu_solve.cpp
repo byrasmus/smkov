@@ -1507,7 +1507,10 @@ int main() {
   {
     // Emitted OpenCL constants match core definitions.
     const std::string preamble = smkov::gpu::detail::math_preamble(smkov::gpu::Precision::Float64);
-    assert_true(preamble.find("#define SM_POLY_MAX 0.125\n") != std::string::npos,
+    char poly_def[64];
+    std::snprintf(poly_def, sizeof(poly_def), "#define SM_POLY_MAX %.17g\n",
+                  smkov::scheme::kPolyMax);
+    assert_true(preamble.find(poly_def) != std::string::npos,
                 "math_preamble emits SM_POLY_MAX from smkov::scheme::kPolyMax");
     const std::string xgb_defs = smkov::gpu::detail::xgboost_opencl_constants();
     assert_true(xgb_defs.find("#define SM_XGB_FLOAT_MAX (") != std::string::npos &&

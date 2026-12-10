@@ -11,6 +11,26 @@ description: Use the versioned smkov C ABI for semi-Markov projections from C or
 - Use `smkov_v1_prepare()` and `smkov_v1_solve()`. Read the layout from the
   result accessors. `frontends/c/examples/portfolio.c` projects the same scenario and
   outputs as the C++, R, and Python examples.
+- Pass an `smkov_v1_values` array to `smkov_v1_solve_portfolio()` to set one horizon
+  per person. Use time units that span whole grid steps. Probabilities after each
+  horizon are `NaN`, and cashflow totals stop at the person's horizon.
+- Use `smkov_v1_solve_aggregate()` for portfolio totals with optional person weights.
+  The result has one individual column. `smkov_v1_aggregation()` reports the original
+  individual count, the number of groups projected, and the total weight.
+- Enumerate the CPU and detected OpenCL GPUs with `smkov_v1_list_devices()`.
+  Check precision support and reason strings on each `smkov_v1_device` row.
+  Free the snapshot with `smkov_v1_free_device_list()`.
+- Use `smkov_v1_solve_with_options()` for automatic, CPU or OpenCL projections.
+  Bind functions through IR or XGBoost for GPU evaluation. Set `require_device = 1`
+  when testing a GPU request and check each batch with `smkov_v1_get_execution()`.
+- Fit a GLM with `smkov_v1_fit_glm()` on numeric design columns. Supply one offset
+  and prior weight per observation when used. Read the coefficients and actual
+  device with `smkov_v1_get_glm_info()`. Use `smkov_v1_predict_glm()` for prediction
+  and `smkov_v1_export_glm_rate()` for fitted-rate files. Release the fit with
+  `smkov_v1_free_glm()`. Build `smkov_fit_rate_c` for the mortality example.
+- Pass `smkov_v1_glm_control` to `smkov_v1_fit_glm_with_control()` for starts,
+  compression and retention of working arrays. Get their borrowed views with
+  `smkov_v1_get_glm_diagnostics()`.
 - To avoid per-cell FFI callbacks, decode a fitted scalar IR rate with
   `smkov_v1_ir_decode_rate()` and bind it with `smkov_v1_bind_ir()`. For a
   saved forest, use `smkov_v1_xgboost_read()` and `smkov_v1_bind_xgboost()`.
@@ -18,8 +38,7 @@ description: Use the versioned smkov C ABI for semi-Markov projections from C or
   factors on the smallest grids. Verify prepared-handle reuse with `A -> B -> A`
   inputs against fresh handles, checking element-wise max deviation per stream
   and profile, and separate preparation from warm interleaved A/B timings.
-  Check covariate names and their fitted time units before binding. The C ABI
-  currently runs on CPU.
+  Check covariate names and their fitted time units before binding.
 
 Build `smkov_portfolio_c` and run the `portfolio_c` CTest. See the
 [C quickstart](https://github.com/byrasmus/smkov/blob/main/frontends/cpp/examples/README.md#c-abi)

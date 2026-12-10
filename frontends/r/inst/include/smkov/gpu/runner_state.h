@@ -178,6 +178,7 @@ struct SolveReport {
   std::string plan_reason;
   std::string fallback_reason;
   int chunks = 1;
+  int row_groups = 0;
   std::size_t local_size = 0;
   double compile_ms = 0.0;
   double h2d_ms = 0.0;
@@ -510,10 +511,18 @@ class Runner {
         std::vector<float>().swap(rt.f32_stage);
       }
       rt.f32_stage.resize(count);
-      for (std::size_t i = 0; i < count; ++i) {
-        rt.f32_stage[i] = static_cast<float>(src[i]);
+      float* dst = rt.f32_stage.data();
+      if (count >= 65536u) {
+        const int team = std::max(1, std::min(smkov::threading::max_threads(), 8));
+        smkov::threading::for_static(team, count, [&](int, std::size_t i0, std::size_t i1) {
+          for (std::size_t i = i0; i < i1; ++i)
+            dst[i] = static_cast<float>(src[i]);
+        });
+      } else {
+        for (std::size_t i = 0; i < count; ++i)
+          dst[i] = static_cast<float>(src[i]);
       }
-      upload_ptr = rt.f32_stage.data();
+      upload_ptr = dst;
     }
     const cl::cl_int st = cl::api().EnqueueWriteBuffer(rt.queue.get(), out_buf, 1, 0, dev_bytes,
                                                        upload_ptr, 0, nullptr, nullptr);
@@ -527,6 +536,35 @@ class Runner {
     entry.content_hash = h;
     entry.content_bytes = check_hash ? src_bytes : 0u;
     entry.content_is_f32 = is_f32;
+    return true;
+  }
+
+  // Upload a pre-packed FP32 array directly without double staging or downcast.
+  bool upload_static_f32(detail::DeviceRuntime& rt, const char* name, const float* src,
+                         std::size_t count, cl::cl_handle& out_buf, std::string& err) {
+    const std::size_t dev_bytes = count * sizeof(float);
+    out_buf = ensure_buffer(rt, name, cl::kMemReadOnly, dev_bytes, err);
+    if (!out_buf)
+      return false;
+    auto& entry = rt.buffers[name];
+    const bool check_hash = (dev_bytes <= (2u << 20));
+    const std::uint64_t h = check_hash ? hash_bytes(src, dev_bytes) : 0ULL;
+    if (check_hash && entry.content_is_f32 && entry.content_bytes == dev_bytes &&
+        entry.content_hash == h) {
+      return true;
+    }
+    const cl::cl_int st = cl::api().EnqueueWriteBuffer(rt.queue.get(), out_buf, 1, 0, dev_bytes,
+                                                       src, 0, nullptr, nullptr);
+    if (st != cl::kSuccess) {
+      entry.content_hash = 0;
+      entry.content_bytes = 0;
+      entry.content_is_f32 = false;
+      err = std::string("clEnqueueWriteBuffer(") + name + ") failed (" + std::to_string(st) + ")";
+      return false;
+    }
+    entry.content_hash = h;
+    entry.content_bytes = check_hash ? dev_bytes : 0u;
+    entry.content_is_f32 = true;
     return true;
   }
 

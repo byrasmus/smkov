@@ -54,11 +54,11 @@ variables in the model.}
 
 \item{start}{Optional finite starting value for each design column.}
 
-\item{etastart}{Optional numeric vector of starting values for the linear
+\item{etastart}{Optional finite starting values for the linear
 predictor, evaluated in \code{data} with one value per observation before
 applying \code{subset} and \code{na.action}.}
 
-\item{mustart}{Optional numeric vector of starting values for the mean,
+\item{mustart}{Optional finite starting values for the mean,
 evaluated and selected in the same way as \code{etastart}.}
 
 \item{offset}{Optional numeric vector specifying an a priori known component
@@ -87,8 +87,10 @@ option or all available cores).}
 
 \item{device}{Execution device: \code{"auto"} (default, uses \code{smkov.device}
 option and picks OpenCL FP64 GPU automatically when beneficial), \code{"cpu"},
-or \code{"gpu"} (forces OpenCL FP64 GPU with transparent CPU fallback unless
-\code{options(smkov.gpu_fallback = FALSE)}).}
+or \code{"gpu"} (requests OpenCL FP64 GPU). Set
+\code{options(smkov.gpu_fallback = FALSE)} to turn GPU failures into errors.
+Estimating negative-binomial theta requires the CPU. Supply a fixed
+theta to fit that family on a GPU.}
 
 \item{compress}{Exact sufficient-statistics row compression: \code{"auto"}
 (default, probes uniqueness cheaply and compresses exact duplicate

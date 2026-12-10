@@ -98,13 +98,16 @@ shared portfolio with `python -m smkov.examples.portfolio`.
 
 | Example | Shows |
 |---|---|
-| [`portfolio.py`](https://github.com/byrasmus/smkov/blob/main/frontends/python/examples/portfolio.py) | The same model as the R, C++ and C examples |
+| [`portfolio.py`](https://github.com/byrasmus/smkov/blob/main/frontends/python/examples/portfolio.py) | Project cashflows and probabilities for a three-person portfolio |
 | [`glm.py`](https://github.com/byrasmus/smkov/blob/main/frontends/python/examples/glm.py) | Fitted rates with a spline in age and bins of duration |
 | [`rate_tables.py`](https://github.com/byrasmus/smkov/blob/main/frontends/python/examples/rate_tables.py) | Rates looked up in a table |
 | [`neural_net.py`](https://github.com/byrasmus/smkov/blob/main/frontends/python/examples/neural_net.py) | A neural network as intensity |
 | [`portable_rate.py`](https://github.com/byrasmus/smkov/blob/main/docs/fitted-models.md#project-one-fit-in-every-frontend) | Train a Poisson GLM or PyTorch network and send the fitted rate to R, C++, or C |
 | [`xgboost_cox.py`](https://github.com/byrasmus/smkov/blob/main/frontends/python/examples/xgboost_cox.py) | A saved XGBoost model with a baseline hazard |
 | [`gpu.py`](https://github.com/byrasmus/smkov/blob/main/frontends/python/examples/gpu.py) | The same portfolio on the CPU and on a GPU |
+
+Run `python -m smkov.examples.portfolio --aggregate` for the shared weighted
+portfolio, or use `solve(aggregate=True, portfolio_weights=...)` with your own model.
 
 The [Python agent skill](https://github.com/byrasmus/smkov/blob/main/frontends/python/src/smkov/agents/smkov-python/SKILL.md)
 ships in the wheel at `smkov/agents/smkov-python/SKILL.md`. The
@@ -137,8 +140,8 @@ has equivalent R, C++, and C versions.
   accepts the function only if every element is the same formula and the sizes of your
   solve give the same program. A function that takes a mean over people, branches on
   the number of people, draws random numbers or uses an operation without a translation
-  runs in JACT instead, with a `smkov.FallbackWarning` that names the function and the
-  reason. `engine="smkov"` gives an error instead of the warning.
+  raises `smkov.UnsupportedFunctionError` by default. Pass `engine="auto"` to allow a
+  JACT solve with a `smkov.FallbackWarning` naming the function and reason.
 
 smkov is made for portfolios and for models whose rates vary by person, time and duration.
 JACT can be faster for repeated solves of one or a few people, and for rates that are
@@ -157,32 +160,57 @@ therefore requires one exact version of JACT.
 
 ## GLMs
 
-`smkov.glm()` takes one array per term:
+`smkov.glm()` takes a formula on a Polars table. Install the table extra with `pip install 'smkov[polars]'`.
+
+```python
+import polars as pl
+
+table = pl.DataFrame(
+    {
+        "events": rng.poisson(0.02 * level),
+        "age": age,
+        "sex": sex,
+        "duration": rng.uniform(0, 8, 5000),
+        "years": exposure,
+    }
+)
+fit = smkov.glm(
+    "events ~ cr(age, df=4) * C(sex, reference='male') + bins(duration, [0, 1, 3, 25])",
+    data=table,
+    family="poisson",
+    exposure="years",
+)
+print(fit)  # estimates, standard errors, p-values, deviance and AIC
+print(fit.to_frame().head())  # the same as a table, with confidence intervals
+```
+
+The same model using arrays takes one array per term:
 
 ```python
 fit = smkov.glm(
-    rng.poisson(0.02 * level),
+    table["events"].to_numpy(),
     {
         "age": smkov.Spline(age, df=4, natural=True),
-        "duration": smkov.Bins(rng.uniform(0, 8, 5000), [0, 1, 3, 25]),
         "sex": smkov.Factor(sex, reference="male"),
+        "duration": smkov.Bins(table["duration"].to_numpy(), [0, 1, 3, 25]),
     },
     "poisson",
     interactions=[("age", "sex")],
     offset=np.log(exposure),
 )
-print(fit)  # estimates, standard errors, p-values, deviance and AIC
 ```
 
+- In a formula, `cr()` is a natural cubic spline, `bs()` a B-spline, `bins()` intervals and
+  `C()` a factor; `a:b` is a product and `a*b` means `a + b + a:b`. Options are literals.
 - Text becomes a factor. `Factor` sets the levels and the reference, `Bins` cuts a number into
-  intervals, and `Spline` has the columns of R's `splines::bs()` and `splines::ns()`. An
-  array with two axes gives one column per second index.
+  intervals, and `Spline` supplies a B-spline or natural cubic spline basis. An array with
+  two axes gives one column per second index.
 - An interaction is a product of two or more terms. Without an intercept the first factor has
   a coefficient for every level.
 - There are weights, offsets and an elastic net penalty. The families are Gaussian, binomial,
   Poisson, gamma, inverse Gaussian, Tweedie, negative binomial, quasi-binomial and
   quasi-Poisson.
-- A fit has `coefficients`, `standard_errors`, `covariance`, `deviance`, `aic`, `bic` and
+- A fit has `coefficients`, `to_frame()`, `standard_errors`, `covariance`, `deviance`, `aic`, `bic` and
   `log_likelihood`. `predict()` gives the mean, the linear predictor or the part of each term,
   with standard errors if you ask for them.
 - `intensity()` turns the fit into a function for a JACT model, and `encode()` turns the values
@@ -258,7 +286,10 @@ first solve, and `kernel="generic"` never does. `smkov.kernels()` lists the kern
 reason if one failed.
 
 Large solves run on an OpenCL GPU with float64 when that is expected to be faster.
-`device="cpu"` or `device="gpu"` decides it yourself. `smkov.glm()` has the same argument.
+For a projection, use `device="cpu"` or `device="gpu"`, with optional layouts
+`"gpu:1d"`, `"gpu:2d"` and `"gpu:cohort"`. The GPU options are `gpu_device`,
+`gpu_precision`, `gpu_max_chunk` and `gpu_fallback`. Set `gpu_fallback=False` to
+require OpenCL when you request it. `smkov.devices()` lists the CPU and the detected GPUs.
 
 | Environment variable | Effect |
 |---|---|

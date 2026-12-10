@@ -453,7 +453,8 @@ List sm_gpu_last_report() {
                       _["precision"] = smkov::gpu::precision_label(r.precision),
                       _["device"] = r.device_name, _["plan_reason"] = r.plan_reason,
                       _["fell_back"] = r.fell_back_to_cpu, _["fallback_reason"] = r.fallback_reason,
-                      _["chunks"] = r.chunks, _["local_size"] = static_cast<int>(r.local_size),
+                      _["chunks"] = r.chunks, _["row_groups"] = r.row_groups,
+                      _["local_size"] = static_cast<int>(r.local_size),
                       _["compile_ms"] = r.compile_ms, _["h2d_ms"] = r.h2d_ms,
                       _["kernel_ms"] = r.kernel_ms, _["d2h_ms"] = r.d2h_ms,
                       _["total_ms"] = r.total_ms);
@@ -656,7 +657,16 @@ NumericVector sm_probability(SEXP ptr, int type) {
   if (s.whole)
     stop("internal: use the recorded probabilities in whole-horizon mode");
   if (type == smkov::plan::RECORD_DENSITY) {
-    NumericVector out(static_cast<R_xlen_t>(s.B) * s.S * s.Kr);
+    std::size_t len = 0;
+    const std::size_t max_len = static_cast<std::size_t>(R_XLEN_T_MAX);
+    SM_R_ERRORS({
+      len = smkov::detail::checked_size_product(
+          static_cast<std::size_t>(s.B), static_cast<std::size_t>(s.S), max_len,
+          "internal: density output dimensions overflow");
+      len = smkov::detail::checked_size_product(len, static_cast<std::size_t>(s.Kr), max_len,
+                                                "internal: density output dimensions overflow");
+    })
+    NumericVector out(static_cast<R_xlen_t>(len));
     smkov::probability(s, type, out.begin());
     out.attr("dim") = IntegerVector::create(s.B, s.S, s.Kr);
     return out;

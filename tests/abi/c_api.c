@@ -22,6 +22,27 @@ static int within(double value, double expected) {
   return value > expected - 1e-12 && value < expected + 1e-12;
 }
 
+static int check_devices(void) {
+  smkov_v1_device_list* list = NULL;
+  char message[128] = "";
+  if (smkov_v1_list_devices(&list, message, sizeof(message)) != SMKOV_V1_OK) {
+    fprintf(stderr, "Could not list devices: %s\n", message);
+    return 0;
+  }
+  smkov_v1_device row;
+  size_t count = smkov_v1_device_count(list);
+  int ok = count > 0 && smkov_v1_get_device(list, 0, &row) && row.index == -1 &&
+           strncmp(row.name, "CPU (", 5) == 0 && row.compute_units > 0 && row.supports_float64 &&
+           row.supports_float32 && !smkov_v1_get_device(list, count, &row);
+  for (size_t position = 1; ok && position < count; ++position) {
+    ok = smkov_v1_get_device(list, position, &row) && row.index >= 0 && *row.name &&
+         row.supports_float64 == (*row.float64_reason == '\0') &&
+         row.supports_float32 == (*row.float32_reason == '\0');
+  }
+  smkov_v1_free_device_list(list);
+  return ok;
+}
+
 static void native_hazard_row(double t, const double* d, int32_t n, const double* x,
                               const double* par, double* out) {
   const double rate = par[0] * exp(0.05 * (x[0] + t - 40.0));
@@ -462,6 +483,103 @@ static int check_mid_solve_cancel(void) {
   return ok;
 }
 
+static int check_opencl(void) {
+  const char* states[] = {"alive", "dead"};
+  const smkov_v1_transition edge = {"alive", "dead", {0.1, 0, NULL, NULL}};
+  const double mass = 1;
+  const smkov_v1_initial start = {"alive", {&mass, 1}, {NULL, 0}};
+  smkov_v1_request request = {0};
+  request.horizon = 2;
+  request.steps_per_unit = request.record_every = request.threads = 1;
+  request.individuals = 3;
+  request.initial = &start;
+  request.initial_count = 1;
+  const int32_t unavailable = INT32_MAX;
+  smkov_v1_execution_options options = {0};
+  options.device = "gpu:1d";
+  options.device_index = &unavailable;
+  char message[256] = "";
+  smkov_v1_model* model = NULL;
+  smkov_v1_result* result = NULL;
+  smkov_v1_device_list* devices = NULL;
+  smkov_v1_execution_report report;
+  int ok = smkov_v1_prepare(states, 2, &edge, 1, &model, message, sizeof(message)) == SMKOV_V1_OK &&
+           smkov_v1_solve_with_options(model, &request, &options, &result, message,
+                                       sizeof(message)) == SMKOV_V1_OK &&
+           smkov_v1_execution_count(result) == 1 && smkov_v1_get_execution(result, 0, &report) &&
+           !smkov_v1_get_execution(result, 1, &report) && strcmp(report.mode, "cpu") == 0 &&
+           report.fallback_reason[0] != '\0';
+  smkov_v1_free_result(result);
+  result = NULL;
+  options.require_device = 1;
+  ok = ok &&
+       smkov_v1_solve_with_options(model, &request, &options, &result, message, sizeof(message)) ==
+           SMKOV_V1_ERROR &&
+       result == NULL && strstr(message, "GPU execution unavailable") != NULL;
+  options.precision = "float16";
+  ok = ok &&
+       smkov_v1_solve_with_options(model, &request, &options, &result, message, sizeof(message)) ==
+           SMKOV_V1_ERROR &&
+       result == NULL && strstr(message, "precision") != NULL;
+  options.precision = "float64";
+  options.max_chunk = 2;
+  ok = ok && smkov_v1_list_devices(&devices, message, sizeof(message)) == SMKOV_V1_OK;
+  int tested_gpu = 0;
+  for (size_t i = 1; ok && i < smkov_v1_device_count(devices); ++i) {
+    smkov_v1_device device;
+    ok = smkov_v1_get_device(devices, i, &device) != 0;
+    if (!ok || !device.supports_float64)
+      continue;
+    tested_gpu = 1;
+    options.device_index = &device.index;
+    smkov_v1_array probability;
+    ok = smkov_v1_solve_with_options(model, &request, &options, &result, message,
+                                     sizeof(message)) == SMKOV_V1_OK &&
+         smkov_v1_execution_count(result) == 1 && smkov_v1_get_execution(result, 0, &report) &&
+         strcmp(report.mode, "gpu-1d") == 0 && strcmp(report.precision, "float64") == 0 &&
+         report.chunks == 2 && report.fallback_reason[0] == '\0' &&
+         smkov_v1_get_array(result, 0, 0, &probability);
+    for (size_t person = 0; ok && person < 3; ++person) {
+      ok = within(probability.data.values[person * 3 + 2], exp(-0.2)) &&
+           within(probability.data.values[9 + person * 3 + 2], -expm1(-0.2));
+    }
+    if (ok)
+      printf("C ABI ran %s (%s) in %d chunks.\n", report.device_name, report.mode, report.chunks);
+    smkov_v1_free_result(result);
+    result = NULL;
+
+    const double horizons[] = {2, 1, 2};
+    const double weights[] = {2, 3, 4};
+    const smkov_v1_values per_person = {horizons, 3};
+    const smkov_v1_values portfolio_weights = {weights, 3};
+    // Full densities with implicit duration limits require a separate batch per horizon.
+    const smkov_v1_output full = {
+        "probabilities", SMKOV_V1_PROBABILITY, SMKOV_V1_FULL, NULL, 0, 0, NULL};
+    request.outputs = &full;
+    request.output_count = 1;
+    options.horizons = per_person;
+    options.weights = &portfolio_weights;
+    ok = ok &&
+         smkov_v1_solve_with_options(model, &request, &options, &result, message,
+                                     sizeof(message)) == SMKOV_V1_OK &&
+         smkov_v1_aggregation(result).groups == 2 && smkov_v1_execution_count(result) == 2 &&
+         smkov_v1_get_execution(result, 0, &report) && strcmp(report.mode, "gpu-1d") == 0 &&
+         smkov_v1_get_execution(result, 1, &report) && strcmp(report.mode, "gpu-1d") == 0 &&
+         smkov_v1_get_array(result, 0, 0, &probability) &&
+         strcmp(probability.name, "point_mass") == 0 && probability.dimensions[1] == 1 &&
+         within(probability.data.values[2], 6 * exp(-0.2));
+    break;
+  }
+  if (ok && !tested_gpu)
+    puts("C ABI GPU execution skipped: no OpenCL GPU with float64 support.");
+  smkov_v1_free_result(result);
+  smkov_v1_free_model(model);
+  smkov_v1_free_device_list(devices);
+  if (!ok)
+    fprintf(stderr, "C ABI device execution check failed (%s).\n", message);
+  return ok;
+}
+
 int main(void) {
   const char* states[] = {"alive", "dead"};
   double mortality = 0.1;
@@ -534,6 +652,55 @@ int main(void) {
     result = NULL;
   }
   if (ok) {
+    const double horizons[] = {2.5, 1.0, 0.25};
+    const smkov_v1_values per_person = {horizons, 3};
+    request.threads = 1;
+    request.individuals = 3;
+    request.steps_per_unit = request.record_every = 4;
+    ok = smkov_v1_solve_portfolio(model, &request, per_person, &result, message, sizeof(message)) ==
+         SMKOV_V1_OK;
+    if (ok) {
+      smkov_v1_array pv;
+      smkov_v1_array probability;
+      ok = smkov_v1_get_array(result, 0, 0, &pv) && pv.data.count == 3 &&
+           smkov_v1_get_array(result, 1, 0, &probability) && probability.dimensions[0] == 4 &&
+           probability.dimensions[1] == 3 && within(probability.data.values[2], exp(-0.2)) &&
+           isnan(probability.data.values[3]) && isnan(probability.data.values[6]);
+      for (size_t person = 0; ok && person < 3; ++person) {
+        ok = within(pv.data.values[person], -100 * expm1(-mortality * horizons[person]));
+      }
+    }
+    smkov_v1_free_result(result);
+    result = NULL;
+    const smkov_v1_values wrong_count = {horizons, 2};
+    ok = ok &&
+         smkov_v1_solve_portfolio(model, &request, wrong_count, &result, message,
+                                  sizeof(message)) == SMKOV_V1_ERROR &&
+         result == NULL && strstr(message, "horizon") != NULL;
+    const double shared_horizons[] = {2.5, 2.5, 0.25};
+    const double weights[] = {2, 3, 4};
+    const smkov_v1_values group_horizons = {shared_horizons, 3};
+    const smkov_v1_values portfolio_weights = {weights, 3};
+    ok = ok && smkov_v1_solve_aggregate(model, &request, group_horizons, portfolio_weights, &result,
+                                        message, sizeof(message)) == SMKOV_V1_OK;
+    if (ok) {
+      smkov_v1_array pv;
+      smkov_v1_array probability;
+      const smkov_v1_aggregation_info info = smkov_v1_aggregation(result);
+      double expected_pv = 0;
+      for (size_t person = 0; person < 3; ++person) {
+        expected_pv -= 100 * weights[person] * expm1(-mortality * shared_horizons[person]);
+      }
+      ok = info.individuals == 3 && info.groups == 2 && info.total_weight == 9 &&
+           smkov_v1_get_array(result, 0, 0, &pv) && pv.data.count == 1 &&
+           within(pv.data.values[0], expected_pv) &&
+           smkov_v1_get_array(result, 1, 0, &probability) && probability.dimensions[1] == 1 &&
+           within(probability.data.values[2], 5 * exp(-0.2)) && probability.data.values[3] == 0;
+    }
+    smkov_v1_free_result(result);
+    result = NULL;
+  }
+  if (ok) {
     request.threads = -1;
     ok = smkov_v1_solve(model, &request, &result, message, sizeof(message)) == SMKOV_V1_ERROR &&
          result == NULL && strstr(message, "threads") != NULL;
@@ -548,7 +715,7 @@ int main(void) {
   smkov_v1_free_model(model);
   if (ok) {
     ok = check_c_abi_ir_and_native() && check_rate_file() && check_saved_xgboost() &&
-         check_ir_last_error() && check_mid_solve_cancel();
+         check_ir_last_error() && check_mid_solve_cancel() && check_devices() && check_opencl();
   }
   if (!ok)
     fprintf(stderr, "C ABI check failed (%s).\n", message);

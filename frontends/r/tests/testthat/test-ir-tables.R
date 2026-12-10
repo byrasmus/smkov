@@ -2,7 +2,8 @@ test_that("counted syntax translation preserves a lazy parameter branch", {
   skip_on_cran()
   skip_if_not(has_compiler(), "no toolchain")
   local_test_cache()
-  withr::local_options(smkov.kernel = "fused", smkov.kernel_counters = TRUE)
+  local_compiled()
+  withr::local_options(smkov.kernel_counters = TRUE)
   rate <- sm_r(function(t, d, age, logarithm) {
     z <- 0.001 * (age + t) * (1 + d)
     if (logarithm > 0) log1p(z) else exp(z) / 100
@@ -23,7 +24,7 @@ test_that("counted syntax translation preserves a lazy parameter branch", {
   }
   for (mode in 0:1) {
     measured <- run(mode)
-    expect_identical(attr(measured, "kernel"), "fused")
+    expect_identical(attr(measured, "kernel"), "compiled")
     counters <- attr(measured, "ir_counts")[[1L]]$kernel[[1L]]
     taken <- if (mode == 1L) "log1p" else "exp"
     skipped <- if (mode == 1L) "exp" else "log1p"
@@ -106,7 +107,8 @@ test_that("large active rows reuse a single costly duration term in an existing 
   skip_on_cran()
   skip_if_not(has_compiler(), "no toolchain")
   local_test_cache()
-  withr::local_options(smkov.kernel = "fused", smkov.kernel_counters = TRUE)
+  local_compiled()
+  withr::local_options(smkov.kernel_counters = TRUE)
   shape <- function(a) sin(a) + log1p(a)
   rate <- function(t, d, age) 0.01 + 0.001 * (0.001 * t + shape(age + d) + sin(2 * d))
   ss <- state_space(c("a", "b", "c"), c("a -> b", "b -> c"))
@@ -124,7 +126,7 @@ test_that("large active rows reuse a single costly duration term in an existing 
     )
   }
   result <- run()
-  expect_identical(attr(result, "kernel"), "fused")
+  expect_identical(attr(result, "kernel"), "compiled")
   ops <- attr(result, "ir_counts")[[1L]]
   expect_length(ops$kernel, 1L)
   expect_false("sin" %in% ops$kernel[[1L]]$op)

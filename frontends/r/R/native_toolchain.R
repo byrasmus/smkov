@@ -1,9 +1,8 @@
 # Flags every module is compiled with, also in a package (sm_precompile()):
-# without -fopenmp-simd the kernel's `omp simd` loops are not vectorised (a
-# precompiled kernel was 1.3 times slower without these flags, measured
-# 2026-11-16).
-.cpp_openmp_simd <- "-DSMKOV_OPENMP_SIMD"
-.cpp_base_flags <- paste("-ftree-vectorize -fopenmp-simd -fno-math-errno", .cpp_openmp_simd)
+# single authoritative definition lives in smkov/module/compiler_diagnostics.h.
+cpp_base_flags <- function() {
+  .sm_cpp_base_flags()
+}
 
 # The lines of a src/Makevars.win that let the headers build their AVX2 copies
 # (sm_package_flags(), sm_precompile()). GCC on Windows does not align the

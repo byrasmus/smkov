@@ -20,6 +20,164 @@ SPACE = jact.StateSpace(
     ["healthy", "disabled", "dead"],
     [("healthy", "disabled"), ("healthy", "dead"), ("disabled", "healthy"), ("disabled", "dead")],
 )
+
+
+def test_individual_horizons_keep_partial_cashflows_and_mask_late_probabilities():
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    model = space.build(transitions={("alive", "dead"): lambda t, d: 0.1})
+    cashflows = space.cashflows({"claim": cf.TransitionLump({("alive", "dead"): lambda t, d: 100})})
+    horizons = np.array([2.5, 1.0, 0.25])
+    result = smkov.solve(
+        model,
+        "alive",
+        horizon=horizons,
+        steps_per_unit=4,
+        record_every=4,
+        cashflows=cashflows,
+        cashflow_views={"stream": cf.Total(), "total": cf.Total(terminal=True)},
+        device="cpu",
+        kernel="generic",
+        threads=1,
+    )
+    expected = np.array(
+        [
+            [1, 1, 1],
+            [np.exp(-0.1), np.exp(-0.1), np.nan],
+            [np.exp(-0.2), np.nan, np.nan],
+            [np.nan, np.nan, np.nan],
+        ]
+    )
+    np.testing.assert_allclose(result.probability[:, :, 0], expected, rtol=1e-14)
+    survival = np.exp(-0.1 * np.minimum(np.arange(4)[:, None], horizons))
+    np.testing.assert_allclose(
+        result.cashflows["stream"], -100 * np.diff(survival, axis=0), rtol=1e-14
+    )
+    np.testing.assert_allclose(
+        result.cashflows["total"], -100 * np.expm1(-0.1 * horizons), rtol=1e-14
+    )
+
+
+@pytest.mark.parametrize(
+    "horizon",
+    [[], [0.25, np.nan], [0.25, np.inf], [0.25, -1.0], [0.25, 0.3], [0.25, 1e30], [[0.25, 1.0]]],
+)
+def test_invalid_individual_horizons_raise(horizon):
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    model = space.build(transitions={("alive", "dead"): lambda t, d: 0.2})
+    with pytest.raises(ValueError, match="horizon"):
+        smkov.solve(model, "alive", horizon, 4, threads=1)
+
+
+def test_horizon_count_must_match_individual_count():
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    model = space.build(transitions={("alive", "dead"): lambda t, d, *, age: age[:, None] / 1000})
+    with pytest.raises(ValueError, match="horizon.*length"):
+        smkov.solve(model, "alive", [0.25, 1.0], 4, age=np.arange(3), threads=1)
+
+
+def test_aggregate_solves_weighted_policies_through_their_own_horizons():
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    model = space.build(transitions={("alive", "dead"): lambda t, d, *, rate: rate[:, None]})
+    cashflows = space.cashflows(
+        {"claim": cf.TransitionLump({("alive", "dead"): lambda t, d, **_: 100})}
+    )
+    horizons = np.array([2.5, 2.5, 1.0])
+    rates = np.array([0.1, 0.1, 0.2])
+    weights = np.array([2.0, 3.0, 4.0])
+    result = smkov.solve(
+        model,
+        "alive",
+        horizons,
+        4,
+        record_every=4,
+        rate=rates,
+        cashflows=cashflows,
+        cashflow_views={"stream": cf.Total(), "total": cf.Total(terminal=True)},
+        aggregate=True,
+        portfolio_weights=weights,
+        device="cpu",
+        kernel="generic",
+        threads=1,
+    )
+    times = np.arange(4)[:, None]
+    survival = np.exp(-rates * np.minimum(times, horizons))
+    expected_alive = np.where(times <= horizons, survival * weights, 0).sum(axis=1)
+    np.testing.assert_allclose(result.probability[:, :, 0], expected_alive[:, None], rtol=1e-14)
+    np.testing.assert_allclose(
+        result.cashflows["stream"],
+        (-100 * np.diff(survival, axis=0) @ weights)[:, None],
+        rtol=1e-14,
+    )
+    np.testing.assert_allclose(
+        result.cashflows["total"], [-100 * (np.expm1(-rates * horizons) @ weights)], rtol=1e-14
+    )
+
+
+def test_jit_aggregate_accepts_changing_weights():
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    model = space.build(transitions={("alive", "dead"): lambda t, d: 0.1})
+
+    @jax.jit
+    def run(weights):
+        return smkov.solve(
+            model,
+            "alive",
+            1,
+            4,
+            record_every=4,
+            initial_duration=np.zeros(3),
+            aggregate=True,
+            portfolio_weights=weights,
+            device="cpu",
+            kernel="generic",
+            threads=1,
+        ).probability
+
+    for weights in ([1.0, 2.0, 3.0], [0.0, 0.0, 0.0]):
+        result = run(jnp.asarray(weights))
+        np.testing.assert_allclose(result[:, 0, 0], np.exp(-0.1 * np.arange(2)) * sum(weights))
+
+
+@pytest.mark.parametrize("weights", [[], [1, 2], [1, np.nan, 3], [1, -2, 3], np.inf, 1e308])
+def test_aggregate_validates_weights(weights):
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    model = space.build(transitions={("alive", "dead"): lambda t, d: 0.1})
+    with pytest.raises(ValueError, match="weights"):
+        smkov.solve(
+            model,
+            "alive",
+            1,
+            4,
+            initial_duration=np.zeros(3),
+            aggregate=True,
+            portfolio_weights=weights,
+            device="cpu",
+            kernel="generic",
+            threads=1,
+        )
+
+
+def test_static_individual_horizons_work_with_jitted_covariates(same_result):
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    model = space.build(transitions={("alive", "dead"): lambda t, d, *, rate: rate[:, None]})
+
+    def run(rate):
+        return smkov.solve(
+            model,
+            "alive",
+            (0.25, 1.5),
+            4,
+            record_every=4,
+            rate=rate,
+            threads=1,
+            device="cpu",
+            kernel="generic",
+        )
+
+    rates = jnp.array([0.1, 0.2])
+    same_result(jax.jit(run)(rates), run(rates))
+
+
 AGE = jnp.asarray([30.0, 45.5, 60.0])
 DURATION = jnp.asarray([0.0, 0.5, 1.25])
 
@@ -190,7 +348,7 @@ def test_probability_callbacks_on_jact_internals_run_in_jact():
         return state[0].point_mass.d_0
 
     with pytest.warns(smkov.FallbackWarning, match="solver state that smkov does not record"):
-        actual = smkov.solve(MODEL, "healthy", 2, 4, probability=durations, age=AGE)
+        actual = smkov.solve(MODEL, "healthy", 2, 4, probability=durations, age=AGE, engine="auto")
     expected = jact.solve(MODEL, "healthy", 2, 4, probability=durations, age=AGE)
     np.testing.assert_array_equal(actual.probability, expected.probability)
 
@@ -203,8 +361,9 @@ def test_probability_callbacks_that_close_over_a_traced_value_run_in_jact():
         return solver(MODEL, "healthy", 2, 4, probability=callback, age=AGE).probability
 
     expected = jax.jit(lambda scale: scaled(jact.solve, scale))(2.0)
+    with_fallback = functools.partial(smkov.solve, engine="auto")
     with pytest.warns(smkov.FallbackWarning, match="The probability callback captures"):
-        actual = jax.jit(lambda scale: scaled(smkov.solve, scale))(2.0)
+        actual = jax.jit(lambda scale: scaled(with_fallback, scale))(2.0)
     np.testing.assert_allclose(actual, expected, rtol=1e-12)
 
 
@@ -478,7 +637,7 @@ def test_fallback_has_the_precision_of_jax():
             transitions={("a", "b"): NOT_POINTWISE["mean"]}
         )
         with pytest.warns(smkov.FallbackWarning):
-            probability = smkov.solve(model, "a", 2, 4, age=age).probability
+            probability = smkov.solve(model, "a", 2, 4, age=age, engine="auto").probability
     assert isinstance(probability, jax.Array)
     assert probability.dtype == np.float32
 
@@ -526,7 +685,7 @@ def test_branches_on_the_shape_run_in_jact(rate, same_result):
     model = space.build(transitions=dict.fromkeys((("a", "b"), ("b", "a")), rate))
     age = jnp.linspace(20.0, 70.0, 10)
     with pytest.warns(smkov.FallbackWarning, match="number of individuals or durations"):
-        actual = smkov.solve(model, "a", 3, 4, age=age)
+        actual = smkov.solve(model, "a", 3, 4, age=age, engine="auto")
     same_result(actual, jact.solve(model, "a", 3, 4, age=age), atol=0, rtol=0)
 
 
@@ -558,9 +717,9 @@ def test_functions_across_individuals_run_in_jact(rate, same_result):
     space = jact.StateSpace(["a", "b"], [("a", "b")])
     model = space.build(transitions={("a", "b"): rate})
     with pytest.raises(smkov.UnsupportedFunctionError, match="a -> b"):
-        smkov.solve(model, "a", 2, 4, engine="smkov", age=AGE)
+        smkov.solve(model, "a", 2, 4, age=AGE)
     with pytest.warns(smkov.FallbackWarning, match="a -> b"):
-        actual = smkov.solve(model, "a", 2, 4, age=AGE)
+        actual = smkov.solve(model, "a", 2, 4, age=AGE, engine="auto")
     same_result(actual, jact.solve(model, "a", 2, 4, age=AGE), atol=0, rtol=0)
 
 
@@ -762,21 +921,23 @@ def test_captured_values_that_the_engine_cannot_read_run_in_jact():
         "The event time of 'bonus' captures a value": (1, 0.1, 1.0),
         "The intensity 'a -> b' captures a value": (0, 1, 1.0),  # an integer
     }
+    with_fallback = functools.partial(smkov.solve, engine="auto")
     for label, (argument, level, at) in cases.items():
         expected = jax.jit(lambda *a: value(jact.solve, *a))(level, at)
         with pytest.warns(smkov.FallbackWarning, match=label):
-            actual = jax.jit(lambda *a: value(smkov.solve, *a))(level, at)
+            actual = jax.jit(lambda *a: value(with_fallback, *a))(level, at)
         np.testing.assert_allclose(actual, expected, rtol=1e-12)
         if argument == 1:
             expected = jax.grad(lambda *a: value(jact.solve, *a), argument)(level, at)
             with pytest.warns(smkov.FallbackWarning, match=label):
-                gradient = jax.grad(lambda *a: value(smkov.solve, *a), argument)(level, at)
+                gradient = jax.grad(lambda *a: value(with_fallback, *a), argument)(level, at)
             np.testing.assert_allclose(gradient, expected, rtol=1e-12)
 
 
 def test_captured_values_by_individual_run_in_jact():
     by_individual = jnp.asarray([0.01, 0.02, 0.03])
-    solve = jax.jit(lambda level: captured_value(smkov.solve, level[:, None]))
+    with_fallback = functools.partial(smkov.solve, engine="auto")
+    solve = jax.jit(lambda level: captured_value(with_fallback, level[:, None]))
     with pytest.warns(smkov.FallbackWarning, match="individuals"):
         actual = solve(by_individual)
     expected = captured_value(jact.solve, by_individual[:, None])
@@ -808,7 +969,7 @@ def test_random_rates_run_in_jact():
     space = jact.StateSpace(["a", "b"], [("a", "b")])
     draw = lambda t, d, **_: jax.random.uniform(jax.random.key(1), d.shape)  # noqa: E731
     with pytest.warns(smkov.FallbackWarning, match="random"):
-        smkov.solve(space.build(transitions={("a", "b"): draw}), "a", 1, 4)
+        smkov.solve(space.build(transitions={("a", "b"): draw}), "a", 1, 4, engine="auto")
 
 
 @pytest.mark.parametrize("bad", [jnp.nan, jnp.inf])
@@ -885,7 +1046,7 @@ def test_core_solve_rejects_out_of_range_probability_output_type(bad_prob_type):
     from smkov import _core
 
     model_spec = (("alive", "dead"), (("alive", "dead", 0.1),))
-    grid_spec = (1, 2, 1, None, None, None)
+    grid_spec = (2, 2, 1, None, None, None)
     initial_spec = (
         ("alive", np.array([1.0], dtype=np.float64), np.array([0.0], dtype=np.float64)),
     )
@@ -904,6 +1065,8 @@ def test_core_solve_rejects_out_of_range_probability_output_type(bad_prob_type):
             "cpu",
             "",
             False,
+            None,
+            None,
         )
 
 

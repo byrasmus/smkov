@@ -112,3 +112,17 @@ def test_readme_example():
         truth = {"(Intercept)": np.log(rate) - 3.0, "age": 0.06, "sex[male]": 0.4}
         for name, value in truth.items():
             assert abs(coefficients[name] - value) < 4 * errors[name]
+
+
+def test_the_skill_is_shipped_and_set_up_for_agents(tmp_path):
+    shipped = smkov.agent_skill()
+    assert shipped.read_text(encoding="utf-8").startswith("---\nname: smkov-python\n")
+    copy = smkov.setup_skill(tmp_path / ".agents")
+    assert copy == tmp_path / ".agents" / "skills" / "smkov-python" / "SKILL.md"
+    assert copy.read_bytes() == shipped.read_bytes()
+    assert smkov.setup_skill(tmp_path / ".agents") == copy  # an up-to-date copy stays
+    copy.write_text("old", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="overwrite=True"):
+        smkov.setup_skill(tmp_path / ".agents")
+    smkov.setup_skill(tmp_path / ".agents", overwrite=True)
+    assert copy.read_bytes() == shipped.read_bytes()
