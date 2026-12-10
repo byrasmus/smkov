@@ -73,9 +73,14 @@ class BoundForest:
 
 @dataclass(frozen=True)
 class XGBoostModel:
-    """A saved XGBoost model. Read one with ``read_xgboost()``.
+    """A saved XGBoost model. Read one with ``read_xgboost()`` or ``read_rate()``.
 
-    ``features`` are the names of its inputs in model order.
+    Attributes
+    ----------
+    objective
+        ``"count:poisson"``, ``"reg:squarederror"`` or ``"survival:cox"``.
+    features
+        The names of its inputs in model order.
     """
 
     objective: str
@@ -110,6 +115,29 @@ class XGBoostModel:
         A ``survival:cox`` model predicts hazard ratios. It needs the ``baseline`` hazard, as a
         number or as a function like an intensity, on the scale of those ratios. Another model
         is multiplied by the baseline if there is one.
+
+        Parameters
+        ----------
+        features
+            Optional ``features(t, d, **inputs)`` that returns a value for every name in
+            ``features``. Without it, each name binds to ``t``, ``d`` or the solve input of
+            the same name, and the native evaluator runs.
+        baseline
+            A non-negative number or a function like an intensity.
+
+        Raises
+        ------
+        ValueError
+            For a Cox model without a baseline, or a negative or infinite baseline.
+
+        Examples
+        --------
+        >>> from importlib.resources import files
+        >>> import smkov
+        >>> forest = smkov.read_xgboost(files("smkov.examples") / "xgboost-cox.json")
+        >>> forest.objective, forest.features
+        ('survival:cox', ('age',))
+        >>> mortality = forest.intensity(baseline=0.02)
         """
         if baseline is None and self._needs_baseline:
             raise ValueError(
@@ -188,6 +216,11 @@ def read_xgboost(file: str | PathLike[str], features: Sequence[str] | None = Non
     add the trees in saved order. A custom feature callback uses the general JAX expression path.
 
     ``features`` names the inputs in model order. It is needed only if the file has no names.
+
+    Raises
+    ------
+    ValueError
+        For an unsupported booster, objective or split, or a damaged file.
     """
     label = f"XGBoost model '{fspath(file)}'"
     with open(file, "rb") as stream:

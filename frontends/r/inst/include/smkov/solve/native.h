@@ -320,8 +320,11 @@ inline RowFunction describe_row_function(const IrFunction& function, const IrFun
       part.module->is_jit() ? runtime::ParLayout::Module : runtime::ParLayout::IrInterp;
   const auto offsets =
       runtime::extract_par_offsets(layout, par_block.data(), par_block.size(), names.size());
+  const auto lengths =
+      runtime::extract_par_lengths(layout, par_block.data(), par_block.size(), names.size());
   for (std::size_t i = 0; i < names.size(); ++i) {
     row.par_offsets.emplace(names[i], offsets[i]);
+    row.par_lengths.emplace(names[i], lengths[i]);
   }
   row.par_len = runtime::par_payload_length(par_block.size());
   return row;

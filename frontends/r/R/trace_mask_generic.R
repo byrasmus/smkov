@@ -23,19 +23,32 @@
     if (!is_sym(x)) {
       return(base::as.vector(x, mode = mode))
     }
-    sym(x$ids)
+    if (is_table_sym(x)) {
+      tr <- x$table_ref
+      return(sym_table(tr$op, tr$name, tr$len, NULL, tr$graph))
+    }
+    sym(sym_ids(x))
   },
   as.numeric = function(x, ...) {
     if (!is_sym(x)) {
       return(base::as.numeric(x, ...))
     }
-    sym(x$ids)
+    if (is_table_sym(x)) {
+      tr <- x$table_ref
+      return(sym_table(tr$op, tr$name, tr$len, NULL, tr$graph))
+    }
+    sym(sym_ids(x))
   },
   as.matrix = function(x, ...) {
     if (!is_sym(x)) {
       return(base::as.matrix(x, ...))
     }
-    sym(x$ids, sym_dim(x) %||% c(length(x$ids), 1L))
+    if (is_table_sym(x)) {
+      tr <- x$table_ref
+      return(sym_table(tr$op, tr$name, tr$len, sym_dim(x) %||% c(tr$len, 1L), tr$graph))
+    }
+    ids <- sym_ids(x)
+    sym(ids, sym_dim(x) %||% c(length(ids), 1L))
   },
   drop = function(x) {
     if (!is_sym(x)) {
@@ -46,26 +59,24 @@
       return(x)
     }
     d <- d[d != 1L]
-    sym(
-      x$ids,
-      if (length(d) > 1L) {
-        d
-      } else {
-        NULL
-      }
-    )
+    new_d <- if (length(d) > 1L) d else NULL
+    if (is_table_sym(x)) {
+      tr <- x$table_ref
+      return(sym_table(tr$op, tr$name, tr$len, new_d, tr$graph))
+    }
+    sym(sym_ids(x), new_d)
   },
   rep.int = function(x, times) {
     if (!is_sym(x)) {
       return(base::rep.int(x, times))
     }
-    sym(base::rep.int(x$ids, times))
+    sym(base::rep.int(sym_ids(x), times))
   },
   rep_len = function(x, length.out) {
     if (!is_sym(x)) {
       return(base::rep_len(x, length.out))
     }
-    sym(base::rep_len(x$ids, length.out))
+    sym(base::rep_len(sym_ids(x), length.out))
   },
   mean = function(
     x,

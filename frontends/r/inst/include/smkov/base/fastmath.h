@@ -839,6 +839,49 @@ SM_INLINE double sm_interp(const double* table, double x, int n) {
   return table[i] + (x - i) * (table[i + 1] - table[i]);
 }
 
+// Binary-search interval index matching R's base::findInterval(x, vec,
+// rightmost.closed = flags & 1, all.inside = flags & 2, left.open = flags & 4).
+// Returns NaN for NaN input and 0 for an empty table.
+SM_INLINE double sm_find_interval(const double* vec, double x, int n, int flags) {
+  if (x != x)
+    return x;
+  if (n <= 0)
+    return 0.0;
+  const bool rightmost_closed = (flags & 1) != 0;
+  const bool all_inside = (flags & 2) != 0;
+  const bool left_open = (flags & 4) != 0;
+  int lo = 0;
+  int hi = n;
+  if (!left_open) {
+    while (lo < hi) {
+      const int mid = lo + ((hi - lo) >> 1);
+      if (vec[mid] <= x)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    if (rightmost_closed && x == vec[n - 1])
+      lo = n - 1;
+  } else {
+    while (lo < hi) {
+      const int mid = lo + ((hi - lo) >> 1);
+      if (vec[mid] < x)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    if (rightmost_closed && x == vec[0])
+      lo = 1;
+  }
+  if (all_inside && n >= 2) {
+    if (lo < 1)
+      lo = 1;
+    else if (lo > n - 1)
+      lo = n - 1;
+  }
+  return static_cast<double>(lo);
+}
+
 #if SM_HAVE_SIMD
 template <int W>
 SM_INLINE pack<W> sm_lookup(const double* table, const pack<W>& index, int n) {
@@ -855,12 +898,24 @@ SM_INLINE pack<W> sm_interp(const double* table, const pack<W>& x, int n) {
   return r;
 }
 template <int W>
+SM_INLINE pack<W> sm_find_interval(const double* vec, const pack<W>& x, int n, int flags) {
+  pack<W> r;
+  for (int i = 0; i < W; ++i)
+    r.v[i] = sm_find_interval(vec, static_cast<double>(x.v[i]), n, flags);
+  return r;
+}
+template <int W>
 SM_INLINE dual_pack<W> sm_lookup(const double* table, const dual_pack<W>& index, int n) {
   return dual_pack<W>(sm_lookup(table, index.lo, n), sm_lookup(table, index.hi, n));
 }
 template <int W>
 SM_INLINE dual_pack<W> sm_interp(const double* table, const dual_pack<W>& x, int n) {
   return dual_pack<W>(sm_interp(table, x.lo, n), sm_interp(table, x.hi, n));
+}
+template <int W>
+SM_INLINE dual_pack<W> sm_find_interval(const double* vec, const dual_pack<W>& x, int n,
+                                        int flags) {
+  return dual_pack<W>(sm_find_interval(vec, x.lo, n, flags), sm_find_interval(vec, x.hi, n, flags));
 }
 #endif
 

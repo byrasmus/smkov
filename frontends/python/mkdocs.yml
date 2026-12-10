@@ -1,0 +1,144 @@
+site_name: smkov for Python
+site_description: >-
+  Fit transition rates with native GLMs and project JACT semi-Markov models on CPU or an
+  OpenCL float64 GPU.
+site_url: https://byrasmus.github.io/smkov/python/
+repo_url: https://github.com/byrasmus/smkov
+repo_name: byrasmus/smkov
+edit_uri: edit/main/frontends/python/docs/
+copyright: Copyright &copy; Rasmus Andersen. Apache-2.0.
+
+theme:
+  name: material
+  language: en
+  icon:
+    repo: fontawesome/brands/github
+  features:
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+    - navigation.footer
+    - navigation.indexes
+    - navigation.sections
+    - navigation.tabs
+    - navigation.top
+    - navigation.tracking
+    - search.highlight
+    - search.suggest
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+extra_css:
+  - assets/extra.css
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css
+
+extra:
+  social:
+    - icon: fontawesome/brands/r-project
+      link: https://byrasmus.github.io/smkov/r/
+      name: R documentation
+    - icon: fontawesome/brands/github
+      link: https://github.com/byrasmus/smkov
+      name: GitHub repository
+
+nav:
+  - Home: index.md
+  - Get started:
+      - articles/index.md
+      - From data to projections: articles/from-data.md
+      - Getting started: articles/getting-started.md
+      - Cashflows and views: articles/valuation.md
+  - Guides:
+      - Fitting GLMs: articles/glm.md
+      - Writing intensities: articles/intensities.md
+      - Fitted models across languages: articles/fitted-models.md
+      - Performance: articles/performance.md
+      - Validation: articles/validation.md
+  - Reference:
+      - reference/index.md
+      - Solving: reference/solving.md
+      - GLMs: reference/glm.md
+      - GLM terms: reference/terms.md
+      - Fitted rates: reference/rates.md
+      - Compiled kernels: reference/kernels.md
+      - Errors and warnings: reference/errors.md
+  - News: news.md
+  - R: https://byrasmus.github.io/smkov/r/
+
+markdown_extensions:
+  - abbr
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets:
+      base_path: [.]
+      check_paths: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js
+  - assets/katex.js
+
+plugins:
+  - search
+  - markdown-exec
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          inventories:
+            - https://docs.python.org/3/objects.inv
+            - https://numpy.org/doc/stable/objects.inv
+            - https://docs.jax.dev/en/latest/objects.inv
+          options:
+            docstring_style: numpy
+            docstring_section_style: table
+            heading_level: 2
+            members_order: source
+            merge_init_into_class: true
+            separate_signature: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_signature_annotations: true
+            show_source: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            signature_crossrefs: true
+            filters: ["!^_"]

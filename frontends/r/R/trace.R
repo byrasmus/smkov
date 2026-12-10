@@ -77,19 +77,19 @@ trace_ext <- function(f, skip = character()) {
       next
     }
     val <- get(v, envir = env)
-    if (is.numeric(val) && !is.object(val)) {
-      ids <- vapply(
-        seq_along(val),
-        function(i) ir_node(.sm_env$trace_graph, "ext", name = sprintf("%s[%d]", v, i)),
-        integer(1)
-      )
-      out[[v]] <- sym(ids, dim(val))
+    if (is.numeric(val) && !is.object(val) && length(val) > 0L) {
+      if (length(val) == 1L && is.null(dim(val))) {
+        id <- ir_node(.sm_env$trace_graph, "ext", name = sprintf("%s[1]", v))
+        out[[v]] <- sym(id)
+      } else {
+        out[[v]] <- sym_table("ext_table", v, length(val), dim(val), graph = .sm_env$trace_graph)
+      }
     }
   }
   out
 }
 
-trace_unqualify_pkgs <- c("base", "stats", "utils")
+trace_unqualify_pkgs <- c("base", "stats", "utils", "smkov")
 trace_unqualify_fns <- function() {
   c(
     names(trace_masks),
@@ -155,6 +155,10 @@ trace_helpers <- function(f, env, depth = 8L) {
   for (v in setdiff(unique(all.names(body(f))), names(formals(f)))) {
     h <- get0(v, envir = environment(f), mode = "function")
     if (is.null(h) || is.primitive(h) || exists(v, envir = env, inherits = FALSE)) {
+      next
+    }
+    if (is_approxfun_closure(h)) {
+      assign(v, make_traced_approxfun(h), envir = env)
       next
     }
     he <- environment(h)
@@ -250,14 +254,11 @@ trace_once <- function(
         dim_v <- if (!is.null(param_values) && nm %in% names(param_values)) {
           dim(param_values[[nm]])
         }
-        sym(
-          vapply(
-            seq_len(kind),
-            function(i) ir_node(g, "leaf", name = sprintf("%s[%d]", nm, i)),
-            integer(1)
-          ),
-          dim_v
-        )
+        if (kind >= 1L) {
+          sym_table("table", nm, kind, dim_v, graph = g)
+        } else {
+          sym(integer(), dim_v)
+        }
       } else {
         sym(ir_node(g, "leaf", name = nm))
       }
@@ -281,13 +282,19 @@ trace_once <- function(
   if (inherits(out, "error")) {
     return(trace_error(out))
   }
+  inline_tables <- g$inline_tables %||% list()
+  ext_lengths <- c(
+    vapply(ext, length, integer(1)),
+    vapply(inline_tables, length, integer(1))
+  )
   list(
     ok = TRUE,
     out = out,
     g = g,
     args = args,
     ext = names(ext),
-    ext_lengths = vapply(ext, length, integer(1)),
+    ext_lengths = ext_lengths,
+    inline_tables = inline_tables,
     f = f,
     static_ext = static_ext,
     static_params = static_params
@@ -422,6 +429,28 @@ trace_eval <- function(tr, values, point_count) {
         rep_len(values[[nm]], point_count)
       },
       ext = rep(get(ir_leaf_base(nm), envir = env)[ir_leaf_index(nm)], point_count),
+      table = as.numeric(values$params[[nm]]),
+      ext_table = if (!is.null(tr$inline_tables) && nm %in% names(tr$inline_tables)) {
+        as.numeric(tr$inline_tables[[nm]])
+      } else {
+        as.numeric(get(nm, envir = env))
+      },
+      sm_table_len = rep(as.numeric(length(a[[1L]])), point_count),
+      sm_find_interval = {
+        flags <- if (is.na(g$val[i])) 0L else as.integer(g$val[i])
+        tbl <- if (length(a) == 2L && g$op[g$args[[i]][2L]] %in% c("table", "ext_table")) {
+          as.numeric(a[[2L]])
+        } else {
+          vapply(a[-1L], `[`, numeric(1), 1L)
+        }
+        as.numeric(base::findInterval(
+          a[[1L]],
+          tbl,
+          rightmost.closed = bitwAnd(flags, 1L) != 0L,
+          all.inside = bitwAnd(flags, 2L) != 0L,
+          left.open = bitwAnd(flags, 4L) != 0L
+        ))
+      },
       neg = -a[[1L]],
       not = as.numeric(!a[[1L]]),
       ifelse = base::ifelse(a[[1L]] != 0, a[[2L]], a[[3L]]),
@@ -436,14 +465,18 @@ trace_eval <- function(tr, values, point_count) {
         Reduce(`+`, Map(`*`, sides[[1L]], sides[[2L]]))
       },
       sm_lookup = ,
-      sm_interp = vapply(
-        seq_len(point_count),
-        function(j) {
-          table <- vapply(a[-1L], `[`, numeric(1), j)
-          sm_table_eval(op, table, a[[1L]][j])
-        },
-        numeric(1)
-      ),
+      sm_interp = if (length(a) == 2L && g$op[g$args[[i]][2L]] %in% c("table", "ext_table")) {
+        sm_table_eval(op, as.numeric(a[[2L]]), a[[1L]])
+      } else {
+        vapply(
+          seq_len(point_count),
+          function(j) {
+            table <- vapply(a[-1L], `[`, numeric(1), j)
+            sm_table_eval(op, table, a[[1L]][j])
+          },
+          numeric(1)
+        )
+      },
       if (op %in% logical_ops) {
         as.numeric(get(op, baseenv())(a[[1L]], a[[2L]]))
       } else if (length(a) == 2L) {

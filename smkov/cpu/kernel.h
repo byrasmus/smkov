@@ -324,29 +324,33 @@ SM_INLINE const double* group_rows(const sm_kernel_group& g, long b, long n, int
   return cache.rows;
 }
 
-// Small-argument threshold for the polynomial expm1. For 0 <= x < 0.125 the
-// Taylor series truncated after x^11 / 11! has relative error < 3e-19.
-constexpr double kPolyMax = 0.125;
+// Small-argument threshold for the polynomial expm1. For 0 <= x < 0.5 the
+// degree-13 Taylor series truncated after x^13 / 14! has relative error < 6e-17
+// (< 0.3 ULP in IEEE-754 float64), while eliminating exp()/expm1() for all
+// typical step hazards up to 0.5 per step.
+constexpr double kPolyMax = 0.5;
 
 // For x in [0, kPolyMax): -expm1(-x) / x = sum_j (-x)^j / (j + 1)!, evaluated
 // branch-free with Estrin's scheme to shorten the dependency chain
-// (truncation error below 1e-21 relative).
+// (truncation error < 6e-17 relative over [0, 0.5)).
 template <class T>
 SM_INLINE T transfer_poly(const T& x) {
   const T y = -x;
   const T y2 = y * y;
   const T y4 = y2 * y2;
   const T y8 = y4 * y4;
+  const T y12 = y8 * y4;
   const T p01 = T(1.0) + y * 0.5;
   const T p23 = T(1.0 / 6.0) + y * (1.0 / 24.0);
   const T p45 = T(1.0 / 120.0) + y * (1.0 / 720.0);
   const T p67 = T(1.0 / 5040.0) + y * (1.0 / 40320.0);
   const T p89 = T(1.0 / 362880.0) + y * (1.0 / 3628800.0);
   const T pab = T(1.0 / 39916800.0) + y * (1.0 / 479001600.0);
+  const T pcd = T(1.0 / 6227020800.0) + y * (1.0 / 87178291200.0);
   const T q0 = p01 + y2 * p23;
   const T q1 = p45 + y2 * p67;
   const T q2 = p89 + y2 * pab;
-  return (q0 + y4 * q1) + y8 * q2;
+  return ((q0 + y4 * q1) + y8 * q2) + y12 * pcd;
 }
 
 // Transfer factor (1 - exp(-x)) / x of a total hazard x over one step (1 at 0).

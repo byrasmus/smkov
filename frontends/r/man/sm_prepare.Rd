@@ -112,13 +112,23 @@ and call \code{sm_prepare()} again after loading it.
 }
 \description{
 Runs model planning, expression binding, and (when enabled) kernel lookup or
-compilation once and returns an \code{sm_prepared} handle that holds only the
-model's structure — never numeric values from \code{data}, \code{params}, or prior
-solves. Passing the returned object as the first argument to \code{\link[=solve_model]{solve_model()}}
-skips repeated R-side planning and dispatches eligible models in a single C++
-call on fresh \code{data}, \code{params}, and \code{initial} values.
+non-blocking background compilation once and returns an \code{sm_prepared} handle
+that holds only the model's structure — never numeric values from \code{data},
+\code{params}, or prior solves. Passing the returned object as the first argument
+to \code{\link[=solve_model]{solve_model()}} skips repeated R-side planning and dispatches eligible
+models in a single C++ call on fresh \code{data}, \code{params}, and \code{initial} values.
 }
 \details{
+Under the default \code{options(smkov.kernel = "auto")}, unseen model structures
+compile on a background thread so \code{sm_prepare()} returns immediately and
+later solves switch automatically to the fused kernel once ready (use
+\code{\link[=sm_kernels]{sm_kernels()}} with \code{wait = TRUE} to wait before benchmarking). On reuse,
+changed numeric values with matching dimensions take effect immediately, 1D
+runtime table parameters (\code{\link[=sm_lookup]{sm_lookup()}}, \code{\link[=sm_interp]{sm_interp()}}, \code{tbl[idx]},
+\code{\link[=findInterval]{findInterval()}}, \code{\link[=approx]{approx()}}) adapt dynamically to new lengths, and
+incompatible matrix dimensions, fixed-shape parameter lengths, or specialized
+static parameters are rejected with an error.
+
 This is designed for calibration, optimization, sensitivity analysis, and
 stress testing where the same model structure is solved many times on small
 or medium portfolios.

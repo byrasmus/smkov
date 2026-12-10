@@ -257,8 +257,8 @@
     .Call(`_smkov_sm_gpu_has_fp64`)
 }
 
-.sm_gpu_register_ir <- function(fn_ptr, graph, out, data_cols, par_names, par_offsets, par_len, par_key = NULL, stage = NULL) {
-    invisible(.Call(`_smkov_sm_gpu_register_ir`, fn_ptr, graph, out, data_cols, par_names, par_offsets, par_len, par_key, stage))
+.sm_gpu_register_ir <- function(fn_ptr, graph, out, data_cols, par_names, par_offsets, par_len, par_key = NULL, stage = NULL, par_lengths = NULL) {
+    invisible(.Call(`_smkov_sm_gpu_register_ir`, fn_ptr, graph, out, data_cols, par_names, par_offsets, par_len, par_key, stage, par_lengths))
 }
 
 .sm_gpu_register_xgboost <- function(fn_ptr) {
@@ -423,6 +423,26 @@
 
 .sm_classify_direct_build <- function(ok, log) {
     .Call(`_smkov_sm_classify_direct_build`, ok, log)
+}
+
+.sm_bg_kernel_poll <- function(key) {
+    .Call(`_smkov_sm_bg_kernel_poll`, key)
+}
+
+.sm_bg_kernel_submit <- function(key, structure, source, flags, cache_dir, module_ext, version_file, plugin_abi, cache_limit, compiler_file, cxx_bin, cxx_prefix_args, path_prefix = "") {
+    .Call(`_smkov_sm_bg_kernel_submit`, key, structure, source, flags, cache_dir, module_ext, version_file, plugin_abi, cache_limit, compiler_file, cxx_bin, cxx_prefix_args, path_prefix)
+}
+
+.sm_bg_kernel_wait <- function(key = "", timeout_ms = -1L) {
+    .Call(`_smkov_sm_bg_kernel_wait`, key, timeout_ms)
+}
+
+.sm_bg_kernel_list <- function() {
+    .Call(`_smkov_sm_bg_kernel_list`)
+}
+
+.sm_bg_kernel_forget <- function(key) {
+    invisible(.Call(`_smkov_sm_bg_kernel_forget`, key))
 }
 
 .sm_normalise_masses <- function(masses) {

@@ -5,14 +5,62 @@ factor_from_values <- function(v, dims, sizes) .sm_factor(as.numeric(v), dims, s
 
 dynamic_factor <- function(slot) list(v = NULL, dyn = as.integer(slot), sb = 0, sn = 0, sk = 0)
 
-mark_r_fallback <- function(leaf, owner, ev, per_step = FALSE) {
+allow_fallback_enabled <- function() {
+  v <- getOption("smkov.allow_fallback", FALSE)
+  if (!is.logical(v) || length(v) != 1L || is.na(v)) {
+    sm_abort("options(smkov.allow_fallback = ) must be TRUE or FALSE.")
+  }
+  v
+}
+
+mark_r_fallback <- function(leaf, owner, ev, per_step = FALSE, dims = character()) {
+  is_explicit_model <- isTRUE(attr(leaf$fn, "sm_fitted_model", exact = TRUE))
+  strict_mode <- isTRUE(getOption("smkov.strict", FALSE))
+  reject_fallback <- auto_r_enabled() &&
+    !allow_fallback_enabled() &&
+    !strict_mode &&
+    !is_explicit_model &&
+    (per_step || (length(dims) >= 2L && !is.null(leaf$trace_failure)))
   if (
     is.null(leaf$trace_failure) &&
-      (ev$hints || !is.null(ev$report)) &&
+      (ev$hints || !is.null(ev$report) || reject_fallback) &&
       auto_r_enabled() &&
       ir_axis_enabled()
   ) {
     leaf$trace_failure <- report_unlowered_reason(leaf$fn, per_step)
+  }
+  if (reject_fallback) {
+    who <- owner %||% leaf$owner %||% leaf$label %||% "A model function"
+    reason <- leaf$trace_failure
+    if (is.null(reason) && is.function(leaf$fn)) {
+      reason <- report_classify(leaf$fn, grouped = !is.null(leaf$output))
+    }
+    code_txt <- if (nzchar(reason$code %||% "")) {
+      paste0(" (", reason$code, ")")
+    } else {
+      ""
+    }
+    advice_txt <- if (nzchar(reason$advice %||% "")) {
+      paste0(" ", reason$advice)
+    } else if (per_step) {
+      paste0(
+        " It varies over individuals, time `t`, and duration `d` and fell back to ",
+        "per-step R evaluation. Use sm_lookup()/sm_interp()/findInterval()/approx() ",
+        "for tables and interpolation, ifelse() for conditions, or split separable ",
+        "factors with sm_product()/sm_sum()."
+      )
+    } else {
+      ""
+    }
+    sm_abort(
+      who,
+      " fell back to slow R evaluation",
+      code_txt,
+      ".",
+      advice_txt,
+      "\nTo opt out and allow slow R fallback, set options(smkov.allow_fallback = TRUE) ",
+      "(or options(smkov.auto_r = FALSE) to disable automatic compilation)."
+    )
   }
   if (!is.null(leaf$trace_failure)) {
     leaf$owner <- owner
@@ -254,7 +302,7 @@ answer_factor <- function(id, ctx, label, ev, dyn = NULL, dyn_kind = NULL) {
     return(batch_predict_factor(leaf, ctx, ev, need, label))
   }
   if (length(need) == 3L) {
-    leaf <- mark_r_fallback(leaf, label, ev, per_step = TRUE)
+    leaf <- mark_r_fallback(leaf, label, ev, per_step = TRUE, dims = need)
     if (is.null(dyn)) {
       sm_abort("internal: full table requested outside a grid context")
     }
@@ -270,7 +318,7 @@ answer_factor <- function(id, ctx, label, ev, dyn = NULL, dyn_kind = NULL) {
   out <- axis$factor
   if (is.null(out)) {
     leaf$trace_failure <- axis$reason %||% leaf$trace_failure
-    leaf <- mark_r_fallback(leaf, label, ev)
+    leaf <- mark_r_fallback(leaf, label, ev, dims = need)
     value <- eval_leaf_values(leaf, ctx, ev, need, lp$meta)$v
     if (!is.null(ev$report)) {
       report_leaf(ev, leaf, need, ctx$sizes, report_clock() - t0, tier = "C")

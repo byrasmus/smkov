@@ -65,7 +65,14 @@ PROPAGATES_NAN = {"*", "+", "-", "/", "dot", "pmax", "pmin", *UNARY.values()}
 
 
 class UnsupportedFunctionError(Exception):
-    """The function cannot run in the smkov engine with the numbers JACT gives."""
+    """The function cannot run in the smkov engine with the numbers JACT gives.
+
+    Raised by ``solve(engine="smkov")`` and ``solve(device="gpu")`` when a function is not
+    one formula per person and duration, for example because it takes a mean over people,
+    draws random numbers or uses an operation without a translation. The message names the
+    function and the reason. With ``engine="auto"`` the solve runs in JACT instead, with a
+    ``FallbackWarning``.
+    """
 
 
 def is_symbolic(array: np.ndarray) -> bool:

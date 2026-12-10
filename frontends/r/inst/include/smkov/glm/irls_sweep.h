@@ -72,6 +72,10 @@ struct FitResult {
   int iter = 0;
   bool converged = false;
   bool boundary = false;
+  bool used_tsqr = false;
+  bool used_dqrdc2_chol = false;
+  bool used_iter_refinement = false;
+  bool used_full_scale_retry = false;
   // Optional O(N) diagnostics (populated only when keep_fitted = true).
   std::vector<double> linear_predictors;
   std::vector<double> fitted_values;
@@ -818,6 +822,208 @@ inline double run_deviance_pass(const DesignMatrix& dm, const FamilySpec& spec, 
   return total;
 }
 
+template <int W>
+SM_INLINE void sweep_residual_grad_range(const DesignMatrix& dm, const EtaPlan* ep_beta,
+                                         const EtaPlan& ep_x, const FamilySpec& spec,
+                                         const double* init_eta_override, bool use_default_init_eta,
+                                         const double* y, const double* pw, const double* offset,
+                                         std::size_t beg, std::size_t end, double* g_local) {
+  const int p = dm.n_cols;
+  std::fill_n(g_local, p, 0.0);
+  double eta_buf[kBlockRows];
+  double deta_buf[kBlockRows];
+  double w_buf[kBlockRows];
+  double g_buf[kBlockRows];
+  double r_buf[kBlockRows];
+  const bool is_init_step = (init_eta_override != nullptr) || use_default_init_eta;
+
+  for (std::size_t pos = beg; pos < end; pos += kBlockRows) {
+    const int cnt = static_cast<int>(std::min<std::size_t>(kBlockRows, end - pos));
+    if (init_eta_override != nullptr) {
+      std::memcpy(eta_buf, init_eta_override + pos, static_cast<std::size_t>(cnt) * sizeof(double));
+    } else if (use_default_init_eta) {
+      fill_default_init_eta(spec, y + pos, pw != nullptr ? (pw + pos) : nullptr, cnt, eta_buf);
+    } else {
+      compute_eta_planned<W>(dm, *ep_beta, nullptr, offset, pos, cnt, eta_buf);
+    }
+    compute_eta_planned<W>(dm, ep_x, nullptr, nullptr, pos, cnt, deta_buf);
+
+    bool blk_valid = true;
+    (void)eval_irls_block<W>(spec, eta_buf, y + pos, pw != nullptr ? (pw + pos) : nullptr, cnt,
+                             w_buf, g_buf, blk_valid);
+
+    if (is_init_step) {
+      for (int i = 0; i < cnt; ++i) {
+        const double off_i = (offset != nullptr) ? offset[pos + static_cast<std::size_t>(i)] : 0.0;
+        r_buf[i] = g_buf[i] + w_buf[i] * ((eta_buf[i] - off_i) - deta_buf[i]);
+      }
+    } else {
+      for (int i = 0; i < cnt; ++i) {
+        r_buf[i] = g_buf[i] - w_buf[i] * deta_buf[i];
+      }
+    }
+
+    for (const DesignBlock& blk : dm.blocks) {
+      double* g_dst = g_local + blk.col_offset;
+      switch (blk.kind) {
+        case BlockKind::kIntercept: {
+          double s = 0.0;
+          for (int i = 0; i < cnt; ++i) {
+            s += r_buf[i];
+          }
+          g_dst[0] += s;
+          break;
+        }
+        case BlockKind::kDense: {
+          const int nc = static_cast<int>(blk.num_cols.size());
+          for (int j = 0; j < nc; ++j) {
+            g_dst[j] += dot_block<W>(blk.num_cols[static_cast<std::size_t>(j)] + pos, r_buf, cnt);
+          }
+          break;
+        }
+        case BlockKind::kCategorical: {
+          if (blk.is_fast_onehot()) {
+            const std::int32_t* codes = blk.cat_codes + pos;
+            for (int i = 0; i < cnt; ++i) {
+              const int col = blk.code_to_col(codes[i]);
+              if (col >= 0) {
+                g_dst[col] += r_buf[i];
+              }
+            }
+            break;
+          }
+          for (int i = 0; i < cnt; ++i) {
+            const double ri = r_buf[i];
+            if (ri == 0.0) {
+              continue;
+            }
+            visit_design_block_row<DesignRowUse::kDotProduct>(
+                blk, pos + static_cast<std::size_t>(i), [&](int col) { g_dst[col] += ri; },
+                [&](int col, double val) { g_dst[col] += ri * val; });
+          }
+          break;
+        }
+        case BlockKind::kCatNum: {
+          if (blk.is_fast_onehot()) {
+            const std::int32_t* codes = blk.cat_codes + pos;
+            const int cw = blk.cat_width();
+            const int n_num = static_cast<int>(blk.num_cols.size());
+            for (int i = 0; i < cnt; ++i) {
+              const int col = blk.code_to_col(codes[i]);
+              if (col < 0) {
+                continue;
+              }
+              const double ri = r_buf[i];
+              const std::size_t row = pos + static_cast<std::size_t>(i);
+              for (int nj = 0; nj < n_num; ++nj) {
+                g_dst[blk.catnum_local_col(nj, col, cw, n_num)] +=
+                    ri * blk.num_cols[static_cast<std::size_t>(nj)][row];
+              }
+            }
+            break;
+          }
+          for (int i = 0; i < cnt; ++i) {
+            const double ri = r_buf[i];
+            if (ri == 0.0) {
+              continue;
+            }
+            visit_design_block_row<DesignRowUse::kDotProduct>(
+                blk, pos + static_cast<std::size_t>(i), [&](int col) { g_dst[col] += ri; },
+                [&](int col, double val) { g_dst[col] += ri * val; });
+          }
+          break;
+        }
+        default: {
+          for (int i = 0; i < cnt; ++i) {
+            const double ri = r_buf[i];
+            if (ri == 0.0) {
+              continue;
+            }
+            visit_design_block_row<DesignRowUse::kDotProduct>(
+                blk, pos + static_cast<std::size_t>(i), [&](int col) { g_dst[col] += ri; },
+                [&](int col, double val) { g_dst[col] += ri * val; });
+          }
+          break;
+        }
+      }
+    }
+  }
+}
+
+#if SM_HAVE_SIMD
+SM_FLATTEN inline void sweep_residual_grad_base(const DesignMatrix& dm, const EtaPlan* ep_beta,
+                                                const EtaPlan& ep_x, const FamilySpec& spec,
+                                                const double* init_eta_override,
+                                                bool use_default_init_eta, const double* y,
+                                                const double* pw, const double* offset,
+                                                std::size_t beg, std::size_t end, double* g_local) {
+  sweep_residual_grad_range<SM_NATIVE_WIDTH>(dm, ep_beta, ep_x, spec, init_eta_override,
+                                             use_default_init_eta, y, pw, offset, beg, end,
+                                             g_local);
+}
+#if SM_X86_DISPATCH
+__attribute__((target("avx2,fma"), flatten)) inline void sweep_residual_grad_avx2(
+    const DesignMatrix& dm, const EtaPlan* ep_beta, const EtaPlan& ep_x, const FamilySpec& spec,
+    const double* init_eta_override, bool use_default_init_eta, const double* y, const double* pw,
+    const double* offset, std::size_t beg, std::size_t end, double* g_local) {
+  sweep_residual_grad_range<4>(dm, ep_beta, ep_x, spec, init_eta_override, use_default_init_eta, y,
+                               pw, offset, beg, end, g_local);
+}
+#endif
+#else
+inline void sweep_residual_grad_base(const DesignMatrix& dm, const EtaPlan* ep_beta,
+                                     const EtaPlan& ep_x, const FamilySpec& spec,
+                                     const double* init_eta_override, bool use_default_init_eta,
+                                     const double* y, const double* pw, const double* offset,
+                                     std::size_t beg, std::size_t end, double* g_local) {
+  sweep_residual_grad_range<1>(dm, ep_beta, ep_x, spec, init_eta_override, use_default_init_eta, y,
+                               pw, offset, beg, end, g_local);
+}
+#endif
+
+// Exact O(N * nnz) IRLS normal-equation residual gradient X^T (g - W X x_try)
+// for Bjorck iterative refinement on normal equations.
+inline void run_irls_residual_grad_pass(const DesignMatrix& dm, const FamilySpec& spec,
+                                        const double* cur_beta, const double* x_try,
+                                        const double* init_eta, bool use_default_init_eta,
+                                        const double* y, const double* pw, const double* offset,
+                                        int team, double* r_grad_out) {
+  const int p = dm.n_cols;
+  const bool avx2 = use_avx2_dispatch();
+  EtaPlan ep_beta;
+  const EtaPlan* ep_beta_ptr = nullptr;
+  if (init_eta == nullptr && !use_default_init_eta) {
+    ep_beta = build_eta_plan(dm, cur_beta);
+    ep_beta_ptr = &ep_beta;
+  }
+  const EtaPlan ep_x = build_eta_plan(dm, x_try);
+
+  std::vector<std::vector<double>> thread_g(static_cast<std::size_t>(team),
+                                            std::vector<double>(static_cast<std::size_t>(p), 0.0));
+  smkov::threading::for_static(team, dm.n_rows, [&](int tid, std::size_t beg, std::size_t end) {
+    double* dst = thread_g[static_cast<std::size_t>(tid)].data();
+#if SM_HAVE_SIMD && SM_X86_DISPATCH
+    if (avx2) {
+      sweep_residual_grad_avx2(dm, ep_beta_ptr, ep_x, spec, init_eta, use_default_init_eta, y, pw,
+                               offset, beg, end, dst);
+      return;
+    }
+#else
+    (void)avx2;
+#endif
+    sweep_residual_grad_base(dm, ep_beta_ptr, ep_x, spec, init_eta, use_default_init_eta, y, pw,
+                             offset, beg, end, dst);
+  });
+
+  std::fill_n(r_grad_out, p, 0.0);
+  for (int t = 0; t < team; ++t) {
+    const double* src = thread_g[static_cast<std::size_t>(t)].data();
+    for (int j = 0; j < p; ++j) {
+      r_grad_out[j] += src[j];
+    }
+  }
+}
+
 // Extract one covariate row x_row[0..p) for se.fit and streaming TSQR (zero-copy).
 SM_INLINE void extract_design_row(const DesignMatrix& dm, std::size_t row, double* x_row) {
   std::fill_n(x_row, dm.n_cols, 0.0);
@@ -872,12 +1078,19 @@ inline bool should_trigger_tsqr(const PivotedCholResult& chol, int p) {
   return false;
 }
 
-// Overflow- and underflow-safe Euclidean norm of column `col` over rows [row_beg, m).
-SM_INLINE double tsqr_col_norm(const double* buf, int row_beg, int m, int stride, int col) {
+// Overflow- and underflow-safe Euclidean norm of contiguous vector `v[0..len)`.
+template <int W>
+SM_INLINE double tsqr_vec_norm(const double* v, int len) {
+  if (len <= 0) {
+    return 0.0;
+  }
+  const double s2 = dot_block<W>(v, v, len);
+  if (s2 > 1e-200 && s2 < 1e200 && std::isfinite(s2)) {
+    return std::sqrt(s2);
+  }
   double max_a = 0.0;
-  for (int i = row_beg; i < m; ++i) {
-    const double a =
-        std::fabs(buf[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + col]);
+  for (int i = 0; i < len; ++i) {
+    const double a = std::fabs(v[i]);
     if (a > max_a) {
       max_a = a;
     }
@@ -886,13 +1099,12 @@ SM_INLINE double tsqr_col_norm(const double* buf, int row_beg, int m, int stride
     return max_a;
   }
   const double inv_m = 1.0 / max_a;
-  double s2 = 0.0;
-  for (int i = row_beg; i < m; ++i) {
-    const double v =
-        buf[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + col] * inv_m;
-    s2 += v * v;
+  double scaled_s2 = 0.0;
+  for (int i = 0; i < len; ++i) {
+    const double x = v[i] * inv_m;
+    scaled_s2 += x * x;
   }
-  return max_a * std::sqrt(s2);
+  return max_a * std::sqrt(scaled_s2);
 }
 
 template <int W>
@@ -913,61 +1125,104 @@ SM_INLINE void tsqr_scale_row(double* __restrict__ dst, double scale, int len) {
 }
 
 // Rows between the pivot and tail_start are already zero in this column.
+// Uses a 1-pass scan + nonzero-row compaction on normal magnitudes, falling back
+// to scaled 2-pass only when magnitudes risk overflow or underflow.
 template <int W>
 SM_INLINE void tsqr_apply_householder_col(double* buf, int pivot, int col, int tail_start, int m,
                                           int stride, double* tmp) {
   double* pivot_row = buf + static_cast<std::size_t>(pivot) * static_cast<std::size_t>(stride);
-  double max_tail = 0.0;
-  for (int i = tail_start; i < m; ++i) {
-    const double a =
-        std::fabs(buf[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + col]);
-    if (a > max_tail) {
-      max_tail = a;
-    }
-  }
-  if (!(max_tail > 0.0) || !std::isfinite(max_tail)) {
+  const int max_tail_rows = m - tail_start;
+  if (max_tail_rows <= 0) {
     return;
   }
-  const double x0_raw = pivot_row[col];
-  const double scale = std::max(std::fabs(x0_raw), max_tail);
-  const double inv_scale = 1.0 / scale;
+  int nz_idx_stack[256];
+  double nz_val_stack[256];
+  std::vector<int> nz_idx_heap;
+  std::vector<double> nz_val_heap;
+  int* nz_idx = nz_idx_stack;
+  double* nz_val = nz_val_stack;
+  if (max_tail_rows > 256) {
+    nz_idx_heap.resize(static_cast<std::size_t>(max_tail_rows));
+    nz_val_heap.resize(static_cast<std::size_t>(max_tail_rows));
+    nz_idx = nz_idx_heap.data();
+    nz_val = nz_val_heap.data();
+  }
+
+  int n_nz = 0;
   double tail_norm2 = 0.0;
   for (int i = tail_start; i < m; ++i) {
-    const double v =
-        buf[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + col] * inv_scale;
-    tail_norm2 += v * v;
+    const double v = buf[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + col];
+    if (v != 0.0) {
+      nz_idx[n_nz] = i;
+      nz_val[n_nz] = v;
+      ++n_nz;
+      tail_norm2 += v * v;
+    }
   }
-  const double x0 = x0_raw * inv_scale;
-  const double norm = std::sqrt(x0 * x0 + tail_norm2);
-  const double alpha = (x0 >= 0.0) ? -norm : norm;
-  const double v0 = x0 - alpha;
-  const double v_norm2 = v0 * v0 + tail_norm2;
-  if (!(v_norm2 > 0.0)) {
+  if (n_nz == 0) {
     return;
   }
-  const double beta_h = 2.0 / v_norm2;
-  pivot_row[col] = alpha * scale;
+
+  const double x0_raw = pivot_row[col];
+  const double sum_sq = x0_raw * x0_raw + tail_norm2;
+  double v0 = 0.0;
+  double beta_h = 0.0;
+  if (sum_sq > 1e-200 && sum_sq < 1e200 && std::isfinite(sum_sq)) {
+    const double norm = std::sqrt(sum_sq);
+    const double alpha = (x0_raw >= 0.0) ? -norm : norm;
+    v0 = x0_raw - alpha;
+    const double v_norm2 = v0 * v0 + tail_norm2;
+    if (!(v_norm2 > 0.0)) {
+      return;
+    }
+    beta_h = 2.0 / v_norm2;
+    pivot_row[col] = alpha;
+  } else {
+    double max_tail = 0.0;
+    for (int t = 0; t < n_nz; ++t) {
+      const double a = std::fabs(nz_val[t]);
+      if (a > max_tail) {
+        max_tail = a;
+      }
+    }
+    if (!(max_tail > 0.0) || !std::isfinite(max_tail) || !std::isfinite(x0_raw)) {
+      return;
+    }
+    const double scale = std::max(std::fabs(x0_raw), max_tail);
+    const double inv_scale = 1.0 / scale;
+    double scaled_tail_n2 = 0.0;
+    for (int t = 0; t < n_nz; ++t) {
+      const double v = nz_val[t] * inv_scale;
+      nz_val[t] = v;
+      scaled_tail_n2 += v * v;
+    }
+    const double x0 = x0_raw * inv_scale;
+    const double norm = std::sqrt(x0 * x0 + scaled_tail_n2);
+    const double alpha = (x0 >= 0.0) ? -norm : norm;
+    v0 = x0 - alpha;
+    const double v_norm2 = v0 * v0 + scaled_tail_n2;
+    if (!(v_norm2 > 0.0)) {
+      return;
+    }
+    beta_h = 2.0 / v_norm2;
+    pivot_row[col] = alpha * scale;
+  }
 
   const int rem = stride - (col + 1);
   for (int j = 0; j < rem; ++j) {
     tmp[j] = v0 * pivot_row[col + 1 + j];
   }
-  for (int i = tail_start; i < m; ++i) {
-    const double* row = buf + static_cast<std::size_t>(i) * static_cast<std::size_t>(stride);
-    const double vi = row[col] * inv_scale;
-    if (vi != 0.0) {
-      axpy_row<W>(tmp, row + col + 1, vi, rem);
-    }
+  for (int t = 0; t < n_nz; ++t) {
+    const double* row =
+        buf + static_cast<std::size_t>(nz_idx[t]) * static_cast<std::size_t>(stride);
+    axpy_row<W>(tmp, row + col + 1, nz_val[t], rem);
   }
   tsqr_scale_row<W>(tmp, -beta_h, rem);
   axpy_row<W>(pivot_row + col + 1, tmp, v0, rem);
-  for (int i = tail_start; i < m; ++i) {
-    double* row = buf + static_cast<std::size_t>(i) * static_cast<std::size_t>(stride);
-    const double vi = row[col] * inv_scale;
-    if (vi != 0.0) {
-      axpy_row<W>(row + col + 1, tmp, vi, rem);
-      row[col] = 0.0;
-    }
+  for (int t = 0; t < n_nz; ++t) {
+    double* row = buf + static_cast<std::size_t>(nz_idx[t]) * static_cast<std::size_t>(stride);
+    axpy_row<W>(row + col + 1, tmp, nz_val[t], rem);
+    row[col] = 0.0;
   }
 }
 
@@ -1002,6 +1257,28 @@ SM_INLINE int tsqr_reduce_upper_plus_block(double* buf, int n_top, int m, int p,
   }
   for (int k = 0; k < n_top; ++k) {
     tsqr_apply_householder_col<W>(buf, k, k, n_top, m, stride, tmp);
+  }
+  if (n_top < p) {
+    return tsqr_reduce_dense<W>(buf, n_top, m, n_top, p, stride, tmp);
+  }
+  return n_top;
+}
+
+// Exploits upper-triangular structure of BOTH stacked blocks [R1(n_top); R2(tt)]
+// so step k touches only rows [n_top, n_top + min(tt, k + 1)).
+template <int W>
+SM_INLINE int tsqr_reduce_upper_plus_upper(double* buf, int n_top, int tt, int p, int stride,
+                                           double* tmp) {
+  if (tt <= 0) {
+    return n_top;
+  }
+  if (n_top == 0) {
+    return std::min(tt, p);
+  }
+  const int m = n_top + tt;
+  for (int k = 0; k < n_top; ++k) {
+    const int tail_end = std::min(m, n_top + k + 1);
+    tsqr_apply_householder_col<W>(buf, k, k, n_top, tail_end, stride, tmp);
   }
   if (n_top < p) {
     return tsqr_reduce_dense<W>(buf, n_top, m, n_top, p, stride, tmp);
@@ -1116,12 +1393,13 @@ inline void sweep_tsqr_base(const DesignMatrix& dm, const EtaPlan* ep, const Fam
 #endif
 
 // Column-pivoted Householder QR on the reduced n_top x (p + 1) factor [R_global, rhs_global].
-// Solves min ||R_global * x - rhs_global||_2 with kappa(X) stability, returns the
-// pivoted upper-triangular factor in `chol_out`, unpivoted solution in `sol_out`,
-// exact score vector g_out = R_global^T rhs_global, and Gram diagonal h_diag_out.
-inline void pivoted_qr_solve_from_r(std::vector<double>& r_aug, int n_top, int p, double rank_tol,
-                                    const std::vector<int>* fixed_zero, PivotedCholResult& chol_out,
-                                    double* sol_out, double* g_out, double* h_diag_out) {
+// Transposes into contiguous column-major storage for SIMD dots/axpy, O(p) pointer-rotation
+// dqrdc2 pivoting, and LINPACK norm downdating with exact recomputation guards.
+template <int W>
+SM_INLINE void pivoted_qr_solve_from_r_impl(const std::vector<double>& r_aug, int n_top, int p,
+                                            double rank_tol, const std::vector<int>* fixed_zero,
+                                            PivotedCholResult& chol_out, double* sol_out,
+                                            double* g_out, double* h_diag_out) {
   const int stride = p + 1;
   chol_out.p = p;
   chol_out.rank = 0;
@@ -1141,34 +1419,40 @@ inline void pivoted_qr_solve_from_r(std::vector<double>& r_aug, int n_top, int p
     return;
   }
 
-  // Zero out explicitly fixed-zero (aliased) columns when polishing.
-  if (fixed_zero != nullptr) {
-    for (int j = 0; j < p; ++j) {
-      if ((*fixed_zero)[static_cast<std::size_t>(j)]) {
-        for (int i = 0; i < n_top; ++i) {
-          r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + j] = 0.0;
-        }
-      }
+  // Transpose row-major r_aug (n_top x (p+1)) into column-major col_mat ((p+1) x n_top).
+  std::vector<double> col_mat(static_cast<std::size_t>(stride) * static_cast<std::size_t>(n_top),
+                              0.0);
+  std::vector<double*> col_ptr(static_cast<std::size_t>(p));
+  for (int j = 0; j < p; ++j) {
+    double* dst = col_mat.data() + static_cast<std::size_t>(j) * static_cast<std::size_t>(n_top);
+    col_ptr[static_cast<std::size_t>(j)] = dst;
+    if (fixed_zero != nullptr && (*fixed_zero)[static_cast<std::size_t>(j)]) {
+      continue;
     }
+    for (int i = 0; i < n_top; ++i) {
+      dst[i] = r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + j];
+    }
+  }
+  double* rhs_col = col_mat.data() + static_cast<std::size_t>(p) * static_cast<std::size_t>(n_top);
+  for (int i = 0; i < n_top; ++i) {
+    rhs_col[i] = r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + p];
   }
 
   // Exact original column norms (overflow-safe) and score g = R^T rhs before pivoting.
   std::vector<double> orig_norm(static_cast<std::size_t>(p), 0.0);
   std::vector<double> rem_norm(static_cast<std::size_t>(p), 0.0);
+  std::vector<double> saved_norm(static_cast<std::size_t>(p), 0.0);
   int n_nonzero = 0;
   for (int j = 0; j < p; ++j) {
-    double gj = 0.0;
-    for (int i = 0; i < n_top; ++i) {
-      const double v = r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + j];
-      const double b = r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + p];
-      gj += v * b;
-    }
-    const double nj = tsqr_col_norm(r_aug.data(), 0, n_top, stride, j);
+    const double* cj = col_ptr[static_cast<std::size_t>(j)];
+    const double gj = dot_block<W>(cj, rhs_col, n_top);
+    const double nj = tsqr_vec_norm<W>(cj, n_top);
     h_diag_out[j] = nj * nj;
     g_out[j] = gj;
     if (nj > 0.0 && std::isfinite(nj)) {
       orig_norm[static_cast<std::size_t>(j)] = nj;
       rem_norm[static_cast<std::size_t>(j)] = nj;
+      saved_norm[static_cast<std::size_t>(j)] = nj;
       ++n_nonzero;
     }
   }
@@ -1190,11 +1474,21 @@ inline void pivoted_qr_solve_from_r(std::vector<double>& r_aug, int n_top, int p
   for (int k = 0; k < k_max && k < k_rem; ++k) {
     while (k < k_rem) {
       const double on = orig_norm[static_cast<std::size_t>(k)];
-      const double rn = rem_norm[static_cast<std::size_t>(k)];
-      const double ratio = (on > 0.0) ? (rn / on) : 0.0;
+      double rn = rem_norm[static_cast<std::size_t>(k)];
+      double ratio = (on > 0.0) ? (rn / on) : 0.0;
       if (on > 0.0 && std::isfinite(ratio) && ratio > qr_tol) {
         min_ratio = std::min(min_ratio, ratio);
         break;
+      }
+      if (on > 0.0 && rn != saved_norm[static_cast<std::size_t>(k)]) {
+        rn = tsqr_vec_norm<W>(col_ptr[static_cast<std::size_t>(k)] + k, n_top - k);
+        rem_norm[static_cast<std::size_t>(k)] = rn;
+        saved_norm[static_cast<std::size_t>(k)] = rn;
+        ratio = rn / on;
+        if (std::isfinite(ratio) && ratio > qr_tol) {
+          min_ratio = std::min(min_ratio, ratio);
+          break;
+        }
       }
       if (std::isfinite(ratio) && ratio > 0.0) {
         chol_out.max_rejected_eq_pivot = std::max(chol_out.max_rejected_eq_pivot, ratio * ratio);
@@ -1202,88 +1496,131 @@ inline void pivoted_qr_solve_from_r(std::vector<double>& r_aug, int n_top, int p
       const int dropped_piv = chol_out.pivot[static_cast<std::size_t>(k)];
       const double dropped_on = orig_norm[static_cast<std::size_t>(k)];
       const double dropped_rn = rem_norm[static_cast<std::size_t>(k)];
+      const double dropped_sn = saved_norm[static_cast<std::size_t>(k)];
+      double* dropped_ptr = col_ptr[static_cast<std::size_t>(k)];
       for (int j = k; j < p - 1; ++j) {
         chol_out.pivot[static_cast<std::size_t>(j)] =
             chol_out.pivot[static_cast<std::size_t>(j + 1)];
         orig_norm[static_cast<std::size_t>(j)] = orig_norm[static_cast<std::size_t>(j + 1)];
         rem_norm[static_cast<std::size_t>(j)] = rem_norm[static_cast<std::size_t>(j + 1)];
+        saved_norm[static_cast<std::size_t>(j)] = saved_norm[static_cast<std::size_t>(j + 1)];
+        col_ptr[static_cast<std::size_t>(j)] = col_ptr[static_cast<std::size_t>(j + 1)];
       }
       chol_out.pivot[static_cast<std::size_t>(p - 1)] = dropped_piv;
       orig_norm[static_cast<std::size_t>(p - 1)] = dropped_on;
       rem_norm[static_cast<std::size_t>(p - 1)] = dropped_rn;
-      for (int i = 0; i < n_top; ++i) {
-        double* row = r_aug.data() + static_cast<std::size_t>(i) * static_cast<std::size_t>(stride);
-        const double tmp_val = row[k];
-        std::memmove(row + k, row + k + 1, static_cast<std::size_t>(p - 1 - k) * sizeof(double));
-        row[p - 1] = tmp_val;
-      }
+      saved_norm[static_cast<std::size_t>(p - 1)] = dropped_sn;
+      col_ptr[static_cast<std::size_t>(p - 1)] = dropped_ptr;
       --k_rem;
     }
     if (k >= k_rem) {
       break;
     }
 
-    double max_tail = 0.0;
-    for (int i = k + 1; i < n_top; ++i) {
-      const double a =
-          std::fabs(r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k]);
-      if (a > max_tail) {
-        max_tail = a;
-      }
-    }
-    if (max_tail > 0.0 && std::isfinite(max_tail)) {
-      const double x0_raw =
-          r_aug[static_cast<std::size_t>(k) * static_cast<std::size_t>(stride) + k];
-      const double scale = std::max(std::fabs(x0_raw), max_tail);
-      const double inv_scale = 1.0 / scale;
-      double tail_norm2 = 0.0;
-      for (int i = k + 1; i < n_top; ++i) {
-        const double v =
-            r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k] * inv_scale;
-        tail_norm2 += v * v;
-      }
-      const double x0 = x0_raw * inv_scale;
-      const double norm = std::sqrt(x0 * x0 + tail_norm2);
-      const double alpha = (x0 >= 0.0) ? -norm : norm;
-      const double v0 = x0 - alpha;
-      const double v_norm2 = v0 * v0 + tail_norm2;
-      if (v_norm2 > 0.0) {
-        house_v[static_cast<std::size_t>(k)] = v0;
-        for (int i = k + 1; i < n_top; ++i) {
-          house_v[static_cast<std::size_t>(i)] =
-              r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k] * inv_scale;
-        }
-        const double beta_h = 2.0 / v_norm2;
-        r_aug[static_cast<std::size_t>(k) * static_cast<std::size_t>(stride) + k] = alpha * scale;
-        for (int i = k + 1; i < n_top; ++i) {
-          r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + k] = 0.0;
-        }
-        for (int j = k + 1; j <= p; ++j) {
-          double dot = 0.0;
-          for (int i = k; i < n_top; ++i) {
-            dot += house_v[static_cast<std::size_t>(i)] *
-                   r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + j];
+    double* ck = col_ptr[static_cast<std::size_t>(k)];
+    const int len = n_top - k;
+    const int tail_len = len - 1;
+    if (tail_len > 0) {
+      const double x0_raw = ck[k];
+      const double tail_n2 = dot_block<W>(ck + k + 1, ck + k + 1, tail_len);
+      if (tail_n2 > 0.0 || !std::isfinite(tail_n2)) {
+        const double sum_sq = x0_raw * x0_raw + tail_n2;
+        double v0 = 0.0;
+        double beta_h = 0.0;
+        bool reflect_ok = false;
+        if (sum_sq > 1e-200 && sum_sq < 1e200 && std::isfinite(sum_sq)) {
+          const double norm = std::sqrt(sum_sq);
+          const double alpha = (x0_raw >= 0.0) ? -norm : norm;
+          v0 = x0_raw - alpha;
+          const double v_norm2 = v0 * v0 + tail_n2;
+          if (v_norm2 > 0.0) {
+            house_v[0] = v0;
+            std::memcpy(house_v.data() + 1, ck + k + 1,
+                        static_cast<std::size_t>(tail_len) * sizeof(double));
+            beta_h = 2.0 / v_norm2;
+            ck[k] = alpha;
+            std::fill_n(ck + k + 1, tail_len, 0.0);
+            reflect_ok = true;
           }
-          const double factor = beta_h * dot;
-          for (int i = k; i < n_top; ++i) {
-            r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + j] -=
-                factor * house_v[static_cast<std::size_t>(i)];
+        } else {
+          double max_tail = 0.0;
+          for (int i = k + 1; i < n_top; ++i) {
+            const double a = std::fabs(ck[i]);
+            if (a > max_tail) {
+              max_tail = a;
+            }
+          }
+          if (max_tail > 0.0 && std::isfinite(max_tail) && std::isfinite(x0_raw)) {
+            const double scale = std::max(std::fabs(x0_raw), max_tail);
+            const double inv_scale = 1.0 / scale;
+            double scaled_tail_n2 = 0.0;
+            for (int i = 0; i < tail_len; ++i) {
+              const double v = ck[k + 1 + i] * inv_scale;
+              house_v[1 + i] = v;
+              scaled_tail_n2 += v * v;
+            }
+            const double x0 = x0_raw * inv_scale;
+            const double norm = std::sqrt(x0 * x0 + scaled_tail_n2);
+            const double alpha = (x0 >= 0.0) ? -norm : norm;
+            v0 = x0 - alpha;
+            const double v_norm2 = v0 * v0 + scaled_tail_n2;
+            if (v_norm2 > 0.0) {
+              house_v[0] = v0;
+              beta_h = 2.0 / v_norm2;
+              ck[k] = alpha * scale;
+              std::fill_n(ck + k + 1, tail_len, 0.0);
+              reflect_ok = true;
+            }
+          }
+        }
+        if (reflect_ok) {
+          const double* hv = house_v.data();
+          for (int j = k + 1; j < p; ++j) {
+            double* cj = col_ptr[static_cast<std::size_t>(j)] + k;
+            const double dot = dot_block<W>(hv, cj, len);
+            if (dot != 0.0) {
+              axpy_row<W>(cj, hv, -beta_h * dot, len);
+            }
+          }
+          const double dr = dot_block<W>(hv, rhs_col + k, len);
+          if (dr != 0.0) {
+            axpy_row<W>(rhs_col + k, hv, -beta_h * dr, len);
           }
         }
       }
     }
 
-    // Positive diagonal convention for R (flipping row k including rhs column p).
-    if (r_aug[static_cast<std::size_t>(k) * static_cast<std::size_t>(stride) + k] < 0.0) {
-      for (int j = k; j <= p; ++j) {
-        r_aug[static_cast<std::size_t>(k) * static_cast<std::size_t>(stride) + j] =
-            -r_aug[static_cast<std::size_t>(k) * static_cast<std::size_t>(stride) + j];
+    // Positive diagonal convention for R (flipping row k including rhs).
+    if (ck[k] < 0.0) {
+      for (int j = k; j < p; ++j) {
+        col_ptr[static_cast<std::size_t>(j)][k] = -col_ptr[static_cast<std::size_t>(j)][k];
       }
+      rhs_col[k] = -rhs_col[k];
     }
 
-    // Recompute trailing column norms directly (avoids downdating cancellation and overflow).
+    // LINPACK dqrdc2 O(1) norm downdating with exact recomputation on large drops.
+    const int rem_rows = n_top - (k + 1);
     for (int j = k + 1; j < k_rem; ++j) {
-      rem_norm[static_cast<std::size_t>(j)] = tsqr_col_norm(r_aug.data(), k + 1, n_top, stride, j);
+      const double rn_j = rem_norm[static_cast<std::size_t>(j)];
+      if (rn_j > 0.0) {
+        const double t = std::fabs(col_ptr[static_cast<std::size_t>(j)][k]) / rn_j;
+        const double tt = 1.0 - t * t;
+        bool recompute = true;
+        if (tt > 0.05) {
+          const double rn_new = rn_j * std::sqrt(tt);
+          if (rn_new >= 0.1 * saved_norm[static_cast<std::size_t>(j)] &&
+              rn_new > 10.0 * qr_tol * orig_norm[static_cast<std::size_t>(j)]) {
+            rem_norm[static_cast<std::size_t>(j)] = rn_new;
+            recompute = false;
+          }
+        }
+        if (recompute) {
+          const double exact_rn =
+              tsqr_vec_norm<W>(col_ptr[static_cast<std::size_t>(j)] + k + 1, rem_rows);
+          rem_norm[static_cast<std::size_t>(j)] = exact_rn;
+          saved_norm[static_cast<std::size_t>(j)] = exact_rn;
+        }
+      }
     }
     chol_out.rank = k + 1;
   }
@@ -1294,24 +1631,91 @@ inline void pivoted_qr_solve_from_r(std::vector<double>& r_aug, int n_top, int p
   for (int i = 0; i < r; ++i) {
     for (int j = i; j < p; ++j) {
       chol_out.r_mat[static_cast<std::size_t>(i) * static_cast<std::size_t>(p) + j] =
-          r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + j];
+          col_ptr[static_cast<std::size_t>(j)][i];
     }
   }
 
   // Back-solve R[0..r-1, 0..r-1] * sol_piv = rhs[0..r-1].
   std::vector<double> sol_piv(static_cast<std::size_t>(std::max(1, r)), 0.0);
   for (int i = r - 1; i >= 0; --i) {
-    double sum = r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + p];
+    double sum = rhs_col[i];
     for (int j = i + 1; j < r; ++j) {
-      sum -= r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + j] *
-             sol_piv[static_cast<std::size_t>(j)];
+      sum -= col_ptr[static_cast<std::size_t>(j)][i] * sol_piv[static_cast<std::size_t>(j)];
     }
-    const double diag = r_aug[static_cast<std::size_t>(i) * static_cast<std::size_t>(stride) + i];
+    const double diag = col_ptr[static_cast<std::size_t>(i)][i];
     sol_piv[static_cast<std::size_t>(i)] = (diag != 0.0) ? (sum / diag) : 0.0;
   }
   for (int k = 0; k < r; ++k) {
     sol_out[chol_out.pivot[static_cast<std::size_t>(k)]] = sol_piv[static_cast<std::size_t>(k)];
   }
+}
+
+#if SM_HAVE_SIMD
+SM_FLATTEN inline void pivoted_qr_solve_from_r_base(const std::vector<double>& r_aug, int n_top,
+                                                    int p, double rank_tol,
+                                                    const std::vector<int>* fixed_zero,
+                                                    PivotedCholResult& chol_out, double* sol_out,
+                                                    double* g_out, double* h_diag_out) {
+  pivoted_qr_solve_from_r_impl<SM_NATIVE_WIDTH>(r_aug, n_top, p, rank_tol, fixed_zero, chol_out,
+                                                sol_out, g_out, h_diag_out);
+}
+SM_FLATTEN inline int tsqr_merge_upper_base(double* buf, int n_top, int tt, int p, int stride,
+                                            double* tmp) {
+  return tsqr_reduce_upper_plus_upper<SM_NATIVE_WIDTH>(buf, n_top, tt, p, stride, tmp);
+}
+SM_FLATTEN inline int tsqr_merge_block_base(double* buf, int n_top, int m, int p, int stride,
+                                            double* tmp) {
+  return tsqr_reduce_upper_plus_block<SM_NATIVE_WIDTH>(buf, n_top, m, p, stride, tmp);
+}
+#if SM_X86_DISPATCH
+__attribute__((target("avx2,fma"), flatten)) inline void pivoted_qr_solve_from_r_avx2(
+    const std::vector<double>& r_aug, int n_top, int p, double rank_tol,
+    const std::vector<int>* fixed_zero, PivotedCholResult& chol_out, double* sol_out, double* g_out,
+    double* h_diag_out) {
+  pivoted_qr_solve_from_r_impl<4>(r_aug, n_top, p, rank_tol, fixed_zero, chol_out, sol_out, g_out,
+                                  h_diag_out);
+}
+__attribute__((target("avx2,fma"), flatten)) inline int tsqr_merge_upper_avx2(double* buf,
+                                                                              int n_top, int tt,
+                                                                              int p, int stride,
+                                                                              double* tmp) {
+  return tsqr_reduce_upper_plus_upper<4>(buf, n_top, tt, p, stride, tmp);
+}
+__attribute__((target("avx2,fma"), flatten)) inline int tsqr_merge_block_avx2(double* buf,
+                                                                              int n_top, int m,
+                                                                              int p, int stride,
+                                                                              double* tmp) {
+  return tsqr_reduce_upper_plus_block<4>(buf, n_top, m, p, stride, tmp);
+}
+#endif
+#else
+inline void pivoted_qr_solve_from_r_base(const std::vector<double>& r_aug, int n_top, int p,
+                                         double rank_tol, const std::vector<int>* fixed_zero,
+                                         PivotedCholResult& chol_out, double* sol_out,
+                                         double* g_out, double* h_diag_out) {
+  pivoted_qr_solve_from_r_impl<1>(r_aug, n_top, p, rank_tol, fixed_zero, chol_out, sol_out, g_out,
+                                  h_diag_out);
+}
+inline int tsqr_merge_upper_base(double* buf, int n_top, int tt, int p, int stride, double* tmp) {
+  return tsqr_reduce_upper_plus_upper<1>(buf, n_top, tt, p, stride, tmp);
+}
+inline int tsqr_merge_block_base(double* buf, int n_top, int m, int p, int stride, double* tmp) {
+  return tsqr_reduce_upper_plus_block<1>(buf, n_top, m, p, stride, tmp);
+}
+#endif
+
+inline void pivoted_qr_solve_from_r(std::vector<double>& r_aug, int n_top, int p, double rank_tol,
+                                    const std::vector<int>* fixed_zero, PivotedCholResult& chol_out,
+                                    double* sol_out, double* g_out, double* h_diag_out) {
+#if SM_HAVE_SIMD && SM_X86_DISPATCH
+  if (use_avx2_dispatch()) {
+    pivoted_qr_solve_from_r_avx2(r_aug, n_top, p, rank_tol, fixed_zero, chol_out, sol_out, g_out,
+                                 h_diag_out);
+    return;
+  }
+#endif
+  pivoted_qr_solve_from_r_base(r_aug, n_top, p, rank_tol, fixed_zero, chol_out, sol_out, g_out,
+                               h_diag_out);
 }
 
 // Parallel streaming TSQR IRLS pass directly over structured DesignMatrix `dm`.
@@ -1392,8 +1796,13 @@ inline void run_tsqr_irls_pass(const DesignMatrix& dm, const FamilySpec& spec, c
         merge_buf.data() + static_cast<std::size_t>(g_top) * static_cast<std::size_t>(stride),
         thread_r[static_cast<std::size_t>(t)].data(),
         static_cast<std::size_t>(tt) * static_cast<std::size_t>(stride) * sizeof(double));
-    g_top =
-        tsqr_reduce_upper_plus_block<1>(merge_buf.data(), g_top, g_top + tt, p, stride, tmp.data());
+#if SM_HAVE_SIMD && SM_X86_DISPATCH
+    if (avx2) {
+      g_top = tsqr_merge_upper_avx2(merge_buf.data(), g_top, tt, p, stride, tmp.data());
+      continue;
+    }
+#endif
+    g_top = tsqr_merge_upper_base(merge_buf.data(), g_top, tt, p, stride, tmp.data());
   }
 
   // Augment with L2 Ridge rows diag(sqrt(l2_pen)) and RHS -sqrt(l2_pen) * beta.
@@ -1413,8 +1822,15 @@ inline void run_tsqr_irls_pass(const DesignMatrix& dm, const FamilySpec& spec, c
       ++n_aug;
     }
     if (n_aug > g_top) {
-      g_top =
-          tsqr_reduce_upper_plus_block<1>(merge_buf.data(), g_top, n_aug, p, stride, tmp.data());
+#if SM_HAVE_SIMD && SM_X86_DISPATCH
+      if (avx2) {
+        g_top = tsqr_merge_block_avx2(merge_buf.data(), g_top, n_aug, p, stride, tmp.data());
+      } else {
+        g_top = tsqr_merge_block_base(merge_buf.data(), g_top, n_aug, p, stride, tmp.data());
+      }
+#else
+      g_top = tsqr_merge_block_base(merge_buf.data(), g_top, n_aug, p, stride, tmp.data());
+#endif
     }
   }
 

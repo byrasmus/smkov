@@ -47,21 +47,33 @@ ESTIMATED_DISPERSION = ("gaussian", "gamma", "inverse.gaussian")
 class GLMFit:
     """A fitted model, as returned by ``smkov.glm()``.
 
+    ``print(fit)`` shows the estimates with standard errors, z or t values and p-values,
+    followed by the deviance and the AIC, as R's ``summary.glm()`` does.
+
     Attributes
     ----------
     coefficients
         Estimate per design column. A column that is a combination of earlier columns
         has the value NaN and does not contribute to predictions.
+    family, link
+        The family and the link of the fit, such as ``"poisson"`` and ``"log"``.
+    deviance, null_deviance
+        Deviance of the fit and of the model with the intercept (and offset) alone.
+    aic
+        Akaike's information criterion, as in R. Infinite for a Poisson fit of a
+        non-integer response and NaN for a quasi family.
     dispersion
         Estimated dispersion, or 1 for the binomial, Poisson and negative binomial families.
+    df_residual, df_null
+        Residual degrees of freedom of the fit and of the null model.
     theta
         The negative binomial parameter, or None for other families.
     observations
         Number of observations with a positive weight.
+    iterations, converged
+        Iterations of iteratively reweighted least squares, and whether they converged.
     device
         Name of the GPU that ran the fit, or ``"cpu"``.
-
-    ``print(fit)`` shows the estimates with standard errors and p-values.
     """
 
     coefficients: dict[str, float]
@@ -164,10 +176,39 @@ class GLMFit:
     ) -> Any:
         """Predictions for new values of the terms.
 
-        ``scale`` is ``"response"`` for the mean or ``"link"`` for the linear predictor.
-        ``"terms"`` gives a dictionary with the part of the linear predictor that comes from
-        each term and interaction, relative to its mean in the data of the fit.
-        With ``standard_errors=True`` the result is the pair (predictions, standard errors).
+        Parameters
+        ----------
+        terms
+            One array per term of the fit, by name, in the form used for the fit: text or
+            codes for a factor, and the numbers themselves for bins and splines.
+        offset
+            Known part of the linear predictor, such as the log of the exposure.
+        scale
+            ``"response"`` for the mean, ``"link"`` for the linear predictor, or
+            ``"terms"`` for a dictionary with the part of the linear predictor that comes
+            from each term and interaction, relative to its mean in the data of the fit.
+        standard_errors
+            Also return the standard errors on the same scale.
+        threads
+            Number of CPU threads; all processors by default.
+
+        Returns
+        -------
+        numpy.ndarray or dict or tuple
+            The predictions, or the pair (predictions, standard errors).
+
+        Raises
+        ------
+        ValueError
+            For a missing term, an unknown level, a number outside the edges of ``Bins``,
+            an offset with ``scale="terms"``, or standard errors of a penalised fit.
+
+        Examples
+        --------
+        >>> import numpy as np, smkov
+        >>> fit = smkov.glm([2, 4, 3, 7], {"age": [0.0, 1.0, 2.0, 3.0]}, "poisson", threads=1)
+        >>> fit.predict({"age": np.asarray([0.0, 3.0])}).round(4)
+        array([2.1407, 6.3586])
         """
         if scale not in ("response", "link", "terms"):
             raise ValueError(f"scale must be 'response', 'link' or 'terms', got {scale!r}.")
@@ -215,7 +256,16 @@ class GLMFit:
         return (arrange(predictions), arrange(errors)) if standard_errors else arrange(predictions)
 
     def encode(self, name: str, values: Any) -> np.ndarray:
-        """The codes of a factor's values, for use as a solve input."""
+        """The codes of a factor's values, for use as a solve input.
+
+        ``intensity()`` reads a factor as these integer codes, so pass
+        ``fit.encode("sex", ["male", "female"])`` as the solve input ``sex``.
+
+        Raises
+        ------
+        ValueError
+            If ``name`` is not a factor of the fit, or a value is not one of its levels.
+        """
         for term in self._terms:
             if term.name == name and isinstance(term, FactorTerm):
                 return term.codes(values) - 1
@@ -229,6 +279,17 @@ class GLMFit:
         ``Bins`` and ``Spline`` are the numbers themselves. A term with several columns has
         them in an extra last axis. An offset is not part of the intensity, so a model of
         events with the log of the exposure as offset gives the rate per unit of exposure.
+
+        The engine translates the fitted formula, splines and bins included, to native
+        code, and the same function also runs in JACT.
+
+        Examples
+        --------
+        >>> import jact, smkov
+        >>> fit = smkov.glm([2, 4, 3, 7], {"age": [0.0, 1.0, 2.0, 3.0]}, "poisson", threads=1)
+        >>> rate = fit.intensity(lambda t, d, *, age: {"age": age[:, None] + t})
+        >>> space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+        >>> model = space.build(transitions={("alive", "dead"): rate})
         """
         inverse_link = _inverse_link(self.link)
         estimates = np.nan_to_num(np.asarray(list(self.coefficients.values())), nan=0.0)
@@ -302,9 +363,37 @@ def glm(
         ``theta=None`` estimates the latter.
     alpha, penalty
         Mixture and strength of an elastic net penalty. ``alpha=0`` is ridge and 1 is lasso.
+        A penalised fit has no standard errors.
+    weights
+        Prior weight per observation, such as the number of trials of a binomial share.
+    max_iterations, tolerance
+        Limit and relative deviance tolerance of iteratively reweighted least squares.
+    threads
+        Number of CPU threads; all processors by default.
     device
         ``"auto"`` uses an OpenCL GPU when that should be faster, ``"cpu"`` and ``"gpu"``
         choose the device. ``"gpu"`` gives an error if the fit cannot run there.
+
+    Returns
+    -------
+    GLMFit
+        The estimates, their uncertainty and the goodness of fit.
+
+    Raises
+    ------
+    ValueError
+        For an unknown family or link, ``var_power`` or ``theta`` with another family,
+        terms or weights of the wrong length, NaN or infinite data, an unknown interaction,
+        or ``device="gpu"`` when the fit cannot run on a GPU.
+
+    Examples
+    --------
+    >>> import numpy as np, smkov
+    >>> fit = smkov.glm([2, 4, 3, 7], {"age": [0.0, 1.0, 2.0, 3.0]}, "poisson", threads=1)
+    >>> {name: round(value, 4) for name, value in fit.coefficients.items()}
+    {'(Intercept)': 0.7611, 'age': 0.3629}
+    >>> fit.converged, fit.device
+    (True, 'cpu')
     """
     family = family.lower()
     if family not in DEFAULT_LINKS:

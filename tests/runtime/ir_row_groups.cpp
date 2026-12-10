@@ -38,7 +38,7 @@ struct Row {
 
 // Builds sin(scale * t * d + x) and lets `finish` build the row's value from it.
 template <class Finish>
-Row compile_row(double scale, Finish finish) {
+Row compile_row(double scale, bool allow_jit, Finish finish) {
   ir::Graph graph;
   const double none = ir::missing_value();
   const int t = graph.add("leaf", {}, none, "t");
@@ -49,7 +49,7 @@ Row compile_row(double scale, Finish finish) {
   const int shared = graph.add("sin", {graph.add("+", {product, x})});
   const int out = finish(graph, shared, d);
   Row row;
-  row.module = smkov::jit::compile(graph, out, {"x"}, {"a"});
+  row.module = smkov::jit::compile(graph, out, {"x"}, {"a"}, allow_jit);
   check(row.module && row.module->ok(), "a row did not compile");
   const double* values[] = {&scale};
   const std::size_t lengths[] = {1};
@@ -70,16 +70,16 @@ int constant(ir::Graph& graph, double value) {
 }
 
 // 0.05 + 0.03 * s * s, 0.2 + 0.1 * s + 0.01 * d and 100 * (1.5 + s).
-std::vector<Row> rows(double scale_of_payment) {
+std::vector<Row> rows(double scale_of_payment, bool allow_jit = true) {
   std::vector<Row> out;
-  out.push_back(compile_row(1.0, [](ir::Graph& g, int s, int) {
+  out.push_back(compile_row(1.0, allow_jit, [](ir::Graph& g, int s, int) {
     return g.add("+", {constant(g, 0.05), g.add("*", {constant(g, 0.03), g.add("*", {s, s})})});
   }));
-  out.push_back(compile_row(1.0, [](ir::Graph& g, int s, int d) {
+  out.push_back(compile_row(1.0, allow_jit, [](ir::Graph& g, int s, int d) {
     const int linear = g.add("+", {constant(g, 0.2), g.add("*", {constant(g, 0.1), s})});
     return g.add("+", {linear, g.add("*", {constant(g, 0.01), d})});
   }));
-  out.push_back(compile_row(scale_of_payment, [](ir::Graph& g, int s, int) {
+  out.push_back(compile_row(scale_of_payment, allow_jit, [](ir::Graph& g, int s, int) {
     return g.add("*", {constant(g, 100.0), g.add("+", {constant(g, 1.5), s})});
   }));
   return out;
@@ -169,12 +169,8 @@ bool same_bits(const V& a, const V& b) {
          (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
 }
 
-void rows_that_share_a_field_are_one_group_with_the_same_numbers() {
-  const std::vector<Row> compiled = rows(1.0);
-  if (!compiled[0].module->is_jit()) {
-    std::printf("ir_row_groups: skipped, no machine code on this platform\n");
-    return;
-  }
+void rows_that_share_a_field_are_one_group_with_the_same_numbers(bool allow_jit) {
+  const std::vector<Row> compiled = rows(1.0, allow_jit);
   Model apart(compiled);
   Model together(compiled);
   smkov::gpu::IrRegistry functions;
@@ -183,6 +179,10 @@ void rows_that_share_a_field_are_one_group_with_the_same_numbers() {
   check(smkov::runtime::group_rows(together.spec, functions, store) == 1,
         "three rows that share sin(a * t * d + x) are not one group");
   check(together.spec.groups[0].outputs == 3, "the group does not have one output per row");
+  if (!allow_jit || !compiled[0].module->is_jit()) {
+    check(together.spec.groups[0].fn == &smkov::jit::ir_multi_row_eval,
+          "bytecode rows did not use the portable multi-row bytecode entry");
+  }
   smkov::Solver one_by_one(apart.spec);
   smkov::Solver grouped(together.spec);
   smkov::solve_whole(one_by_one, 1, nullptr, [] {});
@@ -192,12 +192,9 @@ void rows_that_share_a_field_are_one_group_with_the_same_numbers() {
         "the group gives other numbers than its rows");
 }
 
-void rows_with_other_parameters_share_only_what_is_equal() {
+void rows_with_other_parameters_share_only_what_is_equal(bool allow_jit) {
   // The payment's `a` differs, so its sin() is another node: two rows form the group.
-  const std::vector<Row> compiled = rows(2.0);
-  if (!compiled[0].module->is_jit()) {
-    return;
-  }
+  const std::vector<Row> compiled = rows(2.0, allow_jit);
   Model together(compiled);
   smkov::gpu::IrRegistry functions;
   register_rows(compiled, functions);
@@ -221,8 +218,10 @@ void rows_without_their_graphs_stay_apart() {
 
 int main() {
   try {
-    rows_that_share_a_field_are_one_group_with_the_same_numbers();
-    rows_with_other_parameters_share_only_what_is_equal();
+    rows_that_share_a_field_are_one_group_with_the_same_numbers(true);
+    rows_that_share_a_field_are_one_group_with_the_same_numbers(false);
+    rows_with_other_parameters_share_only_what_is_equal(true);
+    rows_with_other_parameters_share_only_what_is_equal(false);
     rows_without_their_graphs_stay_apart();
   } catch (const std::exception& e) {
     std::printf("FAIL: %s\n", e.what());

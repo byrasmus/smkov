@@ -295,7 +295,12 @@ test_that("an sm_r() function that differs from R when compiled is evaluated in 
 })
 
 test_that("an sm_r() function that cannot be compiled is evaluated in R", {
-  withr::local_options(smkov.hints = TRUE, smkov.report = TRUE, smkov.ir_jit = "off")
+  withr::local_options(
+    smkov.hints = TRUE,
+    smkov.report = TRUE,
+    smkov.ir_jit = "off",
+    smkov.allow_fallback = TRUE
+  )
   hints <- character()
   local_mocked_bindings(
     native_module = function(...) stop("compiler rejected the generated function"),

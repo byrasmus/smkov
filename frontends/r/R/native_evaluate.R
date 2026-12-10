@@ -195,7 +195,7 @@ native_block <- function(nat, data, params, individuals, label, extra = list(), 
     vals <- lapply(seq_along(nat$params), function(i) {
       nm <- nat$params[i]
       v <- nat$values[[nm]] %||% params[[nm]]
-      if (!is.numeric(v) || !length(v)) {
+      if (!(is.numeric(v) || is.logical(v)) || !length(v)) {
         sm_abort(label, ": parameter '", nm, "' must be numeric.")
       }
       want <- nat$param_lengths[i]

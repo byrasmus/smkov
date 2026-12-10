@@ -107,10 +107,11 @@ List sm_native_par_gpu_meta(NumericVector par, int layout_code, int n_params) {
   const auto layout = static_cast<smkov::runtime::ParLayout>(layout_code);
   const std::size_t par_len = static_cast<std::size_t>(par.size());
   std::vector<int> offsets;
-  SM_R_ERRORS(
-      offsets = smkov::runtime::extract_par_offsets(
-          layout, par.begin(), par_len, static_cast<std::size_t>(n_params > 0 ? n_params : 0));)
-  return List::create(_["offsets"] = wrap(offsets),
+  std::vector<int> lengths;
+  const std::size_t np = static_cast<std::size_t>(n_params > 0 ? n_params : 0);
+  SM_R_ERRORS(offsets = smkov::runtime::extract_par_offsets(layout, par.begin(), par_len, np);
+              lengths = smkov::runtime::extract_par_lengths(layout, par.begin(), par_len, np);)
+  return List::create(_["offsets"] = wrap(offsets), _["lengths"] = wrap(lengths),
                       _["par_len"] = static_cast<int>(smkov::runtime::par_payload_length(par_len)),
                       _["head_base"] = smkov::runtime::par_header_base(layout));
 }

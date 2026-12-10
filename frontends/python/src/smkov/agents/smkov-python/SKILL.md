@@ -16,10 +16,20 @@ description: Use smkov from Python to fit transition rates, project JACT models,
   For standard XGBoost JSON, `forest.intensity()` binds fitted names to `t`,
   `d`, and covariates and reaches the native evaluator. Supply a baseline
   hazard for a Cox booster.
-- Use `engine="smkov"` to require native execution when testing a model.
-  Compare float64 results against a closed form or JACT. Test `device="gpu"`
-  explicitly on compatible hardware. Use `smkov.kernels()` to inspect
-  runtime compilation. `kernel="generic"` works without a runtime compiler.
+- Use `engine="smkov"` to require native execution when testing a model and
+  avoid silent fallback to JACT. Separate native execution from numerical
+  correctness and actual speed:
+  - Analyze each expensive term's dependencies on `(profile, time, duration)`
+    and separate `(t)`-only or `(d)`-only factors from `(profile, time, duration)`
+    terms so `smkov` tabulates them on smaller grids.
+  - Check element-wise maximum deviation per output stream and profile against a
+    closed form or JACT (not only a global summary), and test `A -> B -> A`
+    input reuse on identical model objects.
+  - Use `smkov.kernels(wait=True)` before measuring warm compiled solves. Report
+    input preparation, cold vs cached compilation, first solve, and warm
+    interleaved A/B median and spread separately; do not use fixed wall-clock
+    thresholds in CI. Test `device="gpu"` explicitly on compatible hardware.
+    `kernel="generic"` works without a runtime compiler.
 
 Run the shared portfolio from an installed wheel with
 `python -m smkov.examples.portfolio`. In a checkout, run

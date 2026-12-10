@@ -1,11 +1,21 @@
 #' Prepare a model for fast repeated solves
 #'
 #' Runs model planning, expression binding, and (when enabled) kernel lookup or
-#' compilation once and returns an `sm_prepared` handle that holds only the
-#' model's structure — never numeric values from `data`, `params`, or prior
-#' solves. Passing the returned object as the first argument to [solve_model()]
-#' skips repeated R-side planning and dispatches eligible models in a single C++
-#' call on fresh `data`, `params`, and `initial` values.
+#' non-blocking background compilation once and returns an `sm_prepared` handle
+#' that holds only the model's structure — never numeric values from `data`,
+#' `params`, or prior solves. Passing the returned object as the first argument
+#' to [solve_model()] skips repeated R-side planning and dispatches eligible
+#' models in a single C++ call on fresh `data`, `params`, and `initial` values.
+#'
+#' Under the default `options(smkov.kernel = "auto")`, unseen model structures
+#' compile on a background thread so `sm_prepare()` returns immediately and
+#' later solves switch automatically to the fused kernel once ready (use
+#' [sm_kernels()] with `wait = TRUE` to wait before benchmarking). On reuse,
+#' changed numeric values with matching dimensions take effect immediately, 1D
+#' runtime table parameters ([sm_lookup()], [sm_interp()], `tbl[idx]`,
+#' [findInterval()], [approx()]) adapt dynamically to new lengths, and
+#' incompatible matrix dimensions, fixed-shape parameter lengths, or specialized
+#' static parameters are rejected with an error.
 #'
 #' This is designed for calibration, optimization, sensitivity analysis, and
 #' stress testing where the same model structure is solved many times on small
@@ -167,10 +177,15 @@ sm_prepare <- function(
     .sm_prepare_cpp(grid, engine_model(plan), graph, roots, need_density, rec_mask, reuse_opt)
   }
 
-  # Pre-resolve compiled fused kernel once (using a 1-row structural probe) so
-  # the first timed solve_model(prep, ...) pays zero lookup or compile cost.
-  kernel <- NULL
-  kernel_opt <- getOption("smkov.kernel", "auto")
+  # Pre-resolve compiled fused kernel once (using a 1-row structural probe).
+  # Under `options(smkov.kernel = "auto")` (the default), built-in and
+  # disk-cached kernels load immediately while unseen structures compile on a
+  # background thread so sm_prepare() returns immediately.
+  kernel_box <- new.env(parent = emptyenv())
+  kernel_box$kernel <- NULL
+  kernel_box$pending_key <- NULL
+  kernel_box$structure <- NULL
+  kernel_opt <- kernel_choice()
   if (!callback && !identical(kernel_opt, "generic")) {
     probe_plan <- plan
     probe_plan$clock <- new_clock()
@@ -179,18 +194,24 @@ sm_prepare <- function(
     probe_plan$report <- NULL
     probe_plan$global_cache <- new.env(parent = emptyenv())
     probe_plan$global_cache$answers <- .sm_answers(graph)
-    # Build a 1-individual solver handle solely to query/compile the structural kernel
+    # Build a 1-individual solver handle solely to query/submit the structural kernel
     probe_ptr <- tryCatch(
       probe_solver_ptr(probe_plan, threads),
       error = function(e) NULL
     )
     if (!is.null(probe_ptr)) {
-      k <- whole_kernel(probe_ptr, FALSE)
-      if (is.null(k$reason)) {
-        kernel <- k
+      k <- whole_kernel(probe_ptr, FALSE, wait = identical(kernel_opt, "fused"))
+      if (is.list(k) && isTRUE(k$pending)) {
+        kernel_box$pending_key <- k$key
+        kernel_box$structure <- .sm_structure(probe_ptr)
+      } else if (is.list(k) && is.null(k$reason)) {
+        kernel_box$kernel <- k
       }
     }
   }
+
+  param_schema <- prepared_param_schema(ir, plan$params, fast_cpp)
+  ext_schema <- prepared_ext_schema(ir)
 
   # Keep only scalar default initial distribution (never retain per-individual
   # numeric vectors from the template call).
@@ -250,7 +271,10 @@ sm_prepare <- function(
       cf_layout = cf_layout,
       graph = graph,
       cpp_ptr = cpp_ptr,
-      kernel = kernel,
+      kernel = kernel_box$kernel,
+      kernel_box = kernel_box,
+      param_schema = param_schema,
+      ext_schema = ext_schema,
       kernel_opt = kernel_opt,
       reuse_opt = reuse_opt,
       fast_math_opt = use_fast_math(),
@@ -321,8 +345,141 @@ probe_solver_ptr <- function(plan, threads) {
   }
 }
 
+# Record parameter shape/static invariants baked into a prepared plan.
+# Only 1D vectors used exclusively through dynamic `"table"` IR nodes may change
+# length across calls to solve_model(prep, ...); matrices, fixed-indexed
+# parameters, scalar parameters, and static_params require matching shapes/values.
+prepared_param_schema <- function(ir, params, fast_cpp = FALSE) {
+  pnames <- names(params) %||% character()
+  if (!length(pnames)) {
+    return(list())
+  }
+  out <- vector("list", length(pnames))
+  names(out) <- pnames
+  for (nm in pnames) {
+    v <- params[[nm]]
+    d <- dim(v)
+    len <- as.integer(length(v))
+    has_table <- FALSE
+    has_fixed <- !is.null(d) || isTRUE(fast_cpp)
+    has_static <- FALSE
+    static_val <- NULL
+    for (nd in ir$nodes) {
+      if (!identical(nd$op, "factor")) {
+        next
+      }
+      leaf <- nd$leaf
+      meta_rc <- leaf$rc %||% if (!is.null(leaf$native) && !is.null(leaf$native$used)) leaf$native
+      if (!is.null(meta_rc)) {
+        if (nm %in% names(meta_rc$static_params)) {
+          has_static <- TRUE
+          static_val <- as.double(meta_rc$static_params[[nm]])
+        }
+        u <- meta_rc$used[[nm]]
+        if (!is.null(u)) {
+          if (isTRUE(u$table) && !isTRUE(u$plain) && (u$index %||% 0L) == 0L) {
+            has_table <- TRUE
+          } else if (isTRUE(u$plain) || (u$index %||% 0L) > 0L || isTRUE(u$cond)) {
+            has_fixed <- TRUE
+          }
+        }
+      } else if (!is.null(leaf$native)) {
+        if (nm %in% (leaf$native$params %||% character())) {
+          has_fixed <- TRUE
+        }
+      } else if (is.function(leaf$fn) && nm %in% (names(formals(leaf$fn)) %||% character())) {
+        has_fixed <- TRUE
+      }
+    }
+    out[[nm]] <- list(
+      dim = if (is.null(d)) NULL else as.integer(d),
+      length = len,
+      dynamic_len = is.null(d) && !has_static && has_table && !has_fixed,
+      static = has_static,
+      static_val = static_val
+    )
+  }
+  out
+}
+
+# Record shape/static invariants for environment captures (never numeric arrays).
+prepared_ext_schema <- function(ir) {
+  checks <- list()
+  for (nd in ir$nodes) {
+    if (!identical(nd$op, "factor")) {
+      next
+    }
+    leaf <- nd$leaf
+    if (!is.function(leaf$fn)) {
+      next
+    }
+    env <- environment(leaf$fn)
+    meta_rc <- leaf$rc %||% if (!is.null(leaf$native) && !is.null(leaf$native$used)) leaf$native
+    if (!is.null(meta_rc) && (length(meta_rc$consts) || length(meta_rc$static_ext))) {
+      checks[[length(checks) + 1L]] <- list(
+        env = env,
+        consts = meta_rc$consts,
+        static_ext = meta_rc$static_ext
+      )
+    }
+    if (!is.null(leaf$axis_ir) && length(leaf$axis_ir$consts)) {
+      checks[[length(checks) + 1L]] <- list(
+        env = env,
+        consts = leaf$axis_ir$consts,
+        static_ext = NULL
+      )
+    }
+  }
+  checks
+}
+
+# Resolve or lazily upgrade the compiled fused kernel on an `sm_prepared` handle.
+prepared_resolve_kernel <- function(prep, wait = FALSE) {
+  box <- prep$kernel_box
+  if (is.null(box)) {
+    return(NULL)
+  }
+  if (!is.null(box$kernel)) {
+    return(box$kernel)
+  }
+  key <- box$pending_key
+  if (is.null(key)) {
+    return(NULL)
+  }
+  bg <- .sm_bg_kernel_poll(key)
+  if (isTRUE(wait) && identical(bg$state, "compiling")) {
+    .sm_bg_kernel_wait(key, -1L)
+    bg <- .sm_bg_kernel_poll(key)
+  }
+  if (identical(bg$state, "ready")) {
+    loaded <- fused_bg_result_to_kernel(bg, FALSE)
+    if (is.list(loaded) && is.null(loaded$reason)) {
+      fused_store(key, loaded)
+      k <- c(loaded, list(group = prep$reuse_opt))
+      box$kernel <- k
+      box$pending_key <- NULL
+      return(k)
+    }
+    box$pending_key <- NULL
+    return(NULL)
+  }
+  if (identical(bg$state, "failed")) {
+    box$pending_key <- NULL
+    return(NULL)
+  }
+  NULL
+}
+
 #' @export
 print.sm_prepared <- function(x, ...) {
+  k <- prepared_resolve_kernel(x, wait = FALSE)
+  k_label <- if (!is.null(k)) {
+    "fused"
+  } else if (!is.null(x$kernel_box$pending_key)) {
+    "compiling (background)"
+  } else {
+    "generic"
+  }
   cat(
     "<sm_prepared> ",
     x$S,
@@ -336,11 +493,7 @@ print.sm_prepared <- function(x, ...) {
       "no"
     },
     " | kernel: ",
-    if (is.null(x$kernel)) {
-      "generic"
-    } else {
-      "fused"
-    },
+    k_label,
     "\n",
     sep = ""
   )

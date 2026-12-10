@@ -215,7 +215,7 @@ inline OptimizedGraph optimize(const Graph& g, const std::vector<int>& outs,
       remap[id] = add_const(g.val[id]);
       continue;
     }
-    if (op == "leaf" || op == "ext") {
+    if (op == "leaf" || op == "ext" || op == "table" || op == "ext_table") {
       remap[id] = work.add(op, {}, g.val[id], g.name[id].c_str());
       continue;
     }
@@ -335,8 +335,10 @@ inline OptimizedGraph optimize(const Graph& g, const std::vector<int>& outs,
     ca.reserve(work.args[wid].size());
     for (int arg : work.args[wid])
       ca.push_back(compact[arg]);
-    const char* nm =
-        (work.op[wid] == "leaf" || work.op[wid] == "ext") ? work.name[wid].c_str() : nullptr;
+    const char* nm = (work.op[wid] == "leaf" || work.op[wid] == "ext" || work.op[wid] == "table" ||
+                      work.op[wid] == "ext_table")
+                         ? work.name[wid].c_str()
+                         : nullptr;
     compact[wid] = res.g.add(work.op[wid], ca, work.val[wid], nm);
   }
   res.outs.reserve(outs.size());

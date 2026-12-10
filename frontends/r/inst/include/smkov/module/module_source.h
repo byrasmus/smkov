@@ -402,9 +402,11 @@ inline std::vector<std::string> ms_user_block(const NativeModuleSpec& spec) {
   }
   for (std::size_t i = 0; i < spec.param_names.size(); ++i) {
     const std::string& p = spec.param_names[i];
-    out.push_back("    [[maybe_unused]] const double* const " + p +
-                  "_ = sm_par + static_cast<int>(sm_par[" + std::to_string(i) +
-                  "]); [[maybe_unused]] const double " + p + " = *" + p + "_;");
+    out.push_back(
+        "    [[maybe_unused]] const double* const " + p + "_ = sm_par + static_cast<int>(sm_par[" +
+        std::to_string(i) + "]); [[maybe_unused]] const double " + p + " = *" + p +
+        "_; [[maybe_unused]] const int " + p + "_len_ = static_cast<int>(sm_par[" +
+        std::to_string(i + 1) + "]) - static_cast<int>(sm_par[" + std::to_string(i) + "]);");
   }
   if (staged_duration) {
     out.push_back("    [[maybe_unused]] const real d = stage_load(sm_rows[0], sm_k, sm_nk);");

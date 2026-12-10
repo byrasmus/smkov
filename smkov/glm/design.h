@@ -1816,7 +1816,8 @@ inline double column_max_abs(const double* src, const double* prior_w, std::size
 }
 
 inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* prior_w,
-                                       bool intercept_penalised, CentredDesignData& out) {
+                                       bool intercept_penalised, CentredDesignData& out,
+                                       bool force_full_scan = false) {
   out.active = false;
   out.has_shifts = false;
   out.has_scales = false;
@@ -1846,6 +1847,7 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
     std::size_t block_idx = 0;
     int local_col = 0;
     bool second_num = false;
+    int interaction_part = -1;
   };
   std::vector<DenseCandidate> dense_cands;
   std::vector<ScaleTarget> scale_targets;
@@ -1857,14 +1859,19 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
     probe_mean_out = 0.0;
     double p_max = 0.0;
     std::size_t cnt = 0;
-    for (std::size_t i = 0; i < n && cnt < probe_n; i += stride) {
-      if (prior_w != nullptr && prior_w[i] <= 0.0) {
-        continue;
-      }
-      ++cnt;
-      const double a = std::fabs(col[i]);
-      if (a > p_max) {
-        p_max = a;
+    if (force_full_scan) {
+      p_max = column_max_abs(col, prior_w, n);
+      cnt = n;
+    } else {
+      for (std::size_t i = 0; i < n && cnt < probe_n; i += stride) {
+        if (prior_w != nullptr && prior_w[i] <= 0.0) {
+          continue;
+        }
+        ++cnt;
+        const double a = std::fabs(col[i]);
+        if (a > p_max) {
+          p_max = a;
+        }
       }
     }
     if (cnt == 0 || !(p_max > 0.0)) {
@@ -1892,6 +1899,9 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
       const double delta = x - mean;
       mean += delta / static_cast<double>(k);
       m2 += delta * (x - mean);
+    }
+    if (k < 2) {
+      return;
     }
     const double sd = std::sqrt(std::max(0.0, m2 / static_cast<double>(k - 1)));
     if (std::fabs(mean) > kShiftToSdThreshold * sd && std::fabs(mean) > 0.0) {
@@ -1927,7 +1937,7 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
         double pm = 0.0;
         probe_col(blk.num_cols[static_cast<std::size_t>(nj)], false, wc, ws, pm);
         if (ws) {
-          scale_targets.push_back(ScaleTarget{bi, nj, false});
+          scale_targets.push_back(ScaleTarget{bi, nj, false, -1});
         }
       }
     } else if (blk.kind == BlockKind::kNumNum) {
@@ -1939,10 +1949,26 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
         probe_col(blk.num_cols[static_cast<std::size_t>(j)], false, wc, ws_a, pm);
         probe_col(blk.num_cols_b[static_cast<std::size_t>(j)], false, wc, ws_b, pm);
         if (ws_a) {
-          scale_targets.push_back(ScaleTarget{bi, j, false});
+          scale_targets.push_back(ScaleTarget{bi, j, false, -1});
         }
         if (ws_b) {
-          scale_targets.push_back(ScaleTarget{bi, j, true});
+          scale_targets.push_back(ScaleTarget{bi, j, true, -1});
+        }
+      }
+    } else if (blk.kind == BlockKind::kInteraction) {
+      for (int pi = 0; pi < static_cast<int>(blk.interaction_parts.size()); ++pi) {
+        const InteractionPart& part = blk.interaction_parts[static_cast<std::size_t>(pi)];
+        if (part.is_factor()) {
+          continue;
+        }
+        for (int cj = 0; cj < static_cast<int>(part.columns.size()); ++cj) {
+          bool wc = false;
+          bool ws = false;
+          double pm = 0.0;
+          probe_col(part.columns[static_cast<std::size_t>(cj)], false, wc, ws, pm);
+          if (ws) {
+            scale_targets.push_back(ScaleTarget{bi, cj, false, pi});
+          }
         }
       }
     }
@@ -2098,6 +2124,42 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
             blk.num_cols[static_cast<std::size_t>(tgt.local_col)] = ptr;
           }
           out.col_scales[static_cast<std::size_t>(gcol)] = next_scale;
+          out.has_scales = true;
+          out.active = true;
+        }
+      }
+    } else if (blk.kind == BlockKind::kInteraction && tgt.interaction_part >= 0) {
+      const int pi = tgt.interaction_part;
+      const double* src = dm.blocks[tgt.block_idx]
+                              .interaction_parts[static_cast<std::size_t>(pi)]
+                              .columns[static_cast<std::size_t>(tgt.local_col)];
+      double s = 1.0;
+      const double* ptr = get_or_scale_ptr(src, s);
+      if (s != 1.0) {
+        int stride_m = 1;
+        for (int q = 0; q < pi; ++q) {
+          stride_m *= blk.interaction_parts[static_cast<std::size_t>(q)].width();
+        }
+        const int w_m = blk.interaction_parts[static_cast<std::size_t>(pi)].width();
+        bool all_valid = true;
+        for (int lc = 0; lc < blk.n_cols; ++lc) {
+          if ((lc / stride_m) % w_m == tgt.local_col) {
+            const double next_scale =
+                out.col_scales[static_cast<std::size_t>(blk.col_offset + lc)] * s;
+            if (!std::isfinite(next_scale) || !(next_scale > 0.0)) {
+              all_valid = false;
+              break;
+            }
+          }
+        }
+        if (all_valid) {
+          blk.interaction_parts[static_cast<std::size_t>(pi)]
+              .columns[static_cast<std::size_t>(tgt.local_col)] = ptr;
+          for (int lc = 0; lc < blk.n_cols; ++lc) {
+            if ((lc / stride_m) % w_m == tgt.local_col) {
+              out.col_scales[static_cast<std::size_t>(blk.col_offset + lc)] *= s;
+            }
+          }
           out.has_scales = true;
           out.active = true;
         }

@@ -104,8 +104,13 @@ solve_whole_batch <- function(ptr, plan, ev, rows, ir_modules, threads) {
   has_cashflows <- !is.null(plan$ir$cf)
   kernel <- if (!is.null(plan$prepared_kernel)) {
     plan$prepared_kernel
+  } else if (isTRUE(getOption("smkov.strict", FALSE))) {
+    whole_kernel(ptr, plan$count_kernel, wait = TRUE)
   } else {
     whole_kernel(ptr, plan$count_kernel)
+  }
+  if (is.list(kernel) && isTRUE(kernel$pending)) {
+    kernel <- NULL
   }
   reason <- kernel$reason
   if (!is.null(reason)) {

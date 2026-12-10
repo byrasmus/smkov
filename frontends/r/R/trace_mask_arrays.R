@@ -99,11 +99,48 @@
     if (!is_sym(vec) && is.unsorted(vec)) {
       stop("'vec' must be sorted non-decreasingly", call. = FALSE)
     }
+    g <- .sm_env$trace_graph
+    xids <- sym_ids(x)
+    flags <- as.double(
+      as.integer(rightmost.closed) + 2L * as.integer(all.inside) + 4L * as.integer(left.open)
+    )
+    if (is_table_sym(vec)) {
+      if (vec$table_ref$len == 0L) {
+        return(sym(rep(ir_node(g, "const", val = 0), length(xids)), sym_dim(x)))
+      }
+      tnode <- sym_table_node(vec)
+      out <- vapply(
+        xids,
+        function(xi) ir_node(g, "sm_find_interval", c(xi, tnode), val = flags),
+        integer(1)
+      )
+      return(sym(out, sym_dim(x)))
+    }
+    if (!is_sym(vec)) {
+      if (!length(vec)) {
+        return(sym(rep(ir_node(g, "const", val = 0), length(xids)), sym_dim(x)))
+      }
+      tnode <- trace_inline_table_node(vec)
+      out <- vapply(
+        xids,
+        function(xi) ir_node(g, "sm_find_interval", c(xi, tnode), val = flags),
+        integer(1)
+      )
+      return(sym(out, sym_dim(x)))
+    }
     vids <- sym_ids(vec)
     nv <- length(vids)
-    xids <- sym_ids(x)
     if (nv == 0L) {
-      return(sym(rep(ir_node(.sm_env$trace_graph, "const", val = 0), length(xids)), sym_dim(x)))
+      return(sym(rep(ir_node(g, "const", val = 0), length(xids)), sym_dim(x)))
+    }
+    if (all(g$op[vids] %in% c("const", "ext", "leaf")) &&
+        !any(g$op[vids] == "leaf" & !grepl("[", g$name[vids], fixed = TRUE))) {
+      out <- vapply(
+        xids,
+        function(xi) ir_node(g, "sm_find_interval", c(xi, vids), val = flags),
+        integer(1)
+      )
+      return(sym(out, sym_dim(x)))
     }
     cmp <- if (left.open) {
       ">"
@@ -113,14 +150,14 @@
     out <- vapply(
       xids,
       function(xi) {
-        cids <- vapply(vids, function(vi) ir_node(.sm_env$trace_graph, cmp, c(xi, vi)), integer(1))
-        idx <- sym(ir_node(.sm_env$trace_graph, "sum", cids))
+        cids <- vapply(vids, function(vi) ir_node(g, cmp, c(xi, vi)), integer(1))
+        idx <- sym(ir_node(g, "sum", cids))
         if (rightmost.closed) {
           if (!left.open) {
-            eq_last <- sym(ir_node(.sm_env$trace_graph, "==", c(xi, vids[nv])))
+            eq_last <- sym(ir_node(g, "==", c(xi, vids[nv])))
             idx <- trace_masks$ifelse(eq_last, nv - 1, idx)
           } else {
-            eq_first <- sym(ir_node(.sm_env$trace_graph, "==", c(xi, vids[1L])))
+            eq_first <- sym(ir_node(g, "==", c(xi, vids[1L])))
             idx <- trace_masks$ifelse(eq_first, 1, idx)
           }
         }
@@ -206,7 +243,7 @@
     symbolic <- is_sym(data)
     args <- list(
       data = if (symbolic) {
-        data$ids
+        sym_ids(data)
       } else {
         data
       },
@@ -360,7 +397,7 @@
     if (is_sym(dim)) {
       stop("symbolic `dim` in array() cannot be compiled", call. = FALSE)
     }
-    a <- base::array(data = data$ids, dim = as.integer(dim), dimnames = dimnames)
+    a <- base::array(data = sym_ids(data), dim = as.integer(dim), dimnames = dimnames)
     sym(as.vector(a), dim(a))
   },
   aperm = function(a, perm = NULL, resize = TRUE, ...) {

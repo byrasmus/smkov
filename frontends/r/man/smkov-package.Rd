@@ -59,7 +59,7 @@ second-order for smooth intensities.
 Useful links:
 \itemize{
   \item \url{https://github.com/byrasmus/smkov}
-  \item \url{https://byrasmus.github.io/smkov/}
+  \item \url{https://byrasmus.github.io/smkov/r/}
   \item Report bugs at \url{https://github.com/byrasmus/smkov/issues}
 }
 

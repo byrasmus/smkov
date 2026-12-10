@@ -21,6 +21,87 @@ match_prepared_list <- function(x, expected, what) {
   x[ord]
 }
 
+# Validate fresh parameter shapes and static values against the prepared schema.
+check_prepared_params <- function(params_list, schema) {
+  if (!length(schema)) {
+    return(invisible())
+  }
+  fmt_shape <- function(d, len) {
+    if (is.null(d)) {
+      paste0("vector of length ", len)
+    } else {
+      paste0("array [", paste(d, collapse = "x"), "]")
+    }
+  }
+  for (nm in names(schema)) {
+    sc <- schema[[nm]]
+    v <- params_list[[nm]]
+    d <- dim(v)
+    d_int <- if (is.null(d)) NULL else as.integer(d)
+    if (!identical(d_int, sc$dim)) {
+      sm_abort(
+        "Parameter '",
+        nm,
+        "' changed dimensions from ",
+        fmt_shape(sc$dim, sc$length),
+        " to ",
+        fmt_shape(d_int, length(v)),
+        "; call sm_prepare() again."
+      )
+    }
+    if (isTRUE(sc$static)) {
+      if (
+        !(is.numeric(v) || is.logical(v)) ||
+          !identical(as.double(v), sc$static_val, num.eq = FALSE)
+      ) {
+        sm_abort(
+          "Parameter '",
+          nm,
+          "' was specialized at prepare time and cannot change value in a prepared solve; ",
+          "call sm_prepare() again."
+        )
+      }
+    }
+    if (isTRUE(sc$dynamic_len)) {
+      if (!(is.numeric(v) || is.logical(v)) || !length(v)) {
+        sm_abort("Parameter '", nm, "' must be a non-empty numeric vector.")
+      }
+    } else if (length(v) != sc$length) {
+      sm_abort(
+        "Parameter '",
+        nm,
+        "' changed length from ",
+        sc$length,
+        " to ",
+        length(v),
+        "; call sm_prepare() again."
+      )
+    }
+  }
+  invisible()
+}
+
+check_prepared_ext <- function(ext_schema) {
+  if (!length(ext_schema)) {
+    return(invisible())
+  }
+  for (chk in ext_schema) {
+    if (length(chk$consts) && !r_consts_fit(chk$consts, chk$env)) {
+      sm_abort(
+        "An environment variable captured by a model function changed length or shape ",
+        "after sm_prepare(); call sm_prepare() again."
+      )
+    }
+    if (length(chk$static_ext) && !r_static_fits(chk, chk$env)) {
+      sm_abort(
+        "An environment variable specialized at prepare time changed value; ",
+        "call sm_prepare() again."
+      )
+    }
+  }
+  invisible()
+}
+
 # Format recorded probability arrays returned by .sm_solve_prepared().
 format_prepared_prob <- function(rec, prep) {
   p_type <- prep$prob_type
@@ -108,6 +189,8 @@ solve_prepared <- function(
   params <- params %||% list()
   check_solve_params(params)
   params_list <- match_prepared_list(params, prep$param_names, "`params`")
+  check_prepared_params(params_list, prep$param_schema)
+  check_prepared_ext(prep$ext_schema)
 
   init <- if (!has_initial) {
     if (is.null(prep$default_init)) {
@@ -192,9 +275,14 @@ solve_prepared <- function(
   record_report <- isTRUE(getOption("smkov.report", FALSE))
   strict <- isTRUE(getOption("smkov.strict", FALSE))
   count_kernel <- isTRUE(getOption("smkov.kernel_counters", FALSE))
-  opts_match <- identical(getOption("smkov.kernel", "auto"), prep$kernel_opt) &&
+  opts_match <- identical(kernel_choice(), prep$kernel_opt) &&
     identical(reuse_enabled(), prep$reuse_opt) &&
     identical(use_fast_math(), prep$fast_math_opt)
+  kernel <- if (opts_match && !count_kernel) {
+    prepared_resolve_kernel(prep, wait = strict)
+  } else {
+    NULL
+  }
 
   if (length(prep$plan$glm_domains)) {
     check_glm_domains(prep$plan$glm_domains, data_list, params_list)
@@ -236,7 +324,7 @@ solve_prepared <- function(
         initial_blocks$durations,
         cpp_n,
         as.integer(threads),
-        prep$kernel,
+        kernel,
         dev,
         prep$tnames,
         prep$states,
@@ -251,7 +339,7 @@ solve_prepared <- function(
         out <- structure(
           list(states = prep$states, times = prep$times, probability = prob, cashflows = cf_out),
           class = "sm_result",
-          kernel = if (is.null(prep$kernel)) {
+          kernel = if (is.null(kernel)) {
             "generic"
           } else {
             "fused"
@@ -289,8 +377,12 @@ solve_prepared <- function(
     agg_info <- agg$info
   }
   fused_outline_option()
-  if (opts_match && !count_kernel && !is.null(prep$kernel)) {
-    plan$prepared_kernel <- prep$kernel
+  if (opts_match && !count_kernel) {
+    if (!is.null(kernel)) {
+      plan$prepared_kernel <- kernel
+    } else if (!is.null(prep$kernel_box$pending_key) && !strict) {
+      plan$prepared_kernel <- list(pending = TRUE)
+    }
   }
   out <- execute_plan(plan, clock, dev, threads, prep$batch_size, id, agg_info)
   attach_outputs(out, prep$output_selection, frame, view_filters)

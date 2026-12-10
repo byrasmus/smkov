@@ -195,7 +195,7 @@ r_auto_cached <- function(fn, axis = FALSE, axis_tables = FALSE, field_keys = NU
   # reason a function cannot be translated can lie in its environment, so a
   # failure is remembered for that environment only).
   out <- if (axis) {
-    r_auto_axis(fn)
+    r_auto_axis(fn, field_keys = field_keys)
   } else {
     r_auto_translate(fn, axis_tables = axis_tables, field_keys = field_keys)
   }
@@ -272,8 +272,11 @@ r_static_fits <- function(obj, env, params = NULL) {
 
 r_consts_fit <- function(consts, env) {
   for (nm in names(consts)) {
+    if (startsWith(nm, "__sm_tbl_")) {
+      next
+    }
     cst <- consts[[nm]]
-    v <- tryCatch(r_const_value(nm, env), error = function(e) NULL)
+    v <- tryCatch(r_const_value(nm, env, allow_array = isTRUE(cst$table)), error = function(e) NULL)
     if (
       is.null(v) ||
         (cst$plain && length(v) != 1L) ||
@@ -318,9 +321,11 @@ r_calls <- function(e) {
 }
 
 # One-axis plain function: plan its IR table (handling unused arguments when
-# the syntax proves they cannot be read indirectly) or record an unsupported
+# the syntax proves they cannot be read indirectly), fall back to full IR
+# tracing for table/interpolation functions (`approx`, `approxfun`,
+# `findInterval`, `sm_lookup`, `sm_interp`, helpers), or record an unsupported
 # base math reason.
-r_auto_axis <- function(fn) {
+r_auto_axis <- function(fn, field_keys = NULL) {
   args <- names(formals(fn))
   unused <- args[!args %in% all.vars(body(fn))]
   if (length(unused)) {
@@ -338,12 +343,23 @@ r_auto_axis <- function(fn) {
     }
   }
   plan <- ir_axis_plan(fn)
-  list(
-    axis_ir = plan,
-    trace_failure = if (is.null(plan)) {
-      report_axis_math_reason(fn)
+  if (!is.null(plan)) {
+    return(list(axis_ir = plan, trace_failure = NULL))
+  }
+  math_reason <- report_axis_math_reason(fn)
+  if (!is.null(math_reason)) {
+    return(list(axis_ir = NULL, trace_failure = math_reason))
+  }
+  if (
+    !isTRUE(attr(fn, "sm_fitted_model", exact = TRUE)) &&
+      (is.null(field_keys) || !any(args %in% names(field_keys)))
+  ) {
+    traced <- r_auto_traced(fn)
+    if (!is.null(traced$spec)) {
+      return(traced)
     }
-  )
+  }
+  list(axis_ir = NULL, trace_failure = NULL)
 }
 
 # A spec and what its translation took from the function's environment,

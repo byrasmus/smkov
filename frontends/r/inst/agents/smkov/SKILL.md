@@ -99,6 +99,62 @@ disabled_at_end
 present_values
 ```
 
+## Write optimal functions for the compiler
+
+Keep three things separate: **native execution**, **numerical correctness**,
+and **actual speed**. `sm_report(res)$optimal` proves that `smkov` ran the
+model natively on the fused kernel without R fallback; it does **not** prove
+that your formula is written in the fastest mathematical form.
+
+1. **Map `(profile, time, duration)` dependencies first.** For every expensive
+   intensity or payment term, write down which of profile covariates (`data`),
+   time (`t`), and state duration (`d`) it actually depends on:
+   - Omit unused arguments so 1D (`t`, `d`, or profile-only) factors tabulate on
+     small grids.
+   - Split mathematically separable products or sums with `sm_product()` and
+     `sm_sum()` so `(t)`-only and `(d)`-only factors stay on 1D grids instead of
+     being recomputed on `(profile, time, duration)`.
+   - For `(profile, duration)`-only subexpressions inside a 3-axis payment,
+     either keep them cleanly isolated so the IR auto-stages them across
+     calculation steps, or precompute a runtime numeric vector/matrix in
+     `params` and index it natively with `sm_lookup()`, `sm_interp()`,
+     `tbl[idx]`, or `mat[cbind(i, j)]` (use `cbind(i, j)` rather than
+     `mat[i, j]` so vectorized R evaluation returns one value per point). Runtime table references
+     bind as data in O(1) IR nodes without compile-time expansion and stay
+     inside `fused` / `strict` mode while time-dependent factors remain native.
+   - Use `approx()`, `approxfun()`, `findInterval()`, `sm_lookup()`,
+     `sm_interp()`, or `sm_table()` for curves and tables of any knot count; all
+     lower directly to native O(log M) / O(1) SIMD and OpenCL operations.
+2. **Default fallback guard.** By default (`options(smkov.allow_fallback = FALSE)`),
+   `solve_model()` rejects unintended slow multi-axis or per-step R fallbacks
+   with the offending expression, diagnostic code, and rewrite advice. Fix the
+   expression (e.g., replace `if ()` with `ifelse()`, use `sm_lookup()` /
+   `approx()`, or split factors); only set `options(smkov.allow_fallback = TRUE)`
+   (or `options(smkov.auto_r = FALSE)`) when you explicitly accept slow R
+   execution. Explicit `intensity_from_model()`, `sm_predict()`, and custom
+   `probability` callbacks remain allowed.
+3. **Instant `sm_prepare()` and reuse contract.** Under the default
+   `options(smkov.kernel = "auto")`, `sm_prepare()` and the first
+   `solve_model()` return immediately while unseen model structures compile on a
+   background thread and switch automatically once ready. Call
+   `sm_kernels(wait = TRUE)` before timing warm fused solves. On reuse, fresh
+   numeric values with matching dimensions flow through; 1D runtime table
+   parameters adapt dynamically to new lengths; changed matrix dimensions,
+   fixed-shape parameter lengths, or specialized static parameters are rejected
+   with an error asking you to call `sm_prepare()` again. Always verify plan
+   reuse with an `A -> B -> A` check against fresh plans.
+4. **Verify correctness per stream and profile, then benchmark A/B pairs.**
+   - Check element-wise max deviation per cashflow stream and per profile
+     (including first/last valid table indices and boundary durations), not only
+     a global `all.equal()`. Confirm `sm_report(res)$optimal` and
+     `attr(res, "kernel") == "fused"` with zero fallback.
+   - Run paired, interleaved A/B timings on identical profiles, grid, and
+     outputs. Report input/table preparation, cold and cached `sm_prepare()`,
+     first `solve_model()`, warm `solve_model()` median and spread (IQR), and
+     the `tabulate` vs `solve` breakdown (`options(smkov.timing = TRUE)`).
+   - Keep correctness assertions separate from fixed wall-clock second limits in
+     CI, where CPU load varies.
+
 ## Choose a device and check the result
 
 - Use `device = "auto"` for both `sm_glm()` and `solve_model()` unless there is
@@ -116,10 +172,10 @@ present_values
   totals and inputs repeat. Use `sm_prepare()` to reuse a fixed plan with
   fresh data or parameters. Use `duration_limits()` only when a verified
   approximation is acceptable.
-- Omit unused rate arguments so factors can be tabulated on smaller grids.
-  Supported R expressions compile in process. Use `sm_product()` or
-  `sm_sum()` for explicit factorization and `sm_r()` for strict translation.
-  `sm_cpp()` and `sm_precompile()` need a C++ toolchain.
+- Supported R expressions compile in process (`sm_r()` requires translation at
+  declaration time). `sm_cpp()` and `sm_precompile()` need a C++ toolchain;
+  prefer native R expressions with `sm_lookup()`/`approx()` over 3-axis
+  `sm_cpp()` so the IR can split and stage subexpressions across axes.
 - To diagnose a solve, enable `options(smkov.report = TRUE)` and run
   `sm_report(res)`. Validate unfamiliar models on a small case before
   scaling. Inspect probability mass and reconcile views to their components.

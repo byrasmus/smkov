@@ -84,7 +84,9 @@ enum Op : std::uint8_t {
   OP_STAGE_TIME = 44,    // dst = sm_lookup(time_tab(a)+1, t_idx, time_tab(a)[0])
   OP_STAGE_DUR = 45,     // dst = stage_load(dur_tab(a)+1, d_idx, dur_tab(a)[0])
   OP_STAGE_SCALAR = 46,  // dst = sm_lookup(tab(a)+3, t_idx*sn + x[b]*sb, len)
-  OP_STAGE_ROW = 47      // dst = stage_load(tab(a)+3+off(t_idx,x[b]), d_idx, nk(c))
+  OP_STAGE_ROW = 47,     // dst = stage_load(tab(a)+3+off(t_idx,x[b]), d_idx, nk(c))
+  OP_TABLE_LEN = 48,     // dst = par[par_off + a + 1] - par[par_off + a] (scalar)
+  OP_FIND_INTERVAL = 49  // dst = sm_find_interval(table_spans[b], a, flags = c)
 };
 
 using smkov::ir::StageConfig;
@@ -174,11 +176,14 @@ struct BytecodeView {
   int n_scalar_dots = 0;
   int n_vec_dots = 0;
   int n_tables = 0;
+  int n_results = 0;
   const double* base = nullptr;
   const double* consts = nullptr;
   const double* prologue = nullptr;  // n_prologue * 5
   const double* loop = nullptr;      // n_loop * 5
   const double* vec_phys = nullptr;  // n_vec
+  const double* result_slots = nullptr;
+  const double* result_is_vecs = nullptr;
   const double* scalar_dots_off = nullptr;
   const double* vec_dots_off = nullptr;
   const double* tables_off = nullptr;
@@ -204,6 +209,7 @@ inline void encode_one(const IrProgram& p, std::vector<double>& out) {
   push_int(out, static_cast<int>(p.scalar_dots.size()));
   push_int(out, static_cast<int>(p.vec_dots.size()));
   push_int(out, static_cast<int>(p.tables.size()));
+  push_int(out, static_cast<int>(p.result_slots.size()));
   for (double c : p.consts)
     out.push_back(c);
   for (const auto& in : p.prologue) {
@@ -222,6 +228,10 @@ inline void encode_one(const IrProgram& p, std::vector<double>& out) {
   }
   for (int ph : p.vec_phys)
     push_int(out, ph);
+  for (int slot : p.result_slots)
+    push_int(out, slot);
+  for (bool is_vec : p.result_is_vecs)
+    push_int(out, is_vec ? 1 : 0);
   const std::size_t sd_off_pos = out.size();
   for (std::size_t i = 0; i < p.scalar_dots.size(); ++i)
     push_int(out, 0);
@@ -275,11 +285,13 @@ inline bool view_one(const double* p, BytecodeView& v) {
   v.n_scalar_dots = static_cast<int>(p[9]);
   v.n_vec_dots = static_cast<int>(p[10]);
   v.n_tables = static_cast<int>(p[11]);
+  v.n_results = static_cast<int>(p[12]);
   if (v.n_scalar < 0 || v.n_vec < 0 || v.max_live_vec < 0 || v.n_consts < 0 || v.n_prologue < 0 ||
-      v.n_loop < 0 || v.n_scalar_dots < 0 || v.n_vec_dots < 0 || v.n_tables < 0) {
+      v.n_loop < 0 || v.n_scalar_dots < 0 || v.n_vec_dots < 0 || v.n_tables < 0 ||
+      v.n_results < 0) {
     return false;
   }
-  const double* cur = p + 12;
+  const double* cur = p + 13;
   v.consts = cur;
   cur += v.n_consts;
   v.prologue = cur;
@@ -288,6 +300,10 @@ inline bool view_one(const double* p, BytecodeView& v) {
   cur += static_cast<std::ptrdiff_t>(v.n_loop) * 5;
   v.vec_phys = cur;
   cur += v.n_vec;
+  v.result_slots = cur;
+  cur += v.n_results;
+  v.result_is_vecs = cur;
+  cur += v.n_results;
   v.scalar_dots_off = cur;
   cur += v.n_scalar_dots;
   v.vec_dots_off = cur;
@@ -311,6 +327,15 @@ inline std::vector<double> encode_bytecode(const IrProgram& row_prog,
   return out;
 }
 
+// Layout: [kBytecodeMagic, 0, <multi_row_program>].
+inline std::vector<double> encode_multi_bytecode(const IrProgram& prog) {
+  std::vector<double> out;
+  out.push_back(kBytecodeMagic);
+  out.push_back(0.0);
+  detail::encode_one(prog, out);
+  return out;
+}
+
 }  // namespace jit
 }  // namespace smkov
 
@@ -329,7 +354,8 @@ inline bool inst_has_c(Op op) {
 }
 
 inline bool inst_reads_a(Op op) {
-  return op >= OP_ADD && op != OP_BROADCAST && op != OP_DOT_SPAN && op < OP_STAGE_TIME;
+  return (op >= OP_ADD && op != OP_BROADCAST && op != OP_DOT_SPAN && op < OP_STAGE_TIME) ||
+         op == OP_FIND_INTERVAL;
 }
 
 // How often each slot is read (by instructions, dot spans, live outputs and
@@ -529,8 +555,8 @@ inline void assign_vec_slots(IrProgram& prog) {
       for (int s : prog.vec_dots[in.a].args)
         mark(s);
     }
-    if ((in.op == OP_LOOKUP || in.op == OP_INTERP) && prog.tables[in.b].par_idx < 0 &&
-        prog.tables[in.b].vec_elems) {
+    if ((in.op == OP_LOOKUP || in.op == OP_INTERP || in.op == OP_FIND_INTERVAL) &&
+        prog.tables[in.b].par_idx < 0 && prog.tables[in.b].vec_elems) {
       for (int s : prog.tables[in.b].elem_slots)
         mark(s);
     }
@@ -665,7 +691,7 @@ inline IrProgram lower_staged_ir(const smkov::ir::StagedGraph& staged,
       } else if (base == "d" || (points_mode && base == "t")) {
         is_vec[id] = 1;
       }
-    } else if (o != "const" && o != "ext") {
+    } else if (o != "const" && o != "ext" && o != "table" && o != "ext_table") {
       for (int a : g.args[id]) {
         if (is_vec[a]) {
           is_vec[id] = 1;
@@ -798,21 +824,28 @@ inline IrProgram lower_staged_ir(const smkov::ir::StagedGraph& staged,
               ++non_span_uses[x];
           }
         }
-      } else if (o == "sm_lookup" || o == "sm_interp") {
+      } else if (o == "sm_lookup" || o == "sm_interp" || o == "sm_find_interval") {
         if (!a.empty())
           ++non_span_uses[a[0]];
-        std::vector<int> tab(a.begin() + 1, a.end());
-        if (!smkov::ir::vector_span(g, tab).found) {
-          for (int x : tab)
-            ++non_span_uses[x];
+        const bool is_ref = a.size() == 2 && (g.op[a[1]] == "table" || g.op[a[1]] == "ext_table");
+        if (!is_ref) {
+          std::vector<int> tab(a.begin() + 1, a.end());
+          if (!smkov::ir::vector_span(g, tab).found) {
+            for (int x : tab)
+              ++non_span_uses[x];
+          }
         }
+      } else if (o == "sm_table_len") {
+        // Consumes a table/ext_table node directly by parameter index.
       } else {
         for (int x : a)
           ++non_span_uses[x];
       }
     }
     for (int id : nodes) {
-      if ((g.op[id] == "leaf" || g.op[id] == "ext") && non_span_uses[id] == 0) {
+      if ((g.op[id] == "leaf" || g.op[id] == "ext" || g.op[id] == "table" ||
+           g.op[id] == "ext_table") &&
+          non_span_uses[id] == 0) {
         span_only[id] = 1;
       }
     }
@@ -1035,34 +1068,62 @@ inline IrProgram lower_staged_ir(const smkov::ir::StagedGraph& staged,
           dst = (v_acc >= 0) ? v_acc : emit_const_slot(true, 0.0);
         }
       }
-    } else if (o == "sm_lookup" || o == "sm_interp") {
+    } else if (o == "sm_table_len") {
+      if (a.size() != 1)
+        return IrProgram();
+      const int tid = a[0];
+      if (g.op[tid] != "table" && g.op[tid] != "ext_table")
+        return IrProgram();
+      const std::string key = (g.op[tid] == "ext_table") ? ("ext:" + g.name[tid]) : g.name[tid];
+      auto it = param_map.find(key);
+      if (it == param_map.end())
+        return IrProgram();
+      dst = emit_scalar(OP_TABLE_LEN, it->second);
+    } else if (o == "sm_lookup" || o == "sm_interp" || o == "sm_find_interval") {
       if (a.size() < 2)
         return IrProgram();
-      std::vector<int> tab(a.begin() + 1, a.end());
       TableSpan ts;
-      ts.len = static_cast<int>(tab.size());
-      const smkov::ir::VectorSpan sp = smkov::ir::vector_span(g, tab);
-      if (sp.found) {
-        const std::string key = (sp.op == "ext") ? ("ext:" + sp.name) : sp.name;
+      const bool is_ref = a.size() == 2 && (g.op[a[1]] == "table" || g.op[a[1]] == "ext_table");
+      if (is_ref) {
+        const int tid = a[1];
+        const std::string key = (g.op[tid] == "ext_table") ? ("ext:" + g.name[tid]) : g.name[tid];
         auto it = param_map.find(key);
         if (it == param_map.end())
           return IrProgram();
         ts.par_idx = it->second;
-        ts.par_offset = sp.offset;
+        ts.par_offset = 0;
+        ts.len = -1;  // dynamic runtime length from par[head + par_idx + 1] - par[head + par_idx]
       } else {
-        bool any_v = false;
-        for (int tid : tab)
-          if (is_vec[tid])
-            any_v = true;
-        ts.vec_elems = any_v;
-        ts.elem_slots.reserve(tab.size());
-        for (int tid : tab)
-          ts.elem_slots.push_back(get_arg(tid, any_v));
+        std::vector<int> tab(a.begin() + 1, a.end());
+        ts.len = static_cast<int>(tab.size());
+        const smkov::ir::VectorSpan sp = smkov::ir::vector_span(g, tab);
+        if (sp.found) {
+          const std::string key = (sp.op == "ext") ? ("ext:" + sp.name) : sp.name;
+          auto it = param_map.find(key);
+          if (it == param_map.end())
+            return IrProgram();
+          ts.par_idx = it->second;
+          ts.par_offset = sp.offset;
+        } else {
+          bool any_v = false;
+          for (int tid : tab)
+            if (is_vec[tid])
+              any_v = true;
+          ts.vec_elems = any_v;
+          ts.elem_slots.reserve(tab.size());
+          for (int tid : tab)
+            ts.elem_slots.push_back(get_arg(tid, any_v));
+        }
       }
       const int ti = static_cast<int>(prog.tables.size());
       prog.tables.push_back(std::move(ts));
-      const Op lop = (o == "sm_lookup") ? OP_LOOKUP : OP_INTERP;
-      dst = emit_op(vec, lop, get_arg(a[0], vec), ti);
+      if (o == "sm_find_interval") {
+        const int flags = std::isnan(g.val[id]) ? 0 : (static_cast<int>(g.val[id]) & 7);
+        dst = emit_op(vec, OP_FIND_INTERVAL, get_arg(a[0], vec), ti, flags);
+      } else {
+        const Op lop = (o == "sm_lookup") ? OP_LOOKUP : OP_INTERP;
+        dst = emit_op(vec, lop, get_arg(a[0], vec), ti);
+      }
     } else {
       return IrProgram();
     }

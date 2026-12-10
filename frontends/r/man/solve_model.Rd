@@ -169,25 +169,30 @@ the function. \code{options(smkov.hints = FALSE)} switches hints off.
 \section{R functions}{
 
 An intensity, payment or weight written as a plain R function is split by
-the inputs its parts read, and a part that reads more than one kind of
-input (time, duration, covariates) is compiled, when the function is
-written in the base R that \code{\link[=sm_r]{sm_r()}} translates; otherwise it is evaluated
-in R as it is. See the section on plain R functions in \code{\link[=sm_r]{sm_r()}};
-\code{options(smkov.auto_r = FALSE)} switches this off.
+the inputs its parts read and compiled in process through the shared IR,
+including runtime table lookups (\code{\link[=sm_lookup]{sm_lookup()}}, \code{\link[=sm_interp]{sm_interp()}}, \code{tbl[idx]},
+\code{mat[i, j]}, \code{mat[cbind(i, j)]}), \code{\link[=findInterval]{findInterval()}}, \code{\link[=approx]{approx()}}, and
+\code{\link[stats:approxfun]{stats::approxfun()}}. By default (\code{options(smkov.allow_fallback = FALSE)}),
+unintended slow multi-axis or per-step R fallbacks stop with an error naming
+the expression, diagnostic code, rewrite advice, and opt-out. Set
+\code{options(smkov.allow_fallback = TRUE)} to allow slow R fallback, or
+\code{options(smkov.auto_r = FALSE)} to disable automatic compilation. Explicit
+\code{\link[=intensity_from_model]{intensity_from_model()}}, \code{\link[=sm_predict]{sm_predict()}}, and custom \code{probability} callbacks
+remain allowed. See \code{\link[=sm_r]{sm_r()}}.
 }
 
 \section{Compiled kernels}{
 
-When a C++ toolchain is available, the first solve of a model with a new
-structure (states, transitions, cashflows, views and the shape of every
-intensity and payment, but not their values, the data, the horizon or the
-portfolio) compiles a solver kernel for that structure, which takes a few
-seconds and is said once per session when it takes more than two. The
-kernel is cached like \code{\link[=sm_cpp]{sm_cpp()}} functions and reused by every later solve
-of the same structure, also in later sessions. Results are the same as
-with the package's generic kernel. Without a toolchain, or if compiling
-fails, the generic kernel is used and a hint says why.
-\code{options(smkov.kernel = "generic")} switches compilation off.
+Under the default \code{options(smkov.kernel = "auto")}, built-in and disk-cached
+fused kernels load immediately while unseen model structures (states,
+transitions, cashflows, views and factor shapes — never data values, horizon,
+or portfolio size) compile on a background thread so \code{\link[=sm_prepare]{sm_prepare()}} and the
+first \code{solve_model()} return immediately with the generic kernel and upgrade
+automatically once ready. Call \code{\link[=sm_kernels]{sm_kernels()}} with \code{wait = TRUE} to wait for
+background compilations before timing warm solves. Set
+\code{options(smkov.kernel = "fused")} to compile synchronously, or
+\code{options(smkov.kernel = "generic")} to switch compilation off. Results match
+the generic kernel up to last-digit rounding.
 }
 
 \section{Devices}{

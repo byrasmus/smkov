@@ -112,7 +112,7 @@ helpers remain inside `namespace smkov::detail`.
 - `smkov/glm/` (`glm.h`, `family.h`, `prep.h`, `design.h`, `factor_gram.h`, `linalg.h`, `irls_sweep.h`, `irls.h`, `predict.h`, `opencl_source.h`, `opencl.h`): Structured GLM design blocks (including streaming `BlockKind::kInteraction`), L1-blocked SIMD + OpenMP IRLS with power-of-2 column scaling and LINPACK QR pivoting, streaming prediction, and OpenCL FP64 execution.
 
 ### Module compilation and caching (`smkov/module/`)
-- `module_runtime.h`, `compiled_module_cache.h`, `module_artifacts.h`, `module_source.h`, `compiler_diagnostics.h`, `header_dependencies.h`, `ir_cache.h`, `shared_library.h`, `calibration.h`, `thread_calibration.h`: Language-agnostic module build/cache/prune orchestration, bounded session and disk LRU caches, dynamic library loading, transitive header fingerprinting, and host thread/device calibration.
+- `smkov/module/` (`module_runtime.h`, `compiled_module_cache.h`, `module_artifacts.h`, `module_source.h`, `background_compiler.h`, `compiler_diagnostics.h`, `header_dependencies.h`, `ir_cache.h`, `shared_library.h`, `calibration.h`, `thread_calibration.h`): Language-agnostic module build/cache/prune orchestration, non-blocking background kernel compilation, bounded session and disk LRU caches, dynamic library loading, transitive header fingerprinting, and host thread/device calibration.
 
 ### CPU solvers and base primitives (`smkov/base/`, `smkov/cpu/`)
 - `smkov/base/` (`error.h`, `simd.h`, `fastmath.h`, `parallel.h`, `row_major.h`, `md5.h`): Strict IEEE-754 SIMD packs with runtime x86-64 ISA dispatch and `-DSMKOV_NO_DISPATCH` fallback, OpenMP/`std::thread` parallelism, and MD5 hashing.
@@ -240,7 +240,9 @@ frontend's entry points and remaining gaps.
 | Projections on an OpenCL GPU | `device =` | `device=` | `gpu::use_device()` | missing |
 | List of devices | `sm_devices()` | missing | `gpu::Runner::devices()` | missing |
 | Kernels compiled for a model | automatic | automatic | with a kernel provider | built-in kernels only |
-| Kernel modes `auto` (default) and `generic` | `options(smkov.kernel = "generic")`; the default `"fused"` compiles at the first solve instead of switching when the kernel is ready | `solve(kernel=)`, which also offers `"compiled"` | missing | missing |
+| Kernel modes `auto` (default) and `generic` | `options(smkov.kernel = "auto" \| "generic" \| "fused")`, `sm_kernels(wait = TRUE)` | `solve(kernel=)`, `smkov.kernels(wait=True)` | missing | missing |
+| Runtime-bound O(1) IR tables & `findInterval` | `sm_lookup()`, `sm_interp()`, `tbl[idx]`, `tbl[i, j]`, `findInterval()`, `approx()`, `approxfun()` | JAX `gather`/`dynamic_slice` (fixed-span); dynamic `table` / `sm_find_interval` missing | `smkov::ir::Graph` (`"table"`, `"sm_find_interval"`) | `smkov_v1_bind_ir()` |
+| Reject unintended slow host fallbacks by default | default (`options(smkov.allow_fallback = FALSE)`), opt-out `TRUE` | `engine="smkov"` (opt-in; default `"auto"` warns) | native only | native only |
 | One horizon per person | `solve_model(horizon = )` | missing | planning only, `smkov/model/portfolio.h` | missing |
 | Totals over the portfolio | `solve_model(aggregate = )` | missing | `smkov/cpu/aggregate.h` | missing |
 | Results as tables with keys | `as.data.frame()`, `view_table()` | missing | `smkov/model/prob_frame.h`, `smkov/model/view_frame.h` | missing |
@@ -258,8 +260,9 @@ frontend's entry points and remaining gaps.
 | `smkov.gpu_fallback` | `TRUE` | Fall back transparently to CPU with one warning on GPU failure (`FALSE` raises an error). |
 | `smkov.gpu_max_chunk` | `0L` | Non-negative whole-number upper bound on GPU batch chunk size (`0` = automatic VRAM-safe chunking). |
 | `smkov.gpu_precision` | `"float64"` | OpenCL floating-point mode: `"float64"` (strict IEEE-754 double), `"mixed"` (FP32 IR/hazard evaluation with FP64 state/PV accumulation), or `"float32"` (full single precision; runs on consumer GPUs and devices without `cl_khr_fp64`). |
-| `smkov.kernel` | `"fused"` | `"fused"` compiles a cached per-structure C++ kernel; `"generic"` uses the built-in kernel. |
+| `smkov.kernel` | `"auto"` | `"auto"` (default) loads built-in or cached kernels immediately and compiles unseen structures in a background thread without blocking `sm_prepare()` or the first solve (`sm_kernels(wait = TRUE)` waits); `"fused"` compiles synchronously; `"generic"` never compiles. |
 | `smkov.auto_r` | `TRUE` | Automatically split and compile eligible plain R functions via IR / `sm_r()`. |
+| `smkov.allow_fallback` | `FALSE` | `FALSE` (default) rejects unintended slow multi-axis or per-step R fallbacks with the failing expression, diagnostic code, rewrite advice, and opt-out; `TRUE` allows R fallback with hints/report. Explicit `intensity_from_model()`, `sm_predict()`, custom `probability = fn`, and `options(smkov.auto_r = FALSE)` remain allowed. |
 | `smkov.ir_jit` | `"auto"` | In-process IR execution: `"auto"` / `"jit"` emits AVX2+FMA machine code on x86-64 with portable SIMD bytecode fallback; `"interpret"` forces portable SIMD bytecode (no W^X pages); `"off"` uses `R CMD SHLIB`. |
 | `smkov.cpp_cache` | user cache dir | Directory for cached compiled kernels and `sm_cpp()` modules. |
 | `smkov.cpp_cache_limit` | `1e9` | Positive, finite compile-cache size in bytes (LRU eviction after writes). |

@@ -18,6 +18,7 @@ struct InputUse {
   bool plain = false;
   int index = 0;
   bool cond = false;
+  bool table = false;
 };
 
 // A number from the function's environment, passed as hidden parameter `cpp`.
@@ -26,6 +27,7 @@ struct ConstUse {
   bool plain = false;
   int index = 0;
   int length = 0;
+  bool table = false;
 };
 
 // The C++ body of a compiled row function (to_cpp()). Each needed node is
@@ -71,12 +73,12 @@ inline std::string literal(double x) {
 // Stop unless `op` is an operation of the IR with a number of operands it takes.
 inline void check_operation(const std::string& op, std::size_t operands) {
   static const std::unordered_map<std::string, std::size_t> exact = {
-      {"const", 0}, {"leaf", 0},  {"ext", 0},   {"neg", 1},     {"not", 1},   {"abs", 1},
-      {"exp", 1},   {"expm1", 1}, {"log", 1},   {"log1p", 1},   {"sqrt", 1},  {"sin", 1},
-      {"cos", 1},   {"tanh", 1},  {"floor", 1}, {"ceiling", 1}, {"trunc", 1}, {"+", 2},
-      {"-", 2},     {"*", 2},     {"/", 2},     {"<", 2},       {"<=", 2},    {">", 2},
-      {">=", 2},    {"==", 2},    {"!=", 2},    {"&", 2},       {"|", 2},     {"^", 2},
-      {"%%", 2},    {"%/%", 2},   {"ifelse", 3}};
+      {"const", 0},   {"leaf", 0},  {"ext", 0}, {"table", 0}, {"ext_table", 0}, {"sm_table_len", 1},
+      {"neg", 1},     {"not", 1},   {"abs", 1}, {"exp", 1},   {"expm1", 1},     {"log", 1},
+      {"log1p", 1},   {"sqrt", 1},  {"sin", 1}, {"cos", 1},   {"tanh", 1},      {"floor", 1},
+      {"ceiling", 1}, {"trunc", 1}, {"+", 2},   {"-", 2},     {"*", 2},         {"/", 2},
+      {"<", 2},       {"<=", 2},    {">", 2},   {">=", 2},    {"==", 2},        {"!=", 2},
+      {"&", 2},       {"|", 2},     {"^", 2},   {"%%", 2},    {"%/%", 2},       {"ifelse", 3}};
   const auto it = exact.find(op);
   if (it != exact.end()) {
     if (operands != it->second)
@@ -85,7 +87,7 @@ inline void check_operation(const std::string& op, std::size_t operands) {
              op == "prod") {
     if (operands == 0)
       fail("internal: IR operation %s requires operands", op.c_str());
-  } else if (op == "sm_lookup" || op == "sm_interp") {
+  } else if (op == "sm_lookup" || op == "sm_interp" || op == "sm_find_interval") {
     if (operands < 2)
       fail("internal: IR operation %s requires an index and a table", op.c_str());
   } else if (op == "dot") {
@@ -120,7 +122,7 @@ inline Cpp to_cpp(const Trace& tr, int out, const std::vector<std::string>& form
   if (part) {
     std::vector<std::string> bases;
     for (int i : nodes) {
-      if (g.op[i] != "leaf")
+      if (g.op[i] != "leaf" && g.op[i] != "table")
         continue;
       const std::string b = leaf_base(g.name[i]);
       if (!contains(bases, b))
@@ -217,7 +219,13 @@ inline Cpp to_cpp(const Trace& tr, int out, const std::vector<std::string>& form
       const std::string& o = g.op[i];
       const auto& a = g.args[i];
       detail::check_operation(o, a.size());
-      if (o == "leaf" || o == "ext") {
+      if (o == "table") {
+        InputUse& u = used_of(g.name[i]);
+        u.table = true;
+      } else if (o == "ext_table") {
+        ConstUse& c = const_of(g.name[i]);
+        c.table = true;
+      } else if (o == "leaf" || o == "ext") {
         const std::string& nm = g.name[i];
         const std::string base = leaf_base(nm);
         const int k = has_index(nm) ? leaf_index(nm) : -1;
@@ -306,6 +314,19 @@ inline Cpp to_cpp(const Trace& tr, int out, const std::vector<std::string>& form
     };
     if (o == "const") {
       expr = detail::literal(g.val[i]);
+    } else if (o == "table") {
+      InputUse& u = used_of(g.name[i]);
+      u.table = true;
+      expr = "r_a" + arg_position(g.name[i]);
+    } else if (o == "ext_table") {
+      ConstUse& c = const_of(g.name[i]);
+      c.table = true;
+      expr = c.cpp;
+    } else if (o == "sm_table_len") {
+      const int tid = a[0];
+      if (g.op[tid] != "table" && g.op[tid] != "ext_table")
+        fail("internal: sm_table_len requires a table reference");
+      expr = "static_cast<double>(" + code[tid] + "_len_)";
     } else if (o == "leaf" || o == "ext") {
       const std::string& nm = g.name[i];
       const std::string base = leaf_base(nm);
@@ -377,14 +398,28 @@ inline Cpp to_cpp(const Trace& tr, int out, const std::vector<std::string>& form
       for (std::size_t j = 0; j < a.size(); ++j)
         expr += (j ? (o == "sum" ? " + " : " * ") : "") + lift(a[j], vd, vt);
       expr += ")";
-    } else if (o == "sm_lookup" || o == "sm_interp") {
-      const std::vector<int> entries(a.begin() + 1, a.end());
-      for (int e : entries)
-        if (vary_d[e] || vary_t[e])
-          fail("a lookup table cannot vary by point");
-      const std::string table = emit_array(entries, "table" + format_int(id[i]));
-      expr = o + "(" + table + ", " + code[a[0]] + ", " +
-             format_int(static_cast<long long>(entries.size())) + ")";
+    } else if (o == "sm_lookup" || o == "sm_interp" || o == "sm_find_interval") {
+      const bool is_ref = a.size() == 2 && (g.op[a[1]] == "table" || g.op[a[1]] == "ext_table");
+      std::string table;
+      std::string len_expr;
+      if (is_ref) {
+        table = code[a[1]] + "_";
+        len_expr = code[a[1]] + "_len_";
+      } else {
+        const std::vector<int> entries(a.begin() + 1, a.end());
+        for (int e : entries)
+          if (vary_d[e] || vary_t[e])
+            fail("a lookup table cannot vary by point");
+        table = emit_array(entries, "table" + format_int(id[i]));
+        len_expr = format_int(static_cast<long long>(entries.size()));
+      }
+      if (o == "sm_find_interval") {
+        const int flags = std::isnan(g.val[i]) ? 0 : static_cast<int>(g.val[i]);
+        expr = "sm_find_interval(" + table + ", " + code[a[0]] + ", " + len_expr + ", " +
+               format_int(flags) + ")";
+      } else {
+        expr = o + "(" + table + ", " + code[a[0]] + ", " + len_expr + ")";
+      }
     } else if (o == "dot") {
       const auto sides = detail::dot_args(a);
       const std::size_t m = sides.first.size();
@@ -510,7 +545,7 @@ inline Cpp to_cpp(const Trace& tr, int out, const std::vector<std::string>& form
       expr = o + "(" + code[a[0]] + ")";
     }
     ready[i] = 1;
-    if (o == "const" || o == "leaf" || o == "ext") {
+    if (o == "const" || o == "leaf" || o == "ext" || o == "table" || o == "ext_table") {
       code[i] = expr;
     } else {
       code[i] = "v" + format_int(id[i]);
@@ -539,7 +574,8 @@ inline Cpp to_cpp(const Trace& tr, int out, const std::vector<std::string>& form
       return vis;
     };
     auto is_op_node = [&](int u) {
-      return cut[u] == 0 && g.op[u] != "const" && g.op[u] != "leaf" && g.op[u] != "ext";
+      return cut[u] == 0 && g.op[u] != "const" && g.op[u] != "leaf" && g.op[u] != "ext" &&
+             g.op[u] != "table" && g.op[u] != "ext_table";
     };
     std::function<void(int, int)> emit_rec = [&](int i, int scope_root) {
       if (ready[i] || emitted_dot[i])

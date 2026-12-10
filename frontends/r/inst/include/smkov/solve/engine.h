@@ -48,6 +48,7 @@ inline void register_rows(const std::vector<RowFunction>& rows, gpu::IrRegistry&
       binding.data_col[row.data_names[i]] = static_cast<int>(i);
     }
     binding.par_off = row.par_offsets;
+    binding.par_len_map = row.par_lengths;
     binding.par_len = row.par_len;
     functions.register_fn(row.fn, std::move(binding), row.par);
   }

@@ -23,6 +23,31 @@ def export_torch_rate(
     List the feature names in the order used to train the network. The model
     must be in evaluation mode and end with one value per input row. Use
     `log_rate=True` to exponentiate a fitted log-rate in every consumer.
+    ``export_rate(model, file, inputs=...)`` calls this function.
+
+    Parameters
+    ----------
+    model
+        A nonempty ``torch.nn.Sequential`` in float64 and evaluation mode, with standard
+        layer forward methods and no hooks.
+    file
+        The ``.smrate`` path to write.
+    inputs
+        The feature names, in the order of the network's input columns.
+    log_rate
+        Exponentiate the network's output.
+
+    Returns
+    -------
+    pathlib.Path
+        The written file, readable with ``read_rate()`` in Python and ``sm_read_rate()``
+        in R.
+
+    Raises
+    ------
+    ValueError
+        For an unsupported layer, a network in training mode, hooks, or more than one
+        output.
     """
     import torch  # pyright: ignore[reportMissingImports]
     from torch import nn  # pyright: ignore[reportMissingImports]

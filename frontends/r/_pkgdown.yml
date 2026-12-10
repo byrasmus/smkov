@@ -94,6 +94,7 @@ reference:
   - title: Hardware, precompilation, and tooling
     contents:
       - sm_devices
+      - sm_kernels
       - sm_threads_available
       - sm_warm
       - sm_precompile

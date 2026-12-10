@@ -106,13 +106,41 @@
 sm_r <- function(fn) {
   check_user_function(fn, "`fn` in sm_r()")
   r_check_formals(fn)
-  tryCatch(r_spec(fn, split_exp = TRUE), sm_r_dag_limit = function(e) {
-    out <- r_auto_traced(fn)
-    if (is.null(out$spec)) {
-      r_fail(conditionMessage(e))
+  tryCatch(
+    r_spec(fn, split_exp = TRUE),
+    sm_r_dag_limit = function(e) {
+      out <- r_auto_traced(fn)
+      if (is.null(out$spec)) {
+        r_fail(conditionMessage(e))
+      }
+      out$spec
+    },
+    error = function(e) {
+      calls <- r_calls(body(fn))
+      has_traced_op <- any(calls %in% c("sm_lookup", "sm_interp", "findInterval", "approx", "cut", "poly")) ||
+        any(vapply(
+          calls,
+          function(nm) {
+            h <- get0(nm, envir = environment(fn), mode = "function")
+            is_approxfun_closure(h)
+          },
+          logical(1)
+        ))
+      if (has_traced_op) {
+        out <- r_auto_traced(fn)
+        if (!is.null(out$spec)) {
+          out$spec$terms <- lapply(out$spec$terms, function(term) {
+            lapply(term, function(leaf) {
+              leaf$auto <- FALSE
+              leaf
+            })
+          })
+          return(out$spec)
+        }
+      }
+      stop(e)
     }
-    out$spec
-  })
+  )
 }
 
 # The spec of `fn` split by inputs, every part with its translation;

@@ -168,15 +168,15 @@ test_that("the R fallback explains an expression the compiler did not try", {
     model <- build_model(report_ss(), transitions = list("alive -> dead" = f))
     solve_model(model, "alive", 2, 4)
   }
-  f <- function(d) 0.01 * stats::plogis(-d)
+  f <- function(d) 0.01 * stats::pgamma(d + 1, shape = 2, rate = 1)
   expect_message(
     out <- run(f),
-    "N02: Intensity 'alive -> dead'. Expression `0.01 * stats::plogis(-d)`",
+    "N02: Intensity 'alive -> dead'. Expression `0.01 * stats::pgamma(d + 1, shape = 2, rate = 1)`",
     fixed = TRUE
   )
   expect_message(run(f), NA)
   expect_identical(sm_report(out)$table$code, "N02")
-  rewritten <- run(function(d) 0.01 / (1 + exp(d)))
+  rewritten <- run(function(d) 0.01 * (1 - (2 + d) * exp(-(d + 1))))
   expect_identical(sm_report(rewritten)$table$tier, "A")
   expect_equal(out$probability, rewritten$probability, tolerance = 1e-12)
 })

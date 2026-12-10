@@ -14,6 +14,10 @@ description: Use the versioned smkov C ABI for semi-Markov projections from C or
 - To avoid per-cell FFI callbacks, decode a fitted scalar IR rate with
   `smkov_v1_ir_decode_rate()` and bind it with `smkov_v1_bind_ir()`. For a
   saved forest, use `smkov_v1_xgboost_read()` and `smkov_v1_bind_xgboost()`.
+  Keep `(profile, time, duration)` dependencies minimal so the engine tabulates
+  factors on the smallest grids. Verify prepared-handle reuse with `A -> B -> A`
+  inputs against fresh handles, checking element-wise max deviation per stream
+  and profile, and separate preparation from warm interleaved A/B timings.
   Check covariate names and their fitted time units before binding. The C ABI
   currently runs on CPU.
 

@@ -75,6 +75,98 @@ void expect_equal(const model::Result& actual, const model::Result& expected) {
   }
 }
 
+// A 3-axis shared field sin(0.2 * (age + t) * d + 0.1 * d^2) transformed by `scale` and `bias`.
+model::Function shared_field_fn(const std::vector<double>& age, double bias, double scale) {
+  ir::Graph graph;
+  const double none = ir::missing_value();
+  const int t = graph.add("leaf", {}, none, "t");
+  const int d = graph.add("leaf", {}, none, "d");
+  const int x = graph.add("leaf", {}, none, "age");
+  const int b_leaf = graph.add("leaf", {}, none, "bias");
+  const int s_leaf = graph.add("leaf", {}, none, "scale");
+  const int c02 = graph.add("const", {}, 0.2);
+  const int c01 = graph.add("const", {}, 0.1);
+  const int arg =
+      graph.add("+", {graph.add("*", {c02, graph.add("*", {graph.add("+", {x, t}), d})}),
+                      graph.add("*", {c01, graph.add("*", {d, d})})});
+  const int field = graph.add("sin", {arg});
+  const int out = graph.add("+", {b_leaf, graph.add("*", {s_leaf, field})});
+  return model::Function::from_ir(graph, out, {"age"}, {age.data()}, kPeople, {"bias", "scale"},
+                                  {{bias}, {scale}}, true, false);
+}
+
+model::Result solve_shared_state(const std::vector<double>& age, const model::Execution& execution,
+                                 bool acyclic) {
+  const model::Transition onset{"healthy", "disabled"};
+  const model::Transition recovery{"disabled", "healthy"};
+  const model::Transition death{"disabled", "dead"};
+  std::vector<model::Transition> transitions =
+      acyclic ? std::vector<model::Transition>{onset, death}
+              : std::vector<model::Transition>{onset, recovery, death};
+  std::map<model::Transition, model::Function> rates = {{onset, rate(age, -4.5, 0.05)},
+                                                        {death, shared_field_fn(age, 0.04, 0.02)}};
+  if (!acyclic) {
+    rates.emplace(recovery, shared_field_fn(age, 0.18, 0.08));
+  }
+  const model::Model disability({"healthy", "disabled", "dead"}, transitions, rates);
+  model::Cashflows flows;
+  flows.components = {{"benefit",
+                       model::STATE_RATE,
+                       {{std::string("disabled"), shared_field_fn(age, 120.0, 40.0), {}, ""}}},
+                      {"death_lump",
+                       model::TRANSITION_LUMP,
+                       {{death, shared_field_fn(age, 500.0, 100.0), {}, ""}}}};
+  model::SolveRequest request;
+  request.initial = {{"healthy"}};
+  request.grid.horizon = 4;
+  request.grid.steps_per_unit = 12;
+  request.grid.record_every = 12;
+  request.individuals = kPeople;
+  request.outputs = {model::ProbabilityOutput{"occupancy"}, model::present_value("pv", 0.02)};
+  return model::solve(disability, request, flows, execution);
+}
+
+void check_gpu_row_group_codegen(const std::vector<double>& age) {
+  // Build a Solver directly with shared-field exits and payment in state 1 and verify that
+  // generate_opencl_kernel emits a multi-output `sm_ir_grp_0` helper for 1D, 2D and Cohort.
+  const model::Transition onset{"healthy", "disabled"};
+  const model::Transition death{"disabled", "dead"};
+  const model::Model disability(
+      {"healthy", "disabled", "dead"}, {onset, death},
+      {{onset, rate(age, -4.5, 0.05)}, {death, shared_field_fn(age, 0.04, 0.02)}});
+  model::Cashflows flows;
+  flows.components = {{"benefit",
+                       model::STATE_RATE,
+                       {{std::string("disabled"), shared_field_fn(age, 120.0, 40.0), {}, ""}}}};
+  model::SolveRequest request;
+  request.initial = {{"healthy"}};
+  request.grid.horizon = 3;
+  request.grid.steps_per_unit = 8;
+  request.grid.record_every = 8;
+  request.individuals = kPeople;
+  request.outputs = {model::ProbabilityOutput{"occupancy"}, model::present_value("pv", 0.02)};
+  model::Execution inspect;
+  bool checked = false;
+  inspect.device = [&](smkov::Solver& solver, const std::vector<model::RowFunction>& rows,
+                       const model::RunOnCpu& run_cpu) {
+    gpu::IrRegistry functions;
+    model::detail::register_rows(rows, functions);
+    for (const gpu::LaunchMode mode :
+         {gpu::LaunchMode::Gpu1D, gpu::LaunchMode::Gpu2DCoop, gpu::LaunchMode::GpuCohort}) {
+      const gpu::GeneratedKernel gk =
+          gpu::generate_opencl_kernel(solver, mode, gpu::Precision::Float64, &functions);
+      check(gk.source.find("static void sm_ir_grp_0(") != std::string::npos,
+            "GPU kernel did not emit a merged multi-output IR row group");
+      check(gk.source.find("sm_ir_grp_0(") != std::string::npos,
+            "GPU kernel did not call the merged multi-output IR row group");
+    }
+    checked = true;
+    run_cpu(1);
+  };
+  (void)model::solve(disability, request, flows, inspect);
+  check(checked, "GPU row-group codegen check did not execute");
+}
+
 }  // namespace
 
 int main() {
@@ -83,6 +175,7 @@ int main() {
     for (int person = 0; person < kPeople; ++person) {
       age.push_back(30.0 + person);
     }
+    check_gpu_row_group_codegen(age);
     const model::Result expected = solve(age, -7.0, {});
 
     gpu::SolveReport report;
@@ -105,6 +198,34 @@ int main() {
       expect_equal(solve(age, level, device), solve(age, level, {}));
       check(report.executed_mode != gpu::LaunchMode::Cpu && !report.fell_back_to_cpu,
             "the solve ran on the GPU");
+    }
+    // Shared 3-axis row groups on GPU: cyclic (1D + 2D) and acyclic (Cohort + 1D + 2D).
+    const model::Result cpu_cyclic = solve_shared_state(age, {}, false);
+    const model::Result cpu_acyclic = solve_shared_state(age, {}, true);
+    for (const bool use_2d : {false, true}) {
+      gpu::SolveOptions grp_opt;
+      grp_opt.preference = gpu::DevicePreference::Gpu;
+      grp_opt.force_1d = !use_2d;
+      grp_opt.force_2d = use_2d;
+      grp_opt.allow_cpu_fallback = false;
+      model::Execution grp_exec;
+      gpu::use_device(grp_exec, grp_opt, report);
+      expect_equal(solve_shared_state(age, grp_exec, false), cpu_cyclic);
+      check(
+          report.executed_mode == (use_2d ? gpu::LaunchMode::Gpu2DCoop : gpu::LaunchMode::Gpu1D) &&
+              !report.fell_back_to_cpu,
+          "cyclic shared-row solve ran on GPU");
+    }
+    {
+      gpu::SolveOptions cohort_opt;
+      cohort_opt.preference = gpu::DevicePreference::Gpu;
+      cohort_opt.force_cohort = true;
+      cohort_opt.allow_cpu_fallback = false;
+      model::Execution cohort_exec;
+      gpu::use_device(cohort_exec, cohort_opt, report);
+      expect_equal(solve_shared_state(age, cohort_exec, true), cpu_acyclic);
+      check(report.executed_mode == gpu::LaunchMode::GpuCohort && !report.fell_back_to_cpu,
+            "acyclic shared-row solve ran on GPU cohort kernel");
     }
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());

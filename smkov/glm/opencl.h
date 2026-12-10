@@ -363,13 +363,14 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
   const double* y_act = active.response;
   const double* pw_act = active.weights;
   const double* off_act = active.offset;
+  const bool intercept_penalised = glm::detail::is_intercept_penalised(dm_act, opt);
   glm::detail::CentredDesignData centred;
-  const bool centred_active = glm::detail::maybe_centre_dense_columns(
-      dm_act, pw_act, glm::detail::is_intercept_penalised(dm_act, opt), centred);
-  const glm::DesignMatrix& dm_solve = centred_active ? centred.design : dm_act;
+  bool centred_active =
+      glm::detail::maybe_centre_dense_columns(dm_act, pw_act, intercept_penalised, centred, false);
+  const glm::DesignMatrix* dm_solve_ptr = centred_active ? &centred.design : &dm_act;
 
-  const int p = dm_solve.n_cols;
-  const std::size_t n_act = dm_solve.n_rows;
+  const int p = dm_solve_ptr->n_cols;
+  const std::size_t n_act = dm_solve_ptr->n_rows;
 
   // Determine VRAM-safe chunk size (at most 40% of VRAM and max_mem_alloc_bytes).
   const std::size_t bytes_per_row = static_cast<std::size_t>(p + 6) * sizeof(double);
@@ -387,20 +388,20 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
 
   // Fast path: when dm_solve is a single contiguous column-major dense matrix
   // (e.g. sm_glm.fit() without centring), upload columns directly without host copy.
-  const bool direct_dense_cm = [&]() {
-    if (!resident || dm_solve.blocks.size() != 1 ||
-        dm_solve.blocks[0].kind != glm::BlockKind::kDense || dm_solve.blocks[0].n_cols != p ||
-        p <= 0) {
+  const auto check_direct_dense_cm = [&](const glm::DesignMatrix& dm_cur) {
+    if (!resident || dm_cur.blocks.size() != 1 || dm_cur.blocks[0].kind != glm::BlockKind::kDense ||
+        dm_cur.blocks[0].n_cols != p || p <= 0) {
       return false;
     }
-    const auto& cols = dm_solve.blocks[0].num_cols;
+    const auto& cols = dm_cur.blocks[0].num_cols;
     for (int j = 1; j < p; ++j) {
       if (cols[static_cast<std::size_t>(j)] != cols[0] + static_cast<std::size_t>(j) * n_act) {
         return false;
       }
     }
     return true;
-  }();
+  };
+  bool direct_dense_cm = check_direct_dense_cm(*dm_solve_ptr);
 
   std::vector<double> h_x_stage;
   if (!direct_dense_cm) {
@@ -473,16 +474,16 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
   std::vector<double> init_eta;
   bool use_init_eta_first = false;
   glm::detail::init_beta_and_eta(
-      dm_solve, y_act, pw_act, spec, opt, rows.compressed, centred.has_shifts,
+      *dm_solve_ptr, y_act, pw_act, spec, opt, rows.compressed, centred.has_shifts,
       centred.has_shifts ? &centred.col_shifts : nullptr,
       centred.has_scales ? &centred.col_scales : nullptr, init_beta, init_eta, use_init_eta_first);
 
   auto upload_chunk = [&](std::size_t row_beg, std::size_t cnt) -> bool {
     const double* x_src = nullptr;
     if (direct_dense_cm) {
-      x_src = dm_solve.blocks[0].num_cols[0];
+      x_src = dm_solve_ptr->blocks[0].num_cols[0];
     } else {
-      pack_chunk_col_major(dm_solve, row_beg, cnt, h_x_stage.data(), opt.threads);
+      pack_chunk_col_major(*dm_solve_ptr, row_beg, cnt, h_x_stage.data(), opt.threads);
       x_src = h_x_stage.data();
     }
     const auto write = [&](const cl::ScopedBuffer& buffer, const double* source, std::size_t size) {
@@ -660,12 +661,48 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
 
   glm::detail::IrlsDriverState state;
   if (!glm::detail::run_irls_driver(
-          dm_solve, y_act, pw_act, off_act, spec, opt, rows.compression_deviance, rows.weight_sum,
-          centred.has_shifts, centred.has_shifts ? &centred.col_shifts : nullptr,
+          *dm_solve_ptr, y_act, pw_act, off_act, spec, opt, rows.compression_deviance,
+          rows.weight_sum, centred.has_shifts, centred.has_shifts ? &centred.col_shifts : nullptr,
           centred.has_scales ? &centred.col_scales : nullptr, init_beta,
           init_eta.empty() ? nullptr : init_eta.data(), use_init_eta_first, checked_irls_pass,
-          checked_dev_pass, state)) {
+          checked_dev_pass, state, /*allow_full_scale_retry=*/true)) {
     return false;
+  }
+
+  if (state.needs_full_scale_retry) {
+    glm::detail::CentredDesignData centred_full;
+    const bool active_full = glm::detail::maybe_centre_dense_columns(
+        dm_act, pw_act, intercept_penalised, centred_full, true);
+    bool used_retry = false;
+    if (centred_full.has_scales) {
+      centred = std::move(centred_full);
+      centred_active = active_full;
+      dm_solve_ptr = centred_active ? &centred.design : &dm_act;
+      direct_dense_cm = check_direct_dense_cm(*dm_solve_ptr);
+      if (!direct_dense_cm && h_x_stage.empty()) {
+        h_x_stage.resize(buf_n * static_cast<std::size_t>(p));
+      }
+      glm::detail::init_beta_and_eta(*dm_solve_ptr, y_act, pw_act, spec, opt, rows.compressed,
+                                     centred.has_shifts,
+                                     centred.has_shifts ? &centred.col_shifts : nullptr,
+                                     centred.has_scales ? &centred.col_scales : nullptr, init_beta,
+                                     init_eta, use_init_eta_first);
+      if (resident && !upload_chunk(0, n_act)) {
+        fail_reason = "OpenCL H2D upload failed";
+        return false;
+      }
+      used_retry = true;
+    }
+    state = glm::detail::IrlsDriverState{};
+    if (!glm::detail::run_irls_driver(
+            *dm_solve_ptr, y_act, pw_act, off_act, spec, opt, rows.compression_deviance,
+            rows.weight_sum, centred.has_shifts, centred.has_shifts ? &centred.col_shifts : nullptr,
+            centred.has_scales ? &centred.col_scales : nullptr, init_beta,
+            init_eta.empty() ? nullptr : init_eta.data(), use_init_eta_first, checked_irls_pass,
+            checked_dev_pass, state, /*allow_full_scale_retry=*/false)) {
+      return false;
+    }
+    state.used_full_scale_retry = used_retry;
   }
 
   res_out = glm::detail::finish_fit(std::move(state), rows, spec, opt);

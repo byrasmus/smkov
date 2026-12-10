@@ -123,14 +123,15 @@ trace_approx_xy <- function(x, y, ties) {
     if (!is.numeric(f) || length(f) != 1L || !is.finite(f) || f < 0 || f > 1) {
       stop("approx() `f` must be a scalar in [0, 1]", call. = FALSE)
     }
+    g <- .sm_env$trace_graph
     if (is_sym(x) || is_sym(y)) {
       if (is.null(y)) {
         stop("approx() with symbolic knots requires both `x` and `y`", call. = FALSE)
       }
       xs <- x
       ys <- y
-      m <- length(sym_ids(xs))
-      if (m < 2L || length(sym_ids(ys)) != m) {
+      m <- length(xs)
+      if (m < 2L || length(ys) != m) {
         stop("approx() `x` and `y` must have equal length >= 2", call. = FALSE)
       }
     } else {
@@ -139,6 +140,27 @@ trace_approx_xy <- function(x, y, ties) {
       ys <- xy$y
       m <- length(xs)
     }
+    # Use O(1) table lookup for endpoints so table-backed knots stay dynamic-length safe
+    # and never emit fixed leaf indices `p[1]`/`p[m]`.
+    tbl_first <- function(v) {
+      if (is_table_sym(v)) {
+        tnode <- sym_table_node(v)
+        sym(ir_node(g, "sm_lookup", c(ir_node(g, "const", val = 0), tnode)))
+      } else {
+        v[1L]
+      }
+    }
+    tbl_last <- function(v) {
+      if (is_table_sym(v)) {
+        tnode <- sym_table_node(v)
+        last_i <- ir_node(g, "-", c(ir_node(g, "sm_table_len", tnode), ir_node(g, "const", val = 1)))
+        sym(ir_node(g, "sm_lookup", c(last_i, tnode)))
+      } else {
+        v[length(v)]
+      }
+    }
+    xs_first <- tbl_first(xs)
+    xs_last <- tbl_last(xs)
     r_left <- rule[1L]
     r_right <- if (length(rule) == 2L) {
       rule[2L]
@@ -148,14 +170,14 @@ trace_approx_xy <- function(x, y, ties) {
     yl <- if (!missing(yleft)) {
       yleft
     } else if (r_left == 2) {
-      ys[1L]
+      tbl_first(ys)
     } else {
       NA_real_
     }
     yr <- if (!missing(yright)) {
       yright
     } else if (r_right == 2) {
-      ys[m]
+      tbl_last(ys)
     } else {
       NA_real_
     }
@@ -174,9 +196,9 @@ trace_approx_xy <- function(x, y, ties) {
       )
     }
     out <- trace_masks$ifelse(
-      xout < xs[1L],
+      xout < xs_first,
       yl,
-      trace_masks$ifelse(xout > xs[m], yr, inner)
+      trace_masks$ifelse(xout > xs_last, yr, inner)
     )
     list(x = xout, y = out)
   },

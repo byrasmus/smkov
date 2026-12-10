@@ -11,8 +11,7 @@
 
 #include <smkov/cpu/solver.h>
 #include <smkov/ir/emit_opencl.h>
-#include <smkov/ir/lowering.h>
-#include <smkov/ir/opt.h>
+#include <smkov/ir/row_graph.h>
 #include <smkov/jit/jit.h>
 #include <smkov/module/ir_cache.h>
 #include <smkov/solve/native_block.h>
@@ -21,9 +20,7 @@
 #include <cstddef>
 #include <cstring>
 #include <deque>
-#include <map>
 #include <memory>
-#include <numeric>
 #include <string>
 #include <vector>
 
@@ -37,126 +34,6 @@ struct RowGroupStore {
 };
 
 namespace detail {
-
-// One graph of the rows on one grid: every row's graph imported with its leaves renamed, so that
-// equal data columns and equal parameter values are one leaf and equal subexpressions one node.
-class RowGraph {
- public:
-  explicit RowGraph(int individuals) : individuals_(individuals) {}
-
-  // The node of `row`'s value in this graph, or -1 when its graph has a leaf that is neither
-  // time, duration, a data column of `row` nor a parameter in `row`'s parameter block.
-  int add(const FactorSpec& row, const gpu::GpuIrBinding& ir) {
-    const ir::Graph& from = ir.graph;
-    const std::vector<int> nodes = ir::reachable(from, {ir.out});
-    // The highest element of each indexed leaf this row reads.
-    std::map<std::string, int> highest;
-    for (const int id : nodes) {
-      if (from.op[id] == "ext") {
-        return -1;
-      }
-      if (from.op[id] == "leaf") {
-        int& top = highest[ir::leaf_base(from.name[id])];
-        top = std::max(top, ir::leaf_index(from.name[id]));
-      }
-    }
-    std::map<int, int> to;
-    for (const int id : nodes) {
-      if (from.op[id] != "leaf") {
-        std::vector<int> args;
-        for (const int arg : from.args[id]) {
-          args.push_back(to.at(arg));
-        }
-        to[id] = graph_.add(from.op[id], args, from.val[id],
-                            from.named[id] ? from.name[id].c_str() : nullptr);
-        continue;
-      }
-      const std::string renamed = rename(row, ir, highest, from.name[id]);
-      if (renamed.empty()) {
-        return -1;
-      }
-      to[id] = graph_.add("leaf", {}, from.val[id], renamed.c_str());
-    }
-    return to.at(ir.out);
-  }
-
-  const ir::Graph& graph() const {
-    return graph_;
-  }
-  const std::vector<std::vector<double>>& columns() const {
-    return columns_;
-  }
-  const std::vector<std::vector<double>>& params() const {
-    return params_;
-  }
-  std::vector<std::string> data_names() const {
-    return names("x", columns_.size());
-  }
-  std::vector<std::string> param_names() const {
-    return names("p", params_.size());
-  }
-
- private:
-  // The leaf's name in the merged graph: "t" and "d" stay, a data column becomes "x<i>" and a
-  // parameter "p<i>" with its index, where i numbers distinct values.
-  std::string rename(const FactorSpec& row, const gpu::GpuIrBinding& ir,
-                     const std::map<std::string, int>& highest, const std::string& name) {
-    if (name == "t" || name == "d") {
-      return name;
-    }
-    const auto column = ir.data_col.find(name);
-    if (column != ir.data_col.end()) {
-      const auto nx = static_cast<std::size_t>(row.nx);
-      const auto j = static_cast<std::size_t>(column->second);
-      if (j >= nx || row.x_len < static_cast<std::size_t>(individuals_) * nx) {
-        return {};
-      }
-      std::vector<double> values(static_cast<std::size_t>(individuals_));
-      for (std::size_t b = 0; b < values.size(); ++b) {
-        values[b] = row.x[b * nx + j];
-      }
-      return "x" + std::to_string(find_or_add(columns_, std::move(values)));
-    }
-    const std::string base = ir::leaf_base(name);
-    const auto param = ir.par_off.find(base);
-    if (param == ir.par_off.end()) {
-      return {};
-    }
-    // The parameter's elements up to the highest one this row reads.
-    const int length = std::max(1, highest.at(base));
-    const auto first = static_cast<std::size_t>(param->second);
-    if (param->second < 0 || first + static_cast<std::size_t>(length) > row.par_len) {
-      return {};
-    }
-    std::vector<double> values(row.par + first, row.par + first + length);
-    return "p" + std::to_string(find_or_add(params_, std::move(values))) + name.substr(base.size());
-  }
-
-  static std::size_t find_or_add(std::vector<std::vector<double>>& known,
-                                 std::vector<double> values) {
-    for (std::size_t i = 0; i < known.size(); ++i) {
-      if (known[i].size() == values.size() &&
-          std::memcmp(known[i].data(), values.data(), values.size() * sizeof(double)) == 0) {
-        return i;
-      }
-    }
-    known.push_back(std::move(values));
-    return known.size() - 1;
-  }
-
-  static std::vector<std::string> names(const char* prefix, std::size_t count) {
-    std::vector<std::string> out;
-    for (std::size_t i = 0; i < count; ++i) {
-      out.push_back(prefix + std::to_string(i));
-    }
-    return out;
-  }
-
-  int individuals_;
-  ir::Graph graph_;
-  std::vector<std::vector<double>> columns_;
-  std::vector<std::vector<double>> params_;
-};
 
 inline bool same_values(const ArraySpec& a, const ArraySpec& b) {
   return a.len == b.len && a.sb == b.sb && a.sn == b.sn && a.sk == b.sk &&
@@ -198,116 +75,71 @@ inline std::vector<FactorSpec*> compiled_rows(ModelSpec& spec) {
 
 inline std::shared_ptr<smkov::jit::CompiledMultiIr> compile_rows(
     const ir::Graph& graph, const std::vector<int>& outs, const std::vector<std::string>& data,
-    const std::vector<std::string>& params) {
-  const std::string key = ir_compile_cache_key(graph, outs, data, params, true);
+    const std::vector<std::string>& params, bool allow_jit) {
+  const std::string key = ir_compile_cache_key(graph, outs, data, params, allow_jit);
   return global_ir_multi_jit_cache().get_or_compile(
-      key, [&] { return smkov::jit::compile_multi(graph, outs, data, params, true); });
+      key, [&] { return smkov::jit::compile_multi(graph, outs, data, params, allow_jit); });
 }
 
 // Groups the rows of one grid that share a costly node; adds them to spec.groups.
 inline void group_grid(ModelSpec& spec, const std::vector<FactorSpec*>& rows,
                        const std::vector<gpu::GpuIrBinding>& irs, RowGroupStore& store) {
-  RowGraph merged(spec.B);
-  std::vector<FactorSpec*> members;
-  std::vector<int> roots;
-  for (std::size_t r = 0; r < rows.size(); ++r) {
-    const int root = merged.add(*rows[r], irs[r]);
-    if (root >= 0) {
-      members.push_back(rows[r]);
-      roots.push_back(root);
-    }
+  std::vector<ir::RowInput> inputs;
+  inputs.reserve(rows.size());
+  for (const FactorSpec* row : rows) {
+    inputs.push_back({row->x, row->x_len, row->nx, row->par, row->par_len});
   }
-  if (members.size() < 2u) {
+  const ir::SharedRowGroups shared = ir::group_shared_rows(spec.B, inputs, irs);
+  if (shared.groups.empty()) {
     return;
   }
-  const ir::OptimizedGraph optimized = ir::optimize(merged.graph(), roots);
-  const ir::Graph& graph = optimized.g;
-  std::map<std::string, ir::Axes> leaf_axes{{"t", {"n"}}, {"d", {"k"}}};
-  for (const auto& name : merged.data_names()) {
-    leaf_axes.emplace(name, ir::Axes{"b"});
+  std::vector<const double*> values;
+  std::vector<std::size_t> lengths;
+  values.reserve(shared.params.size());
+  lengths.reserve(shared.params.size());
+  for (const auto& param : shared.params) {
+    values.push_back(param.data());
+    lengths.push_back(param.size());
   }
-  const std::vector<ir::Axes> axes = ir::axes(graph, leaf_axes);
-  // Rows that share a node of all three axes, other than a leaf, belong to one group: a node of
-  // fewer axes is cheap next to the row, and the row cache already shares equal rows.
-  std::vector<int> owner(static_cast<std::size_t>(graph.size()), -1);
-  std::vector<std::size_t> parent(members.size());
-  std::iota(parent.begin(), parent.end(), 0u);
-  const auto find = [&](std::size_t i) {
-    while (parent[i] != i) {
-      i = parent[i] = parent[parent[i]];
-    }
-    return i;
-  };
-  for (std::size_t r = 0; r < members.size(); ++r) {
-    for (const int id : ir::reachable(graph, {optimized.outs[r]})) {
-      if (graph.op[id] == "leaf" || graph.op[id] == "const" || axes[id].size() != 3u) {
-        continue;
-      }
-      int& seen = owner[static_cast<std::size_t>(id)];
-      if (seen < 0) {
-        seen = static_cast<int>(r);
-      } else {
-        parent[find(r)] = find(static_cast<std::size_t>(seen));
+  const std::size_t nx = shared.columns.size();
+  const auto individuals = static_cast<std::size_t>(spec.B);
+  for (const auto& grp : shared.groups) {
+    // Respect the members' compilation mode: if any row fell back to the portable bytecode
+    // interpreter (e.g. allow_jit = false or no JIT on this platform), keep the group in bytecode.
+    bool allow_jit = true;
+    for (const std::size_t r : grp.members) {
+      if (rows[r]->fn == &smkov::jit::ir_row_eval) {
+        allow_jit = false;
+        break;
       }
     }
-  }
-  std::map<std::size_t, std::vector<std::size_t>> components;
-  for (std::size_t r = 0; r < members.size(); ++r) {
-    components[find(r)].push_back(r);
-  }
-  const auto data = merged.data_names();
-  const auto params = merged.param_names();
-  for (const auto& component : components) {
-    const auto& in_group = component.second;
-    if (in_group.size() < 2u) {
+    const auto module =
+        compile_rows(shared.graph, grp.outs, shared.data_names, shared.param_names, allow_jit);
+    if (!module || !module->ok() || module->multi_row_fn() == nullptr) {
       continue;
     }
-    std::vector<int> outs;
-    std::vector<int> output_of;
-    for (const std::size_t r : in_group) {
-      const int out = optimized.outs[r];
-      auto at = std::find(outs.begin(), outs.end(), out);
-      if (at == outs.end()) {
-        outs.push_back(out);
-        at = outs.end() - 1;
-      }
-      output_of.push_back(static_cast<int>(at - outs.begin()));
-    }
-    const auto module = compile_rows(graph, outs, data, params);
-    // The portable evaluator has no entry for several outputs: such rows stay apart.
-    if (!module || !module->ok() || !module->is_jit()) {
-      continue;
-    }
-    std::vector<const double*> values;
-    std::vector<std::size_t> lengths;
-    for (const auto& param : merged.params()) {
-      values.push_back(param.data());
-      lengths.push_back(param.size());
-    }
-    const auto& par = store.blocks.emplace_back(
-        pack_compiled_ir_params(true, values.data(), lengths.data(), values.size(), {}));
-    const std::size_t nx = merged.columns().size();
-    const auto individuals = static_cast<std::size_t>(spec.B);
+    const auto& par = store.blocks.emplace_back(pack_compiled_ir_params(
+        module->is_jit(), values.data(), lengths.data(), values.size(), module->bytecode()));
     auto& x = store.blocks.emplace_back(std::max<std::size_t>(1u, nx * individuals));
     for (std::size_t j = 0; j < nx; ++j) {
       for (std::size_t b = 0; b < individuals; ++b) {
-        x[b * nx + j] = merged.columns()[j][b];
+        x[b * nx + j] = shared.columns[j][b];
       }
     }
     store.modules.push_back(module);
     RowGroupSpec group;
     group.fn = module->multi_row_fn();
-    group.t = members[in_group[0]]->t;
-    group.d = members[in_group[0]]->d;
+    group.t = rows[grp.members[0]]->t;
+    group.d = rows[grp.members[0]]->d;
     group.x = x.data();
     group.x_len = x.size();
     group.nx = static_cast<long>(nx);
     group.par = par.data();
     group.par_len = par.size();
-    group.outputs = static_cast<int>(outs.size());
-    for (std::size_t i = 0; i < in_group.size(); ++i) {
-      members[in_group[i]]->group = static_cast<int>(spec.groups.size());
-      members[in_group[i]]->output = output_of[i];
+    group.outputs = static_cast<int>(grp.outs.size());
+    for (std::size_t i = 0; i < grp.members.size(); ++i) {
+      rows[grp.members[i]]->group = static_cast<int>(spec.groups.size());
+      rows[grp.members[i]]->output = grp.output_of[i];
     }
     spec.groups.push_back(group);
   }
