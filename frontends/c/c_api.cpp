@@ -288,12 +288,12 @@ static int32_t run_request(const smkov_v1_model* model, const smkov_v1_request* 
     std::vector<model::ExecutionReport> reports;
     if (options) {
       gpu::use_device(execution, device_options(*options), gpu_report);
-      execution.sync_report = [&, sync = std::move(execution.sync_report)](
-                                  model::ExecutionReport& out_rep) {
-        if (sync)
-          sync(out_rep);
-        reports.push_back(out_rep);
-      };
+      execution.sync_report =
+          [&, sync = std::move(execution.sync_report)](model::ExecutionReport& out_rep) {
+            if (sync)
+              sync(out_rep);
+            reports.push_back(out_rep);
+          };
     }
     auto solved = model::solve(model->value, inputs, cashflow_request(*request), execution);
     if (reports.empty()) {

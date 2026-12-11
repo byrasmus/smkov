@@ -515,8 +515,8 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
         continue;
       if (!inline_raw)
         out << ind << "sm_real raw_" << i << " = SM_C(0.0);\n";
-      out << ind << "sm_real surv_in_" << i << " = SM_C(0.0), next0_" << i
-          << " = SM_C(0.0), next1_" << i << " = SM_C(0.0);\n";
+      out << ind << "sm_real surv_in_" << i << " = SM_C(0.0), next0_" << i << " = SM_C(0.0), next1_"
+          << i << " = SM_C(0.0);\n";
     }
     for (int e = 0; e < E; ++e) {
       if (edge_has_lump[static_cast<std::size_t>(e)])
@@ -1060,8 +1060,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
       }
       out << indent << "sm_survival_one(tot, &em, &tf);\n";
       for (int exit : sd.exits)
-        out << indent << (coop ? "p_ex_" : "ex_") << exit << " += d * (dh_" << exit
-            << " * tf);\n";
+        out << indent << (coop ? "p_ex_" : "ex_") << exit << " += d * (dh_" << exit << " * tf);\n";
       if (!tail && coop) {
         out << indent << "if (k == 0) { tot0_" << state << " = tot;";
         for (int exit : sd.exits)
@@ -1194,7 +1193,8 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
         if (Wt == 1) {
           body_os << "          D_SO(" << sl << ", 0) = sur;\n";
         } else if (s.has_tail) {
-          body_os << "          if (k == SM_WT - 2) D_SO(" << sl << ", SM_WT - 1) = tail_sur + sur;\n"
+          body_os << "          if (k == SM_WT - 2) D_SO(" << sl
+                  << ", SM_WT - 1) = tail_sur + sur;\n"
                   << "          else D_SO(" << sl << ", k + 1) = sur;\n";
         } else {
           body_os << "          if (k == SM_WT - 1) s_last = sur;\n"
@@ -1252,7 +1252,8 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
           if (Wt == 1) {
             body_os << "          D_SO(" << sl << ", 0) = sur;\n";
           } else if (s.has_tail) {
-            body_os << "          if (k == SM_WT - 2) D_SO(" << sl << ", SM_WT - 1) = tail_sur + sur;\n"
+            body_os << "          if (k == SM_WT - 2) D_SO(" << sl
+                    << ", SM_WT - 1) = tail_sur + sur;\n"
                     << "          else D_SO(" << sl << ", k + 1) = sur;\n";
           } else {
             body_os << "          if (k == SM_WT - 1) s_last = sur;\n"

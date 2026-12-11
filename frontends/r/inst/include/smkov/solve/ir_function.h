@@ -171,9 +171,9 @@ class IrFunction {
     return share_graph(std::move(terms), std::move(graph));
   }
 
-  std::shared_ptr<StageVariant> compile_stage_variant(
-      const ir::Graph& graph, int out, const std::vector<int>& cut_ids,
-      const std::vector<ir::Axes>& ax) const {
+  std::shared_ptr<StageVariant> compile_stage_variant(const ir::Graph& graph, int out,
+                                                      const std::vector<int>& cut_ids,
+                                                      const std::vector<ir::Axes>& ax) const {
     if (cut_ids.empty()) {
       return nullptr;
     }

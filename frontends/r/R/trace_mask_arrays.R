@@ -133,8 +133,10 @@
     if (nv == 0L) {
       return(sym(rep(ir_node(g, "const", val = 0), length(xids)), sym_dim(x)))
     }
-    if (all(g$op[vids] %in% c("const", "ext", "leaf")) &&
-        !any(g$op[vids] == "leaf" & !grepl("[", g$name[vids], fixed = TRUE))) {
+    if (
+      all(g$op[vids] %in% c("const", "ext", "leaf")) &&
+        !any(g$op[vids] == "leaf" & !grepl("[", g$name[vids], fixed = TRUE))
+    ) {
       out <- vapply(
         xids,
         function(xi) ir_node(g, "sm_find_interval", c(xi, vids), val = flags),

@@ -1644,10 +1644,9 @@ struct kernel {
                     c.ptf[s] = transfer_factor(c.ptotal[s]);
                   return;
                 }
-                const int A_fill = kTrackSup
-                                       ? (kLeader ? (class_hi > 0 ? class_hi : 1)
-                                                  : (c.act_hi[s] > 0 ? c.act_hi[s] : 1))
-                                       : A_;
+                const int A_fill = kTrackSup ? (kLeader ? (class_hi > 0 ? class_hi : 1)
+                                                        : (c.act_hi[s] > 0 ? c.act_hi[s] : 1))
+                                             : A_;
                 const int A_eff =
                     self_empty ? 0 : (kTrackSup ? (c.act_hi[s] > 0 ? c.act_hi[s] : 1) : A_);
                 const bool fill_tail =
@@ -1809,8 +1808,8 @@ struct kernel {
                   next.save(k, survive_em(d, e));
                 }
                 if constexpr (kLeader) {
-                  // Populate remaining shared rows [A_eff, A_fill) for wider followers
-                  // without touching this leader's inactive density cells.
+              // Populate remaining shared rows [A_eff, A_fill) for wider followers
+              // without touching this leader's inactive density cells.
 #if SM_HAVE_SIMD
                   for (; k + kQuad <= A_fill; k += kQuad) {
                     quad v[NX];
@@ -2519,9 +2518,8 @@ struct kernel {
   }
 
   template <int L, bool G, class FTasks>
-  static constexpr int co_non_hoist_count =
-      co_non_hoist_count_impl<L, G, FTasks>(
-          std::make_integer_sequence<int, state_at<L>::exits::size>{});
+  static constexpr int co_non_hoist_count = co_non_hoist_count_impl<L, G, FTasks>(
+      std::make_integer_sequence<int, state_at<L>::exits::size>{});
 
   template <class... MS>
   static SM_INLINE std::array<density_destination, sizeof...(MS)> make_destinations(list<MS...>,
@@ -2799,7 +2797,8 @@ struct kernel {
                               if constexpr (TK::state == ms && TK::kind == TRANSITION_LUMP &&
                                             TK::exit == kExId) {
                                 constexpr int fi = decltype(fti)::value;
-                                constexpr int pi = index_of_type<typename TK::grid, PayExprs>::value;
+                                constexpr int pi =
+                                    index_of_type<typename TK::grid, PayExprs>::value;
                                 t_pack[fi] += ex * pay_v[pi];
                               }
                             });
@@ -4077,9 +4076,8 @@ struct kernel {
   }
 
   template <int L, class FTasks>
-  static constexpr bool row_lane_any_hoist =
-      row_lane_any_hoist_impl<L, FTasks>(
-          std::make_integer_sequence<int, state_at<L>::exits::size>{});
+  static constexpr bool row_lane_any_hoist = row_lane_any_hoist_impl<L, FTasks>(
+      std::make_integer_sequence<int, state_at<L>::exits::size>{});
 
   template <int L>
   static __attribute__((noinline)) void row_lane_co_step(row_lanes_ctx& g, int n, int A_,
@@ -4778,8 +4776,8 @@ struct kernel {
               if (nhi > 0) {
                 if (nhi >= g.Kr) {
                   if constexpr (kHasTail) {
-                    if (simd::any(row_pack::load(Dn + static_cast<std::size_t>(Wt - 1) * kRowLanes) !=
-                                  0.0))
+                    if (simd::any(row_pack::load(Dn + static_cast<std::size_t>(Wt - 1) *
+                                                          kRowLanes) != 0.0))
                       g.act_tail[s] = 1;
                   }
                 } else {

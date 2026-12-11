@@ -117,7 +117,9 @@ sm_r <- function(fn) {
     },
     error = function(e) {
       calls <- r_calls(body(fn))
-      has_traced_op <- any(calls %in% c("sm_lookup", "sm_interp", "findInterval", "approx", "cut", "poly")) ||
+      has_traced_op <- any(
+        calls %in% c("sm_lookup", "sm_interp", "findInterval", "approx", "cut", "poly")
+      ) ||
         any(vapply(
           calls,
           function(nm) {

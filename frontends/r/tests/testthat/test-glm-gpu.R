@@ -2,8 +2,11 @@ test_that("a strict GPU fit rejects negative-binomial theta estimation", {
   withr::local_options(smkov.gpu_fallback = FALSE)
   expect_error(
     sm_glm.fit(
-      cbind(1, c(-1, 0, 1)), c(2, 5, 8), family = sm_negbin(),
-      device = "gpu", threads = 1L
+      cbind(1, c(-1, 0, 1)),
+      c(2, 5, 8),
+      family = sm_negbin(),
+      device = "gpu",
+      threads = 1L
     ),
     "A GPU cannot estimate theta",
     fixed = TRUE
@@ -258,8 +261,13 @@ test_that("OpenCL GLM matches CPU on ill-centred predictors and non-canonical re
     n_e,
     exp(-0.4 + 0.12 * lv_s^2 + 0.03 * lv_s^9 + 0.3 * df_e$predictor + 0.1 * (df_e$grp == "B"))
   )
-  f_e <- y ~ I(large_value^2) + I(large_value^9) + predictor + grp +
-    I(large_value^9):grp + duplicate + sparse_ext
+  f_e <- y ~ I(large_value^2) +
+    I(large_value^9) +
+    predictor +
+    grp +
+    I(large_value^9):grp +
+    duplicate +
+    sparse_ext
 
   ref_e <- stats::glm(f_e, family = stats::poisson(), data = df_e)
   cpu_e <- sm_glm(f_e, family = stats::poisson(), data = df_e, device = "cpu", threads = 2L)
@@ -269,7 +277,10 @@ test_that("OpenCL GLM matches CPU on ill-centred predictors and non-canonical re
   expect_identical(gpu_e$rank, ref_e$rank)
   expect_identical(is.na(coef(gpu_e)), is.na(coef(ref_e)))
   ok_e <- !is.na(coef(ref_e))
-  expect_lt(max(abs(coef(gpu_e)[ok_e] - coef(ref_e)[ok_e]) / pmax(abs(coef(ref_e)[ok_e]), 1e-130)), 1e-7)
+  expect_lt(
+    max(abs(coef(gpu_e)[ok_e] - coef(ref_e)[ok_e]) / pmax(abs(coef(ref_e)[ok_e]), 1e-130)),
+    1e-7
+  )
   expect_equal(gpu_e$deviance, cpu_e$deviance, tolerance = 1e-9)
   expect_equal(gpu_e$deviance, ref_e$deviance, tolerance = 1e-9)
 })

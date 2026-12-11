@@ -253,10 +253,7 @@ test_that("sm_glm matches stats::glm on extreme scales, fractional Poisson, and 
   # 3. Raw cubic polynomial + factor interactions + empty + duplicate matches stats::glm
   #    on exact NA aliasing, deviance, fitted values, and standard errors across seeds.
   polish_formula <- response ~
-    (I(age) + I(age^2) + I(age^3)) * (group + segment) +
-    group:segment +
-    empty +
-    duplicate
+    (I(age) + I(age^2) + I(age^3)) * (group + segment) + group:segment + empty + duplicate
 
   for (sd in c(20261207L, 4L, 5L, 6L)) {
     set.seed(sd)
@@ -307,7 +304,7 @@ test_that("sm_glm matches stats::glm on extreme scales, fractional Poisson, and 
   }
 })
 
-test_that("sm_glm matches stats::glm element-by-element on extreme ^9 polynomial, interactions, near-collinearity, and sparse extremes", {
+test_that("sm_glm matches stats::glm on ^9 polynomials, interactions and near-collinearity", {
   set.seed(20261209L)
   n <- 1200L
   df_ext9 <- data.frame(
@@ -330,12 +327,27 @@ test_that("sm_glm matches stats::glm element-by-element on extreme ^9 polynomial
     0.05 * lv_s^2 * df_ext9$predictor * (as.integer(df_ext9$segment) - 1)
   df_ext9$response <- stats::rpois(n, lambda = exp(eta_true))
 
-  ext9_formula <- response ~
-    I(large_value) + I(large_value^2) + I(large_value^3) + I(large_value^6) + I(large_value^9) +
-    predictor + tiny_pred + group + segment +
-    I(large_value^9):group + I(large_value^3):predictor + group:segment +
-    I(large_value^2):predictor:segment +
-    empty + duplicate + near_col
+  ext9_formula <- stats::reformulate(
+    c(
+      "I(large_value)",
+      "I(large_value^2)",
+      "I(large_value^3)",
+      "I(large_value^6)",
+      "I(large_value^9)",
+      "predictor",
+      "tiny_pred",
+      "group",
+      "segment",
+      "I(large_value^9):group",
+      "I(large_value^3):predictor",
+      "group:segment",
+      "I(large_value^2):predictor:segment",
+      "empty",
+      "duplicate",
+      "near_col"
+    ),
+    response = "response"
+  )
 
   ref <- stats::glm(
     ext9_formula,

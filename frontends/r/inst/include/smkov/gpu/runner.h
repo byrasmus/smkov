@@ -79,12 +79,11 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
   cl::cl_handle b_meta = nullptr;
   cl::cl_handle b_init = nullptr;
   cl::cl_int st = cl::kSuccess;
-  const bool tables_ok =
-      (is_f32 && !gk.packed.tables_f32.empty())
-          ? upload_static_f32(*rt, "tables", gk.packed.tables_f32.data(),
-                              gk.packed.tables_f32.size(), b_tables, err)
-          : upload_static_reals(*rt, "tables", gk.packed.tables.data(), gk.packed.tables.size(),
-                                is_f32, b_tables, err);
+  const bool tables_ok = (is_f32 && !gk.packed.tables_f32.empty())
+                             ? upload_static_f32(*rt, "tables", gk.packed.tables_f32.data(),
+                                                 gk.packed.tables_f32.size(), b_tables, err)
+                             : upload_static_reals(*rt, "tables", gk.packed.tables.data(),
+                                                   gk.packed.tables.size(), is_f32, b_tables, err);
   if (!tables_ok ||
       !upload_static_buffer(*rt, "ints", ints_bytes, gk.packed.ints.data(), b_ints, err) ||
       !upload_static_buffer(*rt, "meta", meta_bytes, gk.packed.meta.data(), b_meta, err) ||
@@ -817,8 +816,8 @@ SolveReport Runner::solve(smkov::Solver& s, const SolveOptions& opt, RunCpu&& ru
   };
   if (plan.mode == LaunchMode::Cpu) {
     detail::report_unavailable_device(report, opt, plan.reason);
-    report = detail::run_on_cpu(std::move(report), threads, static_cast<int>(s.groups.size()),
-                                run_cpu);
+    report =
+        detail::run_on_cpu(std::move(report), threads, static_cast<int>(s.groups.size()), run_cpu);
     if (opt.record_calibration && device != nullptr && shape.gpu_eligible) {
       global_plan_cache().record_cpu(calibration_key(),
                                      PlanCache::normalize_ms(report.total_ms, shape.B, shape.N));

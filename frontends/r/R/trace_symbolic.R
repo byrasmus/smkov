@@ -105,7 +105,10 @@ sym_ids <- function(x) {
       if (tr$len > limit) {
         stop(
           sprintf(
-            "table '%s' (%d elements) cannot be expanded element-by-element; index it with sm_lookup(), sm_interp(), findInterval(), approx(), or tbl[idx]",
+            paste0(
+              "table '%s' (%d elements) cannot be expanded element-by-element; ",
+              "index it with sm_lookup(), sm_interp(), findInterval(), approx(), or tbl[idx]"
+            ),
             tr$name,
             tr$len
           ),

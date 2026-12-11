@@ -153,7 +153,11 @@ trace_approx_xy <- function(x, y, ties) {
     tbl_last <- function(v) {
       if (is_table_sym(v)) {
         tnode <- sym_table_node(v)
-        last_i <- ir_node(g, "-", c(ir_node(g, "sm_table_len", tnode), ir_node(g, "const", val = 1)))
+        last_i <- ir_node(
+          g,
+          "-",
+          c(ir_node(g, "sm_table_len", tnode), ir_node(g, "const", val = 1))
+        )
         sym(ir_node(g, "sm_lookup", c(last_i, tnode)))
       } else {
         v[length(v)]

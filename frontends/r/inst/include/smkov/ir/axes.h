@@ -352,9 +352,9 @@ inline std::vector<std::vector<int>> split_table_roots(
     const std::vector<int> nodes = reachable(g, {id});
     for (int nd : nodes) {
       const std::string& o = g.op[nd];
-      if (o == "exp" || o == "expm1" || o == "log" || o == "log1p" || o == "log2" ||
-          o == "log10" || o == "sin" || o == "cos" || o == "tanh" || o == "sm_lookup" ||
-          o == "sm_interp" || o == "sm_find_interval" || o == "dot") {
+      if (o == "exp" || o == "expm1" || o == "log" || o == "log1p" || o == "log2" || o == "log10" ||
+          o == "sin" || o == "cos" || o == "tanh" || o == "sm_lookup" || o == "sm_interp" ||
+          o == "sm_find_interval" || o == "dot") {
         return true;
       }
     }
@@ -450,7 +450,8 @@ inline std::vector<std::vector<int>> split_table_roots(
     } else {
       if (full_dim_count == 0) {
         any_benefit = true;
-      } else if (full_dim_count == 1 && (has_costly_1d || (parts.size() > 1 && (has_1d || has_0d)))) {
+      } else if (full_dim_count == 1 &&
+                 (has_costly_1d || (parts.size() > 1 && (has_1d || has_0d)))) {
         any_benefit = true;
       } else {
         return {};

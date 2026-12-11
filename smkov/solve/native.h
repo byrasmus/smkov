@@ -318,8 +318,7 @@ inline RowFunction describe_row_function(const IrFunction& function, const IrFun
   row.out = part.out;
   row.data_names = function.data_names();
   const auto& names = function.param_names();
-  const auto layout =
-      module->is_jit() ? runtime::ParLayout::Module : runtime::ParLayout::IrInterp;
+  const auto layout = module->is_jit() ? runtime::ParLayout::Module : runtime::ParLayout::IrInterp;
   const auto offsets =
       runtime::extract_par_offsets(layout, par_block.data(), par_block.size(), names.size());
   const auto lengths =
@@ -335,12 +334,12 @@ inline RowFunction describe_row_function(const IrFunction& function, const IrFun
 }
 
 inline bool try_stage_ir_factor(const Function::IrBinding& irb, const IrFunction::Factor& part,
-                                const NativeCall& whole_call, const std::vector<const double*>& groups,
+                                const NativeCall& whole_call,
+                                const std::vector<const double*>& groups,
                                 const std::vector<std::size_t>& lengths, const batch::Context& ctx,
                                 int threads, SolveStorage& storage, FactorSpec& factor_out,
                                 std::shared_ptr<smkov::jit::CompiledIr>& module_out,
-                                const std::vector<double>*& par_out,
-                                ir::StageConfig& stage_out) {
+                                const std::vector<double>*& par_out, ir::StageConfig& stage_out) {
   if (!part.stage || !ctx.t.present || !ctx.d.present || ctx.t.dims.size() != 1u ||
       ctx.t.dims[0] != "n" || ctx.d.dims.size() != 1u || ctx.d.dims[0] != "k") {
     return false;
@@ -361,9 +360,8 @@ inline bool try_stage_ir_factor(const Function::IrBinding& irb, const IrFunction
     return false;
   }
 
-  const bool any_dur_plan =
-      part.stage->base.any_duration ||
-      (part.stage->extended != nullptr && part.stage->extended->any_duration);
+  const bool any_dur_plan = part.stage->base.any_duration ||
+                            (part.stage->extended != nullptr && part.stage->extended->any_duration);
   std::vector<double> dur_unique;
   std::vector<double> dur_index(static_cast<std::size_t>(n_dur), 0.0);
   batch::Context unique_ctx;
@@ -480,15 +478,14 @@ inline bool try_stage_ir_factor(const Function::IrBinding& irb, const IrFunction
   const auto& staged_par = storage.par_blocks.emplace_back(runtime::pack_compiled_ir_params(
       variant.module->is_jit(), all_groups.data(), all_lengths.data(), all_groups.size(),
       variant.module->bytecode()));
-  auto& staged_x = storage.tables.emplace_back(
-      static_cast<std::size_t>(layout.rows[0]) * static_cast<std::size_t>(nx + 1));
+  auto& staged_x = storage.tables.emplace_back(static_cast<std::size_t>(layout.rows[0]) *
+                                               static_cast<std::size_t>(nx + 1));
   runtime::append_row_index_covariate(irb.x_packed.data(), nx, layout.rows[0], staged_x.data());
 
-  if (!runtime::probe_staged_parity(whole_call.row_fn, whole_call.x, whole_call.nx, whole_call.par,
-                                    variant.module->row_fn(), staged_x.data(), nx + 1,
-                                    staged_par.data(), ctx.t.v.data(), n_time, ctx.d.v.data(),
-                                    variant.any_duration ? dur_index.data() : ctx.d.v.data(),
-                                    n_dur, layout.rows[0])) {
+  if (!runtime::probe_staged_parity(
+          whole_call.row_fn, whole_call.x, whole_call.nx, whole_call.par, variant.module->row_fn(),
+          staged_x.data(), nx + 1, staged_par.data(), ctx.t.v.data(), n_time, ctx.d.v.data(),
+          variant.any_duration ? dur_index.data() : ctx.d.v.data(), n_dur, layout.rows[0])) {
     return false;
   }
 

@@ -30,7 +30,11 @@ if (!dir.exists(src_root)) {
 names_in_tree <- list.files(src_root, pattern = "\\.h$", recursive = TRUE)
 duplicates <- unique(names_in_tree[duplicated(tolower(names_in_tree))])
 if (length(duplicates)) {
-  stop("native headers share case-insensitive paths: ", paste(duplicates, collapse = ", "), call. = FALSE)
+  stop(
+    "native headers share case-insensitive paths: ",
+    paste(duplicates, collapse = ", "),
+    call. = FALSE
+  )
 }
 files <- file.path(src_root, names_in_tree)
 source_files <- stats::setNames(files, names_in_tree)

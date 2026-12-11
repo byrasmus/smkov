@@ -153,9 +153,8 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
     o.need_density = plan::needs_density(output);
   }
   ModelSpec spec = b.assemble(state_answers, task_answers, o);
-  const int effective_threads = (B == 1 && spec.N < 2 * threading::kMinStepsPerWorker)
-                                    ? 1
-                                    : std::max(1, execution.threads);
+  const int effective_threads =
+      (B == 1 && spec.N < 2 * threading::kMinStepsPerWorker) ? 1 : std::max(1, execution.threads);
   if (!rows.empty()) {
     gpu::IrRegistry functions;
     register_rows(rows, functions);

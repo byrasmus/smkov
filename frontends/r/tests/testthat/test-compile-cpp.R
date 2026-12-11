@@ -30,8 +30,10 @@ test_that("the sm_cpp() cache key follows the contents of the installed headers"
     c("smkov_plugin.h", "smkov/cpu/plugin.h", "smkov/base/fastmath.h", "smkov/base/simd.h") %in%
       native_deps
   ))
-  expect_false(any(c("smkov/cpu/solver.h", "smkov/model/plan.h", "smkov/cpu/fused.h") %in%
-    native_deps))
+  expect_false(any(
+    c("smkov/cpu/solver.h", "smkov/model/plan.h", "smkov/cpu/fused.h") %in%
+      native_deps
+  ))
   fused_deps <- smkov:::header_deps(inc, "smkov/cpu/fused.h")
   expect_true(all(
     c("smkov/cpu/fused.h", "smkov/cpu/kernel.h", "smkov/base/fastmath.h", "smkov/base/simd.h") %in%
@@ -137,7 +139,7 @@ test_that("dual-pack SIMD matches scalar across single-point, dual, single-pack 
   expect_equal(r_simd$probability, r_scal$probability, tolerance = 1e-12)
 })
 
-test_that("toolchain disk cache invalidates on stamp change and whole_kernel respects cpp_native_isa", {
+test_that("toolchain cache invalidates on stamp change and whole_kernel respects native ISA", {
   skip_on_cran()
   skip_if_not(has_compiler(), "no C++ toolchain")
   local_test_cache()

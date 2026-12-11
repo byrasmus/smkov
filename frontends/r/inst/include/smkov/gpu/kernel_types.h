@@ -133,7 +133,7 @@ struct SoaTableEntry {
 };
 
 struct PackedModelData {
-  std::vector<double> tables;       // packed read-only factor/coord/covariate/param tables (FP64/Mixed)
+  std::vector<double> tables;  // packed read-only factor/coord/covariate/param tables (FP64/Mixed)
   std::vector<float> tables_f32;    // direct FP32 packed tables (avoids double alloc + downcast)
   std::vector<int> ints;            // packed per-individual event indices (at least 1 int)
   std::vector<std::uint64_t> meta;  // runtime offsets and strides indexed via meta[IDX]

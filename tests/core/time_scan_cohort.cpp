@@ -667,10 +667,10 @@ void test_c17_nan_survival_and_prob_frame_weights() {
     spec.init_ss = 1;
     spec.states.resize(S);
     spec.states[0].has_point = true;
-    spec.states[0].exits.push_back(
-        {1, table_expr(r01.data(), r01.size(), N, 1, 0), table_expr(r01.data(), r01.size(), N, 1, 0)});
-    spec.states[0].exits.push_back(
-        {2, table_expr(r02.data(), r02.size(), N, 1, 0), table_expr(r02.data(), r02.size(), N, 1, 0)});
+    spec.states[0].exits.push_back({1, table_expr(r01.data(), r01.size(), N, 1, 0),
+                                    table_expr(r01.data(), r01.size(), N, 1, 0)});
+    spec.states[0].exits.push_back({2, table_expr(r02.data(), r02.size(), N, 1, 0),
+                                    table_expr(r02.data(), r02.size(), N, 1, 0)});
     spec.states[1].incoming = true;
     {
       smkov::FactorSpec ft;
@@ -747,11 +747,11 @@ void test_c17_nan_survival_and_prob_frame_weights() {
     spec.init_ss = 1;
     spec.states.resize(S);
     spec.states[0].has_point = true;
-    spec.states[0].exits.push_back(
-        {1, table_expr(r01.data(), r01.size(), 0, 1, 0), table_expr(r01.data(), r01.size(), 0, 1, 0)});
+    spec.states[0].exits.push_back({1, table_expr(r01.data(), r01.size(), 0, 1, 0),
+                                    table_expr(r01.data(), r01.size(), 0, 1, 0)});
     spec.states[1].incoming = true;
-    spec.states[1].exits.push_back(
-        {2, table_expr(r12.data(), r12.size(), 0, 1, 0), table_expr(r12.data(), r12.size(), 0, 1, 0)});
+    spec.states[1].exits.push_back({2, table_expr(r12.data(), r12.size(), 0, 1, 0),
+                                    table_expr(r12.data(), r12.size(), 0, 1, 0)});
     spec.states[2].incoming = true;
     spec.states[3].incoming = true;
 
