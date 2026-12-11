@@ -84,17 +84,29 @@ def without_kernel(monkeypatch):
     return missed
 
 
+def solve_and_wait(monkeypatch, fn, *args, **kwargs):
+    """Solve with kernel='auto', wait for the background kernel, and solve again on it."""
+    monkeypatch.setattr(_kernels, "COMPILE_AFTER", 0.0)
+    fn(*args, kernel="auto", **kwargs)
+    smkov.kernels(wait=True, timeout=300)
+    result = fn(*args, kernel="auto", **kwargs)
+    rep = smkov.report(result)
+    assert rep is not None and rep.kernel == "compiled"
+    return result
+
+
 def test_compiled_kernel_gives_the_numbers_of_the_generic_solver(
-    fresh, without_kernel, same_result
+    fresh, monkeypatch, without_kernel, same_result
 ):
     for people in (1, 3, 9):
         age = AGE[:people]
-        compiled = solve("compiled", age=age)
+        compiled = solve_and_wait(monkeypatch, solve, age=age)
         same_result(solve("auto", age=age), compiled)
-        same_result(compiled, solve("generic", age=age))
-    total = jax.jit(lambda age: solve("compiled", age=age).cashflows["total"])(AGE)
+        gen = solve("generic", age=age)
+        assert smkov.report(gen).kernel == "generic"
+        same_result(compiled, gen)
+    total = jax.jit(lambda age: solve("auto", age=age).cashflows["total"])(AGE)
     np.testing.assert_allclose(total, compiled.cashflows["total"], rtol=1e-15)
-    assert without_kernel == []  # so the kernel ran
     assert {kernel.state for kernel in smkov.kernels()} == {"ready"}
 
 
@@ -102,14 +114,15 @@ def test_compiled_kernel_gives_the_numbers_of_the_generic_solver(
 # and one whose constants are not multiplied out.
 @pytest.mark.parametrize("field_payment", ["nested", "fewer_axes", "large_constants"])
 def test_a_field_of_rates_and_payments_runs_in_the_compiled_kernel(
-    fresh, without_kernel, shared_field, field_payment, same_result
+    fresh, monkeypatch, without_kernel, shared_field, field_payment, same_result
 ):
-    compiled = shared_field(smkov.solve, field_payment, kernel="compiled")
-    assert without_kernel == []
+    compiled = solve_and_wait(monkeypatch, shared_field, smkov.solve, field_payment)
+    rep = smkov.report(compiled)
+    assert rep is not None and rep.kernel == "compiled"
     same_result(compiled, shared_field(smkov.solve, field_payment, kernel="generic"))
 
 
-def test_people_are_solved_with_those_who_reach_the_same_states(fresh, same_result):
+def test_people_are_solved_with_those_who_reach_the_same_states(fresh, monkeypatch, same_result):
     space = jact.StateSpace(
         ["active", "ill", "gone"], [("active", "ill"), ("active", "gone"), ("ill", "gone")]
     )
@@ -137,7 +150,7 @@ def test_people_are_solved_with_those_who_reach_the_same_states(fresh, same_resu
     duration = jnp.linspace(0.0, 1.5, 7)
     age = jnp.linspace(30.0, 60.0, 7)
     everybody = jact.InitialDistribution.per_individual(start, duration, space.states)
-    result = smkov.solve(model, everybody, kernel="compiled", age=age, **options)
+    result = solve_and_wait(monkeypatch, smkov.solve, model, everybody, age=age, **options)
     same_result(result, jact.solve(model, everybody, age=age, **options))
     # One structure per group, so nobody pays for states that they cannot reach.
     assert len(smkov.kernels()) >= 2
@@ -179,34 +192,40 @@ def test_a_structure_is_compiled_when_its_solves_have_taken_enough_time(
 
 
 def test_kernels_are_found_on_disk(fresh, without_kernel, monkeypatch):
-    solve("compiled")
+    solve_and_wait(monkeypatch, solve)
     _core.forget_kernels()
     monkeypatch.setattr(_kernels, "_kernels", {})
     monkeypatch.setattr(_kernels, "_compile", None)  # so it cannot compile again
+    before_misses = len(without_kernel)
     solve("auto")
     # The first solve has made the background thread look for it.
     deadline = time.monotonic() + 60
     while smkov.kernels()[0].state != "ready" and time.monotonic() < deadline:
         time.sleep(0.01)
-    solve("auto")
-    assert len(without_kernel) == 1
+    res = solve("auto")
+    assert smkov.report(res).kernel == "compiled"
+    assert len(without_kernel) == before_misses + 1
 
 
+@pytest.mark.parametrize("compiler_missing", [False, True], ids=["exits", "missing"])
 def test_a_failing_compiler_is_reported_and_changes_no_numbers(
-    fresh, monkeypatch, tmp_path, same_result
+    fresh, monkeypatch, tmp_path, without_kernel, same_result, compiler_missing
 ):
+    monkeypatch.setattr(_kernels, "COMPILE_AFTER", 0.0)
     monkeypatch.setattr(_kernels, "_flags", None)
-    monkeypatch.setenv("SMKOV_CXX", f'"{sys.executable}" -c "raise SystemExit(1)"')
-    with pytest.raises(smkov.KernelError, match="No kernel could be compiled"):
-        solve("compiled")
-    (failed,) = smkov.kernels()
+    if compiler_missing:
+        monkeypatch.setenv("SMKOV_CXX", str(tmp_path / "missing-compiler"))
+    else:
+        monkeypatch.setenv("SMKOV_CXX", f'"{sys.executable}" -c "raise SystemExit(1)"')
+    solve("auto")
+    (structure,) = without_kernel
+    statuses = {status.structure: status for status in smkov.kernels(wait=True, timeout=60)}
+    failed = statuses[structure]
     assert failed.state == "failed"
     assert failed.reason
+    if compiler_missing:
+        assert "SMKOV_CXX was not found" in failed.reason
     same_result(solve("auto"), solve("generic"))
-
-    monkeypatch.setenv("SMKOV_CXX", str(tmp_path / "missing-compiler"))
-    with pytest.raises(smkov.KernelError, match="SMKOV_CXX was not found"):
-        solve("compiled", horizon=5)
 
 
 def test_an_interrupted_compilation_can_be_repeated(fresh, monkeypatch):
@@ -216,11 +235,13 @@ def test_an_interrupted_compilation_can_be_repeated(fresh, monkeypatch):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(_kernels, "_compile", interrupt)
+    solve("auto")
+    structure = smkov.kernels()[0].structure
     with pytest.raises(KeyboardInterrupt):
-        solve("compiled")
+        _kernels.compile_kernel(structure)
     assert [kernel.state for kernel in smkov.kernels(wait=True, timeout=1)] == ["waiting"]
     monkeypatch.setattr(_kernels, "_compile", compile_source)
-    solve("compiled")
+    solve_and_wait(monkeypatch, solve)
     assert [kernel.state for kernel in smkov.kernels()] == ["ready"]
 
 
@@ -291,7 +312,7 @@ def test_compile_flags_probe_runs_once_under_concurrent_threads(monkeypatch):
 def test_corrupt_cached_kernel_recovers_with_single_rebuild(
     fresh, monkeypatch, tmp_path, same_result
 ):
-    expected = solve("compiled")
+    expected = solve_and_wait(monkeypatch, solve)
     cache_dir = tmp_path / "cache"
     cached = [
         p
@@ -309,7 +330,7 @@ def test_corrupt_cached_kernel_recovers_with_single_rebuild(
     with _kernels._lock:
         _kernels._kernels.clear()
     monkeypatch.setenv("SMKOV_CACHE_DIR", str(corrupt_dir))
-    rebuilt = solve("compiled")
+    rebuilt = solve_and_wait(monkeypatch, solve)
     same_result(rebuilt, expected)
     assert corrupt_artifact.stat().st_size > 100
     assert [kernel.state for kernel in smkov.kernels()] == ["ready"]

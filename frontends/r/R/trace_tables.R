@@ -93,7 +93,11 @@ trace_table_subset <- function(x, dots, g = .sm_env$trace_graph) {
     tnode <- sym_table_node(x)
     if (length(dots) == 1L && (is.null(d) || is.null(sym_dim(dots[[1L]])))) {
       idx <- trunc(dots[[1L]])
-      val <- sym(vapply(sym_ids(idx - 1), function(ii) ir_node(g, "sm_lookup", c(ii, tnode)), integer(1)))
+      val <- sym(vapply(
+        sym_ids(idx - 1),
+        function(ii) ir_node(g, "sm_lookup", c(ii, tnode)),
+        integer(1)
+      ))
       len_s <- sym(ir_node(g, "sm_table_len", tnode))
       return(trace_masks$ifelse((idx >= 1) & (idx <= len_s), val, NA_real_))
     }
@@ -107,7 +111,11 @@ trace_table_subset <- function(x, dots, g = .sm_env$trace_graph) {
         ki <- trunc(sym(arr_idx[, 1L]))
         kj <- trunc(sym(arr_idx[, 2L]))
         lin <- (ki - 1) + nr * (kj - 1)
-        val <- sym(vapply(sym_ids(lin), function(ii) ir_node(g, "sm_lookup", c(ii, tnode)), integer(1)))
+        val <- sym(vapply(
+          sym_ids(lin),
+          function(ii) ir_node(g, "sm_lookup", c(ii, tnode)),
+          integer(1)
+        ))
         ok <- (ki >= 1) & (ki <= nr) & (kj >= 1) & (kj <= nc)
         return(trace_masks$ifelse(ok, val, NA_real_))
       }
@@ -118,7 +126,11 @@ trace_table_subset <- function(x, dots, g = .sm_env$trace_graph) {
       ki <- trunc(dots[[1L]])
       kj <- trunc(dots[[2L]])
       lin <- (ki - 1) + nr * (kj - 1)
-      val <- sym(vapply(sym_ids(lin), function(ii) ir_node(g, "sm_lookup", c(ii, tnode)), integer(1)))
+      val <- sym(vapply(
+        sym_ids(lin),
+        function(ii) ir_node(g, "sm_lookup", c(ii, tnode)),
+        integer(1)
+      ))
       ok <- (ki >= 1) & (ki <= nr) & (kj >= 1) & (kj <= nc)
       return(trace_masks$ifelse(ok, val, NA_real_))
     }

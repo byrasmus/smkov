@@ -34,7 +34,7 @@ sm_glm.fit(
 
 \item{start}{Optional finite starting value for each column of \code{x}.}
 
-\item{etastart, mustart}{Optional vectors of length \code{n} with starting values for the linear
+\item{etastart, mustart}{Optional finite vectors of length \code{n} with starting values for the linear
 predictor and mean.}
 
 \item{offset}{Optional numeric offset vector of length \code{n}.}

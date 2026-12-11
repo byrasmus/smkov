@@ -62,6 +62,17 @@ build-exchange/smkov_project_rate build-exchange/r-glm/mortality.smrate build-ex
 build-exchange/smkov_project_rate_c build-exchange/r-glm/mortality.smrate build-exchange/r-glm/reference.csv
 ```
 
+C and C++ also fit this Poisson GLM. The fit includes log exposure, and the
+exported rate predicts per unit exposure. Both commands take the paths of
+the rate file and reference CSV.
+
+```sh
+cmake --build build-exchange --target smkov_fit_rate smkov_fit_rate_c
+mkdir -p build-exchange/c-glm build-exchange/cpp-glm
+build-exchange/smkov_fit_rate_c frontends/cpp/examples/fitted-rate/mortality.csv build-exchange/c-glm/mortality.smrate build-exchange/c-glm/reference.csv
+build-exchange/smkov_fit_rate frontends/cpp/examples/fitted-rate/mortality.csv build-exchange/cpp-glm/mortality.smrate build-exchange/cpp-glm/reference.csv
+```
+
 Each consumer prints two-year survival and death probabilities for all three
 people. In the example run with PyTorch training and R projection, the
 two-year survival estimates were 98.27%, 97.32%, and 95.34% at ages 43, 55,
@@ -71,7 +82,9 @@ model. The examples compare both states at every quarterly recording. The
 held-out rate check uses 15% relative tolerance for the synthetic fit. The
 projection checks use tolerances around $10^{-12}$ for numerical agreement.
 The [cross-language suite](../tests/integration/cross_language/README.md)
-runs the four training paths and their consumers and checks format rejection.
+runs the eight CPU training paths and their consumers and checks format rejection.
+With `--gpu`, it also requires OpenCL for the C and C++ fits and for every consumer.
+Append `--gpu` to a native example above to require its OpenCL path.
 
 [Python exchange examples](../frontends/python/README.md#exchange-fitted-rates) ·
 [R exchange reference](https://byrasmus.github.io/smkov/r/reference/sm_export_rate.html) ·

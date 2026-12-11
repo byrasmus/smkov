@@ -157,30 +157,18 @@ table_call_model <- function(model, newdata, type, dots, clamp_nonneg, label) {
   if (is.list(raw) && !is.data.frame(raw) && is.numeric(raw$predictions)) {
     raw <- raw$predictions
   }
-  if (is.matrix(raw) || is.array(raw)) {
-    if (length(raw) != nrow(newdata)) {
-      sm_abort(
-        label,
-        ": model returned ",
-        length(raw),
-        " value(s) for ",
-        nrow(newdata),
-        " grid row(s)."
-      )
-    }
-    raw <- as.numeric(raw)
+  rows <- nrow(newdata)
+  count <- if (is.array(raw)) {
+    length(raw)
   } else {
-    raw <- as.numeric(raw)
+    rows
   }
-  if (length(raw) != nrow(newdata)) {
-    sm_abort(
-      label,
-      ": model returned ",
-      length(raw),
-      " value(s) for ",
-      nrow(newdata),
-      " grid row(s)."
-    )
+  if (count == rows) {
+    raw <- as.numeric(raw)
+    count <- length(raw)
+  }
+  if (count != rows) {
+    sm_abort(label, ": model returned ", count, " value(s) for ", rows, " grid row(s).")
   }
   if (anyNA(raw) || !all(is.finite(raw))) {
     sm_abort(label, ": model returned NA or non-finite predictions.")

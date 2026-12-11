@@ -128,9 +128,9 @@
 #' or portfolio size) compile on a background thread so [sm_prepare()] and the
 #' first `solve_model()` return immediately with the generic kernel and upgrade
 #' automatically once ready. Call [sm_kernels()] with `wait = TRUE` to wait for
-#' background compilations before timing warm solves. Set
-#' `options(smkov.kernel = "fused")` to compile synchronously, or
-#' `options(smkov.kernel = "generic")` to switch compilation off. Results match
+#' background compilations before timing warm solves, and [sm_report()] to see
+#' which kernel ran. Set `options(smkov.kernel = "generic")` to switch
+#' compilation off. Results match
 #' the generic kernel up to last-digit rounding.
 #' @section Devices:
 #' By default `device = "auto"` picks between the multi-core CPU solver and any
@@ -390,7 +390,7 @@ execute_plan <- function(
   if (clock$on) {
     attr(out, "timing") <- clock$report()
   }
-  layout <- if (attr(out, "kernel") %in% c("fused", "mixed")) {
+  layout <- if (attr(out, "kernel") %in% c("compiled", "mixed")) {
     fused_layout(plan$S)
   }
   attr(out, "report") <- report_finish(

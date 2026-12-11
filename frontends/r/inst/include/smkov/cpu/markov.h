@@ -77,9 +77,9 @@ SM_INLINE smkov::simd::pack<W> simd_transfer_factor(const smkov::simd::pack<W>& 
   if (smkov::simd::all(in_poly))
     return smkov::scheme::transfer_poly(x);
   const P poly = smkov::scheme::transfer_poly(x);
-  const P pos_mask_val = smkov::simd::select(x > zero, x, P(1.0));
+  const P pos_mask_val = smkov::simd::select(x <= zero, P(1.0), x);
   const P exact = (-smkov::math::expm1(-x)) / pos_mask_val;
-  const P fallback = smkov::simd::select(x > zero, exact, P(1.0));
+  const P fallback = smkov::simd::select(x <= zero, P(1.0), exact);
   return smkov::simd::select(in_poly, poly, fallback);
 }
 
@@ -98,8 +98,8 @@ SM_INLINE void simd_survival_one(const smkov::simd::pack<W>& x, smkov::simd::pac
   const P poly_tf = smkov::scheme::transfer_poly(x);
   const P poly_em = (-x) * poly_tf;
   const P ex_em = smkov::math::expm1(-x);
-  const P safe_x = smkov::simd::select(x > zero, x, P(1.0));
-  const P ex_tf = smkov::simd::select(x > zero, (-ex_em) / safe_x, P(1.0));
+  const P safe_x = smkov::simd::select(x <= zero, P(1.0), x);
+  const P ex_tf = smkov::simd::select(x <= zero, P(1.0), (-ex_em) / safe_x);
   em = smkov::simd::select(in_poly, poly_em, ex_em);
   tf = smkov::simd::select(in_poly, poly_tf, ex_tf);
 }
@@ -444,7 +444,7 @@ SM_INLINE void solve_pack_impl(SolverT& s, int b_base, int valid, MarkovSoaScrat
           D[i] = D[i] + next0[i] + next1[i];
         } else {
           const P surv = D[i] + D[i] * em[i];
-          D[i] = smkov::simd::select(surv >= zero, surv, zero) + next0[i] + next1[i];
+          D[i] = smkov::simd::select(surv < zero, zero, surv) + next0[i] + next1[i];
         }
       }
     }

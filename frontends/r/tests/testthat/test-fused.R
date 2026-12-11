@@ -185,7 +185,7 @@ test_that("shared-state kernels apply signed coefficients to scheduled and durat
   for (case in list(list(scheduled, ~ -2.5 * a + 0.25 * b), list(duration, ~ -3.25 * waiting))) {
     generic <- with_kernel("generic", run(case[[1L]], case[[2L]]))
     fused <- run(case[[1L]], case[[2L]])
-    expect_identical(attr(fused, "kernel"), "fused")
+    expect_identical(attr(fused, "kernel"), "compiled")
     expect_true(all(generic$outputs$payment < 0))
     expect_equal(fused$outputs$payment, generic$outputs$payment, tolerance = 1e-12)
   }
@@ -337,7 +337,7 @@ test_that("run-time data never builds a new kernel; structure does", {
   e$fused <- NULL
   e$fused_no_toolchain <- TRUE
   cached <- run()
-  expect_identical(attr(cached, "kernel"), "fused")
+  expect_identical(attr(cached, "kernel"), "compiled")
   expect_identical(cached$probability, reference$probability)
   expect_identical(cached$cashflows, reference$cashflows)
   e$fused_no_toolchain <- toolchain
@@ -476,7 +476,7 @@ test_that("the kernel option chooses the kernel and is validated", {
   withr::local_options(smkov.kernel = "fast")
   expect_error(
     solve_model(sep, "healthy", 2, 12, data = portfolio),
-    "options(smkov.kernel = ) must be \"auto\", \"generic\", or \"fused\".",
+    "options(smkov.kernel = ) must be \"auto\" or \"generic\".",
     fixed = TRUE
   )
 })
@@ -534,8 +534,11 @@ test_that("the same model gives the same kernel source in two fresh sessions", {
   # The build is replaced so that each session prints the hash of the kernel
   # source it would compile, and compiles nothing.
   code <- paste(
-    "library(smkov); options(smkov.kernel = 'fused', smkov.hints = FALSE);",
-    "ns <- asNamespace('smkov'); unlockBinding('build_module', ns);",
+    "library(smkov); options(smkov.kernel = 'auto', smkov.hints = FALSE);",
+    "ns <- asNamespace('smkov'); wk <- ns$whole_kernel;",
+    "waiting <- function(ptr, counters = FALSE, wait = FALSE) wk(ptr, counters, wait = TRUE);",
+    "unlockBinding('whole_kernel', ns); assign('whole_kernel', waiting, ns);",
+    "unlockBinding('build_module', ns);",
     "assign('build_module', function(source, ...) {",
     "  if (grepl('SM_FUSED_KERNEL', source, fixed = TRUE)) cat(ns$source_hash(source), '\\n');",
     "  list(ok = FALSE, log = 'x.cpp:1:1: error: mocked') }, ns);",

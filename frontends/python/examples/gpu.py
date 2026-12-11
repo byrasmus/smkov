@@ -39,6 +39,7 @@ def project(device):
         cashflows=annuity,
         cashflow_views={"pv": cf.Total(weight=lambda t, **_: 1.02**-t, terminal=True)},
         device=device,
+        gpu_fallback=False,
         age=np.linspace(30, 60, 2000),
     )
 
@@ -46,7 +47,7 @@ def project(device):
 # The default is device="auto", which chooses a GPU for large solves.
 result = project("cpu")
 
-# device="gpu" never uses the CPU, so it gives an error on a computer without a usable GPU.
+# Require OpenCL for the GPU comparison.
 try:
     on_gpu = project("gpu")
 except ValueError as error:
@@ -56,7 +57,9 @@ except ValueError as error:
 rng = np.random.default_rng(2027)
 age = rng.uniform(30, 70, 200000)
 events = rng.poisson(0.01 * np.exp(0.05 * (age - 50)))
-fit = smkov.glm(events, {"age": age}, "poisson", device="cpu" if on_gpu is None else "gpu")
+fit = smkov.glm(
+    events, {"age": age}, "poisson", device="cpu" if on_gpu is None else "gpu", gpu_fallback=False
+)
 
 if __name__ == "__main__":
     if on_gpu is None:

@@ -478,14 +478,26 @@ SEXP sm_sum_individuals(SEXP x, SEXP weights = R_NilValue, bool na_as_zero = fal
   IntegerVector dims(dim_sexp);
   if (dims.size() < 2)
     stop("internal: expected at least 2 dimensions");
+  for (int i = 0; i < dims.size(); ++i) {
+    if (dims[i] == NA_INTEGER || dims[i] < 0)
+      stop("internal: array dimensions must be non-negative");
+  }
+  const std::size_t max_len = static_cast<std::size_t>(R_XLEN_T_MAX);
   const std::size_t d0 = static_cast<std::size_t>(dims[0]);
   const std::size_t B = static_cast<std::size_t>(dims[1]);
   std::size_t d_rest = 1;
-  for (int i = 2; i < dims.size(); ++i)
-    d_rest *= static_cast<std::size_t>(dims[i]);
+  SM_R_ERRORS({
+    for (int i = 2; i < dims.size(); ++i) {
+      d_rest = smkov::detail::checked_size_product(d_rest, static_cast<std::size_t>(dims[i]),
+                                                   max_len, "internal: array extent overflows");
+    }
+  })
+  std::size_t out_len = 0;
+  SM_R_ERRORS(out_len = smkov::detail::checked_size_product(d0, d_rest, max_len,
+                                                            "internal: summed output overflows");)
   IntegerVector out_dims = clone(dims);
   out_dims[1] = 1;
-  NumericVector out(static_cast<R_xlen_t>(d0 * d_rest));
+  NumericVector out(static_cast<R_xlen_t>(out_len));
   SM_R_ERRORS(smkov::aggregate::sum_individuals_weighted_cm(x_ptr, d0, B, d_rest, w_ptr, w_len,
                                                             na_as_zero, out.begin());)
   out.attr("dim") = out_dims;
@@ -515,10 +527,19 @@ SEXP sm_concat_individuals(List parts, int threads) {
   IntegerVector dims(dim_sexp);
   if (dims.size() < 2)
     stop("internal: expected at least 2 dimensions");
+  for (int i = 0; i < dims.size(); ++i) {
+    if (dims[i] == NA_INTEGER || dims[i] < 0)
+      stop("internal: batch part dimensions must be non-negative");
+  }
+  const std::size_t max_len = static_cast<std::size_t>(R_XLEN_T_MAX);
   const std::size_t d0 = static_cast<std::size_t>(dims[0]);
   std::size_t d_rest = 1;
-  for (int i = 2; i < dims.size(); ++i)
-    d_rest *= static_cast<std::size_t>(dims[i]);
+  SM_R_ERRORS({
+    for (int i = 2; i < dims.size(); ++i) {
+      d_rest = smkov::detail::checked_size_product(d_rest, static_cast<std::size_t>(dims[i]),
+                                                   max_len, "internal: batch extent overflows");
+    }
+  })
 
   std::vector<const double*> ptrs(n_parts);
   std::vector<std::size_t> counts(n_parts);
@@ -531,6 +552,8 @@ SEXP sm_concat_individuals(List parts, int threads) {
     if (Rf_isNull(cur_dim_sexp) || Rf_length(cur_dim_sexp) != dims.size())
       stop("internal: batch part rank mismatch");
     const int* cd = INTEGER(cur_dim_sexp);
+    if (cd[0] == NA_INTEGER || cd[0] < 0 || cd[1] == NA_INTEGER || cd[1] < 0)
+      stop("internal: batch part dimensions must be non-negative");
     if (static_cast<std::size_t>(cd[0]) != d0)
       stop("internal: batch part leading dimension mismatch");
     for (int i = 2; i < dims.size(); ++i) {
@@ -540,15 +563,22 @@ SEXP sm_concat_individuals(List parts, int threads) {
     // read-only: REAL() would materialise a copy of an ALTREP wrapper
     ptrs[p] = REAL_RO(cur);
     counts[p] = static_cast<std::size_t>(cd[1]);
+    if (counts[p] > static_cast<std::size_t>(std::numeric_limits<int>::max()) - total_B)
+      stop("internal: combined individual count exceeds integer limit");
     total_B += counts[p];
   }
-  if (total_B > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-    stop("internal: combined individual count exceeds integer limit");
+  std::size_t out_len = 0;
+  SM_R_ERRORS({
+    const std::size_t lead = smkov::detail::checked_size_product(
+        d0, total_B, max_len, "internal: concatenated output overflows");
+    out_len = smkov::detail::checked_size_product(lead, d_rest, max_len,
+                                                  "internal: concatenated output overflows");
+  })
   IntegerVector out_dims = clone(dims);
   out_dims[1] = static_cast<int>(total_B);
   // Uninitialised: the parts cover every element, and zero-filling first would
   // take the page faults of the whole output on this thread alone.
-  SEXP out = PROTECT(Rf_allocVector(REALSXP, static_cast<R_xlen_t>(d0 * total_B * d_rest)));
+  SEXP out = PROTECT(Rf_allocVector(REALSXP, static_cast<R_xlen_t>(out_len)));
   smkov::aggregate::concat_individuals_cm(ptrs.data(), counts.data(), n_parts, d0, d_rest,
                                           REAL(out), threads);
   Rf_setAttrib(out, R_DimSymbol, out_dims);

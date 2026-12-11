@@ -124,6 +124,7 @@ def project(file, reference, device):
             engine="smkov",
             kernel="generic",
             device=device,
+            gpu_fallback=False,
         )
         log_alive = -np.linspace(0, 2, 9)[:, None] * expected_rate
         expected = np.stack((np.exp(log_alive), -np.expm1(log_alive)), -1)

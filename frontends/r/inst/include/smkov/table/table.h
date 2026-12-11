@@ -274,7 +274,7 @@ inline void tabulate_rows(sm_row_fn fn, sm_points_fn pts, const TableCoord& t, c
     threads = 1;
   const int max_useful = cells < 4096.0 ? 1 : std::max(1, static_cast<int>(cells / 4096.0));
   const int team_all = std::max(1, std::min(threads, max_useful));
-  if (x_batch != nullptr && nk == 1 && nn == 1 && nb >= 4 && k_map == nullptr) {
+  if (x_batch != nullptr && nk == 1 && nn == 1 && nb >= 1 && k_map == nullptr) {
     // One value per individual: transpose tiles of up to 64 individuals into L1-resident
     // SoA blocks and evaluate across individuals with full SIMD width. The time and the
     // duration are the two columns after the covariates.

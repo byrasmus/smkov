@@ -502,20 +502,6 @@ class Evaluator {
     return lo <= v && (v < hi || hi == kInf);
   }
 
-  template <class Active, class Node>
-  static inline void remember_tree(Active* rows, std::size_t& count, float& prefix,
-                                   const Node* root, bool fixed, float value) {
-    // Float32 addition is order-sensitive. Only a fixed prefix can be folded
-    // before visiting duration-dependent trees.
-    if (fixed && count == 0) {
-      prefix += value;
-      return;
-    }
-    auto& tree = rows[count++];
-    tree.root = fixed ? nullptr : root;
-    tree.val = value;
-  }
-
  public:
   explicit Evaluator(const double* par)
       : trees_(static_cast<std::size_t>(par[0])),
@@ -589,31 +575,51 @@ class Evaluator {
       return;
     }
 
-    struct ActiveD {
+    struct VaryingD {
       const detail::CompactNode* root;
-      float val;
+      std::size_t idx;
       float lo;
       float hi;
       bool is_nan;
     };
     constexpr std::size_t kStackCap = 256;
-    ActiveD stack_buf[kStackCap];
-    std::vector<ActiveD> heap_buf;
-    ActiveD* active = stack_buf;
+    VaryingD var_stack[kStackCap];
+    float val_stack[kStackCap];
+    float pre_stack[kStackCap + 1];
+    std::vector<VaryingD> var_heap;
+    std::vector<float> val_heap;
+    std::vector<float> pre_heap;
+    VaryingD* varying = var_stack;
+    float* vals = val_stack;
+    float* prefix = pre_stack;
     if (n_trees > kStackCap) {
-      heap_buf.resize(n_trees);
-      active = heap_buf.data();
+      var_heap.resize(n_trees);
+      val_heap.resize(n_trees);
+      pre_heap.resize(n_trees + 1);
+      varying = var_heap.data();
+      vals = val_heap.data();
+      prefix = pre_heap.data();
     }
 
     float base_margin = cf.intercept;
     std::size_t n_active = 0;
+    std::size_t n_var = 0;
     for (std::size_t tree = 0; tree < n_trees; ++tree) {
       const detail::CompactNode* node =
           detail::compact_advance_xt(cnodes, croots[tree], tf, t_nan, x);
-      remember_tree(active, n_active, base_margin, node, node->code == kLeaf, node->val);
+      if (node->code == kLeaf) {
+        if (n_active == 0) {
+          base_margin += node->val;
+        } else {
+          vals[n_active++] = node->val;
+        }
+      } else {
+        varying[n_var++] = {node, n_active, 0.0f, 0.0f, false};
+        vals[n_active++] = 0.0f;
+      }
     }
 
-    if (n_active == 0) {
+    if (n_var == 0) {
       const double v = cf.log_link ? smkov::math::exp(static_cast<double>(base_margin))
                                    : static_cast<double>(base_margin);
       std::fill_n(out, n, v);
@@ -626,22 +632,22 @@ class Evaluator {
     float g_lo = -kInf;
     float g_hi = kInf;
     bool g_nan = d_nan;
+    for (std::size_t j = 0; j < n_var; ++j) {
+      VaryingD& v = varying[j];
+      vals[v.idx] = detail::compact_leaf_d(cnodes, v.root, tf, df, x, v.lo, v.hi);
+      v.is_nan = d_nan;
+      if (!d_nan) {
+        if (v.lo > g_lo)
+          g_lo = v.lo;
+        if (v.hi < g_hi)
+          g_hi = v.hi;
+      }
+    }
+    prefix[0] = base_margin;
     float margin = base_margin;
     for (std::size_t i = 0; i < n_active; ++i) {
-      ActiveD& a = active[i];
-      if (a.root == nullptr) {
-        margin += a.val;
-        continue;
-      }
-      a.val = detail::compact_leaf_d(cnodes, a.root, tf, df, x, a.lo, a.hi);
-      a.is_nan = d_nan;
-      if (!d_nan) {
-        if (a.lo > g_lo)
-          g_lo = a.lo;
-        if (a.hi < g_hi)
-          g_hi = a.hi;
-      }
-      margin += a.val;
+      margin += vals[i];
+      prefix[i + 1] = margin;
     }
     double cur_out =
         cf.log_link ? smkov::math::exp(static_cast<double>(margin)) : static_cast<double>(margin);
@@ -657,27 +663,34 @@ class Evaluator {
       g_lo = -kInf;
       g_hi = kInf;
       g_nan = d_nan;
-      margin = base_margin;
-      for (std::size_t i = 0; i < n_active; ++i) {
-        ActiveD& a = active[i];
-        if (a.root == nullptr) {
-          margin += a.val;
-          continue;
-        }
-        if (!interval_contains(df, d_nan, a.lo, a.hi, a.is_nan)) {
-          a.val = detail::compact_leaf_d(cnodes, a.root, tf, df, x, a.lo, a.hi);
-          a.is_nan = d_nan;
+      std::size_t first_dirty = n_active;
+      for (std::size_t j = 0; j < n_var; ++j) {
+        VaryingD& v = varying[j];
+        if (!interval_contains(df, d_nan, v.lo, v.hi, v.is_nan)) {
+          const float nv = detail::compact_leaf_d(cnodes, v.root, tf, df, x, v.lo, v.hi);
+          v.is_nan = d_nan;
+          if (std::memcmp(&nv, &vals[v.idx], sizeof(float)) != 0) {
+            vals[v.idx] = nv;
+            if (v.idx < first_dirty)
+              first_dirty = v.idx;
+          }
         }
         if (!d_nan) {
-          if (a.lo > g_lo)
-            g_lo = a.lo;
-          if (a.hi < g_hi)
-            g_hi = a.hi;
+          if (v.lo > g_lo)
+            g_lo = v.lo;
+          if (v.hi < g_hi)
+            g_hi = v.hi;
         }
-        margin += a.val;
       }
-      cur_out =
-          cf.log_link ? smkov::math::exp(static_cast<double>(margin)) : static_cast<double>(margin);
+      if (first_dirty < n_active) {
+        margin = prefix[first_dirty];
+        for (std::size_t i = first_dirty; i < n_active; ++i) {
+          margin += vals[i];
+          prefix[i + 1] = margin;
+        }
+        cur_out = cf.log_link ? smkov::math::exp(static_cast<double>(margin))
+                              : static_cast<double>(margin);
+      }
       out[k] = cur_out;
     }
   }
@@ -688,9 +701,9 @@ class Evaluator {
   void predict_points(const double* t, const double* d, int n, const double* x, double* out) const {
     if (n <= 0)
       return;
-    struct ActiveTD {
+    struct VaryingTD {
       const double* root;
-      float val;
+      std::size_t idx;
       float t_lo;
       float t_hi;
       float d_lo;
@@ -699,23 +712,43 @@ class Evaluator {
       bool d_nan;
     };
     constexpr std::size_t kStackCap = 256;
-    ActiveTD stack_buf[kStackCap];
-    std::vector<ActiveTD> heap_buf;
-    ActiveTD* active = stack_buf;
+    VaryingTD var_stack[kStackCap];
+    float val_stack[kStackCap];
+    float pre_stack[kStackCap + 1];
+    std::vector<VaryingTD> var_heap;
+    std::vector<float> val_heap;
+    std::vector<float> pre_heap;
+    VaryingTD* varying = var_stack;
+    float* vals = val_stack;
+    float* prefix = pre_stack;
     if (trees_ > kStackCap) {
-      heap_buf.resize(trees_);
-      active = heap_buf.data();
+      var_heap.resize(trees_);
+      val_heap.resize(trees_);
+      pre_heap.resize(trees_ + 1);
+      varying = var_heap.data();
+      vals = val_heap.data();
+      prefix = pre_heap.data();
     }
 
     float base_margin = intercept_;
     std::size_t n_active = 0;
+    std::size_t n_var = 0;
     for (std::size_t tree = 0; tree < trees_; ++tree) {
       const double* node = advance_x(node_at(roots_[tree]), x);
-      remember_tree(active, n_active, base_margin, node, static_cast<int>(node[0]) == kLeaf,
-                    static_cast<float>(node[4]));
+      if (static_cast<int>(node[0]) == kLeaf) {
+        const float lv = static_cast<float>(node[4]);
+        if (n_active == 0) {
+          base_margin += lv;
+        } else {
+          vals[n_active++] = lv;
+        }
+      } else {
+        varying[n_var++] = {node, n_active, 0.0f, 0.0f, 0.0f, 0.0f, false, false};
+        vals[n_active++] = 0.0f;
+      }
     }
 
-    if (n_active == 0) {
+    if (n_var == 0) {
       const double v = log_link_ ? smkov::math::exp(static_cast<double>(base_margin))
                                  : static_cast<double>(base_margin);
       std::fill_n(out, n, v);
@@ -733,29 +766,29 @@ class Evaluator {
     float gd_hi = kInf;
     bool gt_nan = t_nan;
     bool gd_nan = d_nan;
-    float margin = base_margin;
-    for (std::size_t i = 0; i < n_active; ++i) {
-      ActiveTD& a = active[i];
-      if (a.root == nullptr) {
-        margin += a.val;
-        continue;
-      }
-      a.val = leaf_td(a.root, tf, df, x, a.t_lo, a.t_hi, a.d_lo, a.d_hi);
-      a.t_nan = t_nan;
-      a.d_nan = d_nan;
+    for (std::size_t j = 0; j < n_var; ++j) {
+      VaryingTD& v = varying[j];
+      vals[v.idx] = leaf_td(v.root, tf, df, x, v.t_lo, v.t_hi, v.d_lo, v.d_hi);
+      v.t_nan = t_nan;
+      v.d_nan = d_nan;
       if (!t_nan) {
-        if (a.t_lo > gt_lo)
-          gt_lo = a.t_lo;
-        if (a.t_hi < gt_hi)
-          gt_hi = a.t_hi;
+        if (v.t_lo > gt_lo)
+          gt_lo = v.t_lo;
+        if (v.t_hi < gt_hi)
+          gt_hi = v.t_hi;
       }
       if (!d_nan) {
-        if (a.d_lo > gd_lo)
-          gd_lo = a.d_lo;
-        if (a.d_hi < gd_hi)
-          gd_hi = a.d_hi;
+        if (v.d_lo > gd_lo)
+          gd_lo = v.d_lo;
+        if (v.d_hi < gd_hi)
+          gd_hi = v.d_hi;
       }
-      margin += a.val;
+    }
+    prefix[0] = base_margin;
+    float margin = base_margin;
+    for (std::size_t i = 0; i < n_active; ++i) {
+      margin += vals[i];
+      prefix[i + 1] = margin;
     }
     double cur_out =
         log_link_ ? smkov::math::exp(static_cast<double>(margin)) : static_cast<double>(margin);
@@ -775,35 +808,42 @@ class Evaluator {
       gt_hi = gd_hi = kInf;
       gt_nan = t_nan;
       gd_nan = d_nan;
-      margin = base_margin;
-      for (std::size_t i = 0; i < n_active; ++i) {
-        ActiveTD& a = active[i];
-        if (a.root == nullptr) {
-          margin += a.val;
-          continue;
-        }
-        if (!interval_contains(tf, t_nan, a.t_lo, a.t_hi, a.t_nan) ||
-            !interval_contains(df, d_nan, a.d_lo, a.d_hi, a.d_nan)) {
-          a.val = leaf_td(a.root, tf, df, x, a.t_lo, a.t_hi, a.d_lo, a.d_hi);
-          a.t_nan = t_nan;
-          a.d_nan = d_nan;
+      std::size_t first_dirty = n_active;
+      for (std::size_t j = 0; j < n_var; ++j) {
+        VaryingTD& v = varying[j];
+        if (!interval_contains(tf, t_nan, v.t_lo, v.t_hi, v.t_nan) ||
+            !interval_contains(df, d_nan, v.d_lo, v.d_hi, v.d_nan)) {
+          const float nv = leaf_td(v.root, tf, df, x, v.t_lo, v.t_hi, v.d_lo, v.d_hi);
+          v.t_nan = t_nan;
+          v.d_nan = d_nan;
+          if (std::memcmp(&nv, &vals[v.idx], sizeof(float)) != 0) {
+            vals[v.idx] = nv;
+            if (v.idx < first_dirty)
+              first_dirty = v.idx;
+          }
         }
         if (!t_nan) {
-          if (a.t_lo > gt_lo)
-            gt_lo = a.t_lo;
-          if (a.t_hi < gt_hi)
-            gt_hi = a.t_hi;
+          if (v.t_lo > gt_lo)
+            gt_lo = v.t_lo;
+          if (v.t_hi < gt_hi)
+            gt_hi = v.t_hi;
         }
         if (!d_nan) {
-          if (a.d_lo > gd_lo)
-            gd_lo = a.d_lo;
-          if (a.d_hi < gd_hi)
-            gd_hi = a.d_hi;
+          if (v.d_lo > gd_lo)
+            gd_lo = v.d_lo;
+          if (v.d_hi < gd_hi)
+            gd_hi = v.d_hi;
         }
-        margin += a.val;
       }
-      cur_out =
-          log_link_ ? smkov::math::exp(static_cast<double>(margin)) : static_cast<double>(margin);
+      if (first_dirty < n_active) {
+        margin = prefix[first_dirty];
+        for (std::size_t i = first_dirty; i < n_active; ++i) {
+          margin += vals[i];
+          prefix[i + 1] = margin;
+        }
+        cur_out =
+            log_link_ ? smkov::math::exp(static_cast<double>(margin)) : static_cast<double>(margin);
+      }
       out[k] = cur_out;
     }
   }

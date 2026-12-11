@@ -23,8 +23,9 @@ class Graph:
         self.nodes: list[Node] = []
         self._ids: dict[Hashable, int] = {}
 
-    def add(self, op: str, *arguments: int) -> int:
-        return self._insert(Node(op, arguments), (op, arguments))
+    def add(self, op: str, *arguments: int, value: float | None = None) -> int:
+        key = (op, arguments) if value is None else (op, arguments, value)
+        return self._insert(Node(op, arguments, value), key)
 
     def leaf(self, leaf: Hashable) -> int:
         return self._insert(Node("leaf", leaf=leaf), ("leaf", leaf))

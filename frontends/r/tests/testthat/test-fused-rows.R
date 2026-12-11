@@ -36,7 +36,7 @@ test_that("row-lane SIMD preserves sparse events in duration rows with constant 
   }
   generic <- with_kernel("generic", run(1L))
   fused <- run(2L)
-  expect_identical(attr(fused, "kernel"), "fused")
+  expect_identical(attr(fused, "kernel"), "compiled")
   kernels <- sm_env()$fused$values
   expect_true(smkov:::.sm_kernel_lanes(kernels[[length(kernels)]]) %in% c(4L, 8L))
   expect_equal(fused$probability, generic$probability, tolerance = 1e-12)
@@ -70,7 +70,7 @@ test_that("fused duration lump payments scale exit mass before multiplying large
   reference <- with_kernel("generic", run())
   expect_true(all(is.finite(reference$cashflows$raw$jump)))
   fused <- run()
-  expect_identical(attr(fused, "kernel"), "fused")
+  expect_identical(attr(fused, "kernel"), "compiled")
   expect_equal(
     fused$cashflows$raw$jump / .Machine$double.xmax,
     reference$cashflows$raw$jump / .Machine$double.xmax,
@@ -459,8 +459,8 @@ test_that("constant-hazard point lanes and scaled terminal groups match the gene
 })
 
 test_that("built-in install-time fused kernels run without a compiler and match generic", {
+  local_compiled()
   withr::local_options(
-    smkov.kernel = "fused",
     smkov.builtin_kernels = TRUE,
     smkov.device = "cpu",
     smkov.hints = FALSE,
@@ -485,7 +485,7 @@ test_that("built-in install-time fused kernels run without a compiler and match 
   )
   r2 <- solve_model(m2, "alive", 5, 4, data = dat, threads = 2L)
   g2 <- with_kernel("generic", solve_model(m2, "alive", 5, 4, data = dat, threads = 1L))
-  expect_identical(attr(r2, "kernel"), "fused")
+  expect_identical(attr(r2, "kernel"), "compiled")
   expect_true(sm_report(r2)$optimal)
   expect_lt(worst_diff(r2$probability, g2$probability), 1e-12)
 
@@ -507,7 +507,7 @@ test_that("built-in install-time fused kernels run without a compiler and match 
   )
   r3 <- solve_model(m3, "active", 5, 4, data = dat, threads = 2L)
   g3 <- with_kernel("generic", solve_model(m3, "active", 5, 4, data = dat, threads = 1L))
-  expect_identical(attr(r3, "kernel"), "fused")
+  expect_identical(attr(r3, "kernel"), "compiled")
   expect_true(sm_report(r3)$optimal)
   expect_lt(worst_diff(r3$probability, g3$probability), 1e-12)
 })
@@ -556,7 +556,7 @@ test_that("SIMD row lanes cover native compiled leaves on scalar/kconst/point ex
     record_interval = 1,
     threads = 2L
   )
-  expect_identical(attr(res, "kernel"), "fused")
+  expect_identical(attr(res, "kernel"), "compiled")
   expect_true(lanes_of_last() %in% c(4L, 8L))
   gen <- with_kernel(
     "generic",

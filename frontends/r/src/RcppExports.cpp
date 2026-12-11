@@ -1372,6 +1372,15 @@ BEGIN_RCPP
     return R_NilValue;
 END_RCPP
 }
+// sm_cpp_base_flags
+std::string sm_cpp_base_flags();
+RcppExport SEXP _smkov_sm_cpp_base_flags() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    rcpp_result_gen = Rcpp::wrap(sm_cpp_base_flags());
+    return rcpp_result_gen;
+END_RCPP
+}
 // sm_normalise_masses
 List sm_normalise_masses(List masses);
 RcppExport SEXP _smkov_sm_normalise_masses(SEXP massesSEXP) {
@@ -2439,6 +2448,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_bg_kernel_wait", (DL_FUNC) &_smkov_sm_bg_kernel_wait, 2},
     {"_smkov_sm_bg_kernel_list", (DL_FUNC) &_smkov_sm_bg_kernel_list, 0},
     {"_smkov_sm_bg_kernel_forget", (DL_FUNC) &_smkov_sm_bg_kernel_forget, 1},
+    {"_smkov_sm_cpp_base_flags", (DL_FUNC) &_smkov_sm_cpp_base_flags, 0},
     {"_smkov_sm_normalise_masses", (DL_FUNC) &_smkov_sm_normalise_masses, 1},
     {"_smkov_sm_resolve_record_every", (DL_FUNC) &_smkov_sm_resolve_record_every, 2},
     {"_smkov_sm_resolve_horizons", (DL_FUNC) &_smkov_sm_resolve_horizons, 3},

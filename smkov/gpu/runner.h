@@ -79,8 +79,12 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
   cl::cl_handle b_meta = nullptr;
   cl::cl_handle b_init = nullptr;
   cl::cl_int st = cl::kSuccess;
-  if (!upload_static_reals(*rt, "tables", gk.packed.tables.data(), gk.packed.tables.size(), is_f32,
-                           b_tables, err) ||
+  const bool tables_ok = (is_f32 && !gk.packed.tables_f32.empty())
+                             ? upload_static_f32(*rt, "tables", gk.packed.tables_f32.data(),
+                                                 gk.packed.tables_f32.size(), b_tables, err)
+                             : upload_static_reals(*rt, "tables", gk.packed.tables.data(),
+                                                   gk.packed.tables.size(), is_f32, b_tables, err);
+  if (!tables_ok ||
       !upload_static_buffer(*rt, "ints", ints_bytes, gk.packed.ints.data(), b_ints, err) ||
       !upload_static_buffer(*rt, "meta", meta_bytes, gk.packed.meta.data(), b_meta, err) ||
       !upload_static_reals(*rt, "init0", s.init0.data(), s.init0.size(), is_f32, b_init, err)) {
@@ -688,10 +692,11 @@ namespace gpu {
 namespace detail {
 
 template <class RunCpu>
-inline SolveReport run_on_cpu(SolveReport report, int threads, RunCpu&& run_cpu) {
+inline SolveReport run_on_cpu(SolveReport report, int threads, int row_groups, RunCpu&& run_cpu) {
   report.executed_mode = LaunchMode::Cpu;
   report.precision = Precision::Float64;
   report.device_name = "CPU (" + std::to_string(threads) + " threads)";
+  report.row_groups = row_groups;
   report.total_ms = run_cpu(threads);
   return report;
 }
@@ -793,7 +798,8 @@ SolveReport Runner::solve(smkov::Solver& s, const SolveOptions& opt, RunCpu&& ru
     const std::string reason = unavailable_reason(opt);
     report.plan_reason = "cpu: " + reason;
     detail::report_unavailable_device(report, opt, reason);
-    return detail::run_on_cpu(std::move(report), threads, run_cpu);
+    return detail::run_on_cpu(std::move(report), threads, static_cast<int>(s.groups.size()),
+                              run_cpu);
   }
 
   detail::KernelFactorData tables;
@@ -810,7 +816,8 @@ SolveReport Runner::solve(smkov::Solver& s, const SolveOptions& opt, RunCpu&& ru
   };
   if (plan.mode == LaunchMode::Cpu) {
     detail::report_unavailable_device(report, opt, plan.reason);
-    report = detail::run_on_cpu(std::move(report), threads, run_cpu);
+    report =
+        detail::run_on_cpu(std::move(report), threads, static_cast<int>(s.groups.size()), run_cpu);
     if (opt.record_calibration && device != nullptr && shape.gpu_eligible) {
       global_plan_cache().record_cpu(calibration_key(),
                                      PlanCache::normalize_ms(report.total_ms, shape.B, shape.N));
@@ -833,6 +840,7 @@ SolveReport Runner::solve(smkov::Solver& s, const SolveOptions& opt, RunCpu&& ru
     }
   }
   if (executed) {
+    report.row_groups = static_cast<int>(tables.ir_groups.size());
     report.total_ms = detail::elapsed_ms(start);
     if (opt.record_calibration) {
       const double warm_ms = report.h2d_ms + report.kernel_ms + report.d2h_ms;
@@ -850,7 +858,7 @@ SolveReport Runner::solve(smkov::Solver& s, const SolveOptions& opt, RunCpu&& ru
   detail::reset_solver_outputs(s);
   report.fell_back_to_cpu = true;
   report.fallback_reason = std::move(error);
-  return detail::run_on_cpu(std::move(report), threads, run_cpu);
+  return detail::run_on_cpu(std::move(report), threads, static_cast<int>(s.groups.size()), run_cpu);
 }
 
 // Process-wide GPU runner instance shared by language bindings.
@@ -908,7 +916,8 @@ inline SolveReport execute_whole(smkov::Solver& s, const SolveOptions& opt, RunC
     SolveReport report;
     report.plan_reason = "cpu: requested or diagnostic counters active";
     const int budget = opt.cpu_threads > 0 ? opt.cpu_threads : smkov::openmp_threads();
-    return detail::run_on_cpu(std::move(report), budget, std::forward<RunCpu>(run_cpu));
+    return detail::run_on_cpu(std::move(report), budget, static_cast<int>(s.groups.size()),
+                              std::forward<RunCpu>(run_cpu));
   }
   if (opt.preference == DevicePreference::Auto && s.whole) {
     const double cells =
@@ -917,7 +926,8 @@ inline SolveReport execute_whole(smkov::Solver& s, const SolveOptions& opt, RunC
       SolveReport report;
       report.plan_reason = "cpu: small solve";
       const int budget = opt.cpu_threads > 0 ? opt.cpu_threads : smkov::openmp_threads();
-      return detail::run_on_cpu(std::move(report), budget, std::forward<RunCpu>(run_cpu));
+      return detail::run_on_cpu(std::move(report), budget, static_cast<int>(s.groups.size()),
+                                std::forward<RunCpu>(run_cpu));
     }
   }
   return global_runner().solve(s, opt, std::forward<RunCpu>(run_cpu),

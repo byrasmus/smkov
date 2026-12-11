@@ -27,6 +27,8 @@ typedef struct smkov_v1_ir smkov_v1_ir;
 typedef struct smkov_v1_compiled_fn smkov_v1_compiled_fn;
 typedef struct smkov_v1_bound_fn smkov_v1_bound_fn;
 typedef struct smkov_v1_xgboost smkov_v1_xgboost;
+typedef struct smkov_v1_device_list smkov_v1_device_list;
+typedef struct smkov_v1_glm smkov_v1_glm;
 
 /* Native row-function signatures matching smkov/plugin.h (`sm_row_fn`, `sm_points_fn`). */
 typedef void (*smkov_v1_row_fn)(double time, const double* duration, int32_t count,
@@ -66,6 +68,117 @@ typedef struct {
   const double* values;
   size_t count;
 } smkov_v1_values;
+
+typedef struct {
+  size_t rows;
+  const smkov_v1_values* columns; /* each column contains rows observations */
+  size_t column_count;            /* excludes the implicit leading intercept */
+  int32_t intercept;              /* 0 or 1 */
+} smkov_v1_glm_design;
+
+typedef struct {
+  const char* family;
+  const char* link;
+  const char* quasi_variance;   /* NULL uses constant variance */
+  const double* variance_power; /* NULL uses the family's default */
+  const double* theta;          /* NULL estimates theta for negative binomial */
+} smkov_v1_glm_family;
+
+typedef struct {
+  smkov_v1_values weights; /* empty gives unit prior weights */
+  smkov_v1_values offset;  /* empty gives zero offset */
+  int32_t max_iterations;  /* 0 uses 25 */
+  double tolerance;        /* 0 uses 1e-8 */
+  int32_t threads;         /* 0 uses all available CPU threads */
+  double alpha;            /* 0 ridge, 1 lasso */
+  double penalty;
+  smkov_v1_values penalty_factor; /* one multiplier per coefficient, including intercept */
+  int32_t unscaled_penalty;       /* 1 uses the supplied penalty directly */
+  const char* device;             /* NULL or "auto", "cpu", "gpu" */
+  const int32_t* device_index;    /* NULL selects the strongest compatible GPU */
+  int32_t require_device;         /* 1 makes a GPU execution failure an error */
+  smkov_v1_cancel cancel;
+  void* cancel_user;
+} smkov_v1_glm_options;
+
+typedef struct {
+  smkov_v1_values coefficients; /* borrowed until free_glm, NaN for aliased columns */
+  size_t observations;          /* positive prior weight */
+  int32_t rank;
+  int32_t iterations;
+  int32_t converged;
+  int32_t boundary;
+  double deviance;
+  double null_deviance;
+  double aic;
+  double dispersion;
+  double df_residual;
+  double df_null;
+  double theta; /* NaN for families without theta */
+  int32_t used_gpu;
+  int32_t fell_back_to_cpu;
+  const char* device_name;   /* borrowed until free_glm */
+  const char* device_reason; /* borrowed until free_glm */
+} smkov_v1_glm_info;
+
+enum { SMKOV_V1_KEEP_FITTED_NO = 0, SMKOV_V1_KEEP_FITTED_YES = 1, SMKOV_V1_KEEP_FITTED_AUTO = 2 };
+
+typedef struct {
+  const char* compress;         /* NULL or "auto", "on", "off" */
+  int32_t keep_fitted;          /* SMKOV_V1_KEEP_FITTED_*, AUTO keeps up to 10,000 rows */
+  const double* rank_tolerance; /* NULL uses the engine default */
+  smkov_v1_values start;        /* one coefficient per column including intercept */
+  smkov_v1_values etastart;     /* one initial linear predictor per observation */
+  smkov_v1_values mustart;      /* one initial response mean per observation */
+} smkov_v1_glm_control;
+
+typedef struct {
+  size_t effective_rows; /* number of rows used by the fitter */
+  int32_t was_compressed;
+  smkov_v1_values linear_predictors;
+  smkov_v1_values fitted_values;
+  smkov_v1_values working_weights;
+  smkov_v1_values working_residuals;
+} smkov_v1_glm_diagnostics;
+
+/* Fit borrows the design and options for the call and returns an owned fit.
+ * A NULL family gives Gaussian with identity link. A supplied family requires
+ * both its family and link names. A NULL options pointer uses zero-initialized options. */
+SMKOV_C_API int32_t smkov_v1_fit_glm(const smkov_v1_glm_design* design, smkov_v1_values response,
+                                     const smkov_v1_glm_family* family,
+                                     const smkov_v1_glm_options* options, smkov_v1_glm** out,
+                                     char* message, size_t message_size);
+/* Empty starts are omitted. Coefficient starts take precedence, then linear
+ * predictors, then means. Observation starts use uncompressed rows unless
+ * a coefficient start overrides them. NULL control uses the standard fit. */
+SMKOV_C_API int32_t smkov_v1_fit_glm_with_control(
+    const smkov_v1_glm_design* design, smkov_v1_values response, const smkov_v1_glm_family* family,
+    const smkov_v1_glm_options* options, const smkov_v1_glm_control* control, smkov_v1_glm** out,
+    char* message, size_t message_size);
+SMKOV_C_API smkov_v1_glm_info smkov_v1_get_glm_info(const smkov_v1_glm* fit);
+/* Diagnostic arrays borrow from the fit until free_glm. Retained arrays use
+ * original observation order. Omitted arrays have count 0. */
+SMKOV_C_API smkov_v1_glm_diagnostics smkov_v1_get_glm_diagnostics(const smkov_v1_glm* fit);
+SMKOV_C_API void smkov_v1_free_glm(smkov_v1_glm* fit);
+
+/* Predict on columns in training order with the same intercept setting. An empty
+ * offset gives zero. Set response_scale to 0 for the linear predictor or 1
+ * for its inverse link. Both output buffers hold output_count = design->rows
+ * values. Pass NULL for standard_error to omit it. Penalized fits have no SEs. */
+SMKOV_C_API int32_t smkov_v1_predict_glm(const smkov_v1_glm* fit, const smkov_v1_glm_design* design,
+                                         smkov_v1_values offset, int32_t response_scale,
+                                         double* prediction, double* standard_error,
+                                         size_t output_count, char* message, size_t message_size);
+
+/* Write a .smrate scalar expression over the named predictor columns, in
+ * training order, using the inverse link for intensities without a training
+ * offset or fitting bounds. Query byte_count with
+ * a NULL output and zero capacity, then supply at least that many bytes.
+ * The bytes exclude a terminal NUL. Unconverged fits and unsupported links fail. */
+SMKOV_C_API int32_t smkov_v1_export_glm_rate(const smkov_v1_glm* fit,
+                                             const char* const* column_names, size_t column_count,
+                                             char* output, size_t capacity, size_t* byte_count,
+                                             char* message, size_t message_size);
 
 typedef struct {
   const char* state;
@@ -181,8 +294,66 @@ SMKOV_C_API int32_t smkov_v1_prepare(const char* const* states, size_t state_cou
                                      size_t message_size);
 SMKOV_C_API int32_t smkov_v1_solve(const smkov_v1_model* model, const smkov_v1_request* request,
                                    smkov_v1_result** out, char* message, size_t message_size);
+/* A nonempty horizons array overrides request->horizon. Pass one value or one per
+ * individual, in time units spanning whole steps. Probabilities after an individual's
+ * horizon are NaN. Its last stream interval may be partial, and later intervals are zero. */
+SMKOV_C_API int32_t smkov_v1_solve_portfolio(const smkov_v1_model* model,
+                                             const smkov_v1_request* request,
+                                             smkov_v1_values horizons, smkov_v1_result** out,
+                                             char* message, size_t message_size);
+/* Return the weighted portfolio totals with a singleton individual axis.
+ * Empty weights mean unit weights. Otherwise pass one finite, non-negative
+ * value or one per individual. Horizons follow smkov_v1_solve_portfolio(). */
+SMKOV_C_API int32_t smkov_v1_solve_aggregate(const smkov_v1_model* model,
+                                             const smkov_v1_request* request,
+                                             smkov_v1_values horizons, smkov_v1_values weights,
+                                             smkov_v1_result** out, char* message,
+                                             size_t message_size);
+
+typedef struct {
+  const char* device;          /* NULL or "auto", "cpu", "gpu", "gpu:1d", "gpu:2d", "gpu:cohort" */
+  const char* precision;       /* NULL or "float64", "mixed", "float32" */
+  const int32_t* device_index; /* NULL for automatic selection, or a zero-based OpenCL index */
+  int32_t max_chunk;           /* maximum number of individuals per GPU launch (0 = automatic) */
+  int32_t require_device;      /* 1 makes a GPU execution failure an error (default 0 = fallback) */
+  smkov_v1_values horizons;    /* empty uses request->horizon */
+  const smkov_v1_values* weights; /* non-NULL requests aggregation, with empty for unit weights */
+  const char* kernel;             /* NULL or "auto" (default), or "generic" */
+} smkov_v1_execution_options;
+
+/* Options can be zero-initialized or NULL to use the automatic device and FP64. */
+SMKOV_C_API int32_t smkov_v1_solve_with_options(const smkov_v1_model* model,
+                                                const smkov_v1_request* request,
+                                                const smkov_v1_execution_options* options,
+                                                smkov_v1_result** out, char* message,
+                                                size_t message_size);
 SMKOV_C_API void smkov_v1_free_model(smkov_v1_model* model);
 SMKOV_C_API void smkov_v1_free_result(smkov_v1_result* result);
+
+typedef struct {
+  size_t individuals;
+  size_t groups;
+  double total_weight;
+} smkov_v1_aggregation_info;
+
+/* Zero fields for a result from an unaggregated solve or a NULL result. */
+SMKOV_C_API smkov_v1_aggregation_info smkov_v1_aggregation(const smkov_v1_result* result);
+
+typedef struct {
+  const char* mode; /* "cpu", "gpu-1d", "gpu-2d-coop", "gpu-cohort", or "mixed" */
+  const char* precision;
+  const char* device_name;
+  const char* fallback_reason; /* empty when the selected device ran */
+  int32_t chunks;
+  const char* kernel; /* "generic", "compiled", "gpu", or "mixed" */
+  int32_t row_groups; /* number of shared IR row groups formed */
+} smkov_v1_execution_report;
+
+/* Execution reports from any solve (one per batch in solve_with_options, or one
+ * summary report for plain solve calls). Report strings live as long as the result. */
+SMKOV_C_API size_t smkov_v1_execution_count(const smkov_v1_result* result);
+SMKOV_C_API int32_t smkov_v1_get_execution(const smkov_v1_result* result, size_t batch,
+                                           smkov_v1_execution_report* out);
 
 /* Returned pointers are valid until free_result. Lookup returns a null
  * pointer or zero on an invalid handle or index. No result values are copied. */
@@ -194,6 +365,29 @@ SMKOV_C_API int32_t smkov_v1_get_array(const smkov_v1_result* result, size_t out
                                        smkov_v1_array* out);
 SMKOV_C_API const char* smkov_v1_axis(const smkov_v1_result* result, size_t output, size_t array,
                                       size_t axis);
+
+typedef struct {
+  int32_t index; /* -1 for the host CPU, or a zero-based OpenCL device index */
+  const char* name;
+  const char* vendor;
+  const char* driver;
+  uint32_t compute_units;
+  uint64_t memory_bytes; /* OpenCL global memory, 0 for the host CPU */
+  int32_t supports_float64;
+  int32_t supports_float32;
+  const char* float64_reason;
+  const char* float32_reason;
+} smkov_v1_device;
+
+/* Snapshot of the host CPU followed by OpenCL GPUs, including unavailable GPUs.
+ * Strings returned by get_device are valid until free_device_list. An invalid
+ * handle or position gives 0 from get_device. A valid row gives 1. */
+SMKOV_C_API int32_t smkov_v1_list_devices(smkov_v1_device_list** out, char* message,
+                                          size_t message_size);
+SMKOV_C_API size_t smkov_v1_device_count(const smkov_v1_device_list* list);
+SMKOV_C_API int32_t smkov_v1_get_device(const smkov_v1_device_list* list, size_t position,
+                                        smkov_v1_device* out);
+SMKOV_C_API void smkov_v1_free_device_list(smkov_v1_device_list* list);
 
 /* Language-agnostic IR v2 graph construction and in-process JIT compilation.
  * Node builders return a zero-based node id on success, or -1 on error. */

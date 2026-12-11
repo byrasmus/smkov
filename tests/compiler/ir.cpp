@@ -108,7 +108,36 @@ int main() {
   }
 
   const ir::Lowered lw = ir::lower(tr, {"t", "d", "age"}, {"age"});
-  check(lw.ok && lw.has_tables && lw.tables[0].size() == 2, "lowered to two tables");
+  check(lw.ok && lw.has_tables && lw.tables[0].size() == 3,
+        "lowered recursively to three 1D tables");
+
+  // Separable exp(c * (age + t - 30)) and ifelse(age + t >= 67, 0.45, 0) split into
+  // smaller tables and hoist positive constants for sharing.
+  {
+    ir::Trace etr;
+    ir::Graph& eg = etr.g;
+    const int et = eg.add("leaf", {}, none, "t");
+    const int eage = eg.add("leaf", {}, none, "age");
+    const int eout = eg.add(
+        "exp", {eg.add("*", {eg.add("const", {}, 0.085),
+                             eg.add("-", {eg.add("+", {eage, et}), eg.add("const", {}, 30.0)})})});
+    etr.out = {eout};
+    const ir::Lowered elw = ir::lower(etr, {"t", "age"}, {"age"});
+    check(elw.ok && elw.has_tables && elw.has_table_graph && elw.tables[0].size() == 2,
+          "separable exp(c*(age+t-30)) factors into two 1D tables");
+
+    ir::Trace itr;
+    ir::Graph& ig = itr.g;
+    const int it = ig.add("leaf", {}, none, "t");
+    const int iage = ig.add("leaf", {}, none, "age");
+    const int icond = ig.add(">=", {ig.add("+", {iage, it}), ig.add("const", {}, 67.0)});
+    const int iout = ig.add("ifelse", {icond, ig.add("const", {}, 0.45), ig.add("const", {}, 0.0)});
+    itr.out = {iout};
+    const ir::Lowered ilw = ir::lower(itr, {"t", "age"}, {"age"});
+    check(ilw.ok && ilw.has_tables && ilw.has_table_graph && ilw.tables[0].size() == 2 &&
+              ilw.tables[0][0].number && ilw.tables[0][0].value == 0.45,
+          "ifelse(cond, c, 0) hoists positive constant factor");
+  }
 
   // 0.1 + 0.02 * (d + x + 0.01 * t) + 0.05 * sin(d): nothing worth staging,
   // so its cheap parts and its single sine are computed at each row point
@@ -1193,11 +1222,11 @@ int main() {
           }
         }
 
-        // 2. sm_find_interval across all 8 flag combinations, JIT vs bytecode vs scalar,
+        // 2. sm_find_interval across all flag combinations, JIT vs bytecode vs scalar,
         //    plus OpenCL C emission and C++ emission.
         const std::vector<double> knots = {0.0, 1.0, 3.0, 5.0};
         const std::vector<double> qx = {-inf, -1.0, 0.0, 0.5, 1.0, 3.0, 5.0, 6.0, inf, qnan};
-        for (int flags = 0; flags < 8; ++flags) {
+        for (int flags = 0; flags <= smkov::math::kIntervalFlagMask; ++flags) {
           ir::Graph fg;
           const int fd = fg.add("leaf", {}, none, "d");
           const int kn = fg.add("table", {}, none, "knots");
@@ -1222,7 +1251,12 @@ int main() {
                 ok = false;
               }
             }
-            check(ok, "sm_find_interval JIT & bytecode match scalar for all 8 flag combos");
+            check(ok, "sm_find_interval JIT & bytecode match scalar for every flag combination");
+            if (flags & smkov::math::kIntervalNanLast) {
+              const double end = static_cast<double>(knots.size());
+              check(oj.back() == end && ob.back() == end,
+                    "NaN-last returns the end of the runtime table on both execution paths");
+            }
           }
           // Verify C++ and OpenCL C emission include runtime lengths and flags.
           const ir::Trace ftr{fg, {fi}, {}};

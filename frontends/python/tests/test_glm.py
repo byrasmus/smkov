@@ -177,6 +177,48 @@ def test_ridge_equals_its_closed_form():
         _ = fit.covariance
 
 
+@pytest.mark.parametrize("scale", [False, True])
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_weighted_ridge_penalties_match_the_closed_form(scale, device):
+    if device == "gpu" and not any(
+        info.supports_float64 for info in smkov.devices() if info.index is not None
+    ):
+        pytest.skip("No OpenCL float64 GPU")
+    terms = {"age": AGE / 50, "income": INCOME}
+    design = np.column_stack([np.ones(ROWS), *terms.values()])
+    weights = np.linspace(0.5, 2.0, ROWS)
+    factors = np.array([0.25, 0.0, 3.0])
+    penalty = 0.3
+    target = np.linalg.solve(
+        design.T @ (weights[:, None] * design)
+        + penalty * (weights.sum() if scale else 1) * np.diag(factors),
+        design.T @ (weights * ETA),
+    )
+    fit = smkov.glm(
+        ETA,
+        terms,
+        weights=weights,
+        penalty=penalty,
+        penalty_factor=factors,
+        scale_penalty_by_weight=scale,
+        device=device,
+        threads=1,
+    )
+    assert (fit.device == "cpu") == (device == "cpu")
+    np.testing.assert_allclose(list(fit.coefficients.values()), target, rtol=1e-8)
+
+
+@pytest.mark.parametrize("factors", [[], [1], [1, np.nan], [1, np.inf], [1, -1], [[0, 1]]])
+def test_glm_rejects_invalid_penalty_factors(factors):
+    with pytest.raises(ValueError, match="penalty_factor"):
+        smkov.glm(ETA, {"age": AGE}, penalty=0.3, penalty_factor=factors, threads=1)
+
+
+def test_glm_requires_a_boolean_penalty_scale_option():
+    with pytest.raises(ValueError, match="scale_penalty_by_weight"):
+        smkov.glm(ETA, {"age": AGE}, scale_penalty_by_weight="false", threads=1)
+
+
 def test_lasso_satisfies_its_optimality_conditions():
     noise = np.random.default_rng(2).normal(size=(2, ROWS))
     columns = np.stack([AGE / 50, INCOME, *noise])
@@ -295,9 +337,119 @@ def test_thread_count_and_device():
     )
 
 
+def test_glm_gpu_fallback_reports_its_reason():
+    options = dict(threads=1, device="gpu", gpu_device=2**31 - 1)
+    with pytest.warns(RuntimeWarning, match="The GLM ran on the CPU"):
+        fallback = smkov.glm(ETA, TERMS, **options)
+    cpu = smkov.glm(ETA, TERMS, threads=1, device="cpu")
+    assert fallback.device == "cpu" and fallback.fell_back_to_cpu and fallback.device_reason
+    assert fallback.coefficients == cpu.coefficients
+    with pytest.raises(ValueError, match="The GPU cannot fit this GLM"):
+        smkov.glm(ETA, TERMS, gpu_fallback=False, **options)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_glm_starts_and_working_quantities(device):
+    if device == "gpu" and not any(
+        candidate.index is not None and candidate.supports_float64 for candidate in smkov.devices()
+    ):
+        pytest.skip("No OpenCL GPU with float64 support.")
+    x = np.tile(np.arange(3.0).repeat(2), 48)
+    design = np.column_stack((np.ones(x.size), x))
+    y = np.tile([3.0, 5.0, 4.0, 8.0, 7.0, 17.0], 48)
+    offset = np.tile([0.0, np.log(2.0)], x.size // 2)
+    start = np.array([np.log(2.0), 0.5])
+    eta = design @ start + offset
+    mean = np.exp(eta)
+    expected = start + np.linalg.solve(design.T @ (mean[:, None] * design), design.T @ (y - mean))
+    fitted_eta = design @ expected + offset
+    fitted_mean = np.exp(fitted_eta)
+    options = dict(
+        offset=offset,
+        threads=1,
+        max_iterations=1,
+        device=device,
+        gpu_fallback=False,
+        compress="on",
+        keep_fitted=True,
+    )
+    for initial in (
+        {"start": start, "etastart": eta - 1},
+        {"etastart": eta, "mustart": mean + 1},
+        {"mustart": mean},
+    ):
+        fit = smkov.glm(y, {"x": x}, "poisson", **options, **initial)
+        assert fit.iterations == 1 and (fit.device == "cpu") == (device == "cpu")
+        assert fit.was_compressed == ("start" in initial)
+        assert fit.effective_rows == (3 if fit.was_compressed else x.size)
+        np.testing.assert_allclose(list(fit.coefficients.values()), expected, rtol=1e-10)
+        np.testing.assert_allclose(fit.linear_predictors, fitted_eta, rtol=1e-10)
+        np.testing.assert_allclose(fit.fitted_values, fitted_mean, rtol=1e-10)
+        np.testing.assert_allclose(fit.working_weights, fitted_mean, rtol=1e-10)
+        np.testing.assert_allclose(
+            fit.working_residuals, (y - fitted_mean) / fitted_mean, atol=1e-10
+        )
+
+
+def test_quasi_mean_variance_matches_poisson_coefficients_and_estimates_dispersion():
+    x = np.arange(5.0).repeat(2)
+    y = np.array([1.0, 4.0, 3.0, 2.0, 7.0, 5.0, 8.0, 7.0, 8.0, 12.0])
+    poisson = smkov.glm(y, {"x": x}, "poisson", threads=1, device="cpu")
+    quasi = smkov.glm(
+        y, {"x": x}, "quasi", link="log", quasi_variance="mu", threads=1, device="cpu"
+    )
+    prediction = poisson.predict({"x": x})
+    assert quasi.quasi_variance == "mu" and np.isnan(quasi.aic)
+    np.testing.assert_allclose(
+        list(quasi.coefficients.values()), list(poisson.coefficients.values())
+    )
+    np.testing.assert_allclose(quasi.predict({"x": x}), prediction)
+    np.testing.assert_allclose(quasi.dispersion, np.sum((y - prediction) ** 2 / prediction) / 8)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("compress", "sometimes", "compress"),
+        ("keep_fitted", 2, "keep_fitted"),
+        ("start", [], "one value per design column"),
+        ("start", [0.0], "one value per design column"),
+        ("etastart", [0.0], "observations"),
+        ("mustart", [1.0, np.inf, 2.0], "finite"),
+        ("rank_tolerance", np.nan, "rank_tol"),
+        ("quasi_variance", "anything", "Unsupported quasi variance"),
+    ],
+)
+def test_glm_controls_reject_invalid_values(name, value, message):
+    with pytest.raises(ValueError, match=message):
+        smkov.glm([2, 4, 7], {"x": [0.0, 1.0, 2.0]}, "quasi", **{name: value})
+
+
+def test_glm_uses_the_selected_gpu():
+    device = next((d for d in smkov.devices() if d.index is not None and d.supports_float64), None)
+    if device is None:
+        pytest.skip("No OpenCL GPU with float64 support.")
+    x = np.arange(6.0).repeat(2)
+    offset = np.tile([0.0, np.log(2.0)], 6)
+    y = np.exp2(1 + x) * np.tile([1, 2], 6)
+    fit = smkov.glm(
+        y,
+        {"x": x},
+        "poisson",
+        offset=offset,
+        threads=1,
+        device="gpu",
+        gpu_device=device.index,
+        gpu_fallback=False,
+    )
+    assert fit.device == device.name and not fit.fell_back_to_cpu
+    assert fit.converged
+    np.testing.assert_allclose(list(fit.coefficients.values()), np.log([2.0, 2.0]), rtol=1e-11)
+
+
 def test_input_is_checked():
     with pytest.raises(ValueError, match="cannot estimate theta"):
-        smkov.glm(EXPOSURE.round(), {"age": AGE}, "negbin", device="gpu")
+        smkov.glm(EXPOSURE.round(), {"age": AGE}, "negbin", device="gpu", gpu_fallback=False)
     with pytest.raises(ValueError, match="'age' must be finite"):
         smkov.glm(ETA, {"age": np.where(AGE > 69, np.nan, AGE)})
     with pytest.raises(ValueError, match="'y' must be finite"):
@@ -575,3 +727,24 @@ def test_extreme_poly9_interactions_near_collinearity_and_sparse_extreme():
     np.testing.assert_allclose(
         fit_sp.coefficients["sp"] * 1e200, ref_sp.coefficients["sp"], rtol=1e-10
     )
+
+
+def test_coefficient_table_matches_the_printed_inference_and_wald_intervals():
+    pl = pytest.importorskip("polars")
+    rng = np.random.default_rng(3)
+    x = rng.normal(size=60)
+    counts = rng.poisson(np.exp(0.2 + 0.5 * x)).astype(float)
+    fit = smkov.glm(counts, {"x": x}, "poisson", threads=1)
+    table = fit.to_frame(level=0.9)
+    assert isinstance(table, pl.DataFrame)
+    assert table["term"].to_list() == list(fit.coefficients)
+    errors = np.sqrt(np.diag(fit.covariance))
+    np.testing.assert_array_equal(table["std_error"], errors)
+    estimate = np.asarray(list(fit.coefficients.values()))
+    z = 1.6448536269514722  # the 95% quantile of the standard normal
+    np.testing.assert_allclose(table["lower"], estimate - z * errors, rtol=1e-14)
+    np.testing.assert_allclose(table["upper"], estimate + z * errors, rtol=1e-14)
+    for row in table.iter_rows(named=True):
+        assert f"{row['p_value']:.4g}" in str(fit).split(row["term"], 1)[1].splitlines()[0]
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        fit.to_frame(level=1.0)

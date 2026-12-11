@@ -23,16 +23,24 @@ local({
   if (is.na(threads) || threads < 1L) {
     threads <- 2L
   }
+  # SM_TEST_KERNEL: "generic" (the default) or "compiled", which runs the suite
+  # on compiled kernels by waiting for each one.
   kernel <- Sys.getenv("SM_TEST_KERNEL", "generic")
+  if (!kernel %in% c("generic", "compiled")) {
+    stop("SM_TEST_KERNEL must be \"generic\" or \"compiled\".", call. = FALSE)
+  }
   withr::local_options(
     smkov.device = "cpu",
     smkov.threads = threads,
     smkov.hints = FALSE,
-    smkov.kernel = kernel,
+    smkov.kernel = "generic",
     .local_envir = teardown_env()
   )
-  if (identical(kernel, "fused") && is.null(getOption("smkov.cpp_cache"))) {
-    withr::local_options(smkov.cpp_cache = sm_test_cache(), .local_envir = teardown_env())
+  if (identical(kernel, "compiled")) {
+    local_compiled(teardown_env())
+    if (is.null(getOption("smkov.cpp_cache"))) {
+      withr::local_options(smkov.cpp_cache = sm_test_cache(), .local_envir = teardown_env())
+    }
   }
 })
 # The suite's cache for a test that compiles but does not test the compiling

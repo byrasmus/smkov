@@ -58,8 +58,7 @@ test_that("vector horizons match per-policy solves through their partial final i
       device = "cpu"
     )
   )
-  res_fus <- withr::with_options(
-    list(smkov.kernel = "fused"),
+  res_fus <- with_compiled(
     solve_model(
       m,
       initial = init_st,
@@ -355,8 +354,7 @@ test_that("horizon buckets retain aggregation, preflight and OpenCL parity", {
       device = "cpu"
     )
   )
-  res_coh_fus <- withr::with_options(
-    list(smkov.kernel = "fused"),
+  res_coh_fus <- with_compiled(
     solve_model(
       m,
       initial = "healthy",

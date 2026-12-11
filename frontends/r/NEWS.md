@@ -1,5 +1,21 @@
 # smkov (development version)
 
+- GLM fits reject non-finite `etastart` and `mustart` values before fitting.
+- `sm_glm()` respects `options(smkov.gpu_fallback = FALSE)` when the selected GPU
+  fails and when an explicit GPU request would estimate negative-binomial theta
+  on the CPU.
+- The shared C++17 engine and R tabulation pipeline now factor separable
+  multi-axis expressions (such as `exp(c * (age + t - 30))`) into 1D axis
+  tables with automatic overflow-safe retry, hoist shared positive constants
+  out of `ifelse(cond, c, 0)` indicators, lower uniform-grid `stats::approx()`
+  and `stats::approxfun()` calls to O(1) `sm_interp()`, widen SIMD/polynomial
+  survival fast paths (`kPolyMax = 0.25`) with active-support tracking and
+  hoisted duration-invariant exits on CPU fused and OpenCL GPU kernels, and
+  pack `float32` GPU tables directly via cache-tiled SoA transposition while
+  evaluating `mixed`-precision survival and half-survival polynomials in FP32
+  with FP64 state and cashflow accumulation.
+- The installed `examples/portfolio.R` accepts `--aggregate` to demonstrate
+  weighted portfolio totals from `solve_model()`.
 - Rates and payments that share a 3-axis (time, duration, individual) IR
   subexpression now reuse the shared evaluation in portable SIMD bytecode mode
   (`options(smkov.ir_jit = "interpret")` and non-JIT platforms such as ARM64)
@@ -17,6 +33,10 @@
   built-in/disk-cached fused kernel) while unseen model structures compile in a
   background thread and upgrade automatically once ready. Use
   `sm_kernels(wait = TRUE)` to inspect or wait for background compilations.
+- `options(smkov.kernel = )` accepts only `"auto"` and `"generic"`, as in Python,
+  C++ and C; `"fused"`, which forced a synchronous compile, is gone.
+  `attr(result, "kernel")` and `sm_report()$kernel` now name a compiled kernel
+  `"compiled"` instead of `"fused"`, the same value as in the other frontends.
 - `sm_prepare()` now enforces an explicit parameter and environment-capture
   shape contract on reuse: fresh numeric values with matching dimensions flow
   through, 1D runtime table parameters adapt dynamically to new lengths, and

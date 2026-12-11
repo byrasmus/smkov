@@ -2,10 +2,7 @@
 
 An intensity, a payment and a view weight are ordinary JAX functions. smkov reads each one
 once, translates it to the engine's intermediate representation, and evaluates it in native
-code for every person and duration, as machine code where the platform has it. This guide
-shows what that means for the functions you write. The R counterparts are
-[shared calculations](https://byrasmus.github.io/smkov/r/articles/shared-calculations.html)
-and [compiled intensities](https://byrasmus.github.io/smkov/r/articles/compiled-code.html).
+code for every person and duration, using machine code where the platform supports it.
 
 ```python exec="on" source="above" session="intensities"
 import warnings
@@ -41,17 +38,17 @@ result = smkov.solve(model, "alive", 20, 12, record_every=120, age=age, engine="
 print(result.probability[:, :, 0].round(4))
 ```
 
-`engine="smkov"` raises an error instead of falling back, which is a good way to check a new
-function.
+With the default `engine="smkov"`, an unsupported function raises an error that names
+the function and the reason.
 
 ## What falls back
 
 smkov traces each function for two small numbers of people and durations, and accepts it
 only if every element is the same formula and the sizes of your solve give the same program.
 A function that takes a mean over people, branches on the number of people, draws random
-numbers or uses an operation without a translation runs in JACT instead. The solve still
-gives JACT's numbers, with a [`FallbackWarning`][smkov.FallbackWarning] that names the
-function and the reason.
+numbers or uses an operation without a translation raises
+[`UnsupportedFunctionError`][smkov.UnsupportedFunctionError]. Pass `engine="auto"` to
+allow a JACT solve with a [`FallbackWarning`][smkov.FallbackWarning].
 
 ```python exec="on" source="above" result="text" session="intensities"
 def relative_to_portfolio(t, d, *, age):
@@ -62,11 +59,11 @@ def relative_to_portfolio(t, d, *, age):
 mixing = space.build(transitions={("alive", "dead"): relative_to_portfolio})
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
-    smkov.solve(mixing, "alive", 5, 12, age=age)
+    smkov.solve(mixing, "alive", 5, 12, age=age, engine="auto")
 print(caught[0].category.__name__ + ":", caught[0].message)
 
 try:
-    smkov.solve(mixing, "alive", 5, 12, age=age, engine="smkov")
+    smkov.solve(mixing, "alive", 5, 12, age=age)
 except smkov.UnsupportedFunctionError as error:
     print("UnsupportedFunctionError:", error)
 ```
@@ -92,6 +89,42 @@ def table_mortality(t, d, *, age):
 tabled = space.build(transitions={("alive", "dead"): table_mortality})
 print(smkov.solve(tabled, "alive", 10, 12, record_every=60, age=age).probability[:, :, 0].round(4))
 ```
+
+### Any fitted model as a table
+
+A model that JAX cannot trace, such as a scikit-learn or LightGBM estimator, a pipeline
+or a function of a Polars table, becomes a rate with `smkov.tabulate()`. It passes a Polars
+`DataFrame` to the predictor. If the predictor expects an array, wrap it in a function
+that calls `frame.to_numpy()`. Tabulation evaluates every combination of the grid before
+the solve. Numbers are
+knots to interpolate between; text columns are factors, which the rate reads as the codes
+of `encode()`. The table compares itself with the model at the midpoints between the
+knots, so you see at once whether the grid is fine enough, and it raises above
+`tolerance=`. Outside the knots the default stops the solve and names the person and
+time; `extrapolate="clamp"` or `"linear"` continue instead.
+
+```python exec="on" source="above" result="text" session="intensities"
+class Mortality:  # stands for any fitted estimator with predict()
+    def predict(self, frame):
+        male = np.where(frame["sex"] == "male", 1.25, 1.0)
+        return 0.0003 + 0.000025 * np.exp(0.096 * frame["age"].to_numpy()) * male
+
+
+table = smkov.tabulate(
+    Mortality(),
+    {"age": np.arange(20.0, 121.0, 2.0), "sex": ["female", "male"]},
+    nonnegative=True,
+)
+print(table.check)
+
+rate = table.intensity(lambda t, d, *, age, sex: {"age": age[:, None] + t, "sex": sex[:, None]})
+tabulated = space.build(transitions={("alive", "dead"): rate})
+sex = table.encode("sex", ["female", "male", "male"])
+result = smkov.solve(tabulated, "alive", 10, 12, record_every=60, age=age, sex=sex)
+print(result.probability[:, :, 0].round(4))
+```
+
+`smkov.RateTable(grid, values)` makes the same rate from values you already have.
 
 ## Neural networks
 

@@ -445,6 +445,10 @@
     invisible(.Call(`_smkov_sm_bg_kernel_forget`, key))
 }
 
+.sm_cpp_base_flags <- function() {
+    .Call(`_smkov_sm_cpp_base_flags`)
+}
+
 .sm_normalise_masses <- function(masses) {
     .Call(`_smkov_sm_normalise_masses`, masses)
 }

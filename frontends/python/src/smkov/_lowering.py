@@ -43,6 +43,7 @@ class InputLayout:
     dtypes: tuple[Any, ...]
     individuals: int
     durations: int
+    table_positions: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -53,49 +54,59 @@ class LoweredFunction:
     vectors: tuple[np.ndarray, ...]
 
     @cached_property
-    def _prepared(self) -> tuple[Any, tuple[Any, ...], tuple[int, ...]]:
+    def _prepared(self) -> tuple[Any, tuple[Any, ...], tuple[tuple[int, bool], ...]]:
         """The native function, and the solve inputs that it reads as columns and scalars."""
         data: dict[str, tuple[int, tuple[int, ...]]] = {}
-        scalars: dict[str, int] = {}
+        runtime: dict[str, tuple[int, bool]] = {}
         nodes = []
         for node in self.nodes:
             name = None
-            if node.op == "leaf":
-                name = _leaf_name(node.leaf, data, scalars)
-            nodes.append((node.op, node.arguments, node.value, name))
-        parameters = (*(f"p{index}" for index in range(len(self.vectors))), *scalars)
+            op = node.op
+            if op == "leaf":
+                name = _leaf_name(node.leaf, data, runtime)
+                if node.leaf[0] == "whole_table":
+                    op = "table"
+            nodes.append((op, node.arguments, node.value, name))
+        parameters = (*(f"p{index}" for index in range(len(self.vectors))), *runtime)
         handle = _core.ir_function(tuple(nodes), len(nodes) - 1, tuple(data), parameters)
-        return handle, tuple(data.values()), tuple(scalars.values())
+        return handle, tuple(data.values()), tuple(runtime.values())
 
     @property
     def is_machine_code(self) -> bool:
         """Whether the function runs as machine code on this computer."""
         return self.nodes[-1].op == "const" or _core.is_machine_code(self._prepared[0])
 
-    def native(self, column: Callable[[int, tuple[int, ...]], np.ndarray]) -> Any:
+    def native(self, column: Callable[[int, tuple[int, ...] | None], np.ndarray]) -> Any:
         """The argument of `_core` for this function.
 
         `column(position, index)` gives the values of a solve input: one per individual,
-        or a single value for a scalar input.
+        a single value for a scalar input, or the whole parameter table with index=None.
         """
         last = self.nodes[-1]
         if last.op == "const":
             return last.value
-        handle, data, scalars = self._prepared
-        parameters = (*self.vectors, *(column(position, ()) for position in scalars))
+        handle, data, runtime = self._prepared
+        parameters = (
+            *self.vectors,
+            *(column(position, None if whole else ()) for position, whole in runtime),
+        )
         return handle, tuple(column(*source) for source in data), parameters
 
 
 def _leaf_name(
-    leaf: tuple[Any, ...], data: dict[str, tuple[int, tuple[int, ...]]], scalars: dict[str, int]
+    leaf: tuple[Any, ...],
+    data: dict[str, tuple[int, tuple[int, ...]]],
+    runtime: dict[str, tuple[int, bool]],
 ) -> str:
     """The IR name of a leaf. Collects the solve inputs that the names refer to."""
     kind = leaf[0]
     if kind == "vector":
         return f"p{leaf[1]}[{leaf[2] + 1}]"
-    if kind == "scalar":
-        scalars[f"s{leaf[1]}"] = leaf[1]
-        return f"s{leaf[1]}[{leaf[2] + 1}]"
+    if kind in ("scalar", "table_entry", "whole_table"):
+        table = kind != "scalar"
+        name = f"q{leaf[1]}" if table else f"s{leaf[1]}"
+        runtime[name] = (leaf[1], table)
+        return name if kind == "whole_table" else f"{name}[{leaf[2] + 1}]"
     if kind == "column":
         name = "_".join(map(str, (f"x{leaf[1]}", *leaf[2])))
         data[name] = (leaf[1], leaf[2])
@@ -189,8 +200,10 @@ def _trace(
     if len(shape) == 2:
         durations = shape if by_individual else (1, shape[1])
         arguments.append(jax.ShapeDtypeStruct(durations, np.float64))
-    for input_shape, dtype in zip(layout.shapes, layout.dtypes, strict=True):
-        traced_shape = (shape[0], *input_shape[1:]) if input_shape else ()
+    for position, (input_shape, dtype) in enumerate(zip(layout.shapes, layout.dtypes, strict=True)):
+        traced_shape = input_shape
+        if input_shape and position not in layout.table_positions:
+            traced_shape = (shape[0], *input_shape[1:])
         arguments.append(jax.ShapeDtypeStruct(traced_shape, _wide(dtype)))
     try:
         return jax.make_jaxpr(function)(*arguments)
@@ -219,6 +232,11 @@ def _symbolic_inputs(
         durations = [graph.leaf(("d", row, k)) for row in rows for k in range(shape[1])]
         arrays.append(object_array(durations, (len(rows), shape[1])))
     for position, input_shape in enumerate(layout.shapes):
+        if position in layout.table_positions:
+            size = int(np.prod(input_shape))
+            leaves = [graph.leaf(("table_entry", position, i, size)) for i in range(size)]
+            arrays.append(object_array(leaves, input_shape))
+            continue
         if not input_shape:
             arrays.append(object_array([graph.leaf(("scalar", position, 0))], ()))
             continue
@@ -259,7 +277,9 @@ def _drop_indices(source: Graph, target: Graph, output: int, index: tuple[int, .
         elif node.op == "leaf":
             copies[position] = target.leaf(_drop_leaf_index(node.leaf, index))
         else:
-            copies[position] = target.add(node.op, *(copies[a] for a in node.arguments))
+            copies[position] = target.add(
+                node.op, *(copies[a] for a in node.arguments), value=node.value
+            )
     return copies[output]
 
 

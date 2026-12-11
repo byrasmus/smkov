@@ -99,13 +99,13 @@ whole_kernel <- function(ptr, counters = FALSE, wait = FALSE) {
   c(out, list(group = reuse_enabled()))
 }
 
-# options(smkov.kernel = "auto" | "generic" | "fused"); "auto" is the default:
+# options(smkov.kernel = "auto" | "generic"); "auto" is the default:
 # loads built-in or disk-cached kernels immediately and compiles new structures
 # on a background worker thread without blocking prepare or the first solve.
 kernel_choice <- function() {
   k <- getOption("smkov.kernel", "auto")
-  if (!is.character(k) || length(k) != 1L || !k %in% c("auto", "generic", "fused")) {
-    sm_abort("options(smkov.kernel = ) must be \"auto\", \"generic\", or \"fused\".")
+  if (!is.character(k) || length(k) != 1L || !k %in% c("auto", "generic")) {
+    sm_abort("options(smkov.kernel = ) must be \"auto\" or \"generic\".")
   }
   k
 }

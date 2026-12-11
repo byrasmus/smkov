@@ -2105,7 +2105,9 @@ inline void validate_fit_inputs(const DesignMatrix& dm, const double* y,
     fail("Response vector `y` cannot be null.");
   }
   validate_response(spec, y, prior_weights, dm.n_rows, val_threads, sum_w_out, n_pos_out);
-  validate_glm_offset(offset, dm.n_rows, val_threads);
+  validate_glm_vector(offset, dm.n_rows, "offset", val_threads);
+  validate_glm_vector(opt.etastart, dm.n_rows, "etastart", val_threads);
+  validate_glm_vector(opt.mustart, dm.n_rows, "mustart", val_threads);
 }
 
 inline bool can_compress_fit_rows(const FitOptions& options) {

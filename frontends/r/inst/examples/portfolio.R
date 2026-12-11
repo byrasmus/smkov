@@ -31,6 +31,7 @@ flows <- cashflows(
 )
 
 portfolio <- data.frame(age = c(30, 45, 60), salary = c(4e5, 5e5, 6e5))
+aggregate <- "--aggregate" %in% commandArgs(trailingOnly = TRUE)
 
 res <- solve_model(
   model,
@@ -40,6 +41,10 @@ res <- solve_model(
   data = portfolio,
   record_interval = 1,
   cashflows = flows,
+  aggregate = aggregate,
+  weights = if (aggregate) {
+    c(2, 1, 3)
+  },
   outputs = list(
     occupancy = prob_state(),
     yearly = view_raw(),
@@ -49,10 +54,14 @@ res <- solve_model(
 
 # Compare year-30 occupancy, cashflow in the final year, and present value.
 occupancy <- res$outputs$occupancy
-last_occupancy <- occupancy[dim(occupancy)[1], , ]
+last_occupancy <- matrix(
+  occupancy[dim(occupancy)[1], , ],
+  ncol = length(res$states),
+  dimnames = list(NULL, res$states)
+)
 last_cashflows <- lapply(res$outputs$yearly, function(component) component[nrow(component), ])
 print(data.frame(
   last_occupancy,
-  yearly_cashflow = Reduce("+", last_cashflows),
-  present_value = res$outputs$pv
+  yearly_cashflow = unname(Reduce("+", last_cashflows)),
+  present_value = unname(res$outputs$pv)
 ))

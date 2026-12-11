@@ -61,10 +61,9 @@ class KernelStatus:
 class KernelError(RuntimeError):
     """No kernel could be compiled for a model.
 
-    Raised by ``solve(kernel="compiled")``, with the reason: no compiler, missing headers or
-    the failed compilation. With
-    ``kernel="auto"`` a failed compilation is not an error: solves keep the generic kernel
-    and ``kernels()`` records the reason.
+    The reason is no compiler, missing headers or the failed compilation. A solve never
+    raises it: with ``kernel="auto"`` solves keep the generic kernel and ``kernels()``
+    records the error as the reason of a ``"failed"`` kernel.
     """
 
 

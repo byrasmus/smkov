@@ -59,9 +59,12 @@ test_that("Makevars are written if missing, and missing flags are named if not",
   src <- withr::local_tempdir()
   written <- smkov:::precompile_makevars(src)
   expect_setequal(basename(written), c("Makevars", "Makevars.win"))
+  base <- smkov:::cpp_base_flags()
+  expect_match(base, "-fopenmp-simd -fno-math-errno", fixed = TRUE)
+  expect_match(base, "-DSMKOV_OPENMP_SIMD", fixed = TRUE)
   expect_match(
     paste(readLines(file.path(src, "Makevars")), collapse = "\n"),
-    "-fopenmp-simd -fno-math-errno -DSMKOV_OPENMP_SIMD",
+    base,
     fixed = TRUE
   )
   expect_match(
@@ -201,7 +204,8 @@ test_that("a package built with sm_precompile() solves without compiling anythin
     ),
     model_file
   )
-  withr::local_options(smkov.kernel = "fused", smkov.cpp_cache = file.path(work, "cache"))
+  local_compiled()
+  withr::local_options(smkov.cpp_cache = file.path(work, "cache"))
   e <- new.env()
   sys.source(model_file, envir = e)
   pkg <- file.path(work, "precomptest")
@@ -254,7 +258,10 @@ test_that("a package built with sm_precompile() solves without compiling anythin
         "  builds <<- builds + 1L",
         "  list(ok = FALSE, log = 'no compiler here')",
         "}, 'smkov')",
-        sprintf("options(smkov.kernel = 'fused', smkov.cpp_cache = %s)", deparse(empty)),
+        sprintf("options(smkov.kernel = 'auto', smkov.cpp_cache = %s)", deparse(empty)),
+        "wk <- smkov:::whole_kernel",
+        "waiting <- function(ptr, counters = FALSE, wait = FALSE) wk(ptr, counters, wait = TRUE)",
+        "assignInNamespace('whole_kernel', waiting, 'smkov')",
         "loadNamespace('precomptest')",
         sprintf("sys.source(%s, envir = environment())", deparse(model_file)),
         "res <- run()",

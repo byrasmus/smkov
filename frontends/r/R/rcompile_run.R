@@ -108,9 +108,7 @@ r_compiler <- function(data, params, fields, grid, n, batch_size) {
     )
     hit <- done[[key]]
     if (is.null(hit)) {
-      wants_tables <- separate ||
-        (!is.null(leaf$rc$stage) && grid$Wt >= engine_const("stage_min_cells"))
-      if (wants_tables && is.null(shared_tables) && reuse_enabled()) {
+      if (is.null(shared_tables) && reuse_enabled()) {
         assign("shared_tables", r_table_interner(), envir = compiler_frame)
       }
       hit <- r_compile_leaf(
@@ -145,7 +143,59 @@ r_compiler <- function(data, params, fields, grid, n, batch_size) {
       spec$terms <- leaf$separated_terms %||% list(list(leaf))
       return(spec)
     }
-    spec$terms <- lapply(spec$terms, function(term) lapply(term, compile_leaf))
+    spec$terms <- lapply(spec$terms, function(term) {
+      out <- list()
+      expanded <- FALSE
+      for (lf in term) {
+        res <- compile_leaf(lf, separate = TRUE)
+        if (!is.null(res$separated_terms) && length(res$separated_terms) == 1L) {
+          out <- c(out, res$separated_terms[[1L]])
+          expanded <- TRUE
+        } else if (!is.null(res$separated_terms)) {
+          out <- c(out, list(compile_leaf(lf, separate = FALSE)))
+        } else {
+          out <- c(out, list(res))
+        }
+      }
+      if (expanded && length(out) > 2L) {
+        is_num <- vapply(
+          out,
+          function(x) {
+            is.null(x$fn) &&
+              is.null(x$native) &&
+              is.numeric(x$value) &&
+              length(x$value) == 1L &&
+              is.finite(x$value) &&
+              identical(x$transform %||% "identity", "identity")
+          },
+          logical(1)
+        )
+        is_1d_non_b <- vapply(
+          out,
+          function(x) {
+            nat <- x$native
+            !is.null(nat) &&
+              is.null(nat$stage) &&
+              !isTRUE(nat$xgboost) &&
+              !length(nat$data) &&
+              identical(x$transform %||% "identity", "identity") &&
+              (isTRUE(nat$uses_t) != isTRUE(nat$uses_d))
+          },
+          logical(1)
+        )
+        if (any(is_num) && any(is_1d_non_b)) {
+          sc <- prod(vapply(out[is_num], function(x) x$value, numeric(1)))
+          tgt <- which(is_1d_non_b)[[1L]]
+          lf_t <- out[[tgt]]
+          lf_t$scale <- (lf_t$scale %||% 1) * sc
+          lf_t$native$scale <- lf_t$scale
+          lf_t$uid <- new_identity()
+          out[[tgt]] <- lf_t
+          out <- out[!is_num]
+        }
+      }
+      out
+    })
     spec
   }
 }

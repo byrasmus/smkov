@@ -20,7 +20,11 @@ NumericVector sm_rep_each(NumericVector v, int i0, int i1, int each) {
   if (i0 < 1 || i1 < i0 || i1 > v.size() || each < 1)
     stop("internal: invalid block range");
   const R_xlen_t m = static_cast<R_xlen_t>(i1) - i0 + 1;
-  NumericVector out(no_init(m * each));
+  std::size_t out_len = 0;
+  SM_R_ERRORS(out_len = smkov::detail::checked_size_product(
+                  static_cast<std::size_t>(m), static_cast<std::size_t>(each),
+                  static_cast<std::size_t>(R_XLEN_T_MAX), "internal: repeated block overflows");)
+  NumericVector out(no_init(static_cast<R_xlen_t>(out_len)));
   const double* src = v.begin() + (i0 - 1);
   double* dst = out.begin();
   for (R_xlen_t i = 0; i < m; ++i) {
@@ -38,7 +42,11 @@ NumericVector sm_rep_times(NumericVector v, int times) {
   if (times < 1)
     stop("internal: invalid repeat count");
   const R_xlen_t n = v.size();
-  NumericVector out(no_init(n * times));
+  std::size_t out_len = 0;
+  SM_R_ERRORS(out_len = smkov::detail::checked_size_product(
+                  static_cast<std::size_t>(n), static_cast<std::size_t>(times),
+                  static_cast<std::size_t>(R_XLEN_T_MAX), "internal: repeated vector overflows");)
+  NumericVector out(no_init(static_cast<R_xlen_t>(out_len)));
   double* dst = out.begin();
   for (int i = 0; i < times; ++i) {
     if (n > 0)
@@ -97,7 +105,13 @@ List sm_build_active_map(NumericVector t_vals, NumericVector d_vals, bool triang
 NumericVector sm_gather_active_3d(NumericVector src, int axis_mask, int b0, int m, int time_steps,
                                   int duration_cells, IntegerVector act_n, IntegerVector act_k,
                                   IntegerVector act_dst, int n_active) {
-  NumericVector out(no_init(static_cast<R_xlen_t>(m) * n_active));
+  if (m < 0 || n_active < 0)
+    stop("internal: gather extents must be non-negative");
+  std::size_t out_len = 0;
+  SM_R_ERRORS(out_len = smkov::detail::checked_size_product(
+                  static_cast<std::size_t>(m), static_cast<std::size_t>(n_active),
+                  static_cast<std::size_t>(R_XLEN_T_MAX), "internal: 3D gather buffer overflows");)
+  NumericVector out(no_init(static_cast<R_xlen_t>(out_len)));
   SM_R_ERRORS(smkov::table::gather_active_3d(src.begin(), static_cast<std::size_t>(src.size()),
                                              axis_mask, b0 - 1, m, time_steps, duration_cells,
                                              act_n.begin(), act_k.begin(), act_dst.begin(),

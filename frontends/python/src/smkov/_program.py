@@ -9,13 +9,16 @@ from typing import Any, cast
 import jact
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jact import cashflows as cf
 from jact import probability as prob
 
+from ._devices import SolveDevice
 from ._interpreter import Captured, UnsupportedFunctionError, check_captured
 from ._jact import FieldGraph, FieldRuntime, duration_width, normalise_views
 from ._lowering import InputLayout, LoweredFunction, lower_function
 from ._probability_callback import callback_output
+from ._table_input import Table
 from ._xgboost import BoundForest
 
 # Values of smkov::plan::Output, smkov::model::Kind and smkov::model::ViewType.
@@ -39,7 +42,7 @@ EventSource = Callable[..., Any] | float
 class Grid:
     """The time and duration grid of a solve."""
 
-    horizon: int
+    steps: int
     steps_per_unit: int
     record_every: int
     probability_limit: float | None
@@ -48,12 +51,17 @@ class Grid:
 
     @property
     def intervals(self) -> int:
-        return self.horizon * self.steps_per_unit // self.record_every
+        return (self.steps - 1) // self.record_every + 1
+
+    @property
+    def recorded_times(self) -> np.ndarray:
+        """The times of the probability records; the last one is the longest horizon."""
+        steps = np.minimum(np.arange(self.intervals + 1) * self.record_every, self.steps)
+        return steps / self.steps_per_unit
 
     @property
     def durations(self) -> int:
-        steps = self.horizon * self.steps_per_unit
-        return duration_width(self.probability_limit, self.steps_per_unit, steps)
+        return duration_width(self.probability_limit, self.steps_per_unit, self.steps)
 
 
 @dataclass(frozen=True)
@@ -95,7 +103,7 @@ class Program:
     captured: int  # values of an outer trace, the last solve inputs
     threads: int
     kernel: str
-    device: str
+    device: SolveDevice
 
 
 @dataclass(frozen=True)
@@ -259,7 +267,7 @@ def lower_solve(
     grid: Grid,
     threads: int,
     kernel: str,
-    device: str,
+    device: SolveDevice,
 ) -> tuple[Program, tuple[Any, ...]]:
     """Lower every function of a solve, or raise UnsupportedFunctionError.
 
@@ -272,15 +280,20 @@ def lower_solve(
         callback = probability
         limited = grid.probability_limit is not None
         probability = callback_output(callback, reachable, initial_states, limited, grid.durations)
-    leaves = jax.tree.leaves(inputs)
+    paths = jax.tree_util.tree_flatten_with_path(inputs)[0]
+    leaves = [leaf for _, leaf in paths]
     layout = InputLayout(
         tuple(jnp.shape(leaf) for leaf in leaves),
         tuple(jnp.result_type(leaf) for leaf in leaves),
         individuals,
         grid.durations,
+        frozenset(
+            position
+            for position, (path, _) in enumerate(paths)
+            if isinstance(inputs[path[0].key], Table)
+        ),
     )
     lowering = _Lowering(inputs, layout, fields, initial_states, threads)
-    paths = jax.tree_util.tree_flatten_with_path(inputs)[0]
     program = Program(
         states=tuple(model.state_space.states),
         reachable=reachable,

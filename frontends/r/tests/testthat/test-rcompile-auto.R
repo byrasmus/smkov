@@ -6,9 +6,9 @@ test_that("unused declared inputs do not force stepwise evaluation", {
   skip_on_cran()
   skip_if_not(has_compiler(), "no C++ toolchain")
   local_test_cache()
+  local_compiled()
   withr::local_options(
     smkov.auto_r = TRUE,
-    smkov.kernel = "fused",
     smkov.report = TRUE,
     smkov.allow_fallback = TRUE
   )
@@ -20,7 +20,7 @@ test_that("unused declared inputs do not force stepwise evaluation", {
   model <- build(function(t, d, x) 0.1 + 0.05 * pmin(d, 1))
   actual <- run(model, data)
   expected <- run(build(function(d) 0.1 + 0.05 * pmin(d, 1)), data)
-  expect_identical(attr(actual, "kernel"), "fused")
+  expect_identical(attr(actual, "kernel"), "compiled")
   expect_identical(sm_report(actual)$table$tier, "A")
   expect_identical(actual$probability, expected$probability)
   expect_error(run(model, data.frame(other = 1:3)), "unknown argument 'x'", fixed = TRUE)

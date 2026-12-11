@@ -1,10 +1,7 @@
 # Performance
 
 smkov is made for portfolios and for models whose rates vary by person, time and duration.
-This guide covers the settings that decide the speed: threads, the kernel compiled for the
-model, the device and duration limits. The R counterparts are the
-[performance guide](https://byrasmus.github.io/smkov/r/articles/performance.html) and
-[duration limits](https://byrasmus.github.io/smkov/r/articles/long-horizons.html).
+Thread count, the model's compiled kernel, the device and duration limits affect solve time.
 
 ```python exec="on" source="above" session="performance"
 import time
@@ -80,6 +77,14 @@ print(
 )
 ```
 
+Use `smkov.devices()` to check the CPU and OpenCL GPUs visible to the engine.
+Each GPU reports whether it supports float64 and why it is unavailable when it does not.
+
+```python exec="on" source="above" result="text" session="performance"
+for device in smkov.devices():
+    print(device.name, device.compute_units, device.supports_float64, device.float64_reason)
+```
+
 ## A kernel compiled for the model
 
 The engine has one generic solver for every model. When the solves of a model structure have
@@ -111,13 +116,18 @@ for status in smkov.kernels(wait=True, timeout=120):
 ## Devices: CPU and OpenCL GPU
 
 Large solves run on an OpenCL GPU with float64 when that is expected to be faster.
-`device="cpu"` never uses a GPU, and `device="gpu"` gives an error when the solve cannot run
-there. [`smkov.glm()`][smkov.glm] takes the same argument.
+`device="cpu"` runs on CPU. `device="gpu"` requests OpenCL, with `"gpu:1d"`, `"gpu:2d"`
+and `"gpu:cohort"` available to select a layout. Use `gpu_device` with an index from
+`smkov.devices()` to select a GPU, and `gpu_max_chunk` to cap the number of people per
+launch. The default `gpu_precision="float64"` uses double precision. `"mixed"` uses
+single precision for function evaluation and double precision for accumulation.
+`"float32"` uses single precision throughout. Set `gpu_fallback=False` to require
+the requested GPU execution. With the default `True`, failure warns and reruns the batch on CPU.
 
 ```python exec="on" source="above" result="text" session="performance"
 cpu = project(device="cpu")
 try:
-    gpu = project(device="gpu")
+    gpu = project(device="gpu", gpu_fallback=False)
     difference = np.max(
         np.abs(gpu.cashflows["pv"] - cpu.cashflows["pv"]) / np.abs(cpu.cashflows["pv"])
     )

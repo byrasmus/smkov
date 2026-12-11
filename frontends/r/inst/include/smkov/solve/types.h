@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -303,6 +304,11 @@ inline CashflowOutput present_value(std::string name, double rate,
 
 using Output = std::variant<ProbabilityOutput, CashflowOutput>;
 
+struct Aggregation {
+  // Empty for unit weights, one weight for all, or one weight per individual.
+  std::vector<double> weights;
+};
+
 struct SolveRequest {
   std::vector<InitialState> initial;
   plan::GridInput grid;
@@ -311,6 +317,8 @@ struct SolveRequest {
   // `grid.horizon`. Probabilities after a horizon are NaN and payments are zero.
   std::vector<double> horizons{};
   std::vector<Output> outputs{ProbabilityOutput{}};
+  // Collapse equivalent rows before projection and retain one total column per output.
+  std::optional<Aggregation> aggregation;
 };
 
 // A function that a solver calls for each row of durations, as a device needs it.
@@ -323,6 +331,24 @@ struct RowFunction {
   std::map<std::string, int> par_offsets;  // the first element of each parameter in `par`
   std::map<std::string, int> par_lengths;  // the runtime length of each parameter in `par`
   std::size_t par_len = 0;
+  ir::StageConfig stage;
+  int par_head_base = 0;  // of a staged function: 0 in compiled modules, 1 in bytecode
+};
+
+// Kernel selection mode shared across every frontend:
+// - Auto (default): uses built-in or compiled model kernels when ready.
+// - Generic: never compiles or dispatches a compiled model kernel.
+enum class KernelMode { Auto = 0, Generic = 1 };
+
+// Summary of how a solve executed (device, kernel, fallback, and shared row groups).
+struct ExecutionReport {
+  std::string kernel = "generic";  // "generic", "compiled", "gpu", or "mixed"
+  std::string device = "cpu";      // "cpu", "gpu-1d", "gpu-2d-coop", "gpu-cohort", or "mixed"
+  std::string device_name;
+  std::string precision = "float64";
+  std::string fallback_reason;
+  int chunks = 1;
+  int row_groups = 0;  // number of shared IR row groups formed (CPU or GPU)
 };
 
 // Runs solve_whole() with a number of threads and returns the milliseconds it took.
@@ -331,13 +357,16 @@ using RunOnCpu = std::function<double(int threads)>;
 struct Execution {
   int threads = smkov::threading::max_threads();
   std::function<void()> interrupt;  // called on the calling thread, may throw
+  KernelMode kernel_mode = KernelMode::Auto;
   const KernelEntry* kernel = nullptr;
   std::function<const KernelEntry*(const char* structure)> kernel_provider;
   bool group = true;
   int batch_size = 2000;  // maximum individuals per solve bucket on CPU
   // Solves the prepared solver in place of solve_whole(), for example on a GPU
-  // (smkov/gpu/model.h).
+  // (smkov/solve/gpu.h).
   std::function<void(Solver&, const std::vector<RowFunction>&, const RunOnCpu&)> device;
+  // Optional hook called after `device` completes to copy device report fields.
+  std::function<void(ExecutionReport&)> sync_report;
 
   Execution() = default;
   Execution(int threads_in, std::function<void()> interrupt_in = {})
@@ -356,11 +385,19 @@ struct OutputResult {
   std::vector<ResultArray> arrays;
 };
 
+struct AggregationSummary {
+  int individuals;
+  int groups;
+  double total_weight;
+};
+
 struct Result {
   std::vector<std::string> states;
   std::vector<double> times;
   std::vector<double> durations;  // regular duration cell midpoints, when recorded
   std::vector<OutputResult> outputs;
+  std::optional<AggregationSummary> aggregation;
+  ExecutionReport report;
 
   const OutputResult& at(const std::string& name) const {
     for (const auto& output : outputs)

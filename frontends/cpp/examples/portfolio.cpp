@@ -25,7 +25,7 @@ void print_summary(const model::Result& result) {
   const auto& pv = result.at("pv").arrays.at(0);
   const std::size_t records = result.times.size();
   const std::size_t years = records - 1;
-  const std::size_t individuals = kPortfolio.size();
+  const std::size_t individuals = pv.values.size();
 
   std::cout << "individual";
   for (const auto& state : result.states) {
@@ -48,7 +48,7 @@ void print_summary(const model::Result& result) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   using model::Function;
   const model::Transition onset{"healthy", "disabled"};
   const model::Transition healthy_death{"healthy", "dead"};
@@ -102,6 +102,9 @@ int main() {
     request.outputs = {model::ProbabilityOutput{"occupancy"},
                        model::CashflowOutput{"yearly", model::VIEW_RAW_ALL, {}},
                        model::present_value("pv", 0.02)};
+    if (argc == 2 && std::string(argv[1]) == "--aggregate") {
+      request.aggregation = model::Aggregation{{2, 1, 3}};
+    }
     const auto result = model::solve(disability, request, flows);
     print_summary(result);
   } catch (const std::exception& error) {

@@ -104,17 +104,24 @@ ir_lower <- function(tr, fn) {
   if (is.null(lw)) {
     return(NULL)
   }
-  keyed <- function(x, part_flag = FALSE, cuts = integer(), dur_cuts = integer()) {
+  keyed <- function(
+    x,
+    part_flag = FALSE,
+    cuts = integer(),
+    dur_cuts = integer(),
+    graph_data = g_data,
+    trace_obj = tr
+  ) {
     if (is.numeric(x)) {
       return(x)
     }
-    part <- tr
+    part <- trace_obj
     part$out <- x$out
     lazy <- if (!emit_code) {
       list(
-        graph = g_data,
+        graph = graph_data,
         out = as.integer(x$out),
-        ext_lengths = tr$ext_lengths,
+        ext_lengths = trace_obj$ext_lengths,
         formals = formals_nm,
         part = part_flag,
         cuts = as.integer(cuts),
@@ -124,14 +131,14 @@ ir_lower <- function(tr, fn) {
     res <- c(
       list(
         ir_key = ir_program_key(part),
-        ir_graph = g_data,
+        ir_graph = graph_data,
         ir_out = as.integer(x$out),
         ir_lazy_cpp = lazy
       ),
       x$rc
     )
-    if (length(tr$inline_tables)) {
-      res$inline_tables <- tr$inline_tables
+    if (length(trace_obj$inline_tables)) {
+      res$inline_tables <- trace_obj$inline_tables
     }
     res
   }
@@ -155,7 +162,21 @@ ir_lower <- function(tr, fn) {
   rc$recompute <- lw$recompute
   rc$gpu_ir <- list(graph = g_data, out = as.integer(tr$out[1L]))
   if (!is.null(lw$tables)) {
-    rc$tables <- lapply(lw$tables, function(term) lapply(term, keyed, part_flag = TRUE))
+    tg_data <- lw$table_graph %||% g_data
+    table_tr <- tr
+    if (!is.null(lw$table_graph)) {
+      tg_env <- new.env(parent = emptyenv())
+      tg_env$op <- lw$table_graph$op
+      tg_env$args <- lw$table_graph$args
+      tg_env$val <- lw$table_graph$val
+      tg_env$name <- lw$table_graph$name
+      tg_env$n <- length(lw$table_graph$op)
+      tg_env$inline_tables <- tr$inline_tables
+      table_tr$g <- tg_env
+    }
+    rc$tables <- lapply(lw$tables, function(term) {
+      lapply(term, keyed, part_flag = TRUE, graph_data = tg_data, trace_obj = table_tr)
+    })
   }
   if (!is.null(lw$stage)) {
     rc$stage <- stage(lw$stage)

@@ -40,6 +40,8 @@ struct Lowered {
   Cpp main;
   bool has_tables = false;
   std::vector<std::vector<TablePart>> tables;
+  bool has_table_graph = false;
+  Graph table_graph;
   std::shared_ptr<Stage> stage;
   std::shared_ptr<Stage> extended;
   // recompute_reasons() of the whole function as one row, of its stage and
@@ -57,7 +59,9 @@ inline Lowered lower(const Trace& tr, const std::vector<std::string>& formals,
   const int out = tr.out[0];
   lw.main = to_cpp(tr, out, formals, false, {}, {}, emit_code);
   lw.ok = true;
-  if (!lw.main.uses_t || !lw.main.uses_d || columns.empty())
+  const int n_axes =
+      (lw.main.uses_t ? 1 : 0) + (lw.main.uses_d ? 1 : 0) + (columns.empty() ? 0 : 1);
+  if (n_axes < 2)
     return lw;
   // time and duration keep their own axes even when listed as columns too
   std::map<std::string, Axes> leaf_axes{{"t", {"n"}}, {"d", {"k"}}};
@@ -73,23 +77,42 @@ inline Lowered lower(const Trace& tr, const std::vector<std::string>& formals,
     }
     return p;
   };
-  lw.recompute = recompute_reasons(tr.g, out, leaf_axes, {});
-  const std::vector<std::vector<int>> roots = table_roots(tr.g, out, leaf_axes);
+  if (n_axes == 3)
+    lw.recompute = recompute_reasons(tr.g, out, leaf_axes, {});
+  Trace split_tr = tr;
+  const int before_nodes = split_tr.g.size();
+  const std::vector<std::vector<int>> roots = split_table_roots(split_tr.g, out, leaf_axes);
   if (!roots.empty()) {
     try {
+      const auto table_from_split = [&](int i) {
+        TablePart p;
+        if (split_tr.g.op[i] == "const" && std::isfinite(split_tr.g.val[i])) {
+          p.number = true;
+          p.value = split_tr.g.val[i];
+        } else {
+          p.cpp = std::make_shared<Cpp>(to_cpp(split_tr, i, formals, true, {}, {}, emit_code));
+        }
+        return p;
+      };
       std::vector<std::vector<TablePart>> tables;
       for (const auto& term : roots) {
         std::vector<TablePart> parts;
         for (int i : term)
-          parts.push_back(table(i));
+          parts.push_back(table_from_split(i));
         tables.push_back(std::move(parts));
       }
       lw.tables = std::move(tables);
       lw.has_tables = true;
+      if (split_tr.g.size() > before_nodes) {
+        lw.table_graph = std::move(split_tr.g);
+        lw.has_table_graph = true;
+      }
     } catch (const error&) {
     }
     return lw;
   }
+  if (n_axes < 3)
+    return lw;
   const StageRoots cuts = stage_roots(tr.g, out, leaf_axes);
   if (cuts.roots.empty())
     return lw;

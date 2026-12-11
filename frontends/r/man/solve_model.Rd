@@ -189,9 +189,9 @@ transitions, cashflows, views and factor shapes — never data values, horizon,
 or portfolio size) compile on a background thread so \code{\link[=sm_prepare]{sm_prepare()}} and the
 first \code{solve_model()} return immediately with the generic kernel and upgrade
 automatically once ready. Call \code{\link[=sm_kernels]{sm_kernels()}} with \code{wait = TRUE} to wait for
-background compilations before timing warm solves. Set
-\code{options(smkov.kernel = "fused")} to compile synchronously, or
-\code{options(smkov.kernel = "generic")} to switch compilation off. Results match
+background compilations before timing warm solves, and \code{\link[=sm_report]{sm_report()}} to see
+which kernel ran. Set \code{options(smkov.kernel = "generic")} to switch
+compilation off. Results match
 the generic kernel up to last-digit rounding.
 }
 

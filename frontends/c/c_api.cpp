@@ -1,13 +1,11 @@
-#include "smkov/c_api.h"
-
 #include <smkov/cpu/builtin_kernels.h>
 #include <smkov/ir/lowering.h>
 #include <smkov/ir/rate_file.h>
 #include <smkov/jit/jit.h>
 #include <smkov/module/compiler_diagnostics.h>
 #include <smkov/module/ir_cache.h>
+#include <smkov/solve/gpu.h>
 #include <smkov/solve/native_block.h>
-#include <smkov/solve/solve.h>
 #include <smkov/solve/xgboost.h>
 #include <smkov/xgboost/json.h>
 
@@ -20,9 +18,12 @@
 #include <type_traits>
 #include <utility>
 
+#include "c_api_support.h"
+
 SMKOV_DEFINE_BUILTIN_KERNELS()
 
 namespace model = smkov::model;
+namespace gpu = smkov::gpu;
 
 struct smkov_v1_model {
   explicit smkov_v1_model(model::Model prepared) : value(std::move(prepared)) {}
@@ -30,9 +31,11 @@ struct smkov_v1_model {
   model::Model value;
 };
 struct smkov_v1_result {
-  explicit smkov_v1_result(model::Result solved) : value(std::move(solved)) {}
+  smkov_v1_result(model::Result solved, std::vector<model::ExecutionReport> reports)
+      : value(std::move(solved)), execution(std::move(reports)) {}
 
   model::Result value;
+  std::vector<model::ExecutionReport> execution;
 };
 struct smkov_v1_ir {
   smkov::ir::Graph graph;
@@ -51,48 +54,18 @@ struct smkov_v1_bound_fn {
 struct smkov_v1_xgboost {
   std::shared_ptr<const smkov::xgboost::BuiltForest> forest;
 };
+struct smkov_v1_device_list {
+  std::string cpu_name;
+  std::vector<smkov::gpu::DeviceInfo> gpus;
+};
 
 namespace {
 
 static_assert(std::is_same<int, int32_t>::value, "The C ABI requires 32-bit int dimensions.");
-struct Cancelled {};
-
-void report(char* message, size_t size, const char* text) noexcept {
-  if (!message || size == 0)
-    return;
-  const size_t n = std::min(size - 1, std::strlen(text));
-  std::memcpy(message, text, n);
-  message[n] = '\0';
-}
-
-template <class Handle, class F>
-int32_t invoke(Handle** out, char* message, size_t size, F create) noexcept {
-  if (!out) {
-    report(message, size, "A destination handle is required.");
-    return SMKOV_V1_ERROR;
-  }
-  *out = nullptr;
-  try {
-    *out = create().release();
-    report(message, size, "");
-    return SMKOV_V1_OK;
-  } catch (const Cancelled&) {
-    report(message, size, "Solve cancelled.");
-    return SMKOV_V1_CANCELLED;
-  } catch (const std::exception& e) {
-    report(message, size, e.what());
-  } catch (...) {
-    report(message, size, "Unknown native error.");
-  }
-  return SMKOV_V1_ERROR;
-}
-
-void check_array(const void* data, size_t count, const char* name) {
-  if (count != 0 && !data)
-    smkov::fail("Missing %s array.", name);
-  if (count > static_cast<size_t>(std::numeric_limits<int>::max()))
-    smkov::fail("Too many %s.", name);
-}
+using smkov_c::Cancelled;
+using smkov_c::check_array;
+using smkov_c::invoke;
+using smkov_c::report;
 
 std::string name(const char* text, const char* context) {
   if (!text || !*text)
@@ -259,8 +232,27 @@ int32_t smkov_v1_prepare(const char* const* states, size_t state_count,
   });
 }
 
-int32_t smkov_v1_solve(const smkov_v1_model* model, const smkov_v1_request* request,
-                       smkov_v1_result** out, char* message, size_t message_size) {
+static gpu::SolveOptions device_options(const smkov_v1_execution_options& options) {
+  gpu::SolveOptions out;
+  if (options.device && !gpu::parse_device_mode(options.device, out)) {
+    smkov::fail("Unknown device mode '%s'.", options.device);
+  }
+  if (options.precision && !gpu::parse_precision(options.precision, out.precision)) {
+    smkov::fail("Unknown GPU precision '%s'. Use float64, mixed or float32.", options.precision);
+  }
+  out.device_index = smkov_c::device_index(options.device_index);
+  if (options.max_chunk < 0) {
+    smkov::fail("`max_chunk` must be non-negative.");
+  }
+  out.max_chunk_B = options.max_chunk;
+  out.allow_cpu_fallback = !smkov_c::flag(options.require_device, "require_device");
+  return out;
+}
+
+static int32_t run_request(const smkov_v1_model* model, const smkov_v1_request* request,
+                           smkov_v1_values horizons, const smkov_v1_values* weights,
+                           const smkov_v1_execution_options* options, smkov_v1_result** out,
+                           char* message, size_t message_size) {
   return invoke(out, message, message_size, [&] {
     if (!model || !request)
       smkov::fail("A prepared model and a solve request are required.");
@@ -271,17 +263,98 @@ int32_t smkov_v1_solve(const smkov_v1_model* model, const smkov_v1_request* requ
     }
     execution.threads = request->threads == 0 ? smkov::threading::max_threads() : request->threads;
     execution.kernel_provider = smkov::runtime::builtin_kernel_provider;
+    if (options && options->kernel && *options->kernel) {
+      if (std::strcmp(options->kernel, "auto") == 0) {
+        execution.kernel_mode = model::KernelMode::Auto;
+      } else if (std::strcmp(options->kernel, "generic") == 0) {
+        execution.kernel_mode = model::KernelMode::Generic;
+      } else {
+        smkov::fail("`kernel` must be \"auto\" or \"generic\", not \"%s\".", options->kernel);
+      }
+    }
     if (request->cancel) {
       execution.interrupt = [request] {
         if (request->cancel(request->cancel_user))
-          throw Cancelled{};
+          throw Cancelled{"Solve cancelled."};
       };
       execution.interrupt();
     }
-    auto solved =
-        model::solve(model->value, solve_request(*request), cashflow_request(*request), execution);
-    return std::make_unique<smkov_v1_result>(std::move(solved));
+    auto inputs = solve_request(*request);
+    inputs.horizons = values(horizons, "horizons");
+    if (weights != nullptr) {
+      inputs.aggregation = model::Aggregation{values(*weights, "weights")};
+    }
+    gpu::SolveReport gpu_report;
+    std::vector<model::ExecutionReport> reports;
+    if (options) {
+      gpu::use_device(execution, device_options(*options), gpu_report);
+      execution.sync_report =
+          [&, sync = std::move(execution.sync_report)](model::ExecutionReport& out_rep) {
+            if (sync)
+              sync(out_rep);
+            reports.push_back(out_rep);
+          };
+    }
+    auto solved = model::solve(model->value, inputs, cashflow_request(*request), execution);
+    if (reports.empty()) {
+      reports.push_back(solved.report);
+    }
+    return std::make_unique<smkov_v1_result>(std::move(solved), std::move(reports));
   });
+}
+
+int32_t smkov_v1_solve(const smkov_v1_model* model, const smkov_v1_request* request,
+                       smkov_v1_result** out, char* message, size_t message_size) {
+  return run_request(model, request, {}, nullptr, nullptr, out, message, message_size);
+}
+
+int32_t smkov_v1_solve_portfolio(const smkov_v1_model* model, const smkov_v1_request* request,
+                                 smkov_v1_values horizons, smkov_v1_result** out, char* message,
+                                 size_t message_size) {
+  return run_request(model, request, horizons, nullptr, nullptr, out, message, message_size);
+}
+
+int32_t smkov_v1_solve_aggregate(const smkov_v1_model* model, const smkov_v1_request* request,
+                                 smkov_v1_values horizons, smkov_v1_values weights,
+                                 smkov_v1_result** out, char* message, size_t message_size) {
+  return run_request(model, request, horizons, &weights, nullptr, out, message, message_size);
+}
+
+int32_t smkov_v1_solve_with_options(const smkov_v1_model* model, const smkov_v1_request* request,
+                                    const smkov_v1_execution_options* options,
+                                    smkov_v1_result** out, char* message, size_t message_size) {
+  const smkov_v1_execution_options defaults{};
+  const auto& opt = options ? *options : defaults;
+  return run_request(model, request, opt.horizons, opt.weights, &opt, out, message, message_size);
+}
+
+size_t smkov_v1_execution_count(const smkov_v1_result* result) {
+  return result ? result->execution.size() : 0;
+}
+
+int32_t smkov_v1_get_execution(const smkov_v1_result* result, size_t batch,
+                               smkov_v1_execution_report* out) {
+  if (!out || batch >= smkov_v1_execution_count(result)) {
+    return 0;
+  }
+  const auto& rep = result->execution[batch];
+  *out = {rep.device.c_str(),
+          rep.precision.c_str(),
+          rep.device_name.c_str(),
+          rep.fallback_reason.c_str(),
+          rep.chunks,
+          rep.kernel.c_str(),
+          rep.row_groups};
+  return 1;
+}
+
+smkov_v1_aggregation_info smkov_v1_aggregation(const smkov_v1_result* result) {
+  if (!result || !result->value.aggregation) {
+    return {};
+  }
+  const auto& aggregation = *result->value.aggregation;
+  return {static_cast<size_t>(aggregation.individuals), static_cast<size_t>(aggregation.groups),
+          aggregation.total_weight};
 }
 
 void smkov_v1_free_model(smkov_v1_model* model) {
@@ -289,6 +362,58 @@ void smkov_v1_free_model(smkov_v1_model* model) {
 }
 void smkov_v1_free_result(smkov_v1_result* result) {
   std::unique_ptr<smkov_v1_result> owner(result);
+}
+
+int32_t smkov_v1_list_devices(smkov_v1_device_list** out, char* message, size_t message_size) {
+  return invoke(out, message, message_size, [] {
+    auto list = std::make_unique<smkov_v1_device_list>();
+    list->cpu_name = std::string("CPU (") + smkov::gpu::cpu_isa_label() + ")";
+    list->gpus = smkov::gpu::available_devices();
+    auto& gpus = list->gpus;
+    gpus.erase(std::remove_if(gpus.begin(), gpus.end(), [](const auto& d) { return !d.is_gpu(); }),
+               gpus.end());
+    return list;
+  });
+}
+
+size_t smkov_v1_device_count(const smkov_v1_device_list* list) {
+  return list ? 1 + list->gpus.size() : 0;
+}
+
+int32_t smkov_v1_get_device(const smkov_v1_device_list* list, size_t position,
+                            smkov_v1_device* out) {
+  if (!out || position >= smkov_v1_device_count(list)) {
+    return 0;
+  }
+  if (position == 0) {
+    *out = {-1,
+            list->cpu_name.c_str(),
+            "host",
+            "",
+            static_cast<uint32_t>(smkov::threading::num_procs()),
+            0,
+            1,
+            1,
+            "",
+            ""};
+  } else {
+    const auto& d = list->gpus[position - 1];
+    *out = {d.index,
+            d.name.c_str(),
+            smkov::gpu::vendor_label(d.vendor),
+            d.driver_version.c_str(),
+            d.compute_units,
+            d.global_mem_bytes,
+            d.supports_fp64(),
+            d.supports_fp32(),
+            d.unavailable_reason.c_str(),
+            d.fp32_unavailable_reason.c_str()};
+  }
+  return 1;
+}
+
+void smkov_v1_free_device_list(smkov_v1_device_list* list) {
+  std::unique_ptr<smkov_v1_device_list> owner(list);
 }
 
 smkov_v1_result_info smkov_v1_info(const smkov_v1_result* result) {

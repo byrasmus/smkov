@@ -19,6 +19,7 @@
 #define SMKOV_JIT_PROGRAM_H
 
 #include <smkov/base/error.h>
+#include <smkov/base/fastmath.h>
 #include <smkov/ir/lowering.h>
 #include <smkov/ir/opt.h>
 
@@ -1118,7 +1119,8 @@ inline IrProgram lower_staged_ir(const smkov::ir::StagedGraph& staged,
       const int ti = static_cast<int>(prog.tables.size());
       prog.tables.push_back(std::move(ts));
       if (o == "sm_find_interval") {
-        const int flags = std::isnan(g.val[id]) ? 0 : (static_cast<int>(g.val[id]) & 7);
+        const int flags =
+            std::isnan(g.val[id]) ? 0 : (static_cast<int>(g.val[id]) & math::kIntervalFlagMask);
         dst = emit_op(vec, OP_FIND_INTERVAL, get_arg(a[0], vec), ti, flags);
       } else {
         const Op lop = (o == "sm_lookup") ? OP_LOOKUP : OP_INTERP;

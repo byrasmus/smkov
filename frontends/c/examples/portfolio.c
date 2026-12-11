@@ -1,5 +1,6 @@
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "smkov/c_api.h"
 
@@ -101,7 +102,8 @@ static int print_summary(const smkov_v1_result* result, size_t individuals) {
   return 1;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  const int aggregate = argc == 2 && strcmp(argv[1], "--aggregate") == 0;
   person portfolio[] = {{30, 4e5}, {45, 5e5}, {60, 6e5}};
   const char* states[] = {"healthy", "disabled", "dead"};
   const smkov_v1_transition transitions[] = {
@@ -150,11 +152,19 @@ int main(void) {
                                     sizeof(transitions) / sizeof(transitions[0]), &model, message,
                                     sizeof(message));
   if (status == SMKOV_V1_OK) {
-    status = smkov_v1_solve(model, &request, &result, message, sizeof(message));
+    if (aggregate) {
+      const double weights[] = {2, 1, 3};
+      const smkov_v1_values per_person = {weights, sizeof(weights) / sizeof(weights[0])};
+      const smkov_v1_values common_horizon = {NULL, 0};
+      status = smkov_v1_solve_aggregate(model, &request, common_horizon, per_person, &result,
+                                        message, sizeof(message));
+    } else {
+      status = smkov_v1_solve(model, &request, &result, message, sizeof(message));
+    }
   }
   int ok = 0;
   if (status == SMKOV_V1_OK) {
-    ok = print_summary(result, (size_t)request.individuals);
+    ok = print_summary(result, aggregate ? 1u : (size_t)request.individuals);
     if (!ok)
       fputs("Could not read portfolio outputs.\n", stderr);
   } else {

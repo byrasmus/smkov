@@ -200,7 +200,7 @@ sm_prepare <- function(
       error = function(e) NULL
     )
     if (!is.null(probe_ptr)) {
-      k <- whole_kernel(probe_ptr, FALSE, wait = identical(kernel_opt, "fused"))
+      k <- whole_kernel(probe_ptr, FALSE)
       if (is.list(k) && isTRUE(k$pending)) {
         kernel_box$pending_key <- k$key
         kernel_box$structure <- .sm_structure(probe_ptr)
@@ -474,7 +474,7 @@ prepared_resolve_kernel <- function(prep, wait = FALSE) {
 print.sm_prepared <- function(x, ...) {
   k <- prepared_resolve_kernel(x, wait = FALSE)
   k_label <- if (!is.null(k)) {
-    "fused"
+    "compiled"
   } else if (!is.null(x$kernel_box$pending_key)) {
     "compiling (background)"
   } else {

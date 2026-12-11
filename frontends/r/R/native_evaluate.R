@@ -142,7 +142,7 @@ native_inputs <- function(leaf, ctx, ev, specialize = FALSE, validate = TRUE) {
     specialize &&
       !is.null(nat$xgb_code) &&
       !isTRUE(inp$specialized) &&
-      identical(kernel_choice(), "fused")
+      identical(kernel_choice(), "auto")
   ) {
     code_key <- paste0("xgb:", leaf$uid)
     module <- ev$global[[code_key]]
@@ -420,6 +420,9 @@ native_table <- function(leaf, ctx, ev, need, validate = TRUE) {
         default_threads(),
         k_map
       )
+    }
+    if (!is.null(leaf$scale) && !identical(leaf$scale, 1)) {
+      v <- v * leaf$scale
     }
     if (isTRUE(nat$table) && any(!is.finite(v))) {
       sm_abort(

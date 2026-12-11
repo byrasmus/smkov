@@ -64,6 +64,15 @@ struct GroupPlan {
   std::vector<std::vector<double>> agg_dur;
 };
 
+struct NumericKey {
+  const double* values;
+  std::size_t stride;
+
+  double operator[](std::size_t row) const {
+    return values[row * stride];
+  }
+};
+
 // Group B individuals into exact equivalence classes by (num_cols, int_cols,
 // varying initial durations) and accumulate weighted initial masses per group.
 //
@@ -78,12 +87,13 @@ struct GroupPlan {
 // Double keys compare bitwise, preserving signed zeros. Any individual with a
 // NaN in a numeric key column or duration stays in its own group to preserve
 // exact NaN propagation.
-inline GroupPlan group_individuals(int B, const double* const* num_cols, int n_num,
-                                   const int* const* int_cols, int n_int, const double* weights,
-                                   int weights_len, const double* const* init_mass,
-                                   const int* init_mass_len, const double* const* init_dur,
-                                   const int* init_dur_len, int n_states,
-                                   const int* positions = nullptr) {
+template <class NumericColumn>
+inline GroupPlan group_keyed_individuals(int B, const NumericColumn* num_cols, int n_num,
+                                         const int* const* int_cols, int n_int,
+                                         const double* weights, int weights_len,
+                                         const double* const* init_mass, const int* init_mass_len,
+                                         const double* const* init_dur, const int* init_dur_len,
+                                         int n_states, const int* positions = nullptr) {
   if (B < 1)
     fail("aggregate: number of individuals must be at least 1");
   if (weights != nullptr && weights_len != 1 && weights_len != B) {
@@ -241,6 +251,17 @@ inline GroupPlan group_individuals(int B, const double* const* num_cols, int n_n
     }
   }
   return out;
+}
+
+inline GroupPlan group_individuals(int B, const double* const* num_cols, int n_num,
+                                   const int* const* int_cols, int n_int, const double* weights,
+                                   int weights_len, const double* const* init_mass,
+                                   const int* init_mass_len, const double* const* init_dur,
+                                   const int* init_dur_len, int n_states,
+                                   const int* positions = nullptr) {
+  return group_keyed_individuals(B, num_cols, n_num, int_cols, n_int, weights, weights_len,
+                                 init_mass, init_mass_len, init_dur, init_dur_len, n_states,
+                                 positions);
 }
 
 // Sum a column-major array of shape [d0, B, d_rest] along axis 1 (individuals)

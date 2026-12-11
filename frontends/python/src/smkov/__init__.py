@@ -2,11 +2,18 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
+from ._agents import agent_skill, setup_skill
+from ._check import OutputSize, SolveCheck, check
+from ._devices import Device, devices
+from ._execution import SolveReport, report
+from ._frame import to_frame
 from ._glm import GLMFit, glm
 from ._interpreter import UnsupportedFunctionError
 from ._kernels import KernelError, KernelStatus, kernels
 from ._rate_file import FittedRate, export_rate, read_rate
 from ._solve import FallbackWarning, solve
+from ._table_input import Table
+from ._tabulate import RateTable, TableCheck, tabulate
 from ._terms import Bins, Factor, Spline
 from ._torch_rate import export_torch_rate
 from ._xgboost import XGBoostModel, read_xgboost
@@ -18,20 +25,34 @@ except PackageNotFoundError:  # the source tree without an installation
 
 __all__ = [
     "Bins",
+    "Device",
     "Factor",
     "FallbackWarning",
     "FittedRate",
     "GLMFit",
     "KernelError",
     "KernelStatus",
+    "OutputSize",
+    "RateTable",
+    "SolveCheck",
+    "SolveReport",
+    "Table",
+    "TableCheck",
     "Spline",
     "UnsupportedFunctionError",
     "XGBoostModel",
+    "agent_skill",
+    "check",
+    "devices",
     "export_rate",
     "export_torch_rate",
     "glm",
     "kernels",
     "read_rate",
     "read_xgboost",
+    "report",
+    "setup_skill",
     "solve",
+    "tabulate",
+    "to_frame",
 ]

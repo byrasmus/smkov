@@ -18,6 +18,7 @@
 #include <smkov/glm/linalg.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,12 +26,24 @@
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <string_view>
 #include <vector>
 
 namespace smkov {
 namespace glm {
 
 enum class CompressMode : int { kAuto = 0, kOn = 1, kOff = 2 };
+
+inline constexpr std::array<std::string_view, 3> kCompressModeNames{"auto", "on", "off"};
+inline constexpr std::size_t kKeepFittedAutoMaxRows = 10000;
+
+inline CompressMode parse_compress_mode(std::string_view mode) {
+  for (std::size_t i = 0; i < kCompressModeNames.size(); ++i) {
+    if (mode == kCompressModeNames[i])
+      return static_cast<CompressMode>(i);
+  }
+  fail("`compress` must be 'auto', 'on' or 'off'.");
+}
 
 struct FitOptions {
   int maxit = 25;

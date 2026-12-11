@@ -3,8 +3,7 @@
 This guide fits a disability onset rate and a mortality rate from your own experience, takes
 the mortality of disabled lives from a select table, and projects state probabilities and
 the expected cost of onset for a new population. The experience data are simulated, so the
-whole workflow runs as written. The [R version](https://byrasmus.github.io/smkov/r/articles/from-data.html)
-of this guide uses the same model.
+whole workflow runs as written.
 
 ## Prepare your own transition data
 

@@ -140,7 +140,7 @@ def test_a_model_of_time_and_duration_runs_in_the_engine(tmp_path, same_result, 
     exact = solve(direct, engine="smkov", device="cpu", kernel="generic")
     same_result(exact, solve(direct, jact.solve))
     try:
-        gpu = solve(direct, engine="smkov", device="gpu", kernel="generic")
+        gpu = solve(direct, engine="smkov", device="gpu", gpu_fallback=False, kernel="generic")
     except ValueError as error:
         if "GPU execution unavailable" not in str(error):
             raise

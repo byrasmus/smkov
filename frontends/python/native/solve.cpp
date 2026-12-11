@@ -109,11 +109,11 @@ smkov::plan::Limit read_limit(PyObject* object) {
   return limit;
 }
 
-// (horizon, steps_per_unit, record_every, probability, intensity, payment limit)
+// (steps, steps_per_unit, record_every, probability, intensity, payment limit)
 smkov::plan::GridInput read_grid(PyObject* object) {
   const TupleView parts(object);
   smkov::plan::GridInput grid;
-  grid.horizon = to_int(parts[0]);
+  grid.steps = to_int(parts[0]);
   grid.steps_per_unit = to_int(parts[1]);
   grid.record_every = to_int(parts[2]);
   grid.probability = read_limit(parts[3]);
@@ -221,6 +221,7 @@ struct PreparedArray {
 struct PreparedResult {
   std::vector<std::string> states;
   std::vector<std::vector<PreparedArray>> outputs;
+  model::ExecutionReport report;
 };
 
 // Prepare output arrays without the GIL held: when row_major is requested,
@@ -229,6 +230,7 @@ struct PreparedResult {
 PreparedResult prepare_result(model::Result&& result, int threads, bool row_major) {
   PreparedResult out;
   out.states = std::move(result.states);
+  out.report = std::move(result.report);
   out.outputs.reserve(result.outputs.size());
   for (auto& output : result.outputs) {
     std::vector<PreparedArray> prepared_arrays;
@@ -268,9 +270,9 @@ Ref array_to_python(PreparedArray& array) {
 }
 
 // (states, ((array name, dimensions, values), ...) for each output, missing kernels,
-// why a GPU that started the solve did not finish it)
+// why a GPU that started the solve did not finish it, execution report tuple)
 Ref result_to_python(PreparedResult result, Ref missing_kernels, Ref gpu_failure) {
-  Ref out(PyTuple_New(4));
+  Ref out(PyTuple_New(5));
   set_item(out.get(), 2, std::move(missing_kernels));
   set_item(out.get(), 3, std::move(gpu_failure));
   set_item(out.get(), 0, make_tuple(result.states.size(), [&](std::size_t state) {
@@ -281,17 +283,31 @@ Ref result_to_python(PreparedResult result, Ref missing_kernels, Ref gpu_failure
              return make_tuple(arrays.size(),
                                [&](std::size_t i) { return array_to_python(arrays[i]); });
            }));
+  const auto& rep = result.report;
+  Ref exec_report(Py_BuildValue("(sssssii)", rep.kernel.c_str(), rep.device.c_str(),
+                                rep.device_name.c_str(), rep.precision.c_str(),
+                                rep.fallback_reason.c_str(), rep.chunks, rep.row_groups));
+  set_item(out.get(), 4, std::move(exec_report));
   return out;
 }
 
-// "auto", "cpu" or "gpu". "gpu" does not fall back to the CPU.
+// (mode, index or None, precision, maximum chunk size, allow CPU fallback)
 smkov::gpu::SolveOptions read_device(PyObject* object) {
-  const std::string mode = to_string(object);
+  const TupleView parts(object);
+  const std::string mode = to_string(parts[0]);
   smkov::gpu::SolveOptions options;
   if (!smkov::gpu::parse_device_mode(mode, options)) {
     smkov::fail("internal: unknown device '%s'.", mode.c_str());
   }
-  options.allow_cpu_fallback = mode == "auto";
+  if (!is_none(parts[1])) {
+    options.device_index = to_int(parts[1]);
+  }
+  const std::string precision = to_string(parts[2]);
+  if (!smkov::gpu::parse_precision(precision, options.precision)) {
+    smkov::fail("internal: unknown GPU precision '%s'.", precision.c_str());
+  }
+  options.max_chunk_B = to_int(parts[3]);
+  options.allow_cpu_fallback = to_bool(parts[4]);
   return options;
 }
 
@@ -306,6 +322,12 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
     request.grid = read_grid(parts[1]);
     request.initial = read_initial(parts[2]);
     request.outputs = read_outputs(parts[5], individuals);
+    if (!is_none(parts[11])) {
+      request.horizons = ArrayView<double>(parts[11]).copy();
+    }
+    if (!is_none(parts[12])) {
+      request.aggregation = model::Aggregation{ArrayView<double>(parts[12]).copy()};
+    }
     const model::Model prepared = read_model(parts[0], individuals);
     const model::Cashflows cashflows = read_cashflows(parts[4], individuals);
 
@@ -325,7 +347,9 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
     };
     std::shared_ptr<const smkov::runtime::LoadedFusedKernel> compiled;
     smkov::KernelEntry entry;
-    if (to_bool(parts[7])) {
+    const bool allow_compiled = to_bool(parts[7]);
+    execution.kernel_mode = allow_compiled ? model::KernelMode::Auto : model::KernelMode::Generic;
+    if (allow_compiled) {
       execution.kernel_provider = [&](const char* structure) -> const smkov::KernelEntry* {
         end_bucket();
         if (const auto* builtin = smkov::runtime::builtin_kernel_provider(structure)) {
@@ -385,6 +409,44 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
 
 PyObject* default_threads(PyObject*, PyObject*) noexcept {
   return PyLong_FromLong(smkov::threading::max_threads());
+}
+
+PyObject* devices(PyObject*, PyObject*) noexcept {
+  return translate_errors([] {
+    std::vector<smkov::gpu::DeviceInfo> detected;
+    {
+      AllowThreads unlocked;
+      detected = smkov::gpu::available_devices();
+    }
+    Ref result(PyList_New(0));
+    for (const auto& device : detected) {
+      if (!device.is_gpu()) {
+        continue;
+      }
+      Ref item(Py_BuildValue(
+          "(isssIKOOss)", device.index, device.name.c_str(),
+          smkov::gpu::vendor_label(device.vendor), device.driver_version.c_str(),
+          static_cast<unsigned int>(device.compute_units),
+          static_cast<unsigned long long>(device.global_mem_bytes),
+          device.supports_fp64() ? Py_True : Py_False, device.supports_fp32() ? Py_True : Py_False,
+          device.unavailable_reason.c_str(), device.fp32_unavailable_reason.c_str()));
+      if (PyList_Append(result.get(), item.get()) != 0) {
+        throw PythonError{};
+      }
+    }
+    return Ref(Py_BuildValue("(siO)", smkov::gpu::cpu_isa_label(), smkov::threading::num_procs(),
+                             result.get()));
+  });
+}
+
+PyObject* horizon_steps(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    const ArrayView<double> horizons(parts[0]);
+    const auto steps = smkov::plan::resolve_horizons(horizons.data(), horizons.size(),
+                                                     to_int(parts[1]), horizons.size());
+    return Ref(PyLong_FromLong(*std::max_element(steps.begin(), steps.end())));
+  });
 }
 
 PyObject* rate_limits(PyObject*, PyObject*) noexcept {

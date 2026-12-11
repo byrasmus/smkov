@@ -242,6 +242,15 @@ SEXP sm_ir_lower(List graph, IntegerVector out, SEXP ext_lengths, CharacterVecto
       tables[t] = parts;
     }
     result["tables"] = tables;
+    if (lw.has_table_graph) {
+      const auto& tg = lw.table_graph;
+      const int n = tg.size();
+      List args_list(n);
+      for (int i = 0; i < n; ++i)
+        args_list[i] = ids1(tg.args[i]);
+      result["table_graph"] = List::create(_["op"] = chr(tg.op), _["args"] = args_list,
+                                           _["val"] = wrap(tg.val), _["name"] = chr(tg.name));
+    }
   }
   if (lw.stage) {
     List stage = stage_list(*lw.stage);

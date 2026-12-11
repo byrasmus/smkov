@@ -308,16 +308,17 @@ inline FactorSpec bind_native_factor(NativeCall call, unsigned axes, double scal
 }
 
 inline RowFunction describe_row_function(const IrFunction& function, const IrFunction::Factor& part,
-                                         const std::vector<double>& par_block) {
+                                         const std::shared_ptr<smkov::jit::CompiledIr>& module,
+                                         const std::vector<double>& par_block,
+                                         const ir::StageConfig& stage = ir::StageConfig{}) {
   RowFunction row;
-  row.fn = part.module->row_fn();
+  row.fn = module->row_fn();
   row.par = par_block.data();
   row.graph = part.graph;
   row.out = part.out;
   row.data_names = function.data_names();
   const auto& names = function.param_names();
-  const auto layout =
-      part.module->is_jit() ? runtime::ParLayout::Module : runtime::ParLayout::IrInterp;
+  const auto layout = module->is_jit() ? runtime::ParLayout::Module : runtime::ParLayout::IrInterp;
   const auto offsets =
       runtime::extract_par_offsets(layout, par_block.data(), par_block.size(), names.size());
   const auto lengths =
@@ -327,7 +328,193 @@ inline RowFunction describe_row_function(const IrFunction& function, const IrFun
     row.par_lengths.emplace(names[i], lengths[i]);
   }
   row.par_len = runtime::par_payload_length(par_block.size());
+  row.stage = stage;
+  row.par_head_base = runtime::par_header_base(layout);
   return row;
+}
+
+inline bool try_stage_ir_factor(const Function::IrBinding& irb, const IrFunction::Factor& part,
+                                const NativeCall& whole_call,
+                                const std::vector<const double*>& groups,
+                                const std::vector<std::size_t>& lengths, const batch::Context& ctx,
+                                int threads, SolveStorage& storage, FactorSpec& factor_out,
+                                std::shared_ptr<smkov::jit::CompiledIr>& module_out,
+                                const std::vector<double>*& par_out, ir::StageConfig& stage_out) {
+  if (!part.stage || !ctx.t.present || !ctx.d.present || ctx.t.dims.size() != 1u ||
+      ctx.t.dims[0] != "n" || ctx.d.dims.size() != 1u || ctx.d.dims[0] != "k") {
+    return false;
+  }
+  const FactorLayout layout = resolve_factor_layout(ctx, part.axes);
+  if (layout.rows[1] <= 1 || layout.rows[2] < runtime::kStagedMinCells) {
+    return false;
+  }
+  const int nx = static_cast<int>(irb.function->data_names().size());
+  if (layout.rows[0] > 1 && nx > 0 &&
+      runtime::covariates_all_identical(irb.x_packed.data(), nx, layout.rows[0])) {
+    return false;
+  }
+
+  const int n_time = static_cast<int>(ctx.t.v.size());
+  const int n_dur = static_cast<int>(ctx.d.v.size());
+  if (n_time != layout.rows[1] || n_dur != layout.rows[2]) {
+    return false;
+  }
+
+  const bool any_dur_plan = part.stage->base.any_duration ||
+                            (part.stage->extended != nullptr && part.stage->extended->any_duration);
+  std::vector<double> dur_unique;
+  std::vector<double> dur_index(static_cast<std::size_t>(n_dur), 0.0);
+  batch::Context unique_ctx;
+  if (any_dur_plan) {
+    bool has_pos_zero = false;
+    bool has_neg_zero = false;
+    for (int i = 0; i < n_dur; ++i) {
+      const double dv = ctx.d.v[static_cast<std::size_t>(i)];
+      if (dv == 0.0) {
+        if (std::signbit(dv))
+          has_neg_zero = true;
+        else
+          has_pos_zero = true;
+      }
+      int pos = -1;
+      for (std::size_t u = 0; u < dur_unique.size(); ++u) {
+        if (dur_unique[u] == dv) {
+          pos = static_cast<int>(u);
+          break;
+        }
+      }
+      if (pos < 0) {
+        pos = static_cast<int>(dur_unique.size());
+        dur_unique.push_back(dv);
+      }
+      dur_index[static_cast<std::size_t>(i)] = static_cast<double>(pos);
+    }
+    if (has_pos_zero && has_neg_zero) {
+      return false;
+    }
+    if (static_cast<int>(dur_unique.size()) < n_dur) {
+      unique_ctx = ctx;
+      unique_ctx.d.v = dur_unique;
+      unique_ctx.nk = static_cast<int>(dur_unique.size());
+    }
+  }
+  const bool unique_durations = unique_ctx.nk != 0;
+  const batch::Context& table_ctx = unique_durations ? unique_ctx : ctx;
+
+  auto cut_counts = [&](const IrFunction::StageVariant& var) {
+    std::vector<double> counts;
+    counts.reserve(var.cuts.size());
+    for (const auto& cut : var.cuts) {
+      const FactorLayout cl = resolve_factor_layout(table_ctx, cut.axes);
+      counts.push_back(static_cast<double>(cl.rows[0]) * static_cast<double>(cl.rows[1]) *
+                       static_cast<double>(cl.rows[2]));
+    }
+    return counts;
+  };
+  const std::vector<double> base_counts = cut_counts(part.stage->base);
+  const std::vector<double> ext_counts =
+      part.stage->extended ? cut_counts(*part.stage->extended) : std::vector<double>{};
+  const int decision = runtime::decide_staged_budget(
+      layout.rows[0], n_time, dur_index.data(), n_dur, part.stage->base.any_duration,
+      base_counts.data(), base_counts.size(), part.stage->extended != nullptr,
+      ext_counts.empty() ? nullptr : ext_counts.data(), ext_counts.size());
+  if (decision == 0) {
+    return false;
+  }
+  const IrFunction::StageVariant& variant =
+      (decision == 2 && part.stage->extended != nullptr) ? *part.stage->extended : part.stage->base;
+
+  // Pack extra parameter groups: [time_table, cut_0, ..., cut_{m-1}, (dur_table)].
+  std::deque<std::vector<double>> extra_vecs;
+  {
+    auto& tv = extra_vecs.emplace_back();
+    tv.reserve(1u + ctx.t.v.size());
+    tv.push_back(static_cast<double>(ctx.t.v.size()));
+    tv.insert(tv.end(), ctx.t.v.begin(), ctx.t.v.end());
+  }
+  for (const auto& cut : variant.cuts) {
+    const auto& cut_par = storage.par_blocks.emplace_back(
+        runtime::pack_compiled_ir_params(cut.module->is_jit(), groups.data(), lengths.data(),
+                                         groups.size(), cut.module->bytecode()));
+    NativeCall cut_call;
+    cut_call.row_fn = cut.module->row_fn();
+    cut_call.points_fn = cut.module->points_fn();
+    cut_call.x_batch_fn = cut.module->x_batch_fn();
+    cut_call.x = whole_call.x;
+    cut_call.x_len = whole_call.x_len;
+    cut_call.nx = whole_call.nx;
+    cut_call.par = cut_par.data();
+    cut_call.par_len = cut_par.size();
+    const FactorLayout cl = resolve_factor_layout(table_ctx, cut.axes);
+    const std::vector<double>& vals =
+        tabulate_native(cut_call, cut.axes, table_ctx, cl, threads, storage);
+    FactorSpec strides;
+    set_table_strides(strides, cl.rows);
+    auto& cv = extra_vecs.emplace_back();
+    cv.reserve(3u + vals.size());
+    cv.push_back(static_cast<double>(vals.size()));
+    cv.push_back(static_cast<double>(strides.sn));
+    cv.push_back(static_cast<double>(strides.sb));
+    cv.insert(cv.end(), vals.begin(), vals.end());
+  }
+  // SharedTable keeps views of the cut coordinates for reuse within the solve.
+  if (unique_durations) {
+    storage.tables.emplace_back(std::move(unique_ctx.t.v));
+    storage.tables.emplace_back(std::move(unique_ctx.d.v));
+  }
+  if (variant.any_duration) {
+    auto& dv = extra_vecs.emplace_back();
+    dv.reserve(1u + dur_unique.size());
+    dv.push_back(static_cast<double>(dur_unique.size()));
+    dv.insert(dv.end(), dur_unique.begin(), dur_unique.end());
+  }
+
+  std::vector<const double*> all_groups = groups;
+  std::vector<std::size_t> all_lengths = lengths;
+  for (const auto& ev : extra_vecs) {
+    all_groups.push_back(ev.data());
+    all_lengths.push_back(ev.size());
+  }
+  const auto& staged_par = storage.par_blocks.emplace_back(runtime::pack_compiled_ir_params(
+      variant.module->is_jit(), all_groups.data(), all_lengths.data(), all_groups.size(),
+      variant.module->bytecode()));
+  auto& staged_x = storage.tables.emplace_back(static_cast<std::size_t>(layout.rows[0]) *
+                                               static_cast<std::size_t>(nx + 1));
+  runtime::append_row_index_covariate(irb.x_packed.data(), nx, layout.rows[0], staged_x.data());
+
+  if (!runtime::probe_staged_parity(
+          whole_call.row_fn, whole_call.x, whole_call.nx, whole_call.par, variant.module->row_fn(),
+          staged_x.data(), nx + 1, staged_par.data(), ctx.t.v.data(), n_time, ctx.d.v.data(),
+          variant.any_duration ? dur_index.data() : ctx.d.v.data(), n_dur, layout.rows[0])) {
+    return false;
+  }
+
+  batch::Context staged_ctx = ctx;
+  for (int i = 0; i < n_time; ++i) {
+    staged_ctx.t.v[static_cast<std::size_t>(i)] = static_cast<double>(i);
+  }
+  if (variant.any_duration) {
+    staged_ctx.d.v = std::move(dur_index);
+  }
+  NativeCall staged_call;
+  staged_call.row_fn = variant.module->row_fn();
+  staged_call.points_fn = variant.module->points_fn();
+  staged_call.x_batch_fn = variant.module->x_batch_fn();
+  staged_call.x = staged_x.data();
+  staged_call.x_len = staged_x.size();
+  staged_call.nx = nx + 1;
+  staged_call.par = staged_par.data();
+  staged_call.par_len = staged_par.size();
+
+  factor_out = bind_native_factor(staged_call, part.axes, part.scale, variant.module, staged_ctx,
+                                  threads, storage);
+  // Move the buffers without invalidating the row or table views into them.
+  storage.tables.emplace_back(std::move(staged_ctx.t.v));
+  storage.tables.emplace_back(std::move(staged_ctx.d.v));
+  module_out = variant.module;
+  par_out = &staged_par;
+  stage_out = variant.config;
+  return true;
 }
 
 inline ExprSpec evaluate_ir_function(const Function::IrBinding& irb, const batch::Context& ctx,
@@ -359,10 +546,18 @@ inline ExprSpec evaluate_ir_function(const Function::IrBinding& irb, const batch
       call.nx = static_cast<int>(irb.function->data_names().size());
       call.par = par_block.data();
       call.par_len = par_block.size();
-      factors.push_back(
-          bind_native_factor(call, part.axes, part.scale, part.module, ctx, threads, storage));
+      FactorSpec bound;
+      std::shared_ptr<smkov::jit::CompiledIr> used_module = part.module;
+      const std::vector<double>* used_par = &par_block;
+      ir::StageConfig used_stage;
+      if (!try_stage_ir_factor(irb, part, call, groups, lengths, ctx, threads, storage, bound,
+                               used_module, used_par, used_stage)) {
+        bound = bind_native_factor(call, part.axes, part.scale, part.module, ctx, threads, storage);
+      }
+      factors.push_back(bound);
       if (factors.back().fn != nullptr) {
-        storage.row_functions.push_back(describe_row_function(*irb.function, part, par_block));
+        storage.row_functions.push_back(
+            describe_row_function(*irb.function, part, used_module, *used_par, used_stage));
       }
     }
     expr.terms.push_back(std::move(factors));

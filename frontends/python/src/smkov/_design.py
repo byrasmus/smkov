@@ -5,12 +5,15 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from . import _core
 from ._terms import FactorTerm, Term, contribution
+
+if TYPE_CHECKING:
+    import polars as pl
 
 # Values of smkov::glm::BlockKind.
 INTERCEPT, DENSE, CATEGORICAL, CAT_NUM, CAT_CAT, NUM_NUM, INTERACTION = range(7)
@@ -24,7 +27,7 @@ class Design:
     native: tuple[Any, ...]
 
 
-def require(values: Mapping[str, Any], name: str) -> Any:
+def require(values: Mapping[str, Any] | pl.DataFrame, name: str) -> Any:
     if name not in values:
         raise ValueError(f"The model needs a value for the term '{name}'.")
     return values[name]

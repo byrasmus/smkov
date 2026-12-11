@@ -621,22 +621,13 @@ inline std::string emit_expr(const smkov::engine::Expr& e, const PackedModelData
 
 inline std::string math_preamble(Precision prec) {
   std::string out;
-  if (prec == Precision::Float64 || prec == Precision::Mixed) {
+  if (prec == Precision::Float64) {
     out +=
         "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n"
         "typedef double sm_real;\n"
-        "#define SM_C(x) (x)\n";
-    if (prec == Precision::Mixed) {
-      out +=
-          "#define SM_EVAL_IS_F32 1\n"
-          "typedef float sm_eval;\n"
-          "#define SM_EC(x) ((float)(x))\n\n";
-    } else {
-      out +=
-          "typedef double sm_eval;\n"
-          "#define SM_EC(x) (x)\n\n";
-    }
-    out +=
+        "#define SM_C(x) (x)\n"
+        "typedef double sm_eval;\n"
+        "#define SM_EC(x) (x)\n\n"
         "static sm_real sm_transfer_poly(sm_real x) {\n"
         "  const sm_real y = -x;\n"
         "  const sm_real y2 = y * y;\n"
@@ -653,6 +644,26 @@ inline std::string math_preamble(Precision prec) {
         "  const sm_real q2 = p89 + y2 * pab;\n"
         "  return (q0 + y4 * q1) + y8 * q2;\n"
         "}\n\n";
+  } else if (prec == Precision::Mixed) {
+    out +=
+        "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n"
+        "typedef double sm_real;\n"
+        "#define SM_C(x) (x)\n"
+        "#define SM_EVAL_IS_F32 1\n"
+        "typedef float sm_eval;\n"
+        "#define SM_EC(x) ((float)(x))\n\n"
+        "static float sm_transfer_poly_f32(float x) {\n"
+        "  const float y = -x;\n"
+        "  const float y2 = y * y;\n"
+        "  const float y4 = y2 * y2;\n"
+        "  const float p01 = 1.0f + y * 0.5f;\n"
+        "  const float p23 = (1.0f / 6.0f) + y * (1.0f / 24.0f);\n"
+        "  const float p45 = (1.0f / 120.0f) + y * (1.0f / 720.0f);\n"
+        "  return (p01 + y2 * p23) + y4 * (p45 + y2 * (1.0f / 5040.0f));\n"
+        "}\n"
+        "static sm_real sm_transfer_poly(sm_real x) {\n"
+        "  return (sm_real)sm_transfer_poly_f32((float)x);\n"
+        "}\n\n";
   } else {
     out +=
         "#define SM_REAL_IS_F32 1\n"
@@ -661,7 +672,7 @@ inline std::string math_preamble(Precision prec) {
         "#define SM_C(x) ((float)(x))\n"
         "typedef float sm_eval;\n"
         "#define SM_EC(x) ((float)(x))\n\n"
-        "// Degree-5 Estrin polynomial: max truncation error < 8e-10 on [0, 0.125), well below "
+        "// Degree-6 Estrin polynomial: max truncation error < 4.5e-10 on [0, 0.25), well below "
         "float32 eps.\n"
         "static sm_real sm_transfer_poly(sm_real x) {\n"
         "  const sm_real y = -x;\n"
@@ -670,7 +681,7 @@ inline std::string math_preamble(Precision prec) {
         "  const sm_real p01 = SM_C(1.0) + y * SM_C(0.5);\n"
         "  const sm_real p23 = SM_C(1.0 / 6.0) + y * SM_C(1.0 / 24.0);\n"
         "  const sm_real p45 = SM_C(1.0 / 120.0) + y * SM_C(1.0 / 720.0);\n"
-        "  return (p01 + y2 * p23) + y4 * p45;\n"
+        "  return (p01 + y2 * p23) + y4 * (p45 + y2 * SM_C(1.0 / 5040.0));\n"
         "}\n\n";
   }
   char poly_buf[64];
@@ -680,7 +691,7 @@ inline std::string math_preamble(Precision prec) {
       "static sm_real sm_clip(sm_real x) { return x < SM_C(0.0) ? SM_C(0.0) : x; }\n\n"
       "static sm_real sm_transfer_factor(sm_real x) {\n"
       "  if (x >= SM_C(0.0) && x < SM_C(SM_POLY_MAX)) return sm_transfer_poly(x);\n"
-      "  return x > SM_C(0.0) ? -expm1(-x) / x : SM_C(1.0);\n"
+      "  return x <= SM_C(0.0) ? SM_C(1.0) : -expm1(-x) / x;\n"
       "}\n\n"
       "static void sm_survival_one(sm_real x, sm_real* em, sm_real* tf) {\n"
       "  if (x >= SM_C(0.0) && x < SM_C(SM_POLY_MAX)) {\n"
@@ -691,18 +702,19 @@ inline std::string math_preamble(Precision prec) {
       "  }\n"
       "  const sm_real e = expm1(-x);\n"
       "  *em = e;\n"
-      "  *tf = (x > SM_C(0.0)) ? (-e / x) : SM_C(1.0);\n"
+      "  *tf = (x <= SM_C(0.0)) ? SM_C(1.0) : (-e / x);\n"
       "}\n\n"
       "static sm_real sm_half_survival(sm_real x, sm_real em) {\n"
+      "  (void)em;\n"
       "  if (x >= SM_C(0.0) && x < SM_C(SM_POLY_MAX)) {\n"
-      "    const sm_real e = -em;\n"
-      "    return (SM_C(1.0) - e) >= SM_C(0.0) ? sqrt(SM_C(1.0) - e) : exp(SM_C(-0.5) * x);\n"
+      "    const sm_real hx = SM_C(0.5) * x;\n"
+      "    return SM_C(1.0) - hx * sm_transfer_poly(hx);\n"
       "  }\n"
       "  return exp(SM_C(-0.5) * x);\n"
       "}\n\n"
       "static sm_real sm_survive_em(sm_real d, sm_real em) {\n"
       "  const sm_real v = d + d * em;\n"
-      "  return v > SM_C(0.0) ? v : SM_C(0.0);\n"
+      "  return v < SM_C(0.0) ? SM_C(0.0) : v;\n"
       "}\n";
   return out;
 }

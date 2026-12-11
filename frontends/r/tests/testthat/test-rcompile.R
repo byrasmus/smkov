@@ -283,7 +283,11 @@ test_that("numbers an sm_r() function takes from its environment are read at eac
 test_that("an sm_r() function that differs from R when compiled is evaluated in R", {
   skip_on_cran()
   skip_if_not(has_compiler(), "no C++ toolchain")
-  withr::local_options(smkov.cpp_cache = withr::local_tempdir(), smkov.hints = TRUE)
+  withr::local_options(
+    smkov.cpp_cache = withr::local_tempdir(),
+    smkov.hints = TRUE,
+    smkov.allow_fallback = TRUE
+  )
   hints <- character()
   local_mocked_bindings(sm_hint = function(key, ...) hints <<- c(hints, key), .package = "smkov")
   # R's ifelse() gives one value for a condition of length 1, so the R
@@ -441,7 +445,7 @@ test_that("external C++ sm_r() path preserves three-valued NaN semantics", {
   m_ok <- build_model(ss, transitions = list("a -> b" = sm_r(f_lazy)))
   r_cpp <- solve_model(m_ok, "a", 2, 4, params = list(flag = 2.0))
   r_jit <- withr::with_options(
-    list(smkov.ir_jit = "on"),
+    list(smkov.ir_jit = "jit"),
     solve_model(m_ok, "a", 2, 4, params = list(flag = 2.0))
   )
   expect_tree_equal(r_cpp$probability, r_jit$probability, tol = 1e-12)

@@ -313,7 +313,9 @@ check_receipt <- function(results) {
       anyNA(results) ||
       nrow(results) != nrow(keys) ||
       !setequal(key(results), key(keys)) ||
-      !all(results$cache_state == ifelse(results$round == 1L, "cold", "warm")) ||
+      !all(
+        results$cache_state == ifelse(results$round == 1L, "cold", "warm")
+      ) ||
       !all(vapply(
         results[metadata],
         function(x) length(unique(x)) == 1L && nzchar(x[1L]),

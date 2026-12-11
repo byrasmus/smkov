@@ -203,7 +203,7 @@ inline CashflowPlan plan_cashflows(const std::vector<Component>& components, int
       a.payment = static_cast<int>(pi);
       a.state = state;
       a.kind = comp.kind;
-      a.event = comp.kind == SCHEDULED_EVENT || comp.kind == DURATION_EVENT;
+      a.event = is_event(comp.kind);
       a.weighted = p.core >= 0 && p.weighted;
       plan.atts.push_back(a);
     }

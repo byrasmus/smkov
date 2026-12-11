@@ -254,6 +254,8 @@ PyObject* translate_errors(Body&& body) noexcept {
 
 PyObject* solve(PyObject* module, PyObject* args) noexcept;
 PyObject* default_threads(PyObject* module, PyObject* args) noexcept;
+PyObject* devices(PyObject* module, PyObject* args) noexcept;
+PyObject* horizon_steps(PyObject* module, PyObject* args) noexcept;
 PyObject* ir_function(PyObject* module, PyObject* args) noexcept;
 PyObject* rate_limits(PyObject* module, PyObject* args) noexcept;
 PyObject* encode_rate(PyObject* module, PyObject* args) noexcept;
@@ -274,6 +276,9 @@ PyObject* kernel_flags(PyObject* module, PyObject* args) noexcept;
 PyObject* load_kernel(PyObject* module, PyObject* args) noexcept;
 PyObject* forget_kernels(PyObject* module, PyObject* args) noexcept;
 PyObject* parse_link(PyObject* module, PyObject* args) noexcept;
+PyObject* state_frame(PyObject* module, PyObject* args) noexcept;
+PyObject* duration_frame(PyObject* module, PyObject* args) noexcept;
+PyObject* cashflow_frame(PyObject* module, PyObject* args) noexcept;
 
 }  // namespace smkov_python
 

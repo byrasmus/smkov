@@ -9,7 +9,7 @@
 #' @param y Numeric response vector of length `n` (or `n`-row, 2-column matrix for binomial).
 #' @param weights Optional non-negative prior weights of length `n`.
 #' @param start Optional finite starting value for each column of `x`.
-#' @param etastart,mustart Optional vectors of length `n` with starting values for the linear
+#' @param etastart,mustart Optional finite vectors of length `n` with starting values for the linear
 #'   predictor and mean.
 #' @param offset Optional numeric offset vector of length `n`.
 #' @param family GLM family object (default [stats::gaussian()]).
@@ -321,7 +321,7 @@ glm_parse_compress <- function(compress) {
 
 glm_resolve_keep_fitted <- function(keep_fitted, n_obs) {
   if (is.character(keep_fitted) && length(keep_fitted) == 1L && keep_fitted == "auto") {
-    return(n_obs <= 10000L)
+    return(n_obs <= glm_fit_constants()$keep_fitted_auto_max_rows)
   }
   check_flag(keep_fitted, "`keep_fitted`")
   keep_fitted

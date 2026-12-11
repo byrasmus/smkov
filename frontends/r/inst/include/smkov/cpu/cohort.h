@@ -597,7 +597,7 @@ SM_INLINE void solve_one_cohort(SolverT& s, const Topology& topo, int b, CohortS
         }
         if (n_ex > 0) {
           const Pack4 sv = mass + mass * em;
-          mass = smkov::simd::select(sv >= zero4, sv, zero4);
+          mass = smkov::simd::select(sv < zero4, zero4, sv);
         }
         if (rec_mask != 0 && (n + 1) % rec_every == 0) {
           occ[(n + 1) / rec_every] += (mass[0] + mass[1]) + (mass[2] + mass[3]);

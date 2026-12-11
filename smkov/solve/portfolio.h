@@ -56,7 +56,16 @@ inline std::vector<double> select_rows(const std::vector<double>& values,
 // One value for everybody, or the values of the selected people.
 inline std::vector<double> select_values(const std::vector<double>& values,
                                          const std::vector<int>* rows) {
-  return rows == nullptr || values.size() == 1 ? values : select_rows(values, *rows);
+  if (values.size() == 1)
+    return {values.front()};
+  return rows == nullptr ? values : select_rows(values, *rows);
+}
+
+inline void check_bound_rows(const double* values, std::size_t size, std::size_t width,
+                             std::size_t individuals) {
+  if (width != 0 && (values == nullptr || size / width < individuals)) {
+    fail("Bound covariates must contain one row per individual.");
+  }
 }
 
 // The same function for the selected people only.
@@ -69,8 +78,14 @@ inline Function select_function(const Function& function, const std::vector<int>
     auto binding = std::make_shared<Function::IrBinding>();
     binding->function = function.ir_binding->function;
     binding->param_values = function.ir_binding->param_values;
-    binding->x_packed =
-        select_rows(function.ir_binding->x_packed, rows, binding->function->data_names().size());
+    const auto& data = function.ir_binding->x_packed;
+    const std::size_t width = binding->function->data_names().size();
+    if (width != 0) {
+      const auto required =
+          static_cast<std::size_t>(*std::max_element(rows.begin(), rows.end())) + 1;
+      check_bound_rows(data.data(), data.size(), width, required);
+      binding->x_packed = select_rows(data, rows, width);
+    }
     out.ir_binding = std::move(binding);
   } else if (function.native_binding) {
     struct Rows {
@@ -79,10 +94,11 @@ inline Function select_function(const Function& function, const std::vector<int>
     };
     const auto& source = *function.native_binding;
     const std::size_t width = static_cast<std::size_t>(source.nx);
-    const int last = *std::max_element(rows.begin(), rows.end());
-    if ((static_cast<std::size_t>(last) + 1) * width > source.x_len) {
-      fail("Native covariate buffer is shorter than individuals * nx.");
+    if (width == 0) {
+      return out;
     }
+    const auto required = static_cast<std::size_t>(*std::max_element(rows.begin(), rows.end())) + 1;
+    check_bound_rows(source.x, source.x_len, width, required);
     auto selected = std::make_shared<Rows>();
     selected->source = function.native_binding;
     selected->x.reserve(rows.size() * width);
@@ -153,13 +169,13 @@ struct Division {
   std::vector<int> steps;  // one per person
 };
 
-inline Division divide(const Problem& problem, const plan::GridInput& grid, int max_steps,
+inline Division divide(const Problem& problem, const People& people, int max_steps,
                        std::vector<int> steps) {
   const StateSpace& space = problem.description.ss;
-  const std::size_t individuals = static_cast<std::size_t>(problem.request.individuals);
+  const std::size_t individuals = static_cast<std::size_t>(people.count);
   std::vector<int> start;
   std::vector<plan::InitialMassColumn<const double>> masses;
-  for (const InitialState& state : problem.request.initial) {
+  for (const InitialState& state : people.initial) {
     const auto at = std::find(space.states.begin(), space.states.end(), state.state);
     start.push_back(static_cast<int>(at - space.states.begin()));
     masses.push_back({state.mass.data(), state.mass.size()});
@@ -182,8 +198,9 @@ inline Division divide(const Problem& problem, const plan::GridInput& grid, int 
   for (const auto& group : out.groups.groups) {
     input.reachable_count.push_back(group.reachable_count);
   }
-  input.record_every = grid.record_every;
-  input.max_kr = plan::portfolio_max_kr(max_steps, grid.steps_per_unit, grid.probability);
+  input.record_every = people.grid.record_every;
+  input.max_kr =
+      plan::portfolio_max_kr(max_steps, people.grid.steps_per_unit, people.grid.probability);
   input.has_duration_states = !space.from.empty();
   input.max_batch = problem.execution.batch_size;
   input.prefer_gpu = static_cast<bool>(problem.execution.device);
@@ -191,7 +208,7 @@ inline Division divide(const Problem& problem, const plan::GridInput& grid, int 
   // so keep buckets horizon-uniform to match single-individual density bit-for-bit.
   input.exact_horizons_only =
       (problem.probability == plan::OUTPUT_DENSITY || problem.probability == plan::OUTPUT_FULL) &&
-      !grid.probability.set;
+      !people.grid.probability.set;
   out.plan = portfolio::plan_portfolio(input);
   return out;
 }
@@ -206,12 +223,11 @@ inline const ResultArray* find_array(const OutputResult& output, const std::stri
 
 // Allocate the combined portfolio result once so each bucket can scatter its
 // outputs directly into place and release its own buffers immediately.
-inline Result allocate_portfolio_result(const Problem& problem, const plan::Grid& grid,
-                                        std::vector<int>& out_rec_types) {
-  const int individuals = problem.request.individuals;
+inline Result allocate_portfolio_result(const Problem& problem, const Planned& whole,
+                                        const plan::Grid& grid, int individuals,
+                                        double unrecorded) {
   const int threads = problem.execution.threads;
   const int intervals = plan::recording_intervals(grid.N, grid.record_every);
-  const Planned whole = plan_model(problem.description);
   Result out;
   for (int state : whole.states) {
     out.states.push_back(problem.description.ss.states[static_cast<std::size_t>(state)]);
@@ -220,12 +236,10 @@ inline Result allocate_portfolio_result(const Problem& problem, const plan::Grid
     out.times.push_back(i * grid.record_every * grid.h);
   }
   const int states = static_cast<int>(out.states.size());
-  const double na_val = std::numeric_limits<double>::quiet_NaN();
   const char* prob_names[] = {"occupancy", "density_marginal", "point_mass", "tail_mass",
                               "density"};
   std::size_t view_index = 0;
   out.outputs.reserve(problem.request.outputs.size());
-  out_rec_types.clear();
   for (const Output& output : problem.request.outputs) {
     if (const auto* p = std::get_if<ProbabilityOutput>(&output)) {
       OutputResult values{p->name, {}};
@@ -251,10 +265,9 @@ inline Result allocate_portfolio_result(const Problem& problem, const plan::Grid
               {"tail_duration", axes, dims, std::vector<double>(size, grid.probability.value)});
         }
         std::vector<double> buf(size);
-        portfolio::detail::fill_output(buf.data(), size, na_val, threads);
+        portfolio::detail::fill_output(buf.data(), size, unrecorded, threads);
         values.arrays.push_back(
             {prob_names[type], std::move(axes), std::move(dims), std::move(buf)});
-        out_rec_types.push_back(type);
       }
       out.outputs.push_back(std::move(values));
       continue;
@@ -283,24 +296,32 @@ inline Result allocate_portfolio_result(const Problem& problem, const plan::Grid
 // Execute planned buckets in descending max-horizon order, passing each bucket
 // and its sliced People descriptor to `on_bucket` without retaining prior buckets.
 template <class OnBucket>
-inline void for_each_bucket_in_order(const Problem& problem, const Division& division,
-                                     const plan::GridInput& grid, OnBucket&& on_bucket) {
+inline void for_each_bucket_in_order(const StateSpace& space, const People& everybody,
+                                     const Division& division, OnBucket&& on_bucket) {
   const auto& buckets = division.plan.buckets;
   for (int position : division.plan.solve_order) {
     const portfolio::Bucket& bucket = buckets[static_cast<std::size_t>(position)];
     People people;
     people.rows = &bucket.indices;
+    std::vector<int> source_rows;
+    if (everybody.rows != nullptr) {
+      source_rows.reserve(bucket.indices.size());
+      for (int row : bucket.indices) {
+        source_rows.push_back((*everybody.rows)[row]);
+      }
+      people.rows = &source_rows;
+    }
     people.count = static_cast<int>(bucket.indices.size());
-    people.grid = grid;
+    people.grid = everybody.grid;
     people.grid.steps = bucket.n_steps_max;
     people.grid.allow_partial_record = true;
     const auto& group = division.groups.groups[static_cast<std::size_t>(bucket.initial_group)];
     for (int state : group.states) {
-      const std::string& name = problem.description.ss.states[static_cast<std::size_t>(state)];
-      for (const InitialState& start : problem.request.initial) {
+      const std::string& name = space.states[static_cast<std::size_t>(state)];
+      for (const InitialState& start : everybody.initial) {
         if (start.state == name) {
-          people.initial.push_back({name, select_values(start.mass, people.rows),
-                                    select_values(start.duration, people.rows)});
+          people.initial.push_back({name, select_values(start.mass, &bucket.indices),
+                                    select_values(start.duration, &bucket.indices)});
         }
       }
     }
@@ -316,31 +337,47 @@ inline void for_each_bucket_in_order(const Problem& problem, const Division& div
 // Solves each bucket in descending horizon order and scatters its outputs
 // directly into the pre-allocated portfolio result so peak memory stays bounded
 // by one bucket rather than holding every bucket simultaneously.
-inline Result solve_division(const Problem& problem, const Division& division,
-                             const plan::GridInput& grid) {
-  plan::GridInput longest = grid;
+template <bool Sum = false>
+inline Result solve_division(const Problem& problem, const Planned& whole, const People& everybody,
+                             const Division& division) {
+  plan::GridInput longest = everybody.grid;
   longest.steps = division.plan.max_steps;
   longest.allow_partial_record = true;
   const plan::Grid longest_grid = plan::make_grid(longest);
 
-  const int individuals = problem.request.individuals;
+  const int individuals = Sum ? 1 : everybody.count;
   const int intervals = plan::recording_intervals(longest_grid.N, longest_grid.record_every);
   const int t_max = intervals + 1;
-  std::vector<int> recorded_rows(static_cast<std::size_t>(individuals));
-  for (int i = 0; i < individuals; ++i) {
+  std::vector<int> recorded_rows(static_cast<std::size_t>(everybody.count));
+  for (int i = 0; i < everybody.count; ++i) {
     recorded_rows[static_cast<std::size_t>(i)] =
         std::min(division.steps[static_cast<std::size_t>(i)] / longest_grid.record_every,
                  intervals) +
         1;
   }
 
-  std::vector<int> prob_types;
-  Result out = allocate_portfolio_result(problem, longest_grid, prob_types);
+  const double unrecorded = Sum ? 0.0 : std::numeric_limits<double>::quiet_NaN();
+  Result out = allocate_portfolio_result(problem, whole, longest_grid, individuals, unrecorded);
   const int states = static_cast<int>(out.states.size());
 
+  bool have_report = false;
   for_each_bucket_in_order(
-      problem, division, grid, [&](const portfolio::Bucket& bucket, const People& people) {
+      problem.description.ss, everybody, division,
+      [&](const portfolio::Bucket& bucket, const People& people) {
         const Result part = solve_people(problem, people);
+        if (!have_report) {
+          out.report = part.report;
+          have_report = true;
+        } else {
+          if (out.report.kernel != part.report.kernel)
+            out.report.kernel = "mixed";
+          if (out.report.device != part.report.device)
+            out.report.device = "mixed";
+          if (out.report.fallback_reason.empty())
+            out.report.fallback_reason = part.report.fallback_reason;
+          out.report.chunks += part.report.chunks;
+          out.report.row_groups = std::max(out.report.row_groups, part.report.row_groups);
+        }
         std::vector<int> state_map;
         state_map.reserve(part.states.size());
         for (const std::string& state : part.states) {
@@ -368,9 +405,9 @@ inline Result solve_division(const Problem& problem, const Division& division,
                 view.s_bk = src_arr->dimensions[2];
                 view.kr_bk = by_duration ? src_arr->dimensions[3] : 1;
               }
-              if (!portfolio::scatter_probability_bucket(view, recorded_rows.data(), individuals,
-                                                         t_max, states, cells,
-                                                         dst_arr.values.data())) {
+              if (!portfolio::scatter_probability_bucket<Sum>(view, recorded_rows.data(),
+                                                              individuals, t_max, states, cells,
+                                                              dst_arr.values.data())) {
                 fail("Output '%s' contains a non-finite value.", dst_out.name.c_str());
               }
             }
@@ -386,9 +423,9 @@ inline Result solve_division(const Problem& problem, const Division& division,
                 view.r_bk = terminal ? 1 : src_arr->dimensions[0];
               }
               const bool ok =
-                  terminal ? portfolio::scatter_cashflow_1d_bucket(view, dst_arr.values.data())
-                           : portfolio::scatter_cashflow_2d_bucket(view, intervals,
-                                                                   dst_arr.values.data());
+                  terminal ? portfolio::scatter_cashflow_1d_bucket<Sum>(view, dst_arr.values.data())
+                           : portfolio::scatter_cashflow_2d_bucket<Sum>(view, intervals,
+                                                                        dst_arr.values.data());
               if (!ok) {
                 fail("Output '%s' contains a non-finite value.", dst_out.name.c_str());
               }
@@ -396,6 +433,16 @@ inline Result solve_division(const Problem& problem, const Division& division,
           }
         }
       });
+  if constexpr (Sum) {
+    for (const auto& output : out.outputs) {
+      for (const auto& array : output.arrays) {
+        if (!all_finite(array.values.data(), array.values.size(), problem.execution.threads)) {
+          fail("Weighted total for output '%s' is not finite. Reduce the size of the weights.",
+               output.name.c_str());
+        }
+      }
+    }
+  }
   return out;
 }
 

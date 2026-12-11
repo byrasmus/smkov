@@ -2,9 +2,7 @@
 
 A valuation has two parts. **Components** say what is paid, where and when. **Views** say
 which sums of the components the solve returns, with which weights. Both come from JACT's
-`jact.cashflows` module, and smkov integrates them in its native engine. The
-[R version](https://byrasmus.github.io/smkov/r/articles/valuation.html) of this guide covers
-the same component kinds.
+`jact.cashflows` module, and smkov integrates them in its native engine.
 
 ```python exec="on" source="above" session="valuation"
 import jact
@@ -169,6 +167,17 @@ for name, values in several.cashflows.items():
     print(f"{name:<9}", values.round(0))
 ```
 
+With Polars, `smkov.to_frame()` puts the views in one long table, and `pivot()`
+gives one column per view: several named sums side by side.
+
+```python exec="on" source="above" result="text" session="valuation"
+import polars as pl
+
+table = smkov.to_frame(several, "cashflows")
+wide = table.pivot(index="person", on="view", values="value")
+print(wide.with_columns(pl.col(pl.Float64).round(0)))
+```
+
 ## Shared payment cores
 
 When several payments are `weight(t, inputs) × core(t, d, inputs)`, register the core once
@@ -201,6 +210,63 @@ scaled = smkov.solve(
 print({name: values.round(0) for name, values in scaled.cashflows["pv"].items()})
 ```
 
+## Individual horizons
+
+Pass the projection lengths in the same order as the other per-person inputs.
+Here the second person stops halfway through their final annual interval.
+
+```python exec="on" source="above" result="text" session="valuation"
+portfolio = smkov.solve(
+    model,
+    "active",
+    horizon=[2, 1.5],
+    steps_per_unit=12,
+    record_every=12,
+    cashflows=cashflows,
+    cashflow_views={"yearly": cf.Total(), "total": cf.Total(terminal=True)},
+    age=age,
+    salary=salary,
+    kernel="generic",
+)
+print(portfolio.probability[:, :, 0].round(4))
+print(portfolio.cashflows["yearly"].round(2))
+print(portfolio.cashflows["total"].round(2))
+```
+
+The second person's probability at year 2 is `NaN`. Their second cashflow
+interval includes payments through year 1.5, and their terminal view sums both
+intervals. Any subsequent stream intervals are zero.
+
+## Portfolio totals
+
+Use `aggregate=True` when you need totals over the portfolio. Optional
+`portfolio_weights` specify a count per person or profile. The engine merges
+profiles with the same bound inputs, start durations, event times, and horizons,
+and scales their initial masses by the weights. The person axis has one column.
+
+```python exec="on" source="above" result="text" session="valuation"
+totals = smkov.solve(
+    model,
+    "active",
+    horizon=[2, 1.5],
+    steps_per_unit=12,
+    record_every=12,
+    cashflows=cashflows,
+    cashflow_views={"total": cf.Total(terminal=True)},
+    age=age,
+    salary=salary,
+    aggregate=True,
+    portfolio_weights=[2, 3],
+    kernel="generic",
+)
+print(totals.probability[:, 0, :].sum(axis=-1).round(8))
+print(totals.cashflows["total"].round(2))
+```
+
+The recorded mass is 5 at times 0 and 1, and 2 at time 2. The profile with weight
+3 has stopped by time 2. The terminal cashflow includes that profile's payments
+through time 1.5.
+
 ## Event timing rules
 
 - Component weights are applied at every inner step, before the sums: at the midpoint of
@@ -210,5 +276,5 @@ print({name: values.round(0) for name, values in scaled.cashflows["pv"].items()}
 - A streamed view has no row for time 0. Its row `k` is the interval from record `k` to
   record `k + 1`.
 
-The results are those of `jact.solve()`, to 1e-12, for every component kind and view. See
-[Validation](validation.md).
+For a shared integer horizon, the results agree with `jact.solve()` to 1e-12 for
+every component kind and view. See [Validation](validation.md).

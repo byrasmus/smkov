@@ -395,7 +395,8 @@ test_that("overlapping table columns equal group views on every kernel", {
     everything = view_group(everything, weight = discount, cumulate = TRUE)
   )
   solve <- function(kernel, ...) {
-    withr::local_options(smkov.hints = FALSE, smkov.kernel = kernel)
+    local_kernel(kernel)
+    withr::local_options(smkov.hints = FALSE)
     solve_model(
       model_id(ss),
       mix_events_initial(),
@@ -416,7 +417,7 @@ test_that("overlapping table columns equal group views on every kernel", {
   }
   expect_tree_equal(solve("generic", probability = occupancy), generic, tol = 1e-13)
   skip_if_not(has_toolchain(), "no C++ toolchain")
-  expect_tree_equal(solve("fused"), generic, tol = 1e-12)
+  expect_tree_equal(solve("compiled"), generic, tol = 1e-12)
 })
 
 test_that("cohort and time-scan SIMD paths propagate NaN exit hazards and abort", {

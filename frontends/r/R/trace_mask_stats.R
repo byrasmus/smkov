@@ -153,7 +153,11 @@ trace_approx_xy <- function(x, y, ties) {
     tbl_last <- function(v) {
       if (is_table_sym(v)) {
         tnode <- sym_table_node(v)
-        last_i <- ir_node(g, "-", c(ir_node(g, "sm_table_len", tnode), ir_node(g, "const", val = 1)))
+        last_i <- ir_node(
+          g,
+          "-",
+          c(ir_node(g, "sm_table_len", tnode), ir_node(g, "const", val = 1))
+        )
         sym(ir_node(g, "sm_lookup", c(last_i, tnode)))
       } else {
         v[length(v)]
@@ -180,6 +184,25 @@ trace_approx_xy <- function(x, y, ties) {
       tbl_last(ys)
     } else {
       NA_real_
+    }
+    # Uniform static linear knots lower directly to O(1) sm_interp() instead of
+    # O(log m) binary search + 4 table lookups + division.
+    if (!is_sym(x) && !is_sym(y) && method == "linear" && m >= 2L) {
+      dx <- (xs[m] - xs[1L]) / (m - 1L)
+      if (is.finite(dx) && dx > 0 && max(abs(diff(xs) - dx)) <= 1e-12 * dx) {
+        u <- (xout - xs[1L]) * (1 / dx)
+        inner <- trace_table("sm_interp", ys, u)
+        out <- if (r_left == 2 && r_right == 2 && missing(yleft) && missing(yright)) {
+          inner
+        } else {
+          trace_masks$ifelse(
+            xout < xs_first,
+            yl,
+            trace_masks$ifelse(xout > xs_last, yr, inner)
+          )
+        }
+        return(list(x = xout, y = out))
+      }
     }
     idx0 <- trace_masks$findInterval(xout, xs, rightmost.closed = TRUE, all.inside = TRUE) - 1
     x0 <- trace_table("sm_lookup", xs, idx0)

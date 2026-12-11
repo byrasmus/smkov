@@ -311,10 +311,11 @@ inline CompileInvocationResult run_compiler_process(const std::string& bin,
     out.log = {"Failed to initialize spawn file actions for background compiler."};
     return out;
   }
-  const bool actions_ok = posix_spawn_file_actions_addclose(&actions, pipefd[0]) == 0 &&
-                          posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) == 0 &&
-                          posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO) == 0 &&
-                          posix_spawn_file_actions_addclose(&actions, pipefd[1]) == 0;
+  const bool actions_ok =
+      posix_spawn_file_actions_addclose(&actions, pipefd[0]) == 0 &&
+      posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) == 0 &&
+      posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDERR_FILENO) == 0 &&
+      posix_spawn_file_actions_addclose(&actions, pipefd[1]) == 0;
   if (!actions_ok) {
     posix_spawn_file_actions_destroy(&actions);
     close(pipefd[0]);

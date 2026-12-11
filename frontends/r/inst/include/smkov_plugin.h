@@ -43,7 +43,6 @@
 #endif
 #include <R_ext/Rdynload.h>
 #include <Rinternals.h>
-
 #include <smkov/cpu/plugin.h>
 
 namespace smkov {

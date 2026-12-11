@@ -40,7 +40,7 @@ test_that("instrumented rows count shared native work and omit states outside th
   expect_null(attr(ordinary, "kernel_counts"))
   withr::local_options(smkov.kernel_counters = TRUE)
   checked <- run()
-  expect_identical(attr(checked, "kernel"), "fused")
+  expect_identical(attr(checked, "kernel"), "compiled")
   expect_identical(checked$cashflows, ordinary$cashflows)
   expect_equal(n_fused(), 2L)
 
@@ -109,7 +109,7 @@ test_that("instrumented rows count shared native work and omit states outside th
   )
   for (case in cases) {
     measured <- run(payments = case$payments, age = case$age)
-    expect_identical(attr(measured, "kernel"), "fused")
+    expect_identical(attr(measured, "kernel"), "compiled")
     for (batch in attr(measured, "kernel_counts")) {
       expect_equal(batch$density_payment_reads[["b"]], 0)
     }
@@ -165,7 +165,7 @@ test_that("a native tail shares a zero duration only when the signs match", {
   }
   results <- lapply(list(0.0, -0.0), function(cutoff) {
     result <- run(rate, cutoff)
-    expect_identical(attr(result, "kernel"), "fused")
+    expect_identical(attr(result, "kernel"), "compiled")
     count <- attr(result, "kernel_counts")[[1L]]
     expect_equal(sum(count$native_points), if (1 / cutoff < 0) 16 else 8)
     expected <- with_kernel("generic", run(plain, cutoff))$probability
@@ -201,7 +201,7 @@ test_that("point update counts include SIMD padding and omit a dead initial stat
     probability = NULL,
     threads = 2L
   )
-  expect_identical(attr(result, "kernel"), "fused")
+  expect_identical(attr(result, "kernel"), "compiled")
   counts <- attr(result, "kernel_counts")[[1L]]
   lanes <- smkov:::.sm_kernel_lanes(sm_env()$fused$values[[1L]])
   active_lanes <- ceiling(9 / lanes) * lanes
