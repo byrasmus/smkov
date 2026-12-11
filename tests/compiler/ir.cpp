@@ -1226,7 +1226,7 @@ int main() {
         //    plus OpenCL C emission and C++ emission.
         const std::vector<double> knots = {0.0, 1.0, 3.0, 5.0};
         const std::vector<double> qx = {-inf, -1.0, 0.0, 0.5, 1.0, 3.0, 5.0, 6.0, inf, qnan};
-        for (int flags = 0; flags <= math::kIntervalFlagMask; ++flags) {
+        for (int flags = 0; flags <= smkov::math::kIntervalFlagMask; ++flags) {
           ir::Graph fg;
           const int fd = fg.add("leaf", {}, none, "d");
           const int kn = fg.add("table", {}, none, "knots");
@@ -1252,7 +1252,7 @@ int main() {
               }
             }
             check(ok, "sm_find_interval JIT & bytecode match scalar for every flag combination");
-            if (flags & math::kIntervalNanLast) {
+            if (flags & smkov::math::kIntervalNanLast) {
               const double end = static_cast<double>(knots.size());
               check(oj.back() == end && ob.back() == end,
                     "NaN-last returns the end of the runtime table on both execution paths");
