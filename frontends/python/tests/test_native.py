@@ -198,7 +198,8 @@ def test_code_that_is_not_simd_is_compiled_as_scalar_code_with_a_warning(same_re
 
 
 def test_mistakes_in_the_code_and_the_names_are_reported():
-    with pytest.raises(ValueError, match="'undefined_name' was not declared"):
+    # GCC and Clang word this differently, and GCC quotes names by locale.
+    with pytest.raises(ValueError, match=r"does not compile:\n.*error: .*undefined_name"):
         smkov.cpp("0.1 + undefined_name")
     with pytest.raises(ValueError, match="not a valid C\\+\\+ identifier"):
         smkov.cpp("0.1", data=["my age"])
