@@ -563,7 +563,8 @@ prepare_plan <- function(
     check_glm_domains(glm_domains, data, params)
   }
 
-  compile_r <- r_compiler(data, params, fields, grid, n, batch_size)
+  global_cache <- new.env(parent = emptyenv())
+  compile_r <- r_compiler(data, params, fields, grid, n, batch_size, global_cache)
   check_cpp <- cpp_split_checker(data, params, grid, n)
   ir <- ir_bind_model(ir, compile = compile_r, check = check_cpp)
 
@@ -581,7 +582,7 @@ prepare_plan <- function(
     grid = grid,
     probability = probability,
     glm_domains = glm_domains,
-    global_cache = new.env(parent = emptyenv())
+    global_cache = global_cache
   )
   if (!is.null(key) && isTRUE(ir$structural)) {
     plan_store(key, plan)

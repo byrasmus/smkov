@@ -594,3 +594,37 @@ test_that("a large batch cap preserves row bounds in all solve entry points", {
   expect_no_warning(result <- solve_model(prep, data = data, id = id))
   expect_identical(result$probability, reference$probability)
 })
+
+test_that("values that R would turn into NA or drop are errors", {
+  expect_error(sm_cpp("w[0]", params = c(w = Inf)), "positive lengths")
+  expect_error(sm_cpp("w[0]", params = c(w = 3e9)), "positive lengths")
+  expect_error(cf_duration_event(list(ill = 1, ill = 2), ill = 1), "more than one target")
+
+  ss <- state_space(c("a", "b"), "a -> b")
+  expect_true(ss_has_transition(ss, "a", "b"))
+  expect_false(ss_has_transition(ss, "b", "a"))
+  expect_error(ss_has_transition(ss, "a", "bb"), "Unknown state: bb")
+})
+
+test_that("a prepared model rejects an infinite starting duration, as a direct solve", {
+  ss <- state_space(c("a", "b"), "a -> b")
+  model <- build_model(ss, list("a -> b" = function(t, d) 0.1 * exp(-d)))
+  prepared <- sm_prepare(model, "a", 1, 4, threads = 1L)
+  for (duration in c(Inf, NA, -1)) {
+    expect_error(
+      solve_model(model, "a", 1, 4, initial_duration = duration, threads = 1L),
+      "initial_duration|[Dd]uration"
+    )
+    expect_error(
+      solve_model(prepared, initial_duration = duration),
+      "`initial_duration` must be finite and non-negative"
+    )
+  }
+})
+
+test_that("a misspelled GPU precision is an error on the CPU too", {
+  ss <- state_space(c("a", "b"), "a -> b")
+  model <- build_model(ss, list("a -> b" = 0.1))
+  withr::local_options(smkov.gpu_precision = "flaot64")
+  expect_error(solve_model(model, "a", 1, 4, device = "cpu"), "smkov.gpu_precision")
+})

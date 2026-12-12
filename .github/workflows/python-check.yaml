@@ -48,7 +48,7 @@ jobs:
 
           # HEAD is the PR test merge. Its first parent is the tested base.
           changed=$(git diff --name-only HEAD^1 HEAD -- \
-            frontends/python smkov frontends/c \
+            frontends/python smkov frontends/c benchmarks/kernel_sweep.py benchmarks/test_kernel_sweep.py \
             frontends/r/R frontends/r/src frontends/r/inst/include \
             frontends/r/inst/examples/portable-rate.R frontends/r/DESCRIPTION \
             frontends/r/NAMESPACE frontends/cpp/examples/fitted-rate frontends/cpp/examples/CMakeLists.txt \
@@ -71,8 +71,8 @@ jobs:
           pip install ruff
           ruff format --check frontends/python
           ruff check frontends/python
-          ruff format --check --config frontends/python/pyproject.toml tests/integration/cross_language
-          ruff check --config frontends/python/pyproject.toml tests/integration/cross_language
+          ruff format --check --config frontends/python/pyproject.toml tests/integration/cross_language benchmarks
+          ruff check --config frontends/python/pyproject.toml tests/integration/cross_language benchmarks
       - uses: ./.github/actions/build-cache
         if: steps.python.outputs.run == 'true'
         with:
@@ -105,7 +105,7 @@ jobs:
             --basetemp "$RUNNER_TEMP/pytest-k" -rs --durations=12 > "$RUNNER_TEMP/kernels.log" 2>&1 &
           kernels=$!
           status=0
-          python -m pytest "$tests" \
+          python -m pytest "$tests" "$GITHUB_WORKSPACE/benchmarks/test_kernel_sweep.py" \
             --ignore="$tests/test_kernels.py" --basetemp "$RUNNER_TEMP/pytest-s" -rs --durations=12 \
             || status=$?
           wait "$kernels" || status=1
@@ -120,15 +120,16 @@ jobs:
         if: steps.python.outputs.run == 'true' && matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         with:
           use-public-rspm: true
-      - name: Verify fitted models in Python, JACT, R, C++ and C
+      - name: Verify fitted models and state-space exchange
         if: steps.python.outputs.run == 'true' && matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         env:
           R_LIBS: ${{ runner.temp }}/exchange-r
           OMP_NUM_THREADS: "1"
         run: |
           mkdir -p "$R_LIBS"
-          Rscript --vanilla -e 'repo <- Sys.getenv("RSPM"); if (!nzchar(repo)) repo <- "https://cloud.r-project.org"; missing <- setdiff(c("Rcpp", "nnet", "xgboost"), rownames(installed.packages())); if (length(missing)) install.packages(missing, lib = Sys.getenv("R_LIBS"), repos = repo)'
+          Rscript --vanilla -e 'repo <- Sys.getenv("RSPM"); if (!nzchar(repo)) repo <- "https://cloud.r-project.org"; missing <- setdiff(c("Rcpp", "jsonlite", "nnet", "xgboost"), rownames(installed.packages())); if (length(missing)) install.packages(missing, lib = Sys.getenv("R_LIBS"), repos = repo)'
           R CMD INSTALL --no-multiarch -l "$R_LIBS" frontends/r
+          python tests/integration/cross_language/verify_state_spaces.py
           cmake -S . -B "$RUNNER_TEMP/exchange-build" -DBUILD_TESTING=OFF \
             -DSMKOV_BUILD_C_API=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build "$RUNNER_TEMP/exchange-build" --parallel 2 \

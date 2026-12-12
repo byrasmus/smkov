@@ -20,3 +20,5 @@ density and point mass.
 ::: smkov.report
 
 ::: smkov.SolveReport
+
+::: smkov.FunctionReport

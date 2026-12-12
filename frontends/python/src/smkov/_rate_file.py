@@ -15,7 +15,13 @@ import numpy as np
 from . import _core
 from ._expression import Graph
 from ._glm import GLMFit
-from ._interpreter import UNARY, Interpreter, UnsupportedFunctionError, object_array
+from ._interpreter import (
+    RATE_OPERATIONS,
+    UNARY,
+    Interpreter,
+    UnsupportedFunctionError,
+    object_array,
+)
 from ._terms import Number, SplineTerm
 from ._xgboost import XGBoostModel, _read_xgboost_stream
 
@@ -23,8 +29,53 @@ if TYPE_CHECKING:
     from torch import nn  # pyright: ignore[reportMissingImports]  # the optional `torch` extra
     from xgboost import Booster, XGBModel
 
+
+def _named(op: str, function: Callable[..., jax.Array]) -> Callable[..., jax.Array]:
+    """The function under a name that the native translation replaces by the operation `op`."""
+    function.__name__ = next(name for name, known in RATE_OPERATIONS.items() if known == op)
+    return jax.jit(function)
+
+
+def _comparison(op: str, holds: Callable[..., jax.Array]) -> Callable[..., jax.Array]:
+    """The comparison as 1 or 0, and NaN where either side is missing."""
+
+    def compare(a: jax.Array, b: jax.Array) -> jax.Array:
+        return jnp.where(jnp.isnan(a) | jnp.isnan(b), jnp.nan, holds(a, b))
+
+    return _named(op, compare)
+
+
+def _not(a: jax.Array) -> jax.Array:
+    return jnp.where(jnp.isnan(a), jnp.nan, a == 0)
+
+
+def _and(a: jax.Array, b: jax.Array) -> jax.Array:
+    """False when either side is false, even when the other one is missing."""
+    missing = jnp.isnan(a) | jnp.isnan(b)
+    return jnp.where((a == 0) | (b == 0), 0.0, jnp.where(missing, jnp.nan, 1.0))
+
+
+def _or(a: jax.Array, b: jax.Array) -> jax.Array:
+    """True when either side is true, even when the other one is missing."""
+    missing = jnp.isnan(a) | jnp.isnan(b)
+    true = ((a != 0) & ~jnp.isnan(a)) | ((b != 0) & ~jnp.isnan(b))
+    return jnp.where(true, 1.0, jnp.where(missing, jnp.nan, 0.0))
+
+
+def _ifelse(condition: jax.Array, yes: jax.Array, no: jax.Array) -> jax.Array:
+    return jnp.where(jnp.isnan(condition), jnp.nan, jnp.where(condition != 0, yes, no))
+
+
+def _look_up(index: jax.Array, table: jax.Array) -> jax.Array:
+    """The table entry at an index that is clamped to the table."""
+    inside = jnp.clip(jnp.nan_to_num(index), 0, table.size - 1).astype(jnp.int32)
+    return jnp.where(jnp.isnan(index), jnp.nan, table[inside])
+
+
 # These are bindings of scalar IR operations to JAX primitives. The native
 # reader checks the operations and their operand counts before JAX sees them.
+# A missing value stays missing, as in the native evaluator: a person without an
+# age must not get the rate of some age.
 _OPERATIONS = {
     **{op: getattr(jnp, name) for name, op in UNARY.items() if name != "neg"},
     "neg": jnp.negative,
@@ -33,20 +84,21 @@ _OPERATIONS = {
     "*": jnp.multiply,
     "/": jnp.divide,
     "^": jnp.power,
-    "<": jnp.less,
-    "<=": jnp.less_equal,
-    ">": jnp.greater,
-    ">=": jnp.greater_equal,
-    "==": jnp.equal,
-    "!=": jnp.not_equal,
-    "not": jnp.logical_not,
-    "&": jnp.logical_and,
-    "|": jnp.logical_or,
+    "<": _comparison("<", jnp.less),
+    "<=": _comparison("<=", jnp.less_equal),
+    ">": _comparison(">", jnp.greater),
+    ">=": _comparison(">=", jnp.greater_equal),
+    "==": _comparison("==", jnp.equal),
+    "!=": _comparison("!=", jnp.not_equal),
+    "not": _named("not", _not),
+    "&": _named("&", _and),
+    "|": _named("|", _or),
     "pmin": jnp.minimum,
     "pmax": jnp.maximum,
     "trunc": jnp.trunc,
-    "ifelse": jnp.where,
+    "ifelse": _named("ifelse", _ifelse),
 }
+_lookup = _named("sm_lookup", _look_up)
 
 _Node = tuple[str, tuple[int, ...], float | None, str | None]
 
@@ -104,7 +156,7 @@ class FittedRate:
                 found = value
             elif op == "sm_lookup":
                 table = jnp.asarray([self._nodes[index][2] for index in args[1:]], dtype=float)
-                found = jnp.take(table, values[args[0]].astype(jnp.int32), mode="clip")
+                found = _lookup(values[args[0]], table)
             else:
                 found = _OPERATIONS[op](*(values[index] for index in args))
             values.append(jnp.asarray(found, dtype=float))

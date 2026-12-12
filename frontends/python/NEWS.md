@@ -2,6 +2,72 @@
 
 First release of the Python package.
 
+- CPU solves can reuse the last value of a rate or payment when its expression
+  proves that longer durations give the same value.
+  Within a batch, states with the same starting durations share their grid.
+  Long tables on a common grid evaluate repeated data rows once.
+- A compiled CPU kernel is no longer slower than the generic one for models without cycles,
+  with 192 to 383 steps and at least four people whose intensities differ. Both now use the
+  FFT solver, up to 3.9 times as fast in the measured models.
+- Workstation and laptop GPUs such as the Quadro P1000 and the RTX A1000 are no longer taken
+  for datacenter GPUs when the device is chosen automatically.
+- Fixed wrong results without a message:
+  - A rate from `smkov.read_rate()` gave a plausible number for a missing input, such as the
+    rate of the first group or the lowest age. It now gives NaN, as in the native evaluator.
+  - With a duration limit, the generic kernel used a wrong hazard for arrivals after a
+    pause in which everybody in the state had passed the limit. The probabilities then
+    added up to more than one.
+  - The shared compiled kernel could use the amount of one person for a whole group when a
+    duration event has both an amount and a waiting time for each person.
+  - The AIC of a weighted binomial `smkov.glm()` fit with proportions had the wrong sign in
+    one term when fitted values were not kept.
+  - The remainder of a division by infinity is the numerator, as in JAX, and not NaN.
+  - `XGBoostModel.intensity(features, baseline=...)` rejects a negative or infinite
+    baseline. Before, a negative one gave an intensity of zero.
+  - A formula that ends with an operator, such as `"y ~ x +"`, is an error. So is
+    `quasi_variance=""`, which meant a constant variance.
+- `predict()` works for a fit with only an intercept and gives a value for each row.
+- A `jax.lax.scan()` without steps runs in the native solver.
+- A long compiler or driver message is no longer cut off after 1,023 characters, and a
+  background compilation stops at its time limit also while the compiler writes output.
+- A damaged OpenCL program in the disk cache is replaced on Windows. Before, the program was
+  built again in each session.
+- Functions can convert numbers to booleans with `astype(bool)`.
+- `sin` and `cos` are accurate to the last digits close to their zeros.
+- `smkov.prepare()` prepares a shared-horizon projection for repeated solves on changing
+  inputs of the same shapes and types. `smkov.report(result).prepared_plan` shows whether
+  the native solver reused the plan.
+- `smkov.Predictor(model).intensity(features)` uses the exact predictions of any fitted
+  model that JAX cannot trace, such as a scikit-learn estimator, as an intensity or payment.
+  The native solver calls `predict()` with blocks of up to 65,536 points of the projection
+  grid, skips duration cells that no mass can reach yet, and keeps the people of a batch few
+  enough that each table of predictions fits in 64 MB. `jact.solve()` evaluates the same
+  intensity through `jax.pure_callback()`.
+- `smkov.cpp(code, data=..., params=...)` compiles an intensity or payment written in C++,
+  and `smkov.native(row, ...)` uses one that another library compiled with
+  `SM_POINT_FUNCTION` of `<smkov/cpu/plugin.h>` (`smkov.include_directory()`). The solver
+  calls the machine code from its parallel kernel, several durations at a time with SIMD
+  instructions; `jact.solve()` calls it through `jax.pure_callback()`. Code that is one
+  expression is split into parts by the inputs they read, and each solve checks the parts
+  against the code as written (`split=False` keeps it whole). Modules are kept on
+  disk with the model kernels, and the wheel now ships the headers they are compiled from.
+- `smkov.available_threads()` returns the default number of CPU threads of a solve.
+- `smkov.read_state_space(path)` loads an exchanged UTF-8 topology as a JACT
+  `StateSpace` and validates its state array and transition pairs.
+- `RateTable.predict(points)` interpolates rates on a Polars DataFrame, with float64 output.
+  `RateTable.compare(model, points=...)` checks a table against a fitted model on held-out
+  rows or on sampled midpoints and reports the worst point and interpolation errors. Relative
+  error uses a minimum denominator of `1e-12` for predictions close to zero.
+- `RateTable` and `smkov.tabulate()` accept per-axis interpolation, continuity and
+  extrapolation settings. A step table can hold the upper knot between knots, and
+  `extrapolate="zero"` returns zero beyond the knots.
+- `smkov.report(result).functions` lists how each intensity, payment and weight was
+  evaluated (machine code, bytecode, constant, XGBoost, C++ or `predict`) and the axes it
+  varies over, as a tuple of `smkov.FunctionReport`. It is made only when it is read.
+- `smkov.SolveReport` documents the device names that `report()` returns (`"gpu-1d"`,
+  `"gpu-2d-coop"`, `"gpu-cohort"`) and that `row_groups` counts compiled rows that share a
+  subexpression.
+
 - `smkov.solve()` keeps time and duration coordinates valid when staging part
   of a rate, fixing intermittent incorrect or non-finite CPU and GPU results.
 - The shared native IR lowering, CPU fused solver, and OpenCL GPU backend now

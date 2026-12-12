@@ -46,12 +46,21 @@ struct NamedPayment {
   int core = -1;
   bool weighted = false;
   std::string event_key;
+
+  bool operator==(const NamedPayment& other) const {
+    return std::tie(where, core, weighted, event_key) ==
+           std::tie(other.where, other.core, other.weighted, other.event_key);
+  }
 };
 
 struct NamedComponent {
   std::string name;
   int kind = STATE_RATE;
   std::vector<NamedPayment> payments;
+
+  bool operator==(const NamedComponent& other) const {
+    return name == other.name && kind == other.kind && payments == other.payments;
+  }
 };
 
 // The kinds of view: every component as a leaf, one component, a group of
@@ -67,12 +76,23 @@ enum ViewType {
   VIEW_TABLE = 6
 };
 
+inline bool same_coefficients(const std::vector<double>& left, const std::vector<double>& right) {
+  return std::equal(left.begin(), left.end(), right.begin(), right.end(), [](double a, double b) {
+    return a == b && std::signbit(a) == std::signbit(b);
+  });
+}
+
 // One leaf of a table view: a linear combination of the named components
 // (empty `coeffs` means all coefficients are 1.0).
 struct NamedColumn {
   std::string name;
   std::vector<std::string> members;
   std::vector<double> coeffs{};
+
+  bool operator==(const NamedColumn& other) const {
+    return name == other.name && members == other.members &&
+           same_coefficients(coeffs, other.coeffs);
+  }
 };
 
 struct NamedView {
@@ -84,6 +104,13 @@ struct NamedView {
   std::vector<NamedColumn> columns{};  // the leaves of VIEW_TABLE
   bool frame = false;                  // also returned as a view frame (view_frame.h)
   std::vector<double> coeffs{};  // optional per-member coefficients for VIEW_GROUP (empty = 1)
+
+  bool operator==(const NamedView& other) const {
+    return std::tie(name, type, members, weighted, terminal, columns, frame) ==
+               std::tie(other.name, other.type, other.members, other.weighted, other.terminal,
+                        other.columns, other.frame) &&
+           same_coefficients(coeffs, other.coeffs);
+  }
 };
 
 // A model by name: its state space, the states individuals start in, the
@@ -95,6 +122,11 @@ struct Description {
   std::vector<NamedComponent> components;
   std::vector<NamedView> views;
   bool record = true;
+
+  bool operator==(const Description& other) const {
+    return record == other.record && ss == other.ss && initial == other.initial &&
+           components == other.components && views == other.views;
+  }
 };
 
 struct PlannedExit {
@@ -257,6 +289,10 @@ inline Planned plan_model(const Description& d) {
       }
       const int ci = static_cast<int>(it - component_names.begin());
       comp_coeff[ci] = seen[ci] ? (comp_coeff[ci] + w) : w;
+      if (!std::isfinite(comp_coeff[ci])) {
+        fail("The coefficients of component '%s' in view '%s' add up to a non-finite number.",
+             members[i].c_str(), view_name.c_str());
+      }
       seen[ci] = 1;
     }
     out_sources.clear();

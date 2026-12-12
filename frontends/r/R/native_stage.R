@@ -78,22 +78,65 @@ ir_stage_inputs <- function(leaf, ctx, ev, whole) {
       axes <- extended_axes
       assign("tried_extension", TRUE, envir = stage_frame)
     }
-    extra <- c(
-      list(c(length(time), time)),
-      Map(
-        function(part, need) {
-          tbl <- native_table(part, table_ctx, ev, need, validate = FALSE)
-          c(length(tbl$v), tbl$sn, tbl$sb, tbl$v)
-        },
-        stage$tables,
-        axes
-      ),
-      if (!is.null(duration_values)) {
-        list(c(length(duration_values), duration_values))
-      }
+    tables <- Map(
+      function(part, need) {
+        tbl <- native_table(part, table_ctx, ev, need, validate = FALSE)
+        list(tbl$v, tbl$sn, tbl$sb)
+      },
+      stage$tables,
+      axes
     )
     nat <- stage$row
-    blk <- native_block(nat, ev$data, ev$params, ev$B, leaf$label, extra = extra, rows = ev$rows)
+    binding <- nat$shared_binding
+    data <- ev$data
+    packed <- NULL
+    if (!is.null(binding) && .sm_ptr_valid(binding$ptr) && reuse_enabled()) {
+      extra_cols <- utils::tail(binding$data, length(nat$values))
+      data[extra_cols] <- lapply(nat$values, function(v) rep.int(as.double(v), ev$B))
+      nat$data <- binding$data
+      nat$param_lengths <- nat$param_lengths[match(binding$params, nat$params)]
+      nat$params <- binding$params
+      nat$values <- NULL
+      nat$ptr <- binding$ptr
+      nat$shared_binding <- NULL
+      # Only the input layout matters here. Keep the actual grid and tables
+      # for comparison, so different limits or strides never alias.
+      ids <- vapply(stage$tables, function(x) x$uid, 0)
+      key_par <- paste0("stage-par:", paste(ids, collapse = ","))
+      inputs <- list(nat$params, time, duration_values, tables)
+      previous <- ev$cache[[key_par]]
+      if (identical(inputs, previous$inputs, num.eq = FALSE, single.NA = FALSE)) {
+        packed <- previous$par
+      }
+    } else {
+      binding <- NULL
+    }
+    extra <- if (is.null(packed)) {
+      c(
+        list(c(length(time), time)),
+        lapply(tables, function(tbl) c(length(tbl[[1L]]), tbl[[2L]], tbl[[3L]], tbl[[1L]])),
+        if (!is.null(duration_values)) list(c(length(duration_values), duration_values))
+      )
+    } else {
+      nat$params <- character()
+      list()
+    }
+    blk <- native_block(
+      nat,
+      data,
+      ev$params,
+      ev$B,
+      leaf$label,
+      extra = extra,
+      rows = ev$rows,
+      cache = ev$global
+    )
+    if (!is.null(packed)) {
+      nat$params <- binding$params
+      blk$par <- packed
+    } else if (!is.null(binding)) {
+      ev$cache[[key_par]] <- list(inputs = inputs, par = blk$par)
+    }
     if (length(blk$par) > .Machine$integer.max) {
       return(NULL)
     }
@@ -120,6 +163,7 @@ ir_stage_inputs <- function(leaf, ctx, ev, whole) {
         as.integer(ev$B)
       )
     ) {
+      note_fast_path("staged rows", "the staged function gave other values than the whole one")
       return(NULL)
     }
     layout_code <- native_par_layout(nat)
@@ -132,6 +176,7 @@ ir_stage_inputs <- function(leaf, ctx, ev, whole) {
       x = x,
       nx = nx + 1L,
       par = blk$par,
+      binding = binding,
       recompute = stage$recompute,
       t = coord_strides(coord("n", interval), ctx$sizes),
       d = if (!is.null(duration_values)) {
@@ -149,9 +194,9 @@ ir_stage_inputs <- function(leaf, ctx, ev, whole) {
       }
     )
   }
-  out <- tryCatch(build(TRUE, stage), error = function(e) NULL)
+  out <- try_fast_path("staged rows", build(TRUE, stage))
   if (is.null(out) && tried_extension) {
-    out <- tryCatch(build(FALSE, stage), error = function(e) NULL)
+    out <- try_fast_path("staged rows", build(FALSE, stage))
   }
   out <- out %||% whole
   ev$cache[[key]] <- out
@@ -170,7 +215,7 @@ native_factor <- function(leaf, ctx, ev) {
     ((is.null(inp$t) && is.null(inp$d)) || !is.null(inp$stage_ir))
   row_ir <- NULL
   if (has_ir) {
-    nat <- leaf$native
+    nat <- inp$binding %||% leaf$native
     reg_nat <- if (!is.null(inp$stage_ir)) {
       inp$stage_ir$row_native
     } else {
@@ -198,8 +243,9 @@ native_factor <- function(leaf, ctx, ev) {
     }
     # The solver evaluates rows that several functions share together, from their graphs.
     # A counted row counts its own operations, so it stays apart.
-    if (is.null(inp$stage_ir) && is.null(inp$ir_counter)) {
+    if (is.null(inp$ir_counter)) {
       row_ir <- list(
+        stage = inp$stage_ir,
         graph = nat$gpu_ir$graph,
         out = nat$gpu_ir$out,
         data = reg_nat$data %||% character(),

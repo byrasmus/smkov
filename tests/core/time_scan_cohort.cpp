@@ -191,6 +191,19 @@ void test_cohort_nan_and_negative_clamping() {
     check_parity_with_nan(s_ref.stream_rec, s_got.stream_rec, 1e-12, "cohort_neg_clamp_stream");
     check_parity_with_nan(s_ref.terminal, s_got.terminal, 1e-12, "cohort_neg_clamp_term");
   }
+
+  // (c) Almost nobody survives a very large hazard. The half-step survival is then
+  // exp(-total / 2), as 1 + expm1(-total) has no digits left.
+  {
+    const auto r12 = build_rates(280.0);
+    const auto spec = make_spec(r12);
+    smkov::Solver s_ref(spec);
+    s_ref.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+    smkov::Solver s_got(spec);
+    smkov::solve_whole(s_got, 1, nullptr, [] {});
+    check_parity_with_nan(s_ref.stream_rec, s_got.stream_rec, 1e-15, "cohort_large_hazard_stream");
+    check_parity_with_nan(s_ref.terminal, s_got.terminal, 1e-15, "cohort_large_hazard_term");
+  }
 }
 
 void test_time_scan_nan_and_negative_clamping() {

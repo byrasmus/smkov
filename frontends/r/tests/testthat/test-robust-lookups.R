@@ -1,4 +1,4 @@
-# Extreme robustness tests for runtime table lookups on the 20-state Danish-FSA model:
+# Extreme robustness tests for runtime table lookups on the 20-state model:
 # - Boundary indices, NaN/Inf/empty inputs for findInterval, approx() and approxfun()
 # - Default fallback guard with rewrite advice and opt-out
 # - IR table splitting with exp overflow, hoisted ifelse tables and uniform approx
@@ -92,7 +92,7 @@ test_that("findInterval, approx, approxfun and table lookups handle boundaries a
   )
 
   expect_lt(max(abs(got$probability - ref$probability)), 1e-12)
-  expect_true(all(sm_report(got)$table$tier == "A"))
+  expect_identical(unique(sm_report(got)$table$tier), "A")
 })
 
 test_that("Default mode rejects unintended slow R fallbacks with rewrite advice and opt-out", {
@@ -148,6 +148,11 @@ test_that("Default mode rejects unintended slow R fallbacks with rewrite advice 
     }
   )
   expect_s3_class(r_cb, "sm_result")
+  # The callback adds up everybody. With constant intensities that has a closed form.
+  in_a <- exp(-0.1 * r_cb$times)
+  in_b <- 0.1 / (0.1 - 0.05) * (exp(-0.05 * r_cb$times) - in_a)
+  expect_equal(r_cb$probability[, 1L], nrow(df) * in_a, tolerance = 1e-12)
+  expect_equal(r_cb$probability[, 2L], nrow(df) * in_b, tolerance = 1e-3)
 })
 
 test_that("20-state model with runtime tables and approxfun matches between CPU and OpenCL GPU", {
@@ -161,7 +166,7 @@ test_that("20-state model with runtime tables and approxfun matches between CPU 
   )
   on.exit(options(old), add = TRUE)
 
-  sc <- make_danish_fsa_20state(n_profiles = 8L, horizon = 5L, steps_per_unit = 12L)
+  sc <- make_model_20state(n_profiles = 8L, horizon = 5L, steps_per_unit = 12L)
   r_cpu <- solve_model(
     sc$model,
     "active",
@@ -222,7 +227,7 @@ test_that("IR table splitting handles exp overflow, hoisted ifelse tables and un
   got_ov <- solve_model(m_ov, "a", horizon = 2, steps_per_unit = 6, data = df_ov, threads = 1)
   expect_true(all(is.finite(got_ov$probability)))
   expect_lt(max(abs(got_ov$probability - ref_ov$probability)), 1e-13)
-  expect_true(all(sm_report(got_ov)$table$tier == "A"))
+  expect_identical(unique(sm_report(got_ov)$table$tier), "A")
 
   # 2. Uniform-grid stats::approx() and stats::approxfun() lower to O(1) sm_interp
   #    with exact parity across rule = 2, custom yleft/yright, and boundary values.
@@ -246,7 +251,7 @@ test_that("IR table splitting handles exp overflow, hoisted ifelse tables and un
   options(smkov.auto_r = TRUE)
   got_ap <- solve_model(m_ap, "a", horizon = 2, steps_per_unit = 6, data = df_ap, threads = 1)
   expect_lt(max(abs(got_ap$probability - ref_ap$probability)), 1e-13)
-  expect_true(all(sm_report(got_ap)$table$tier == "A"))
+  expect_identical(unique(sm_report(got_ap)$table$tier), "A")
 
   # 3. Multiple ifelse(age + t >= 65, c, 0) transitions hoist positive constants and share one table
   ss_sh <- state_space(c("a", "b", "c", "d"), c("a -> b", "a -> c", "b -> d", "c -> d"))
@@ -265,7 +270,7 @@ test_that("IR table splitting handles exp overflow, hoisted ifelse tables and un
   options(smkov.auto_r = TRUE)
   got_sh <- solve_model(m_sh, "a", horizon = 3, steps_per_unit = 6, data = df_sh, threads = 1)
   expect_lt(max(abs(got_sh$probability - ref_sh$probability)), 1e-13)
-  expect_true(all(sm_report(got_sh)$table$tier == "A"))
+  expect_identical(unique(sm_report(got_sh)$table$tier), "A")
 })
 
 test_that("20-state model with B >= 32 runs the tiled GPU SoA kernel in every precision", {
@@ -280,7 +285,7 @@ test_that("20-state model with B >= 32 runs the tiled GPU SoA kernel in every pr
   )
   on.exit(options(old), add = TRUE)
 
-  sc <- make_danish_fsa_20state(n_profiles = 64L, horizon = 3L, steps_per_unit = 12L)
+  sc <- make_model_20state(n_profiles = 64L, horizon = 3L, steps_per_unit = 12L)
   dlim <- duration_limits(2, 2, 2)
   r_cpu <- solve_model(
     sc$model,

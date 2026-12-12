@@ -8,6 +8,8 @@ description: Use smkov from Python to fit transition rates, project JACT models,
 - Define the states, transition callables, and cashflows with JACT. A rate
   receives `t` for elapsed time, `d` for time in the current state, and named
   covariates. Keep exposure, rates, and the projection grid in the same units.
+- Exchange a topology with `space.to_json(path)` and `smkov.read_state_space(path)`.
+  The UTF-8 JSON carries state names and allowed transitions. Bind rates after loading it.
 - Fit count data from a Polars table with a formula:
   `smkov.glm("events ~ cr(age, df=4) + C(sex) + bins(duration, [0, 1, 3])", data=table,
   family="poisson", exposure="years")`. `a*b` adds the product, `- 1` drops the
@@ -56,17 +58,36 @@ description: Use smkov from Python to fit transition rates, project JACT models,
     `kernel="generic"` works without a runtime compiler.
 - For a model JAX cannot trace (scikit-learn, LightGBM, a pipeline), use
   `table = smkov.tabulate(model, {"age": np.arange(20.0, 121.0), "sex": ["female", "male"]})`,
-  read `table.check` (raise with `tolerance=`), and pass
+  read `table.check` (raise with `tolerance=`). For a Polars DataFrame of held-out
+  rows, use `table.predict(points)` and `table.compare(model, points=points)`.
+  Set `method={"duration": "step"}` or `extrapolate={"age": "zero"}` to give one
+  numeric axis its own setting. Pass
   `table.intensity(lambda t, d, *, age, sex: {"age": age[:, None] + t, "sex": sex[:, None]})`
-  with `sex=table.encode("sex", values)` as solve input.
+  with `sex=table.encode("sex", values)` as solve input. For exact predictions without a
+  grid, pass `smkov.Predictor(model).intensity(lambda t, d, *, age: np.column_stack([age + t, d]))`;
+  its arguments are 1-D arrays with one entry per point, and the solver calls `predict()`
+  with blocks of up to 65,536 rows.
+- For a rate that is clearer in C++ (loops, local arrays), use
+  `smkov.cpp("select(d >= waiting, 0.6 * salary, real(0))", data=["salary"], params=["waiting"])`:
+  the body returns the value at one point `t`, `d`; `data` names inputs with one value per
+  person, `params` numbers or `smkov.Table` (read as `p`, `p_`, `p_len_`). Values of `t` and
+  `d` are `real`; use `select()` instead of `?:`. `smkov.native(row, data=..., params=...)`
+  takes a row function built with `SM_POINT_FUNCTION` of `<smkov/cpu/plugin.h>`
+  (`smkov.include_directory()`). Both need GCC or Clang and run on the CPU only. A single
+  expression is split into parts by their inputs (`rate.parts`; `split=False` keeps it whole).
+- Use `smkov.prepare(model, "alive", horizon=2, steps_per_unit=12, ...)` for a fixed
+  shared-horizon projection. Run `prepared.solve(**inputs)` with fresh values of the same
+  shapes and types. `smkov.report(result).prepared_plan` confirms that the native plan ran.
 - Call `smkov.check()` with the arguments of `smkov.solve()` to see the shape and memory
   of every output before a large solve. Turn a result into a long Polars table with
   `smkov.to_frame(result)` or `smkov.to_frame(result, "cashflows", weights=policies)`;
   pass `time=`, `state=`, `person=`, `view=`, `component=`, `start=` and `end=` to
   select rows. Record `probability=prob.Full()` and use `duration=` to select probabilities
-  by time since entry. `smkov.report(result)` tells which kernel and device ran.
+  by time since entry. `smkov.report(result)` tells which kernel and device ran, and its
+  `functions` how each intensity, payment and weight was evaluated and over which axes.
 - Use `smkov.devices()` to list the CPU and OpenCL GPUs and inspect each device's
-  precision support and driver diagnostics.
+  precision support and driver diagnostics. `smkov.available_threads()` is the default
+  number of CPU threads of a solve.
 
 Run the shared portfolio from an installed wheel with
 `python -m smkov.examples.portfolio`. In a checkout, run

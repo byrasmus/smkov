@@ -129,6 +129,7 @@ test_that("traced IR SIMD ops match base R for sqrt, pow, min/max and rounding",
   }
   mod <- build_model(ss, transitions = list("a -> b" = f))
   dat <- data.frame(age = c(30, 45, 60, 75))
+  withr::local_options(smkov.report = TRUE)
   res_traced <- solve_model(
     mod,
     initial_at("a"),
@@ -139,7 +140,7 @@ test_that("traced IR SIMD ops match base R for sqrt, pow, min/max and rounding",
     threads = 1
   )
   res_r <- withr::with_options(
-    list(smkov.trace = FALSE),
+    list(smkov.auto_r = FALSE),
     solve_model(
       mod,
       initial_at("a"),
@@ -150,5 +151,7 @@ test_that("traced IR SIMD ops match base R for sqrt, pow, min/max and rounding",
       threads = 1
     )
   )
+  expect_identical(unique(sm_report(res_traced)$table$tier), "A")
+  expect_false(any(sm_report(res_r)$table$tier == "A"))
   expect_equal(res_traced$probability, res_r$probability, tolerance = 1e-13)
 })

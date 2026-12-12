@@ -195,7 +195,14 @@ class PlanCache {
     return true;
   }
 
+  // Whether a wall time is a measurement that times can be compared with.
+  static bool usable(double ms) noexcept {
+    return std::isfinite(ms) && ms >= 0.0;
+  }
+
   void record_cpu(const std::string& key, double ms) {
+    if (!usable(ms))
+      return;
     std::lock_guard<std::mutex> lock(mu_);
     CalibrationEntry& e = entry_for_measurement(key);
     const bool had_both = e.has_cpu && e.has_gpu;
@@ -211,6 +218,8 @@ class PlanCache {
   }
 
   void record_gpu(const std::string& key, LaunchMode mode, double ms) {
+    if (!usable(ms))
+      return;
     std::lock_guard<std::mutex> lock(mu_);
     CalibrationEntry& e = entry_for_measurement(key);
     const bool had_both = e.has_cpu && e.has_gpu;

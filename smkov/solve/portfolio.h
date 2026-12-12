@@ -31,6 +31,7 @@ struct Problem {
   Description description;
   std::vector<const CashflowOutput*> views;
   int probability = -1;
+  const Planned* prepared = nullptr;
 };
 
 // The people of one solve.
@@ -74,7 +75,14 @@ inline Function select_function(const Function& function, const std::vector<int>
   if ((function.axes & Function::individual) == 0) {
     return out;
   }
-  if (function.ir_binding) {
+  if (function.terms) {
+    Function::Terms terms = *function.terms;
+    for (auto& term : terms) {
+      for (Function& part : term)
+        part = select_function(part, rows);
+    }
+    out.terms = std::make_shared<const Function::Terms>(std::move(terms));
+  } else if (function.ir_binding) {
     auto binding = std::make_shared<Function::IrBinding>();
     binding->function = function.ir_binding->function;
     binding->param_values = function.ir_binding->param_values;
@@ -111,6 +119,15 @@ inline Function select_function(const Function& function, const std::vector<int>
     binding->x_len = selected->x.size();
     binding->owner = std::move(selected);
     out.native_binding = std::move(binding);
+  } else if (function.evaluate_block) {
+    out.evaluate_block = [evaluate = function.evaluate_block, &rows](
+                             const double* t, const double* d, const int* individual,
+                             std::size_t count, double* values) {
+      std::vector<int> original(count);
+      for (std::size_t j = 0; j < count; ++j)
+        original[j] = rows[individual[j]];
+      evaluate(t, d, original.data(), count, values);
+    };
   } else {
     out.evaluate = [evaluate = function.evaluate, &rows](double t, double d, int i) {
       return evaluate(t, d, rows[i]);
@@ -157,9 +174,14 @@ inline Result solve_people(const Problem& problem, const People& people) {
     return select_values(cashflows.components[component].payments[payment].event, people.rows);
   };
   const plan::Grid grid = plan::make_grid(people.grid);
-  auto solved = run(description, grid, people.count, people.initial, answer, problem.probability,
-                    events, problem.execution, storage.row_functions, people.stop_steps);
-  return collect(solved, description, problem.request, grid, threads);
+  const bool reuse = problem.prepared && description.initial == problem.description.initial;
+  const Planned local = reuse ? Planned{} : plan_model(description);
+  const Planned& planned = reuse ? *problem.prepared : local;
+  auto solved =
+      run(description, planned, grid, people.count, people.initial, answer, problem.probability,
+          events, problem.execution, storage.row_functions, people.stop_steps);
+  solved.report.prepared_plan = reuse;
+  return collect(solved, description, planned, problem.request, grid, threads);
 }
 
 // Who is solved together, and the states of the whole result.
@@ -254,7 +276,8 @@ inline Result allocate_portfolio_result(const Problem& problem, const Planned& w
         if (by_duration) {
           axes.push_back("duration");
           dims.push_back(cells);
-          for (int k = 0; k < cells; ++k) {
+          // The outputs of a solve share one duration axis.
+          for (int k = static_cast<int>(out.durations.size()); k < cells; ++k) {
             out.durations.push_back((k + 0.5) * grid.h);
           }
         }
@@ -377,6 +400,7 @@ inline Result solve_division(const Problem& problem, const Planned& whole, const
             out.report.fallback_reason = part.report.fallback_reason;
           out.report.chunks += part.report.chunks;
           out.report.row_groups = std::max(out.report.row_groups, part.report.row_groups);
+          out.report.prepared_plan = out.report.prepared_plan || part.report.prepared_plan;
         }
         std::vector<int> state_map;
         state_map.reserve(part.states.size());

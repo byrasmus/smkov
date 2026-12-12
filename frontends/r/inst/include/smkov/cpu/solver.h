@@ -417,11 +417,11 @@ class Solver {
     return out;
   }
 
-  SM_INLINE double fval(const Factor& f, long b, long n, long k_reg, int A, bool tail) const {
+  SM_INLINE double fval(const Factor& f, long b, long n, long k_reg, bool tail) const {
     if (f.fn)
       return native_at(f, b, n, tail ? (Wt - 1) : k_reg);
     if (f.dyn >= 0) {
-      long col = tail ? A : k_reg;
+      long col = tail ? dyn_cols - 1 : k_reg;
       return dyn[f.dyn][b * static_cast<long>(dyn_cols) + col];
     }
     long k = tail ? (Wt - 1) : k_reg;
@@ -429,20 +429,20 @@ class Solver {
   }
 
   // Scalar evaluation at (b, n, k); k is a regular index or the tail.
-  SM_INLINE double eval(const Expr& e, long b, long n, long k, int A, bool tail) const {
+  SM_INLINE double eval(const Expr& e, long b, long n, long k, bool tail) const {
     double total = 0.0;
     for (size_t t = 0; t < e.terms.size(); ++t) {
       const std::vector<Factor>& term = e.terms[t];
-      double v = fval(term[0], b, n, k, A, tail);
+      double v = fval(term[0], b, n, k, tail);
       for (size_t j = 1; j < term.size(); ++j)
-        v *= fval(term[j], b, n, k, A, tail);
+        v *= fval(term[j], b, n, k, tail);
       total = (t == 0) ? v : total + v;
     }
     return total;
   }
 
   SM_INLINE double eval_point(const Expr& e, long b, long n) const {
-    return eval(e, b, n, 0, 0, false);
+    return eval(e, b, n, 0, false);
   }
 
   // The rows of group `index` for individual b at step n, `Wt` cells apart: every
@@ -456,6 +456,11 @@ class Solver {
                                      sc.gguard[i], sc.dbuf.data(), sc.gpacked.data(), points);
   }
 
+  SM_INLINE const double* grouped_factor(const Factor& f, long b, long n, int A,
+                                         Scratch& sc) const {
+    return group_rows(f.group, b, n, A, sc) + static_cast<std::size_t>(f.output) * Wt;
+  }
+
   // Values of a compiled factor for individual b at step n: buf[k] for the
   // active regular cells k < A and, with a tail, buf[Wt - 1]. The regular
   // cells and the tail are evaluated in one call (one SIMD row), cells that
@@ -464,14 +469,6 @@ class Solver {
   SM_INLINE void native_row(const Factor& f, long b, long n, int A, double* buf,
                             Scratch& sc) const {
     const int tl = Wt - 1;
-    if (f.group >= 0) {
-      const double* row =
-          group_rows(f.group, b, n, A, sc) + static_cast<std::size_t>(f.output) * Wt;
-      std::memcpy(buf, row, sizeof(double) * A);
-      if (has_tail)
-        buf[tl] = row[tl];
-      return;
-    }
     double* slot = f.cache >= 0 ? &sc.ncache[static_cast<size_t>(f.cache) * Wt] : nullptr;
     if (slot != nullptr && sc.ncache_b[f.cache] == b && sc.ncache_n[f.cache] == n &&
         sc.ncache_A[f.cache] >= A) {
@@ -553,15 +550,19 @@ class Solver {
         const double* row;
         if (f.fn) {
           // Compiled factor: one call per row when duration varies over cells.
-          double* buf = (!started && c == 1.0) ? dst : nbuf;
-          native_row(f, b, n, A, buf, sc);
-          row = buf;
+          if (f.group >= 0) {
+            row = grouped_factor(f, b, n, A, sc);
+          } else {
+            double* buf = (!started && c == 1.0) ? dst : nbuf;
+            native_row(f, b, n, A, buf, sc);
+            row = buf;
+          }
           if (has_tail)
-            tailv *= buf[tl];
+            tailv *= row[tl];
         } else if (f.dyn >= 0) {
           row = dyn[f.dyn] + b * static_cast<long>(dyn_cols);
           if (has_tail)
-            tailv *= row[A];
+            tailv *= row[dyn_cols - 1];
         } else {
           if (f.sk == 0)
             continue;  // already in c
@@ -683,6 +684,18 @@ class Solver {
   }
 
   // ---- one midpoint step for individual b -----------------------------------
+  // A payment consisting of a single group output already has a contiguous
+  // buffer. Read it directly in the reduction instead of staging it in tmp2.
+  SM_INLINE const double* payment_row(const Expr& e, long b, long n, int A, Scratch& sc) const {
+    if (!has_tail && e.terms.size() == 1 && e.terms[0].size() == 1) {
+      const auto& f = e.terms[0][0];
+      if (f.group >= 0)
+        return grouped_factor(f, b, n, A, sc);
+    }
+    fill_row(e, b, n, A, sc.tmp2.data(), sc);
+    return sc.tmp2.data();
+  }
+
   SM_INLINE void step(int b, int slot, int n, Scratch& sc) {
     double* D = &dens[static_cast<size_t>(slot) * dens_stride];
     double* PV = &pval[static_cast<size_t>(slot) * state_stride];
@@ -725,7 +738,7 @@ class Solver {
         // Duration-free hazards: one value per exit, broadcast over active cells.
         double total = 0.0;
         for (int e : sd.exits) {
-          double v = h * eval(exits[e].grid, b, n, 0, A, false);
+          double v = h * eval(exits[e].grid, b, n, 0, false);
           v = v < 0 ? 0.0 : v;
           total += v;
           double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
@@ -870,7 +883,9 @@ class Solver {
       for (int e : sd.exits) {
         double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
         fill_row(exits[e].grid, b, n, A, dh, sc, h);
-        if (lo > 0) {
+        // The arrivals of this step read cell 0, also when no regular cell is in use
+        // and the loop below is empty: after a pause only the last cell can be occupied.
+        if (lo > 0 || hi == 0) {
           const double v0 = dh[0] < 0 ? 0.0 : dh[0];
           dh[0] = v0;
           tot[0] += v0;
@@ -1061,10 +1076,9 @@ class Solver {
                 sc.mid_sum[s] = m;
                 sc.mid_done[s] = 1;
               }
-              acc = sc.mid_sum[s] * eval(t.grid, b, n, 0, A, false);
+              acc = sc.mid_sum[s] * eval(t.grid, b, n, 0, false);
             } else {
-              double* pay = sc.tmp2.data();
-              fill_row(t.grid, b, n, A, pay, sc);
+              const double* pay = payment_row(t.grid, b, n, A, sc);
               if (st[s].exits.empty()) {
                 SM_SIMD_SUM(acc)
                 for (int k = lo; k < hi; ++k)
@@ -1091,12 +1105,11 @@ class Solver {
           const int e = t.exit;
           if (has_dens) {
             if (t.grid_kconst) {
-              c = sc.exit_sum[e] * eval(t.grid, b, n, 0, A, false);
+              c = sc.exit_sum[e] * eval(t.grid, b, n, 0, false);
             } else {
               const double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
               const double* tf = &sc.tf[static_cast<size_t>(s) * Wt];
-              double* pay = sc.tmp2.data();
-              fill_row(t.grid, b, n, A, pay, sc);
+              const double* pay = payment_row(t.grid, b, n, A, sc);
               double acc = 0.0;
               SM_SIMD_SUM(acc)
               for (int k = lo; k < hi; ++k)
@@ -1113,8 +1126,7 @@ class Solver {
         } else if (t.kind == SCHEDULED) {
           if (t.ev_idx[b] == n) {
             if (has_dens) {
-              double* pay = sc.tmp2.data();
-              fill_row(t.grid, b, n, A, pay, sc);
+              const double* pay = payment_row(t.grid, b, n, A, sc);
               double acc = 0.0;
               SM_SIMD_SUM(acc)
               for (int k = lo; k < hi; ++k)

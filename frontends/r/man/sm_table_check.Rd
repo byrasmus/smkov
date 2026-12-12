@@ -43,8 +43,10 @@ by \code{\link[=sm_table_from_model]{sm_table_from_model()}} (otherwise \code{FA
 }
 \value{
 An object of class \code{sm_table_check} with fields \code{n}, \code{max_abs_err},
-\code{max_rel_err}, \code{rmse}, and \code{worst} (one-row \code{data.frame} at the largest
-absolute error).
+\code{max_rel_err}, \code{max_combined_err}, \code{rmse}, and \code{worst} (one-row \code{data.frame}
+at the largest absolute error). Relative error uses a minimum denominator
+of \code{1e-12}. The combined error is the largest of the per-point minima of
+absolute and relative error.
 }
 \description{
 Evaluates both an \code{\link[=sm_table]{sm_table()}} and a reference \code{model} (a fitted model with

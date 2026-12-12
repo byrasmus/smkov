@@ -377,3 +377,18 @@ test_that("pnorm, plnorm, qexp, qweibull, inverse hyperbolics and round trace ac
     expect_equal(got$probability, ref$probability, tolerance = 1e-12)
   }
 })
+
+test_that("a trace with the opposite infinity or another vector mode is refused", {
+  check <- function(got, want) trace_check_values(got, want, 1e-12)
+  expect_true(check(c(Inf, 1), c(Inf, 1)))
+  expect_false(check(c(-Inf, 1), c(Inf, 1)))
+
+  ss <- state_space(c("a", "b"), "a -> b")
+  rate <- function(t, d) 0.1 * as.vector(d * 3, mode = "integer") + 0.05
+  solve <- function() {
+    model <- build_model(ss, list("a -> b" = rate))
+    solve_model(model, "a", 1, 4, threads = 1L)$probability
+  }
+  reference <- withr::with_options(list(smkov.auto_r = FALSE), solve())
+  expect_tree_equal(solve(), reference, tol = 1e-14)
+})

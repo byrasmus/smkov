@@ -75,6 +75,26 @@ test_that("converted fits predict as stats::glm() for every kind of term", {
   )
 })
 
+test_that("a generated rate keeps a constant offset and rejects one per training row", {
+  set.seed(1)
+  data <- data.frame(x = stats::runif(80))
+  data$y <- stats::rpois(80, exp(1 + data$x))
+  newdata <- data.frame(x = c(0.1, 0.9))
+  rate_of <- function(formula, ...) {
+    fit <- stats::glm(formula, stats::poisson(), data)
+    list(
+      rate = suppressMessages(glm_to_r(fit, ...))(newdata$x),
+      expected = exp(stats::coef(fit)[[1L]] + stats::coef(fit)[[2L]] * newdata$x)
+    )
+  }
+  doubled <- rate_of(y ~ x + offset(rep(log(2), 80)))
+  expect_equal(doubled$rate, 2 * doubled$expected, tolerance = 1e-14)
+  expect_error(rate_of(y ~ x + offset(seq(0, 1, length.out = 80))), "one finite number")
+  for (offset in list(NA_real_, NaN, Inf, c(1, 2), numeric())) {
+    expect_error(rate_of(y ~ x, offset = offset), "`offset` must be one finite number")
+  }
+})
+
 test_that("converted fits keep the family, weights, contrasts and dispersion", {
   data <- convert_data()
   newdata <- convert_data(11L, 2L)

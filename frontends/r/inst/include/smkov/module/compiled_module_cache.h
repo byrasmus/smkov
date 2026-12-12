@@ -146,7 +146,9 @@ inline void prune_directory_by_bytes(const std::filesystem::path& dir, double by
                              return false;
                            }
                            std::error_code rec;
-                           return std::filesystem::remove(path, rec) && !rec;
+                           // False without an error: another process removed the file first.
+                           std::filesystem::remove(path, rec);
+                           return !rec;
                          });
 }
 

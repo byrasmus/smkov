@@ -762,9 +762,11 @@ inline std::string Runner::unavailable_reason(const SolveOptions& opt) const {
 
 inline ExecutionPlan Runner::plan(const smkov::Solver& s, const SolveOptions& opt) const {
   const DeviceInfo* device = selected_device(opt);
-  ExecutionPlan plan = choose_plan(probe_host(opt.cpu_threads), device, inspect_workload(s),
-                                   opt.preference, opt.force_1d, opt.force_2d, opt.max_chunk_B,
-                                   &global_plan_cache(), opt.precision, opt.force_cohort);
+  const IrRegistry* functions = opt.functions != nullptr ? opt.functions : &global_ir_registry();
+  ExecutionPlan plan =
+      choose_plan(probe_host(opt.cpu_threads), device, inspect_workload(s, functions),
+                  opt.preference, opt.force_1d, opt.force_2d, opt.max_chunk_B, &global_plan_cache(),
+                  opt.precision, opt.force_cohort);
   if (device == nullptr && opt.preference != DevicePreference::Cpu) {
     plan.reason = "cpu: " + unavailable_reason(opt);
   }
@@ -827,15 +829,28 @@ SolveReport Runner::solve(smkov::Solver& s, const SolveOptions& opt, RunCpu&& ru
 
   std::string error;
   bool executed = false;
+  bool interrupted = false;
   if (const char* simulated = detail::simulated_execution_error(opt)) {
     error = simulated;
   } else {
     try {
-      std::function<void()> interrupt_fn = interrupt;
+      std::function<void()> interrupt_fn = [&] {
+        try {
+          interrupt();
+        } catch (...) {
+          interrupted = true;
+          throw;
+        }
+      };
       executed = execute_on_gpu(s, *device, plan, tables, report, error, interrupt_fn);
     } catch (const smkov::error& failure) {
+      // The caller asked to stop, so the CPU must not run the solve instead.
+      if (interrupted)
+        throw;
       error = failure.what();
     } catch (const std::bad_alloc&) {
+      if (interrupted)
+        throw;
       error = "host memory allocation failed during GPU staging";
     }
   }

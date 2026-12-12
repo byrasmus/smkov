@@ -177,6 +177,8 @@ normalise_payments <- function(payments, what, keys_are_transitions = FALSE) {
 #' @param at Named list of target durations per state, each a number or a
 #'   function of individual inputs. A negative target pays nothing, and
 #'   neither does initial mass that starts in the state beyond its target.
+#'   A target at or beyond the horizon pays nothing, even when mass with a
+#'   starting duration would reach it earlier: use a longer horizon.
 #' @return An `sm_cf_component` for [cashflows()].
 #' @details
 #' `cf_state_rate()` integrates the payment rate over the time spent in the
@@ -236,6 +238,13 @@ cf_scheduled_event <- function(when, ...) {
 cf_duration_event <- function(at, ...) {
   if (!is.list(at) || is.null(names(at))) {
     sm_abort("`at` must be a named list of target durations.")
+  }
+  if (anyDuplicated(names(at)) > 0L) {
+    sm_abort(
+      "`at` gives '",
+      names(at)[anyDuplicated(names(at))],
+      "' more than one target duration."
+    )
   }
   at_ids <- list()
   for (nm in names(at)) {

@@ -177,9 +177,3 @@ int sm_kernel_abi() {
 std::string sm_cpu_flags() {
   return smkov::runtime::cpu_isa_flags();
 }
-
-// Which instruction set the package's own SIMD code paths use on this CPU.
-// [[Rcpp::export(.sm_simd_info)]]
-std::string sm_simd_info() {
-  return smkov::runtime::simd_info();
-}

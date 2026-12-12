@@ -166,6 +166,23 @@ def test_redundant_column_gets_no_estimate():
     np.testing.assert_allclose(rate(0.0, 0.0), expected, rtol=1e-9)
 
 
+@pytest.mark.parametrize("keep_fitted", [False, True])
+def test_weighted_binomial_aic_is_the_log_likelihood(keep_fitted):
+    trials = 1.0 + np.arange(40) % 19
+    events = np.floor(trials * (0.3 + 0.2 * np.sin(np.arange(40))))
+    x = np.cos(np.arange(40.0))
+    fit = smkov.glm(
+        events / trials, {"x": x}, family="binomial", weights=trials, keep_fitted=keep_fitted
+    )
+    intercept, slope = fit.coefficients.values()
+    share = 1 / (1 + np.exp(-intercept - slope * x))
+    log_likelihood = sum(
+        math.log(math.comb(int(n), int(k))) + k * math.log(p) + (n - k) * math.log1p(-p)
+        for n, k, p in zip(trials, events, share, strict=True)
+    )
+    assert fit.aic == pytest.approx(4 - 2 * log_likelihood, rel=1e-10)
+
+
 def test_ridge_equals_its_closed_form():
     design = np.column_stack([np.ones(ROWS), AGE / 50, INCOME])
     fit = smkov.glm(ETA, {"age": AGE / 50, "income": INCOME}, penalty=0.3)

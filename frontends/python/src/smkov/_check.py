@@ -265,6 +265,6 @@ def _size(count: int) -> str:
     value = float(count)
     for unit in ("KB", "MB", "GB"):
         value /= 1000
-        if value < 1000 or unit == "GB":
+        if round(value, 1) < 1000 or unit == "GB":
             break
     return f"{value:.1f} {unit}"

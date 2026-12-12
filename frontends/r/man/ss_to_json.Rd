@@ -22,6 +22,7 @@ ss_from_json(path)
 The file is a JSON object with an array \code{states} of state names and an
 array \code{transitions} of \verb{[from, to]} pairs. \code{ss_from_json()} reads exactly
 this layout and reports a file that deviates from it.
+\code{smkov.read_state_space()} reads this topology in Python as a JACT state space.
 }
 \examples{
 if (requireNamespace("jsonlite", quietly = TRUE)) {

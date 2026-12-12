@@ -20,7 +20,7 @@ AGE = np.linspace(30.0, 60.0, 37)
 LIMITS = jnp.asarray([0.0, 40.0, 60.0, jnp.inf])
 
 
-def make_model(scale=1.0):
+def make_model(scale=1.0, recovery=None):
     """Two intensities of person, time and duration: a formula, and a table times a formula."""
     levels = scale * jnp.asarray([jnp.nan, 0.01, 0.02, 0.05, jnp.nan])
 
@@ -36,9 +36,8 @@ def make_model(scale=1.0):
             ("healthy", "dead"): lambda t, d, *, age: (
                 0.0005 + jnp.exp(-10 + 0.09 * (age[:, None] + t))
             ),
-            ("disabled", "healthy"): lambda t, d, *, age: jnp.exp(
-                -d * (0.6 + 0.01 * (age[:, None] + t))
-            ),
+            ("disabled", "healthy"): recovery
+            or (lambda t, d, *, age: jnp.exp(-d * (0.6 + 0.01 * (age[:, None] + t)))),
             ("disabled", "dead"): disabled_death,
         }
     )
@@ -132,6 +131,38 @@ def test_a_field_of_rates_and_payments_gives_the_numbers_of_the_cpu(
         shared_field(smkov.solve, field_payment, device="gpu", gpu_fallback=False),
         shared_field(smkov.solve, field_payment, device="cpu"),
     )
+
+
+def test_predictions_of_a_fitted_model_give_the_numbers_of_the_cpu(gpu, same_result):
+    def predict(x):
+        return np.exp(-x[:, 1] * (0.6 + 0.01 * x[:, 0]))
+
+    recovery = smkov.Predictor(predict).intensity(
+        lambda t, d, *, age: np.column_stack([age + t, d])
+    )
+    model = make_model(recovery=recovery)
+    same_result(solve("gpu", model), solve("cpu", model))
+    assert smkov.report().device == "cpu"
+    solve("gpu", model)
+    assert smkov.report().device.startswith("gpu")
+
+
+def test_an_intensity_in_cpp_runs_on_the_cpu_and_says_why(gpu, same_result):
+    # OpenCL cannot call machine code of the host, so the solve runs on the CPU.
+    try:
+        recovery = smkov.cpp("exp(-d * (0.6 + 0.01 * (age + t)))", data=["age"])
+    except smkov.KernelError as error:
+        pytest.skip(str(error))
+    model = make_model(recovery=recovery)
+    on_cpu = solve("cpu", model)
+    with pytest.warns(RuntimeWarning, match="native row function"):
+        same_result(solve("gpu", model, gpu_fallback=True), on_cpu)
+    report = smkov.report()
+    assert report.device == "cpu"
+    assert "native row function" in report.fallback_reason
+    with pytest.raises(ValueError, match="native row function"):
+        solve("gpu", model)
+    same_result(on_cpu, solve("cpu", make_model()), atol=1e-15, rtol=1e-13)
 
 
 def test_gpu_solves_under_jit(gpu, same_result):

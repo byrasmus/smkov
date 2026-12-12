@@ -151,9 +151,8 @@ inline std::string extract_compiler_errors(const std::vector<std::string>& log) 
   }
   if (hits.empty()) {
     const std::size_t start = log.size() > 15u ? (log.size() - 15u) : 0u;
-    const std::size_t count = std::min<std::size_t>(12u, log.size() - start);
-    for (std::size_t i = 0; i < count; ++i) {
-      hits.push_back(log[start + i]);
+    for (std::size_t i = start; i < log.size(); ++i) {
+      hits.push_back(log[i]);
     }
   }
   std::string out;

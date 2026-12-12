@@ -104,6 +104,7 @@ static int print_summary(const smkov_v1_result* result, size_t individuals) {
 
 int main(int argc, char** argv) {
   const int aggregate = argc == 2 && strcmp(argv[1], "--aggregate") == 0;
+  const int prepared = argc == 2 && strcmp(argv[1], "--prepared") == 0;
   person portfolio[] = {{30, 4e5}, {45, 5e5}, {60, 6e5}};
   const char* states[] = {"healthy", "disabled", "dead"};
   const smkov_v1_transition transitions[] = {
@@ -158,6 +159,20 @@ int main(int argc, char** argv) {
       const smkov_v1_values common_horizon = {NULL, 0};
       status = smkov_v1_solve_aggregate(model, &request, common_horizon, per_person, &result,
                                         message, sizeof(message));
+    } else if (prepared) {
+      smkov_v1_projection_plan* plan = NULL;
+      status = smkov_v1_prepare_projection(model, &request, &plan, message, sizeof(message));
+      if (status == SMKOV_V1_OK) {
+        smkov_v1_execution_options options = {0};
+        options.device = "cpu";
+        status = smkov_v1_solve_prepared(plan, model, &request, &options, &result, message,
+                                         sizeof(message));
+        if (status == SMKOV_V1_OK && !smkov_v1_used_projection_plan(result)) {
+          fputs("The projection did not reuse its prepared routing.\n", stderr);
+          status = SMKOV_V1_ERROR;
+        }
+      }
+      smkov_v1_free_projection_plan(plan);
     } else {
       status = smkov_v1_solve(model, &request, &result, message, sizeof(message));
     }

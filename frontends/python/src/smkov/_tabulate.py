@@ -6,34 +6,42 @@ import itertools
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from . import _core
 from ._frame import require_polars
 
+if TYPE_CHECKING:
+    import polars as pl
+
 Method = Literal["linear", "step"]
-Extrapolate = Literal["error", "clamp", "linear"]
+Continuity = Literal["right", "left"]
+Extrapolate = Literal["error", "clamp", "linear", "zero"]
 _METHODS = ("linear", "step")
-_EXTRAPOLATE = ("error", "clamp", "linear")
+_CONTINUITY = ("right", "left")
+_EXTRAPOLATE = ("error", "clamp", "linear", "zero")
 _REPEATED_ROWS = 5  # rows evaluated twice to see that the model is deterministic
 
 
 @dataclass(frozen=True)
 class TableCheck:
-    """How far a table is from its model between the knots, from ``smkov.tabulate()``.
+    """How far a table is from its model, from ``tabulate()`` or ``RateTable.compare()``.
 
     Attributes
     ----------
     points
-        Number of points compared: midpoints between the knots of every number axis,
-        combined with the levels of the factors.
+        Number of points compared.
     max_abs_error, max_rel_error, rmse
         The largest absolute and relative difference and the root mean square difference
-        between the table and the model. The relative difference of a point where the model
-        gives 0 is 0 if the table also gives 0, else infinity.
+        between the table and the model. Relative error divides by the absolute model
+        prediction with a minimum denominator of 1e-12.
+    max_combined_error
+        The largest of the per-point minima of absolute and relative error.
     worst
         The point with the largest absolute difference: its columns, ``model`` and ``table``.
     """
@@ -43,11 +51,12 @@ class TableCheck:
     max_rel_error: float
     rmse: float
     worst: dict[str, Any]
+    max_combined_error: float = math.nan
 
     def __str__(self) -> str:
         where = ", ".join(f"{name}={value}" for name, value in self.worst.items())
         return (
-            f"{self.points} midpoints: max abs error {self.max_abs_error:.3g}, "
+            f"{self.points} points: max abs error {self.max_abs_error:.3g}, "
             f"max rel error {self.max_rel_error:.3g}, rmse {self.rmse:.3g}\nworst: {where}"
         )
 
@@ -69,11 +78,16 @@ class RateTable:
         The value at every combination of the grid, with one axis per column.
     method
         ``"linear"`` interpolates between knots, ``"step"`` keeps the value of the knot at
-        or below the point.
+        or below the point by default.
     extrapolate
         Outside the knots: ``"error"`` makes the value NaN, so a solve stops with the person,
         time and duration where it happened; ``"clamp"`` keeps the value at the nearest knot;
-        ``"linear"`` extends the first and last segment.
+        ``"linear"`` extends the first and last segment; ``"zero"`` returns zero.
+    continuity
+        For ``"step"``, ``"right"`` uses the lower knot and ``"left"`` the upper knot
+        between knots. Both use the value at an exact knot. Each of ``method``,
+        ``extrapolate`` and ``continuity`` can be a string for all numeric axes or a
+        mapping from numeric axis names to options, with defaults on unspecified axes.
 
     Attributes
     ----------
@@ -97,21 +111,31 @@ class RateTable:
 
     grid: Mapping[str, Any]
     values: np.ndarray
-    method: Method = "linear"
-    extrapolate: Extrapolate = "error"
+    method: Method | Mapping[str, Method] = "linear"
+    extrapolate: Extrapolate | Mapping[str, Extrapolate] = "error"
     check: TableCheck | None = field(default=None, compare=False)
+    continuity: Continuity | Mapping[str, Continuity] = field(default="right", kw_only=True)
     _axes: tuple[_Axis, ...] = field(init=False, repr=False, compare=False)
+    _options: tuple[tuple[str, str, str], ...] = field(init=False, repr=False)
+    _constants: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    _nonnegative: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.method not in _METHODS:
-            raise ValueError(f"method must be 'linear' or 'step', got {self.method!r}.")
-        if self.extrapolate not in _EXTRAPOLATE:
-            raise ValueError(
-                f"extrapolate must be 'error', 'clamp' or 'linear', got {self.extrapolate!r}."
-            )
         if not isinstance(self.grid, Mapping) or not self.grid:
             raise ValueError("grid must map each column name to its knots or levels.")
         axes = tuple(_axis(name, knots) for name, knots in self.grid.items())
+        names = {axis.name for axis in axes if not axis.factor}
+        methods = _axis_options(self.method, "method", _METHODS, names)
+        boundaries = _axis_options(self.extrapolate, "extrapolate", _EXTRAPOLATE, names)
+        sides = _axis_options(self.continuity, "continuity", _CONTINUITY, names)
+        options = tuple(
+            (
+                methods.get(axis.name, _METHODS[0]),
+                boundaries.get(axis.name, _EXTRAPOLATE[0]),
+                sides.get(axis.name, _CONTINUITY[0]),
+            )
+            for axis in axes
+        )
         values = np.array(self.values, dtype=np.float64, order="C")
         shape = tuple(len(axis.points) for axis in axes)
         if values.shape != shape:
@@ -124,6 +148,7 @@ class RateTable:
         object.__setattr__(self, "grid", {axis.name: axis.points for axis in axes})
         object.__setattr__(self, "values", values)
         object.__setattr__(self, "_axes", axes)
+        object.__setattr__(self, "_options", options)
 
     def encode(self, name: str, values: Any) -> np.ndarray:
         """The codes of a factor's values, for use as a solve input.
@@ -140,6 +165,94 @@ class RateTable:
                 return axis.codes(values)
         raise ValueError(f"'{name}' is not a factor of this table.")
 
+    def predict(self, points: pl.DataFrame) -> np.ndarray:
+        """Evaluate the table at one point per row of a Polars DataFrame.
+
+        Supply every grid column by name. Use the original levels for a factor
+        and finite numbers for a numeric axis. Extra columns are ignored.
+        The result is a one-dimensional float64 array in input order.
+
+        Raises
+        ------
+        ValueError
+            If the frame is empty, a grid column is missing or invalid, or the
+            table produces a non-finite result at a point. With ``extrapolate="error"``
+            this includes points outside the knots.
+        """
+        pl = require_polars("RateTable.predict()")
+        if not isinstance(points, pl.DataFrame) or points.is_empty():
+            raise ValueError("points must be a non-empty Polars DataFrame.")
+        missing = [axis.name for axis in self._axes if axis.name not in points.columns]
+        if missing:
+            raise ValueError(f"points is missing grid columns {missing}.")
+        columns = {}
+        for axis in self._axes:
+            column = points[axis.name]
+            if axis.factor:
+                columns[axis.name] = axis.codes(column)
+            else:
+                values = (
+                    column.cast(pl.Float64, strict=False) if column.dtype.is_numeric() else None
+                )
+                if values is None or not values.is_finite().fill_null(False).all():
+                    raise ValueError(f"'{axis.name}' must contain finite numbers.")
+                columns[axis.name] = values.to_numpy()
+        return self._predict_columns(columns)
+
+    def _predict_columns(self, columns: Mapping[str, np.ndarray]) -> np.ndarray:
+        # A finite coordinate can still overflow when extrapolated by a large amount.
+        with np.errstate(over="ignore", invalid="ignore"):
+            values = self._interpolator(np)(columns)
+        bad = np.flatnonzero(~np.isfinite(values))
+        if bad.size:
+            raise ValueError(f"The table gave a non-finite prediction at row {bad[0]}.")
+        return values
+
+    def compare(
+        self,
+        model: Any,
+        *,
+        points: pl.DataFrame | None = None,
+        max_points: int = 200,
+        constants: Mapping[str, Any] | None = None,
+        nonnegative: bool | None = None,
+        tolerance: float | None = None,
+    ) -> TableCheck:
+        """Compare a table with ``model.predict(frame)`` or a function of a Polars DataFrame.
+
+        Pass a non-empty Polars DataFrame as ``points`` to check explicit rows. Extra
+        columns go to the model. If ``points`` is omitted, sample up to ``max_points``
+        evenly spaced rows of the grid of numeric midpoints and factor levels.
+        ``constants`` supplies extra scalar model columns and ``nonnegative`` clips
+        model predictions at zero. Both default to the options used for ``tabulate()``.
+        With inherited constants, columns in ``points`` take precedence.
+
+        The returned ``TableCheck`` records the errors at these points. If ``tolerance``
+        is given, raise ``ValueError`` if a point exceeds it in both absolute and relative
+        error. Invalid inputs and non-finite predictions also raise ``ValueError``.
+        """
+        _check_tolerance(tolerance)
+        if nonnegative is not None and type(nonnegative) is not bool:
+            raise ValueError("nonnegative must be True, False or None.")
+        label = "test points"
+        if points is None:
+            if type(max_points) is not int or max_points < 1:
+                raise ValueError("max_points must be a positive integer.")
+            points, columns = _midpoints(self._axes, max_points)
+            got = self._predict_columns(columns)
+            label = "midpoints"
+        else:
+            got = self.predict(points)
+        if constants is None:
+            constants = {
+                name: value for name, value in self._constants.items() if name not in points.columns
+            }
+        want = _predictor(model)(points, constants)
+        clip = self._nonnegative if nonnegative is None else nonnegative
+        if clip:
+            want = np.maximum(want, 0.0)
+        return _compare(points, got, want, tolerance, label)
+
     def intensity(self, columns: Callable[..., Mapping[str, Any]]) -> Callable[..., jax.Array]:
         """The table as an intensity or payment of a JACT model.
 
@@ -148,44 +261,56 @@ class RateTable:
         the factors. A factor code that is not a level gives NaN. The engine translates
         the lookup to native code, and the same function also runs in JACT.
         """
-        axes = self._axes
-        values = self.values.ravel()
-        strides = np.cumprod((1,) + tuple(len(axis.points) for axis in axes[:0:-1]))[::-1]
-        method = self.method
-        extrapolate = self.extrapolate
+        lookup = self._interpolator(jnp)
 
         def intensity(t: Any, d: Any, **inputs: Any) -> jax.Array:
+            return lookup(columns(t, d, **inputs))
+
+        return intensity
+
+    def _interpolator(self, arrays: ModuleType) -> Callable[[Mapping[str, Any]], Any]:
+        axes, options = self._axes, self._options
+        values = self.values.ravel()
+        strides = np.cumprod((1,) + tuple(len(axis.points) for axis in axes[:0:-1]))[::-1]
+
+        def lookup(given: Mapping[str, Any]) -> Any:
             # Constants become arrays here, in the precision of the trace: the engine
             # traces in float64, whatever JAX's default is when intensity() is called.
-            flat = jnp.asarray(values)
-            given = columns(t, d, **inputs)
+            flat = arrays.asarray(values)
             missing = [axis.name for axis in axes if axis.name not in given]
             if missing:
                 raise ValueError(f"columns() must return a value for {missing}.")
             index: Any = 0
             weights: list[tuple[Any, int]] = []  # weight of the upper knot, and its stride
             valid: Any = True
-            for axis, stride in zip(axes, strides, strict=True):
-                value = jnp.asarray(given[axis.name])
+            zero: Any = False
+            for axis, stride, (method, extrapolate, continuity) in zip(
+                axes, strides, options, strict=True
+            ):
+                value = arrays.asarray(given[axis.name])
                 if axis.factor:
-                    code = jnp.floor(value)
+                    code = arrays.floor(value)
                     valid = valid & (code == value) & (code >= 0) & (code < len(axis.points))
-                    index = index + jnp.clip(code, 0, len(axis.points) - 1).astype(int) * stride
+                    index = index + arrays.clip(code, 0, len(axis.points) - 1).astype(int) * stride
                     continue
-                knots = axis.knots
+                knots = arrays.asarray(axis.points)
                 if extrapolate == "error":
                     valid = valid & (value >= knots[0]) & (value <= knots[-1])
+                elif extrapolate == "zero":
+                    zero = zero | (value < knots[0]) | (value > knots[-1])
                 if method == "step":
-                    lower = jnp.searchsorted(knots, value, side="right") - 1
-                    index = index + jnp.clip(lower, 0, len(knots) - 1) * stride
+                    knot = arrays.searchsorted(knots, value, side=continuity)
+                    if continuity == "right":
+                        knot -= 1
+                    index = index + arrays.clip(knot, 0, len(knots) - 1) * stride
                     continue
-                lower = jnp.clip(
-                    jnp.searchsorted(knots, value, side="right") - 1, 0, len(knots) - 2
+                lower = arrays.clip(
+                    arrays.searchsorted(knots, value, side="right") - 1, 0, len(knots) - 2
                 )
                 left = knots[lower]
                 upper = (value - left) / (knots[lower + 1] - left)
                 if extrapolate != "linear":
-                    upper = jnp.clip(upper, 0.0, 1.0)
+                    upper = arrays.clip(upper, 0.0, 1.0)
                 index = index + lower * stride
                 weights.append((upper, stride))
             result: Any = 0.0
@@ -196,9 +321,11 @@ class RateTable:
                     weight = weight * (upper if high else 1.0 - upper)
                     offset = offset + high * stride
                 result = result + weight * flat[offset]
-            return jnp.where(valid, result, jnp.nan)
+            if zero is not False:
+                result = arrays.where(zero, 0.0, result)
+            return arrays.where(valid, result, arrays.nan)
 
-        return intensity
+        return lookup
 
 
 @dataclass(frozen=True)
@@ -206,10 +333,6 @@ class _Axis:
     name: str
     points: np.ndarray
     factor: bool
-
-    @property
-    def knots(self) -> jax.Array:
-        return jnp.asarray(self.points)
 
     def codes(self, values: Any) -> np.ndarray:
         values = np.asarray(values, dtype=object).ravel()
@@ -246,13 +369,30 @@ def _axis(name: Any, points: Any) -> _Axis:
     return _Axis(name, knots, factor=False)
 
 
+def _axis_options(
+    setting: str | Mapping[str, str], name: str, choices: tuple[str, ...], axes: set[str]
+) -> Mapping[str, str]:
+    if isinstance(setting, Mapping):
+        for axis, option in setting.items():
+            if axis not in axes:
+                raise ValueError(f"{name} names unknown numeric axis {axis!r}.")
+            if option not in choices:
+                raise ValueError(f"{name} for '{axis}' must be one of {choices}, got {option!r}.")
+        return setting
+    if setting not in choices:
+        allowed = " or ".join(repr(choice) for choice in choices)
+        raise ValueError(f"{name} must be {allowed}, got {setting!r}.")
+    return dict.fromkeys(axes, setting)
+
+
 def tabulate(
     model: Any,
     grid: Mapping[str, Any],
     *,
     constants: Mapping[str, Any] | None = None,
-    method: Method = "linear",
-    extrapolate: Extrapolate = "error",
+    method: Method | Mapping[str, Method] = "linear",
+    extrapolate: Extrapolate | Mapping[str, Extrapolate] = "error",
+    continuity: Continuity | Mapping[str, Continuity] = "right",
     nonnegative: bool = False,
     check: bool | int = True,
     tolerance: float | None = None,
@@ -273,7 +413,7 @@ def tabulate(
         this order, unless the model has ``feature_names_in_``, which sets the order.
     constants
         Columns with one value for every row, such as an exposure of 1.
-    method, extrapolate
+    method, extrapolate, continuity
         As in ``RateTable``.
     nonnegative
         Replace negative predictions by 0, as for an intensity.
@@ -311,11 +451,9 @@ def tabulate(
         raise ValueError("nonnegative must be True or False.")
     if type(check) is not bool and (type(check) is not int or check < 1):
         raise ValueError("check must be True, False or a positive number of points.")
-    if tolerance is not None:
-        if not isinstance(tolerance, (int, float)) or not tolerance > 0 or math.isinf(tolerance):
-            raise ValueError(f"tolerance must be a positive number, got {tolerance!r}.")
-        if check is False:
-            raise ValueError("tolerance needs check=True.")
+    _check_tolerance(tolerance)
+    if tolerance is not None and check is False:
+        raise ValueError("tolerance needs check=True.")
     axes = tuple(_axis(name, points) for name, points in grid.items()) if grid else ()
     if not axes:
         raise ValueError("grid must map each column name to its knots or levels.")
@@ -325,10 +463,10 @@ def tabulate(
         raise ValueError(f"{clash} are both grid columns and constants.")
     shape = tuple(len(axis.points) for axis in axes)
     rows = np.indices(shape).reshape(len(axes), -1)
-    predict = _predictor(model, axes, constants)
-    values = predict([axis.points[row] for axis, row in zip(axes, rows, strict=True)])
-    repeated = rows[:, : min(_REPEATED_ROWS, rows.shape[1])]
-    again = predict([axis.points[row] for axis, row in zip(axes, repeated, strict=True)])
+    predict = _predictor(model)
+    frame = _grid_frame(axes, [axis.points[row] for axis, row in zip(axes, rows, strict=True)])
+    values = predict(frame, constants)
+    again = predict(frame.head(_REPEATED_ROWS), constants)
     if not np.array_equal(again, values[: again.size]):
         raise ValueError(
             "The model gave other predictions for the same rows. smkov.tabulate() needs a "
@@ -341,33 +479,54 @@ def tabulate(
         values.reshape(shape),
         method=method,
         extrapolate=extrapolate,
+        continuity=continuity,
     )
-    if check is False:
-        return table
-    result = _check(table, predict, 200 if check is True else check, nonnegative, tolerance)
-    return RateTable(table.grid, table.values, method, extrapolate, check=result)
+    object.__setattr__(table, "_constants", constants)
+    object.__setattr__(table, "_nonnegative", nonnegative)
+    if check is not False:
+        result = table.compare(
+            model, max_points=200 if check is True else check, tolerance=tolerance
+        )
+        object.__setattr__(table, "check", result)
+    return table
 
 
-def _predictor(
-    model: Any, axes: tuple[_Axis, ...], constants: dict[str, Any]
-) -> Callable[[list[np.ndarray]], np.ndarray]:
+def _check_tolerance(tolerance: float | None) -> None:
+    if tolerance is None:
+        return
+    if (
+        isinstance(tolerance, bool)
+        or not isinstance(tolerance, (int, float))
+        or not 0 < tolerance < math.inf
+    ):
+        raise ValueError(f"tolerance must be a positive finite number, got {tolerance!r}.")
+
+
+def _grid_frame(axes: tuple[_Axis, ...], columns: list[np.ndarray]) -> pl.DataFrame:
     pl = require_polars("smkov.tabulate()")
-    call = model.predict if hasattr(model, "predict") else model
+    data = {}
+    for axis, column in zip(axes, columns, strict=True):
+        if axis.factor:
+            levels = axis.points.tolist()
+            dtype = pl.Enum(levels) if all(isinstance(level, str) for level in levels) else None
+            data[axis.name] = pl.Series(axis.name, column.tolist(), dtype=dtype)
+        else:
+            data[axis.name] = column
+    return pl.DataFrame(data)
+
+
+def _predictor(model: Any) -> Callable[[pl.DataFrame, Mapping[str, Any]], np.ndarray]:
+    pl = require_polars("RateTable model predictions")
+    call = getattr(model, "predict", model)
     if not callable(call):
         raise ValueError("model must have predict() or be a function of a Polars DataFrame.")
     order = getattr(model, "feature_names_in_", None)
 
-    def predict(columns: list[np.ndarray]) -> np.ndarray:
-        data = {}
-        for axis, column in zip(axes, columns, strict=True):
-            if axis.factor:
-                levels = axis.points.tolist()
-                dtype = pl.Enum(levels) if all(isinstance(level, str) for level in levels) else None
-                data[axis.name] = pl.Series(axis.name, column.tolist(), dtype=dtype)
-            else:
-                data[axis.name] = column
-        frame = pl.DataFrame(data)
+    def predict(frame: pl.DataFrame, constants: Mapping[str, Any]) -> np.ndarray:
         if constants:
+            clash = sorted(set(constants) & set(frame.columns))
+            if clash:
+                raise ValueError(f"{clash} are both data columns and constants.")
             frame = frame.with_columns(**{name: pl.lit(value) for name, value in constants.items()})
         if order is not None:
             missing = [name for name in order if name not in frame.columns]
@@ -392,61 +551,46 @@ def _predictor(
     return predict
 
 
-def _check(
-    table: RateTable,
-    predict: Callable[[list[np.ndarray]], np.ndarray],
-    limit: int,
-    clip: bool,
-    tolerance: float | None,
-) -> TableCheck:
-    axes = table._axes
-    # The midpoints of every number axis with the levels of every factor. At a midpoint a
-    # linear table is the mean of the corner values, and a step table the lower corner.
+def _midpoints(axes: tuple[_Axis, ...], limit: int) -> tuple[pl.DataFrame, dict[str, np.ndarray]]:
     sizes = tuple(len(axis.points) if axis.factor else len(axis.points) - 1 for axis in axes)
     total = math.prod(sizes)
     chosen = np.unique(np.linspace(0, total - 1, min(limit, total)).round().astype(np.int64))
     cells = np.unravel_index(chosen, sizes)
-    columns = []
-    corners: list[list[tuple[np.ndarray, float]]] = [[(np.zeros_like(chosen), 1.0)]]
+    decoded = []
+    encoded = {}
     for axis, cell in zip(axes, cells, strict=True):
         if axis.factor:
-            columns.append(axis.points[cell])
-            corners.append([(cell, 1.0)])
+            decoded.append(axis.points[cell])
+            encoded[axis.name] = cell
         else:
-            columns.append((axis.points[cell] + axis.points[cell + 1]) / 2)
-            corner = [(cell, 1.0)] if table.method == "step" else [(cell, 0.5), (cell + 1, 0.5)]
-            corners.append(corner)
-    want = predict(columns)
-    if clip:
-        want = np.maximum(want, 0.0)
-    got = np.zeros(chosen.size)
-    for combination in itertools.product(*corners[1:]):
-        weight = math.prod(part[1] for part in combination)
-        got += weight * table.values[tuple(part[0] for part in combination)]
-    error = np.abs(got - want)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        relative = np.where(error == 0, 0.0, error / np.abs(want))
+            mid = axis.points[cell] / 2 + axis.points[cell + 1] / 2
+            decoded.append(mid)
+            encoded[axis.name] = mid
+    return _grid_frame(axes, decoded), encoded
+
+
+def _compare(
+    points: pl.DataFrame, got: np.ndarray, want: np.ndarray, tolerance: float | None, label: str
+) -> TableCheck:
+    worst, first, above, max_abs, max_rel, max_combined, rmse = _core.compare_table(
+        np.ascontiguousarray(got),
+        np.ascontiguousarray(want),
+        math.inf if tolerance is None else tolerance,
+    )
 
     def point(row: int) -> dict[str, Any]:
-        where: dict[str, Any] = {
-            axis.name: column[row].item() if hasattr(column[row], "item") else column[row]
-            for axis, column in zip(axes, columns, strict=True)
-        }
-        return {**where, "model": float(want[row]), "table": float(got[row])}
+        return {**points.row(row, named=True), "model": float(want[row]), "table": float(got[row])}
 
-    if tolerance is not None:
-        far = np.flatnonzero((error > tolerance) & (relative > tolerance))
-        if far.size:
-            raise ValueError(
-                f"The table differs from the model by more than tolerance={tolerance:g} at "
-                f"{far.size} of {chosen.size} midpoints, such as {point(int(far[0]))}. Add "
-                "knots there."
-            )
-    worst = point(int(np.argmax(error)))
+    if above and tolerance is not None:
+        raise ValueError(
+            f"The table differs from the model by more than tolerance={tolerance:g} at "
+            f"{above} of {points.height} {label}, such as {point(first)}. Add knots there."
+        )
     return TableCheck(
-        points=int(chosen.size),
-        max_abs_error=float(error.max()),
-        max_rel_error=float(relative.max()),
-        rmse=float(np.sqrt(np.mean(error**2))),
-        worst=worst,
+        points=points.height,
+        max_abs_error=max_abs,
+        max_rel_error=max_rel,
+        rmse=rmse,
+        worst=point(worst),
+        max_combined_error=max_combined,
     )

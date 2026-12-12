@@ -218,16 +218,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_simd_info
-std::string sm_simd_info();
-RcppExport SEXP _smkov_sm_simd_info() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_simd_info());
-    return rcpp_result_gen;
-END_RCPP
-}
 // sm_glm_fit_defaults
 Rcpp::List sm_glm_fit_defaults();
 RcppExport SEXP _smkov_sm_glm_fit_defaults() {
@@ -1363,13 +1353,34 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_bg_kernel_forget
-void sm_bg_kernel_forget(std::string key);
-RcppExport SEXP _smkov_sm_bg_kernel_forget(SEXP keySEXP) {
+// sm_kernel_solve_time
+bool sm_kernel_solve_time(std::string key, double seconds);
+RcppExport SEXP _smkov_sm_kernel_solve_time(SEXP keySEXP, SEXP secondsSEXP) {
 BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
     Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
-    sm_bg_kernel_forget(key);
-    return R_NilValue;
+    Rcpp::traits::input_parameter< double >::type seconds(secondsSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_kernel_solve_time(key, seconds));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_kernel_due
+bool sm_kernel_due(std::string key);
+RcppExport SEXP _smkov_sm_kernel_due(SEXP keySEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_kernel_due(key));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_kernel_seconds
+Rcpp::NumericVector sm_kernel_seconds();
+RcppExport SEXP _smkov_sm_kernel_seconds() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    rcpp_result_gen = Rcpp::wrap(sm_kernel_seconds());
+    return rcpp_result_gen;
 END_RCPP
 }
 // sm_cpp_base_flags
@@ -1726,6 +1737,20 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// sm_split_mismatch
+std::string sm_split_mismatch(SEXP whole, List terms, double horizon, double step, IntegerVector labels);
+RcppExport SEXP _smkov_sm_split_mismatch(SEXP wholeSEXP, SEXP termsSEXP, SEXP horizonSEXP, SEXP stepSEXP, SEXP labelsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< SEXP >::type whole(wholeSEXP);
+    Rcpp::traits::input_parameter< List >::type terms(termsSEXP);
+    Rcpp::traits::input_parameter< double >::type horizon(horizonSEXP);
+    Rcpp::traits::input_parameter< double >::type step(stepSEXP);
+    Rcpp::traits::input_parameter< IntegerVector >::type labels(labelsSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_split_mismatch(whole, terms, horizon, step, labels));
+    return rcpp_result_gen;
+END_RCPP
+}
 // sm_native_rows_identical
 bool sm_native_rows_identical(NumericVector x, int nx, int individuals);
 RcppExport SEXP _smkov_sm_native_rows_identical(SEXP xSEXP, SEXP nxSEXP, SEXP individualsSEXP) {
@@ -2017,6 +2042,17 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< SEXP >::type a(aSEXP);
     Rcpp::traits::input_parameter< SEXP >::type b(bSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_structure_walk(a, b));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_table_compare
+List sm_table_compare(NumericVector actual, NumericVector reference);
+RcppExport SEXP _smkov_sm_table_compare(SEXP actualSEXP, SEXP referenceSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< NumericVector >::type actual(actualSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type reference(referenceSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_table_compare(actual, reference));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -2353,7 +2389,6 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_ptr_valid", (DL_FUNC) &_smkov_sm_ptr_valid, 1},
     {"_smkov_sm_kernel_abi", (DL_FUNC) &_smkov_sm_kernel_abi, 0},
     {"_smkov_sm_cpu_flags", (DL_FUNC) &_smkov_sm_cpu_flags, 0},
-    {"_smkov_sm_simd_info", (DL_FUNC) &_smkov_sm_simd_info, 0},
     {"_smkov_sm_glm_fit_defaults", (DL_FUNC) &_smkov_sm_glm_fit_defaults, 0},
     {"_smkov_sm_glm_block_kinds", (DL_FUNC) &_smkov_sm_glm_block_kinds, 0},
     {"_smkov_sm_glm_expand_interaction", (DL_FUNC) &_smkov_sm_glm_expand_interaction, 4},
@@ -2447,7 +2482,9 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_bg_kernel_submit", (DL_FUNC) &_smkov_sm_bg_kernel_submit, 13},
     {"_smkov_sm_bg_kernel_wait", (DL_FUNC) &_smkov_sm_bg_kernel_wait, 2},
     {"_smkov_sm_bg_kernel_list", (DL_FUNC) &_smkov_sm_bg_kernel_list, 0},
-    {"_smkov_sm_bg_kernel_forget", (DL_FUNC) &_smkov_sm_bg_kernel_forget, 1},
+    {"_smkov_sm_kernel_solve_time", (DL_FUNC) &_smkov_sm_kernel_solve_time, 2},
+    {"_smkov_sm_kernel_due", (DL_FUNC) &_smkov_sm_kernel_due, 1},
+    {"_smkov_sm_kernel_seconds", (DL_FUNC) &_smkov_sm_kernel_seconds, 0},
     {"_smkov_sm_cpp_base_flags", (DL_FUNC) &_smkov_sm_cpp_base_flags, 0},
     {"_smkov_sm_normalise_masses", (DL_FUNC) &_smkov_sm_normalise_masses, 1},
     {"_smkov_sm_resolve_record_every", (DL_FUNC) &_smkov_sm_resolve_record_every, 2},
@@ -2475,6 +2512,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_ptr_info", (DL_FUNC) &_smkov_sm_ptr_info, 1},
     {"_smkov_sm_ptr_names", (DL_FUNC) &_smkov_sm_ptr_names, 1},
     {"_smkov_sm_native_probe", (DL_FUNC) &_smkov_sm_native_probe, 7},
+    {"_smkov_sm_split_mismatch", (DL_FUNC) &_smkov_sm_split_mismatch, 5},
     {"_smkov_sm_native_rows_identical", (DL_FUNC) &_smkov_sm_native_rows_identical, 3},
     {"_smkov_sm_native_append_row_index", (DL_FUNC) &_smkov_sm_native_append_row_index, 3},
     {"_smkov_sm_native_par_gpu_meta", (DL_FUNC) &_smkov_sm_native_par_gpu_meta, 3},
@@ -2495,6 +2533,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_report_classify", (DL_FUNC) &_smkov_sm_report_classify, 2},
     {"_smkov_sm_r_ast_fits", (DL_FUNC) &_smkov_sm_r_ast_fits, 1},
     {"_smkov_sm_structure_walk", (DL_FUNC) &_smkov_sm_structure_walk, 2},
+    {"_smkov_sm_table_compare", (DL_FUNC) &_smkov_sm_table_compare, 2},
     {"_smkov_sm_table_pack_rows", (DL_FUNC) &_smkov_sm_table_pack_rows, 19},
     {"_smkov_sm_table_pointers", (DL_FUNC) &_smkov_sm_table_pointers, 0},
     {"_smkov_sm_table_group_rows", (DL_FUNC) &_smkov_sm_table_group_rows, 3},

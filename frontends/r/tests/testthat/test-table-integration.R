@@ -251,3 +251,19 @@ test_that("an attained-age table checks midpoints when its column differs from t
   got <- predict(tbl, data.frame(age = c(40, 50)), t = c(1.5, 3), d = c(1, 3))
   expect_equal(got, 0.001 * c(41.5, 53) + 0.01 * c(1, 3), tolerance = 1e-12)
 })
+
+test_that("predict() of a table accepts new data without rows", {
+  rates <- data.frame(sex = rep(c("F", "M"), each = 2), t = c(0, 2, 0, 2), value = 1:4 / 100)
+  table <- sm_table(rates, t = "t", by = "sex")
+  none <- rates[0, ]
+  expect_identical(predict(table, none), numeric(0))
+  expect_identical(predict(table, none["sex"], t = 1), numeric(0))
+  expect_error(predict(table, none["sex"], t = c(1, 2)), "has no rows, but `t` or `d` has 2 values")
+})
+
+test_that("table validation keeps a representable RMSE for large differences", {
+  table <- sm_table(data.frame(t = c(0, 1), value = c(1e200, 1e200)), t = "t")
+  check <- sm_table_check(table, function(data) rep(0, nrow(data)), data.frame(t = 0.5))
+  expect_equal(check$rmse, 1e200)
+  expect_equal(check$worst$abs_err, 1e200)
+})

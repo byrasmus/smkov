@@ -133,8 +133,9 @@ inline std::uint64_t load_plan_cache_file(const std::string& path, const std::st
       cr.entry.cpu_ms = std::isfinite(rec.cpu_ms) ? rec.cpu_ms : 0.0;
       cr.entry.gpu_ms = std::isfinite(rec.gpu_ms) ? rec.gpu_ms : 0.0;
       cr.entry.best_gpu_mode = parse_gpu_launch_mode(rec.best_gpu_mode);
-      cr.entry.has_cpu = rec.has_cpu;
-      cr.entry.has_gpu = rec.has_gpu;
+      // An unusable time is no measurement, not a run of zero milliseconds.
+      cr.entry.has_cpu = rec.has_cpu && PlanCache::usable(rec.cpu_ms);
+      cr.entry.has_gpu = rec.has_gpu && PlanCache::usable(rec.gpu_ms);
       out.push_back(std::move(cr));
     }
     global_plan_cache().import_all(out);
@@ -328,13 +329,20 @@ class Runner {
     detail::set_shared_binary_cache_dir(dir);
   }
 
+  // Waits for the solve that runs on each device, which uses its programs under `exec_mu`.
   void clear_program_cache() {
-    std::lock_guard<std::mutex> lock(mu_);
-    for (auto& kv : runtimes_) {
-      kv.second->programs.clear();
-      kv.second->program_count = 0;
-      kv.second->failed_programs.clear();
-      kv.second->source_build_attempts = 0;
+    std::vector<detail::DeviceRuntime*> runtimes;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      for (auto& kv : runtimes_)
+        runtimes.push_back(kv.second.get());
+    }
+    for (detail::DeviceRuntime* runtime : runtimes) {
+      std::lock_guard<std::mutex> lock(runtime->exec_mu);
+      runtime->programs.clear();
+      runtime->program_count = 0;
+      runtime->failed_programs.clear();
+      runtime->source_build_attempts = 0;
     }
   }
 

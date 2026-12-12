@@ -80,14 +80,8 @@ classify_initial_groups <- function(init, ss, n) {
 
 # True when a solve should route through the portfolio planner (either vector
 # horizon or multi-state per-individual initial distribution that prunes states).
-should_use_portfolio_planner <- function(
-  model,
-  initial,
-  initial_duration,
-  horizon,
-  data,
-  probability
-) {
+# Only the pruning probe needs to force the caller's normalized inputs.
+should_use_portfolio_planner <- function(initial, horizon, probability, norm) {
   if (is_portfolio_horizon(horizon)) {
     if (is.function(probability)) {
       sm_abort(
@@ -110,14 +104,11 @@ should_use_portfolio_planner <- function(
   if (!per_ind_init) {
     return(FALSE)
   }
-  norm <- tryCatch(
-    portfolio_normalize_inputs(model, initial, initial_duration, data, horizon),
-    error = function(e) NULL
-  )
-  if (is.null(norm) || norm$n <= 1L) {
+  candidate <- tryCatch(norm, error = function(e) NULL)
+  if (is.null(candidate) || candidate$n <= 1L) {
     return(FALSE)
   }
-  cls <- classify_initial_groups(norm$init, norm$ss, norm$n)
+  cls <- classify_initial_groups(candidate$init, candidate$ss, candidate$n)
   isTRUE(cls$can_prune)
 }
 

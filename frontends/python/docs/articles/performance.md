@@ -64,8 +64,9 @@ def seconds(**options):
 
 ## Threads
 
-`threads=` sets the CPU threads. The default is all processors, or `OMP_NUM_THREADS` if it
-is set. People are split over the threads, so results do not depend on the number.
+`threads=` sets the CPU threads. The default, `smkov.available_threads()`, is all
+processors, or `OMP_NUM_THREADS` if it is set. People are split over the threads, so results
+do not depend on the number.
 
 ```python exec="on" source="above" result="text" session="performance"
 one = project(threads=1, device="cpu")
@@ -84,6 +85,45 @@ Each GPU reports whether it supports float64 and why it is unavailable when it d
 for device in smkov.devices():
     print(device.name, device.compute_units, device.supports_float64, device.float64_reason)
 ```
+
+## Prepare a repeated projection
+
+For repeated solves on the same model and grid, prepare the projection with
+representative inputs. Pass the current inputs to each solve. The values used
+for preparation can come from a small example with the same input schema and
+number of people as the later calls.
+
+```python exec="on" source="above" result="text" session="prepared-projection"
+import jact
+import numpy as np
+import smkov
+
+space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+model = space.build(
+    transitions={
+        ("alive", "dead"): lambda t, d, *, rate: rate[:, None],
+    }
+)
+prepared = smkov.prepare(
+    model,
+    "alive",
+    horizon=2,
+    steps_per_unit=12,
+    record_every=12,
+    device="cpu",
+    kernel="generic",
+    rate=np.array([0.02, 0.04]),
+)
+result = prepared.solve(rate=np.array([0.03, 0.06]))
+assert smkov.report(result).prepared_plan
+np.testing.assert_allclose(result.probability[-1, :, 0], np.exp(-2 * np.array([0.03, 0.06])))
+print(result.probability[-1, :, 0].round(6))
+```
+
+Prepare once when an application starts, then keep the handle for the life of
+the process. A package that owns a model can ship its declaration and run
+`prepare()` at startup. The projection handle lives in memory. Solver kernels
+are cached independently on disk using the rules below.
 
 ## A kernel compiled for the model
 
@@ -167,6 +207,18 @@ for limit in (10.0, 5.0, 2.0):
 Here recovery has faded after a few years, so short limits change little. Check the change on
 your own model before you rely on a limit; the results are those of JACT with the same
 limits.
+
+## How each function ran
+
+`smkov.report(result).functions` lists each intensity, payment and weight that is not a
+number: whether it ran as machine code, bytecode, a constant, a native XGBoost forest or a
+`smkov.Predictor`, and what its values vary over. A rate that varies over fewer axes is
+evaluated on fewer points.
+
+```python exec="on" source="above" result="text" session="performance"
+for function in smkov.report(project(device="cpu")).functions:
+    print(f"{function.name:24} {function.evaluation:13} {', '.join(function.axes)}")
+```
 
 ## Patterns that are fast
 

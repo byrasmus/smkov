@@ -56,6 +56,9 @@ view_table <- function(
 ) {
   raw_names <- names(as.list(sys.call())[-1L])
   columns <- list(...)
+  if (length(columns)) {
+    check_table_columns(columns)
+  }
   # Any of `from`, `to`, `id` passed as a formula is a table column, not a row filter.
   extra <- list()
   if (inherits(from, "formula")) {

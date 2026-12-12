@@ -48,7 +48,7 @@ ss_reachable_from(ss, state)
 \item \code{ss_absorbing()}, \code{ss_transient()}: states without / with exits.
 \item \code{ss_exits()}: transition strings leaving \code{state}, ordered by target.
 \item \code{ss_targets()}, \code{ss_sources()}: neighbouring states in state order.
-\item \code{ss_has_transition()}: logical.
+\item \code{ss_has_transition()}: logical. A state that the model does not have is an error.
 \item \code{ss_state_index()}: one-based position of \code{state}.
 \item \code{ss_reachable_from()}: \code{state} followed by every state reachable from
 it, in declared order.

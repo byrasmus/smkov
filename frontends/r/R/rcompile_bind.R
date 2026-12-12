@@ -397,6 +397,95 @@ r_bind <- function(rc, env, data, params, fields) {
   out
 }
 
+# Bind large user tables in the solve's parameter order. Scalar captures vary
+# between functions, so bind them alongside the data columns. Keep the ordinary
+# module for saved plans and for runs where the shared layout is unavailable.
+r_bound_module <- function(nat, mod, rc, params) {
+  nat <- cpp_loaded(nat, mod)
+  if (!isTRUE(mod$jit) || !length(nat$data) || !length(nat$params) || is.object(params)) {
+    return(nat)
+  }
+  user <- setdiff(nat$params, names(nat$values))
+  sizes <- lengths(params)
+  used <- sum(sizes[user])
+  # Avoid packing unrelated large tables for a function reading a small slice
+  # of the parameter list. Offsets in the backend bindings must fit in an int.
+  if (
+    !length(user) ||
+      is.na(used) ||
+      used < .shared_parameter_min ||
+      sum(sizes) > 4 * used ||
+      sum(sizes) + length(params) + 1 > .Machine$integer.max ||
+      anyDuplicated(names(params)) ||
+      any(startsWith(names(params), "ext:")) ||
+      any(grepl("[,|]", c(names(params), nat$data)))
+  ) {
+    return(nat)
+  }
+  r_shared_module(nat, rc, names(params))
+}
+
+# A staged row packs only the parameters it still reads after the cuts.
+r_shared_module <- function(nat, rc, parameters, staged = FALSE) {
+  captures <- nat$values
+  if (
+    length(captures) &&
+      !all(vapply(
+        captures,
+        function(v) {
+          is.numeric(v) && length(v) == 1L && is.finite(v)
+        },
+        logical(1)
+      ))
+  ) {
+    return(nat)
+  }
+  graph <- rc$ir_graph
+  columns <- nat$data
+  if (length(captures)) {
+    extra <- paste0(".smkov_capture_", seq_along(captures))
+    if (any(extra %in% c(columns, parameters))) {
+      return(nat)
+    }
+    ids <- .sm_ir_reachable(graph, rc$ir_out)
+    if (any(graph$op[ids] == "ext_table")) {
+      return(nat)
+    }
+    ext <- ids[graph$op[ids] == "ext"]
+    keys <- rc_const_map(rc)[names(captures)]
+    index <- match(sub("\\[1\\]$", "", graph$name[ext]), keys)
+    if (anyNA(index)) {
+      return(nat)
+    }
+    graph$op[ext] <- "leaf"
+    graph$name[ext] <- extra[index]
+    columns <- c(columns, extra)
+  }
+  # Let the native cache key include the rebound graph and its full input order.
+  inputs <- list(data = columns, params = parameters)
+  stage <- if (staged) {
+    ir_stage_config(inputs, nat$ir_cuts, nat$stage_duration)
+  }
+  shared <- ir_jit_module(
+    graph,
+    rc$ir_out,
+    inputs,
+    list(ir_key = paste0("shared:", .sm_ir_key_text(graph, rc$ir_out))),
+    stage = stage
+  )
+  if (isTRUE(shared$jit)) {
+    nat$shared_binding <- list(
+      ptr = shared$ptr,
+      points = shared$points,
+      module = TRUE,
+      params = parameters,
+      data = columns,
+      gpu_ir = list(graph = graph, out = as.integer(rc$ir_out))
+    )
+  }
+  nat
+}
+
 # Compare the compiled function and R before accepting it for the solve.
 # Probe the first, middle and last individual of every batch. Functions
 # independent of individual data have the same inputs in all batches.
@@ -410,7 +499,8 @@ r_check <- function(
   batch_size,
   parts = NULL,
   output = NULL,
-  outputs = NULL
+  outputs = NULL,
+  cache = NULL
 ) {
   horizon <- grid$N * grid$h
   pts <- c(0, 0.5 * grid$h, 0.5 * horizon, horizon)
@@ -429,6 +519,7 @@ r_check <- function(
       pts,
       rows,
       parts,
+      cache = cache,
       output = output,
       outputs = outputs
     )
@@ -450,7 +541,8 @@ r_check_batch <- function(
   rows,
   parts,
   output = NULL,
-  outputs = NULL
+  outputs = NULL,
+  cache = NULL
 ) {
   g <- expand.grid(
     k = seq_along(rows),
@@ -476,9 +568,11 @@ r_check_batch <- function(
       params,
       length(rows),
       "sm_r() function",
+      cache = cache,
       rows = data_origin_rows(data, rows)
     )
-    .sm_native_probe(nat$ptr, g$t, g$d, blk$x, length(nat$data), g$k - 1L, blk$par)
+    bound <- blk$binding %||% nat
+    .sm_native_probe(bound$ptr, g$t, g$d, blk$x, length(bound$data), g$k - 1L, blk$par)
   }
   compiled <- if (is.null(parts)) {
     probe(native)

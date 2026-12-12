@@ -141,6 +141,14 @@ glm_eval_prediction_columns <- function(
         if (!is.null(dim(v)) || is.list(v)) {
           sm_abort("Predictor '", name, "' must supply one value per row as a vector.")
         }
+        if (is.character(v) || is.factor(v)) {
+          sm_abort(
+            "Predictor '",
+            name,
+            "' was numeric in the fit but is text or a factor in `newdata`. ",
+            "Convert it with as.numeric(as.character(...))."
+          )
+        }
         if (!is.double(v)) {
           v <- as.numeric(v)
         }

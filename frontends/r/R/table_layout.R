@@ -243,7 +243,7 @@ table_resolve_offset <- function(meta, data, n_rows, label) {
 }
 
 # Build covariate matrix x and parameter buffer par for solve_model() batch.
-table_block <- function(nat, data, individuals, label) {
+table_block <- function(nat, data, individuals, label, cache = NULL, uid = NULL) {
   meta <- nat$table_meta
   cols <- list()
   if (meta$has_by) {
@@ -253,13 +253,24 @@ table_block <- function(nat, data, individuals, label) {
     cols[[length(cols) + 1L]] <- table_resolve_offset(meta, data, individuals, label)
   }
   nx <- length(cols)
+  # Only the group codes and time offsets vary across batches.
+  table <- nat$values[[".table"]]
+  share <- !is.null(cache) && !is.null(uid) && length(table) >= .shared_parameter_min
+  par <- NULL
+  if (share) {
+    key <- paste0("table_par:", uid)
+    par <- cache[[key]]
+  }
   packed <- .sm_native_pack_block(
     cols,
     as.integer(individuals),
     FALSE,
-    list(nat$values[[".table"]]),
+    if (is.null(par)) list(table) else list(),
     engine_const()$par_layout[["raw"]],
     NULL
   )
-  list(x = packed$x, par = packed$par, nx = nx)
+  if (share && is.null(par)) {
+    cache[[key]] <- packed$par
+  }
+  list(x = packed$x, par = par %||% packed$par, nx = nx)
 }

@@ -41,6 +41,9 @@ struct Transition {
   bool operator<(const Transition& other) const {
     return std::tie(from, to) < std::tie(other.from, other.to);
   }
+  bool operator==(const Transition& other) const {
+    return from == other.from && to == other.to;
+  }
 };
 
 // States and transitions between them: the transitions ordered by source
@@ -49,6 +52,10 @@ struct StateSpace {
   std::vector<std::string> states;
   std::vector<int> from;
   std::vector<int> to;
+
+  bool operator==(const StateSpace& other) const {
+    return states == other.states && from == other.from && to == other.to;
+  }
 };
 
 // The errors name the first offending state or transition.

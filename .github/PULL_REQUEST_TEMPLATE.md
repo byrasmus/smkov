@@ -13,6 +13,11 @@ changes include the baseline, numeric tolerance, and paired timings. -->
 - [ ] Tests justify their existence and pass (`testthat`, `ctest`, and numerical parity checks).
 - [ ] User-facing docs, roxygen (`frontends/r/man/`, `frontends/r/NAMESPACE`), and the NEWS of each affected frontend (`frontends/r/NEWS.md`, `frontends/python/NEWS.md`) are updated where relevant.
 
+<!-- For a large change, attach the evidence described in docs/large-changes.md.
+Record the base and candidate SHAs, the contracts and affected paths, the
+independent reference and parity result, and any missing matrix entries. For
+hot paths, link the raw timings and the runs that measured baseline noise. -->
+
 ## Release pull requests
 
 <!-- Record the release version, reviewed commit SHA, independent agent

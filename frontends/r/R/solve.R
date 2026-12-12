@@ -271,18 +271,20 @@ solve_model <- function(
   device <- check_device(device)
   fused_outline_option() # validated before anything can fall back
   threads <- resolve_threads(threads)
-  if (should_use_portfolio_planner(model, initial, initial_duration, horizon, data, probability)) {
+  delayedAssign(
+    "portfolio_inputs",
+    portfolio_normalize_inputs(model, initial, initial_duration, data, horizon)
+  )
+  if (should_use_portfolio_planner(initial, horizon, probability, portfolio_inputs)) {
     if (!isTRUE(getOption("smkov.kernel_counters", FALSE))) {
       device_prepare(device)
     }
     return(solve_portfolio(
       model = model,
-      initial = initial,
+      norm = portfolio_inputs,
       horizon = horizon,
       steps_per_unit = steps_per_unit,
-      data = data,
       params = params,
-      initial_duration = initial_duration,
       probability = probability,
       cashflows = cashflows,
       views = views,

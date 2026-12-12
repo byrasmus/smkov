@@ -391,8 +391,12 @@ ir_axis_eval <- function(leaf, ctx, ev, need, ready = ir_axis_ready(leaf, ev)) {
         .sm_ir_table(plan$code, plan$literals, args, size, reference, count)
       }
     },
-    error = function(e) FALSE
+    error = identity
   )
+  if (inherits(val, "error")) {
+    detail <- paste("the table could not be computed:", conditionMessage(val))
+    return(list(reason = report_trace_mismatch(detail, expr = body(fn))))
+  }
   if (isFALSE(val)) {
     return(list(reason = report_trace_mismatch(expr = body(fn))))
   }

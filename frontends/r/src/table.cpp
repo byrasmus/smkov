@@ -4,6 +4,7 @@
 
 #include <Rcpp.h>
 #include <smkov/table/table.h>
+#include <smkov/table/validation.h>
 
 #include <cstddef>
 #include <string>
@@ -15,6 +16,17 @@
 
 using namespace Rcpp;
 namespace tbl = smkov::interp_table;
+
+// [[Rcpp::export(.sm_table_compare, rng = false)]]
+List sm_table_compare(NumericVector actual, NumericVector reference) {
+  if (actual.size() != reference.size())
+    stop("Table and model predictions must have the same size.");
+  smkov::table::Comparison out;
+  SM_R_ERRORS(out = smkov::table::compare(actual.begin(), reference.begin(), actual.size());)
+  return List::create(_["n"] = actual.size(), _["row"] = out.worst + 1,
+                      _["max_abs_err"] = out.max_abs, _["max_rel_err"] = out.max_rel,
+                      _["max_combined_err"] = out.max_combined, _["rmse"] = out.rmse);
+}
 
 // Validate, sort, and pack grouped rows directly from raw columns without
 // per-group R loops or intermediate group lists.

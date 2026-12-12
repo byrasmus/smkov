@@ -30,6 +30,20 @@ print("absorbing:", space.absorbing)
 print("exits of disabled:", space.exits("disabled"))
 ```
 
+Use the state-space JSON format to exchange the state names and allowed moves.
+It carries the topology. Add the transition intensities after loading it.
+
+```python exec="on" source="above" result="text" session="start"
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+with TemporaryDirectory() as temporary:
+    file = Path(temporary) / "topology.json"
+    space.to_json(str(file))
+    space = smkov.read_state_space(file)
+print(space.states)
+```
+
 ## 2. Intensities
 
 An intensity is a JAX function `f(t, d, **inputs)`:

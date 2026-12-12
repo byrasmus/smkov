@@ -376,22 +376,6 @@
       }
     trace_masks[["%*%"]](t.sm_sym(sym(sym_ids(x), dx)), sym(sym_ids(y), dy))
   },
-  tcrossprod = function(x, y = NULL) {
-    if (!is_sym(x) && (is.null(y) || !is_sym(y))) {
-      return(base::tcrossprod(x, y))
-    }
-    if (is.null(y)) {
-      y <- x
-    }
-    dx <- sym_dim(x) %||% c(1L, length(sym_ids(x)))
-    dy <- sym_dim(y) %||%
-      if (dx[2L] == length(sym_ids(y))) {
-        c(1L, length(sym_ids(y)))
-      } else {
-        c(length(sym_ids(y)), 1L)
-      }
-    trace_masks[["%*%"]](sym(sym_ids(x), dx), t.sm_sym(sym(sym_ids(y), dy)))
-  },
   array = function(data = NA, dim = length(data), dimnames = NULL) {
     if (!is_sym(data)) {
       return(base::array(data = data, dim = dim, dimnames = dimnames))

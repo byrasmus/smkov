@@ -1,7 +1,7 @@
 # Returns a function that replaces the sm_r() leaves of a spec with compiled
 # functions bound to this solve's data and parameters. Each distinct function
 # (one uid) is compiled and checked once per solve.
-r_compiler <- function(data, params, fields, grid, n, batch_size) {
+r_compiler <- function(data, params, fields, grid, n, batch_size, cache = NULL) {
   done <- new.env(parent = emptyenv())
   shared_tables <- NULL
   compiler_frame <- environment()
@@ -120,7 +120,8 @@ r_compiler <- function(data, params, fields, grid, n, batch_size) {
         n,
         batch_size,
         separate = separate,
-        shared_tables = shared_tables
+        shared_tables = shared_tables,
+        cache = cache
       )
       assign(key, hit, envir = done)
     }

@@ -184,3 +184,28 @@ test_that("aggregate preserves signed zeros in covariates read by payment functi
     expect_equal(unname(result$outputs$total), 4)
   }
 })
+
+test_that("aggregate = TRUE keeps people with different starting durations apart", {
+  withr::local_options(smkov.kernel = "generic")
+  ss <- state_space(c("ill", "dead"), "ill -> dead")
+  model <- build_model(ss, list("ill -> dead" = function(d, age) 0.01 * age * exp(-d)))
+  people <- data.frame(age = c(50, 50, 50, 50, 70))
+  duration <- c(0, 0.5, 0, 2, 0)
+  weights <- c(1, 2, 3, 4, 5)
+  result <- solve_model(
+    model,
+    initial_per_individual(rep("ill", 5), duration = duration),
+    horizon = 2,
+    steps_per_unit = 200,
+    data = people,
+    probability = prob_state(),
+    aggregate = TRUE,
+    weights = weights,
+    threads = 1
+  )
+  expect_equal(attr(result, "aggregated")$groups, 4L)
+  # The exact survival, whose hazard integrates to 0.01 * age * (exp(-d0) - exp(-d0 - 2)).
+  alive <- exp(-0.01 * people$age * (exp(-duration) - exp(-duration - 2)))
+  occupancy <- summary(result)$occupancy
+  expect_equal(occupancy[[nrow(occupancy), "ill"]], sum(weights * alive), tolerance = 1e-4)
+})

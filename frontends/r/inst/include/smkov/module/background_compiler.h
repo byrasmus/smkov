@@ -169,7 +169,8 @@ inline std::vector<wchar_t> make_win_env_block(const std::string& path_prefix) {
         (entry[3] == L'H' || entry[3] == L'h') && entry[4] == L'=') {
       found_path = true;
       std::wstring val = entry.substr(5);
-      if (val.find(prefix_w) == std::wstring::npos) {
+      // Compare whole entries: the prefix may be part of another directory's path.
+      if ((L";" + val + L";").find(L";" + prefix_w + L";") == std::wstring::npos) {
         entry = entry.substr(0, 5) + prefix_w + L";" + val;
       }
     }
@@ -241,9 +242,14 @@ inline CompileInvocationResult run_compiler_process(const std::string& bin,
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
   bool timed_out = false;
   char buf[4096];
+  const auto expired = [&] {
+    return stop_flag.load(std::memory_order_relaxed) ||
+           std::chrono::steady_clock::now() >= deadline;
+  };
   while (true) {
     DWORD avail = 0;
-    if (PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+    // A compiler that keeps writing must not outlive the deadline.
+    if (!expired() && PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
       DWORD got = 0;
       if (ReadFile(h_read, buf, sizeof(buf), &got, nullptr) && got > 0) {
         if (captured.size() < 262144u) {
@@ -266,7 +272,7 @@ inline CompileInvocationResult run_compiler_process(const std::string& bin,
       }
       break;
     }
-    if (stop_flag.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= deadline) {
+    if (expired()) {
       timed_out = true;
       TerminateProcess(pi.hProcess, 1);
       WaitForSingleObject(pi.hProcess, 2000);
@@ -352,9 +358,14 @@ inline CompileInvocationResult run_compiler_process(const std::string& bin,
   bool finished = false;
   bool timed_out = false;
   char buf[4096];
+  const auto expired = [&] {
+    return stop_flag.load(std::memory_order_relaxed) ||
+           std::chrono::steady_clock::now() >= deadline;
+  };
   while (true) {
     ssize_t n = 0;
-    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+    // A compiler that keeps writing must not outlive the deadline.
+    while (!expired() && (n = read(pipefd[0], buf, sizeof(buf))) > 0) {
       if (captured.size() < 262144u) {
         captured.append(buf, static_cast<std::size_t>(n));
       }
@@ -369,7 +380,7 @@ inline CompileInvocationResult run_compiler_process(const std::string& bin,
       }
       break;
     }
-    if (stop_flag.load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= deadline) {
+    if (expired()) {
       timed_out = true;
       kill(pid, SIGKILL);
       waitpid(pid, &status, 0);
@@ -406,6 +417,13 @@ class BackgroundKernelCompiler {
     {
       std::lock_guard<std::mutex> lock(mu_);
       stop_.store(true, std::memory_order_relaxed);
+      // Nothing compiles the queued jobs any more, so nobody should wait for them.
+      for (const auto& job : queue_) {
+        auto& result = results_[job.key];
+        result.state = BgCompileState::kFailed;
+        result.status = ModuleStatus::kCompileError;
+        result.log = {"The background compiler was stopped."};
+      }
       queue_.clear();
       cv_.notify_all();
     }

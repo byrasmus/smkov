@@ -2,6 +2,7 @@
 #include <smkov/model/prob_frame.h>
 #include <smkov/model/view_frame.h>
 #include <smkov/solve/solve.h>
+#include <smkov/solve/split_check.h>
 
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,17 @@ namespace model = smkov::model;
 SM_POINT_FUNCTION(cpp_inseparable_hazard, 1, 1) {
   SM_USING_MATH;
   return in.par<0>() * exp(0.05 * (in.x<0>() + t - 40.0) - 0.25 * d / (1.0 + 0.01 * in.x<0>()));
+}
+
+// The same hazard as a product of a part of age and t and a part of age and d.
+SM_POINT_FUNCTION(cpp_hazard_of_time, 1, 1) {
+  SM_USING_MATH;
+  return in.par<0>() * exp(0.05 * (in.x<0>() + t - 40.0));
+}
+
+SM_POINT_FUNCTION(cpp_hazard_of_duration, 1, 0) {
+  SM_USING_MATH;
+  return exp(-0.25 * d / (1.0 + 0.01 * in.x<0>()));
 }
 
 void check(bool ok, const char* message) {
@@ -293,6 +305,59 @@ void check_view_frame_selection() {
   check(bad_bounds, "reversed interval bounds rejected");
 }
 
+// One person and many steps in a model with a cycle are split over time, where the
+// blocks are joined as matrix products. Compare with one thread, which steps through
+// time, and with the closed form for constant intensities.
+void check_cycle_split_over_time() {
+  const model::Transition onset{"well", "ill"};
+  const model::Transition recovery{"ill", "well"};
+  for (const bool varying : {false, true}) {
+    const auto rate = [varying](double level) {
+      return varying ? model::Function(
+                           [level](double t, double, int) { return level * (1.0 + 0.5 * t); },
+                           model::Function::time)
+                     : model::Function(level);
+    };
+    const model::Model cycle({"well", "ill"}, {onset, recovery},
+                             {{onset, rate(0.3)}, {recovery, rate(0.8)}});
+    model::SolveRequest request;
+    request.individuals = 1;
+    request.grid.steps_per_unit = std::max(512, smkov::threading::kMinStepsPerWorker);
+    request.grid.record_every = request.grid.steps_per_unit;
+    request.horizons = {4.0};
+    request.initial = {{"well", {1.0}, {0.0}}};
+    request.outputs = {model::ProbabilityOutput{"p", smkov::plan::OUTPUT_STATE},
+                       model::CashflowOutput{"paid", model::VIEW_TOTAL, {}, false}};
+    model::CashflowPayment payment;
+    payment.where = std::string("ill");
+    payment.amount = 10.0;
+    const model::Cashflows cashflows{{{"benefit", model::STATE_RATE, {payment}}}, {}};
+    const auto stepped = model::solve(cycle, request, cashflows, model::Execution(1));
+    bool split = false;
+    model::Execution execution(4);
+    execution.device = [&](auto& solver, const auto&, const auto& cpu) {
+      split = smkov::time_scan::markov_eligible(solver, 4, false);
+      cpu(4);
+    };
+    const auto joined = model::solve(cycle, request, cashflows, execution);
+    check(split, "a cycle with one person and many steps is split over time");
+    for (std::size_t o = 0; o < stepped.outputs.size(); ++o) {
+      const auto& want = stepped.outputs[o].arrays.at(0).values;
+      const auto& got = joined.outputs[o].arrays.at(0).values;
+      check(want.size() == got.size(), "split over time returns the same shape");
+      for (std::size_t i = 0; i < want.size(); ++i)
+        check(std::fabs(got[i] - want[i]) <= 1e-11 * std::fmax(1.0, std::fabs(want[i])),
+              "split over time gives the same values as one thread");
+    }
+    const auto& occupancy = joined.outputs[0].arrays.at(0).values;
+    for (int year = 0; year <= 4 && !varying; ++year) {
+      const double ill = 0.3 / 1.1 * (1.0 - std::exp(-1.1 * year));
+      check(std::fabs(occupancy[static_cast<std::size_t>(5 + year)] - ill) < 1e-5,
+            "split over time matches the closed form");
+    }
+  }
+}
+
 int main() {
   const model::Transition death{"alive", "dead"};
   const model::Model survival({"alive", "dead"}, {death}, {{death, 0.1}});
@@ -424,6 +489,7 @@ int main() {
   check_probability_frame();
   check_weighted_portfolio();
   check_view_frame_selection();
+  check_cycle_split_over_time();
 
   // Verify IR (JIT + axis splitting, bytecode + inseparable native) and
   // compile-time specialized SM_POINT_FUNCTION agree with scalar callbacks to 1e-12.
@@ -517,6 +583,86 @@ int main() {
     check_close_res(ir_bc, "IR bytecode matches scalar reference");
     check_close_res(cpp_point, "SM_POINT_FUNCTION matches scalar reference");
 
+    // A sum of products reads each part on the grid of its own axes and gives the numbers of
+    // the function as written; split_mismatch() compares the two at a few points.
+    {
+      const auto whole = F::from_point<cpp_inseparable_hazard>(
+          ages.data(), ages.size(), par_guarded.data(), par_guarded.size(), F::all);
+      const auto of_time =
+          F::from_point<cpp_hazard_of_time>(ages.data(), ages.size(), par_guarded.data(),
+                                            par_guarded.size(), F::time | F::individual);
+      const auto of_duration =
+          F::from_point<cpp_hazard_of_duration>(ages.data(), ages.size(), par_guarded.data(),
+                                                par_guarded.size(), F::duration | F::individual);
+      const auto split = F::sum_of_products({{of_time, of_duration}, {F(0.0)}});
+      check(split.axes == F::all && !split.is_constant(), "sum of products reads every axis");
+      const auto onset =
+          F::from_ir(g_onset, o_out, {"age"}, {ages.data()}, n_ind, {}, {}, true, true);
+      check_close_res(run_with(onset, split), "sum of products matches scalar reference");
+      check(model::split_mismatch(whole, split, n_ind, 8.0, 1.0 / 6).empty(),
+            "split parts agree with the whole");
+      const auto wrong = F::sum_of_products({{of_time, of_duration}, {F(1e-6)}});
+      check(model::split_mismatch(whole, wrong, n_ind, 8.0, 1.0 / 6).find("individual 1") !=
+                std::string::npos,
+            "a split that differs is found");
+      const double inf = std::numeric_limits<double>::infinity();
+      const F up(inf);
+      check(
+          model::split_mismatch(up, F::sum_of_products({{F(inf)}}), n_ind, 8.0, 1.0 / 6).empty() &&
+              !model::split_mismatch(up, F::sum_of_products({{F(-inf)}}), n_ind, 8.0, 1.0 / 6)
+                   .empty(),
+          "a split with the opposite infinity is found");
+      bool refused = false;
+      try {
+        F::sum_of_products({{of_time, F([](double, double, int) { return 1.0; })}});
+      } catch (const smkov::error&) {
+        refused = true;
+      }
+      check(refused, "a callback cannot be part of a sum of products");
+    }
+
+    // A block callback gets the points of a whole table in few calls and gives the same
+    // numbers as the scalar callback, which evaluates one point per call.
+    {
+      int calls = 0;
+      std::size_t points = 0;
+      const auto block = F::from_block([&](const double* t, const double* d, const int* individual,
+                                           std::size_t count, double* out) {
+        ++calls;
+        points += count;
+        for (std::size_t j = 0; j < count; ++j) {
+          const double age_j = ages[static_cast<std::size_t>(individual[j])];
+          out[j] = scale[0] *
+                   std::exp(0.05 * (age_j + t[j] - 40.0) - 0.25 * d[j] / (1.0 + 0.01 * age_j));
+        }
+      });
+      const auto blocked = run_with(
+          F::from_ir(g_onset, o_out, {"age"}, {ages.data()}, n_ind, {}, {}, true, true), block);
+      check_close_res(blocked, "block callback matches scalar reference");
+      check(calls > 0 && static_cast<std::size_t>(calls) * 4 <= points,
+            "block callback evaluates many points per call");
+      check(!block.is_constant() && block.is_callback(), "block callback is a callback");
+
+      // A callback is asked only for durations that mass can have: at most the time elapsed,
+      // plus one step of 1/6. Outside them both kinds may be undefined.
+      const auto hazard = [&](double t, double d, int individual) {
+        if (d > t + 1.0 / 6.0 + 1e-12)
+          return std::numeric_limits<double>::quiet_NaN();
+        const double age_j = ages[static_cast<std::size_t>(individual)];
+        return scale[0] * std::exp(0.05 * (age_j + t - 40.0) - 0.25 * d / (1.0 + 0.01 * age_j));
+      };
+      const auto onset_fn =
+          F::from_ir(g_onset, o_out, {"age"}, {ages.data()}, n_ind, {}, {}, true, true);
+      check_close_res(run_with(onset_fn, F(hazard)), "per-point callback skips empty cells");
+      const auto partial =
+          F::from_block([&](const double* t, const double* d, const int* individual,
+                            std::size_t count, double* out) {
+            for (std::size_t j = 0; j < count; ++j)
+              out[j] = hazard(t[j], d[j], individual[j]);
+          });
+      check_close_res(run_with(onset_fn, partial), "block callback skips empty cells");
+    }
+
     // The message names the individual of the request, also when the people who start in
     // different states are solved apart. log(age - 40) is not finite for age 38 at index 2.
     {
@@ -541,6 +687,54 @@ int main() {
         message = error.what();
       }
       check(message.find("individual 2 ") != std::string::npos, "non-finite value names the row");
+
+      // A block callback of people solved apart sees their indices in the request, and a
+      // non-finite value names that individual too.
+      std::vector<int> seen;
+      const auto block = F::from_block(
+          [&](const double*, const double*, const int* individual, std::size_t count, double* out) {
+            for (std::size_t j = 0; j < count; ++j) {
+              seen.push_back(individual[j]);
+              out[j] = individual[j] == 2 ? std::nan("") : 0.1;
+            }
+          });
+      const model::Model split({"healthy", "ill", "dead"}, {onset, death},
+                               {{onset, 0.1}, {death, block}});
+      message.clear();
+      try {
+        (void)model::solve(split, request, {}, model::Execution(1));
+      } catch (const smkov::error& error) {
+        message = error.what();
+      }
+      check(message.find("individual 2 ") != std::string::npos,
+            "non-finite block value names the row");
+      check(std::all_of(seen.begin(), seen.end(), [](int i) { return i >= 0 && i < 4; }),
+            "block callback sees request indices");
+    }
+
+    // People share a batch only while a callback's table over their steps and duration cells
+    // stays within the memory limit.
+    {
+      const auto block =
+          F::from_block([](const double*, const double*, const int*, std::size_t count,
+                           double* out) { std::fill(out, out + count, 0.01); });
+      const model::Transition die{"alive", "dead"};
+      const model::Model with_block({"alive", "dead"}, {die}, {{die, block}});
+      const model::Model with_number({"alive", "dead"}, {die}, {{die, 0.01}});
+      smkov::plan::GridInput grid;
+      grid.horizon = 100;
+      grid.steps_per_unit = 12;
+      const int limited = model::detail::callback_batch_size(with_block, {}, grid, 2000);
+      const double per_person = 8.0 * 1200.0 * 1200.0;
+      check(limited >= 1 && limited < 2000 &&
+                limited * per_person <= model::detail::kCallbackTableBytes,
+            "callback tables limit the batch");
+      check(model::detail::callback_batch_size(with_number, {}, grid, 2000) == 2000,
+            "batches without callbacks keep their size");
+      const F point([](double, double, int) { return 0.01; });
+      const model::Model with_point({"alive", "dead"}, {die}, {{die, point}});
+      check(model::detail::callback_batch_size(with_point, {}, grid, 2000) == 2000,
+            "per-point callbacks keep their batch size");
     }
 
     // Non-finite covariate rejected at boundary.
@@ -645,6 +839,18 @@ int main() {
     parity_req.individuals = 16;
     const auto r_def = model::solve(typed, parity_req, {}, def_exec);
     const auto r_one = model::solve(typed, parity_req, {}, model::Execution(1));
+    const auto plan = model::prepare_projection(typed, parity_req);
+    const model::Model changed_rate({"a -> b", "c"}, {named}, {{named, 0.2}});
+    const auto prepared = model::solve_prepared(plan, changed_rate, parity_req, {}, def_exec);
+    const auto fresh = model::solve(changed_rate, parity_req, {}, def_exec);
+    check(prepared.report.prepared_plan && !fresh.report.prepared_plan, "prepared solve used plan");
+    check(prepared.outputs.at(0).arrays.at(0).values == fresh.outputs.at(0).arrays.at(0).values,
+          "prepared solve binds a new rate with bit-identical results");
+    auto other_start = parity_req;
+    other_start.initial = {{"c"}};
+    const auto other = model::solve_prepared(plan, changed_rate, other_start, {}, def_exec);
+    check(!other.report.prepared_plan && other.states == std::vector<std::string>{"c"},
+          "prepared solve replans when starting states change");
     const auto& v_def = r_def.outputs.at(0).arrays.at(0).values;
     const auto& v_one = r_one.outputs.at(0).arrays.at(0).values;
     check(v_def.size() == v_one.size(), "default and 1-thread results have same size");

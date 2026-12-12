@@ -1,3 +1,72 @@
+# The operations a counted solve (options(smkov.kernel_counters = TRUE))
+# evaluated more often than planned: a data frame with the leaf, scope
+# ("table" or "row"), operation, required (its projection) and logical
+# evaluations. An interpreted table computes each operation on its own axes.
+# A compiled row or table computes each operation at most at each of its
+# points, and above the projection only where its unit carries a reason
+# (smkov::ir::Recompute), which the report shows (sm_report()$table$recomputed).
+ir_work_unexplained <- function(result) {
+  counts <- attr(result, "ir_counts")
+  explained <- function(bits) {
+    !is.null(bits) &&
+      bits > 0L &&
+      !bitwAnd(as.integer(bits), smkov:::engine_const("recompute_unexplained"))
+  }
+  check <- function(nodes, scope, label, compiled, bits) {
+    if (!nrow(nodes) || anyNA(nodes$required)) {
+      return(NULL)
+    }
+    logical <- nodes$visits - nodes$padding
+    # a compiled unit's points; its code computes a value that is the same
+    # along a row once per row
+    points <- if (compiled) {
+      max(nodes$required)
+    } else {
+      nodes$required
+    }
+    bad <- logical > points |
+      logical < nodes$required |
+      (logical > nodes$required & !explained(bits))
+    if (!any(bad)) {
+      return(NULL)
+    }
+    data.frame(
+      leaf = label,
+      scope = scope,
+      op = nodes$op[bad],
+      required = nodes$required[bad],
+      logical = logical[bad],
+      stringsAsFactors = FALSE
+    )
+  }
+  rows <- list()
+  for (batch in counts) {
+    for (t in batch$tables) {
+      rows[[length(rows) + 1L]] <- check(t$nodes, "table", t$label, isTRUE(t$compiled), t$recompute)
+    }
+    for (k in batch$kernel) {
+      if (!is.null(k)) {
+        rows[[length(rows) + 1L]] <- check(k, "row", k$leaves[1L] %||% "", TRUE, k$recompute[1L])
+      }
+    }
+  }
+  out <- do.call(
+    rbind,
+    c(
+      rows,
+      list(data.frame(
+        leaf = character(),
+        scope = character(),
+        op = character(),
+        required = numeric(),
+        logical = numeric()
+      ))
+    )
+  )
+  rownames(out) <- NULL
+  out
+}
+
 test_that("counted syntax translation preserves a lazy parameter branch", {
   skip_on_cran()
   skip_if_not(has_compiler(), "no toolchain")
@@ -399,7 +468,7 @@ test_that("two-axis tables compute each operation on its own axes", {
   # the sex term once per individual, the rest at each of 3 x 60 points
   expect_setequal(nodes$required, c(3, 180))
   expect_equal(nodes$visits - nodes$padding, nodes$required)
-  expect_identical(nrow(smkov:::ir_work_unexplained(result)), 0L)
+  expect_identical(nrow(ir_work_unexplained(result)), 0L)
   # small blocks probe each group of rows and give the same numbers
   blocks <- withr::with_options(list(smkov.eval_block = 7L), run())
   expect_identical(blocks$probability, result$probability)
@@ -418,7 +487,7 @@ test_that("a compiled row states why it computes parts on fewer axes at each poi
   result <- solve_model(model, "a", 2, 12, data = data.frame(x = c(0, 0.5, 1)), record_interval = 2)
   tab <- sm_report(result)$table
   expect_match(tab$recomputed[tab$axes == "b,n,k"], "cheap")
-  expect_identical(nrow(smkov:::ir_work_unexplained(result)), 0L)
+  expect_identical(nrow(ir_work_unexplained(result)), 0L)
   # Two costly duration operations are worth a table. A row of 8 duration
   # cells is too short to read one, and the report says so; a row of 24
   # stages them. Without the reason the work above the projection is
@@ -431,16 +500,16 @@ test_that("a compiled row states why it computes parts on fewer axes at each poi
   short <- run(8)
   tab <- sm_report(short)$table
   expect_match(tab$recomputed[tab$axes == "b,n,k"], "row too small")
-  expect_identical(nrow(smkov:::ir_work_unexplained(short)), 0L)
+  expect_identical(nrow(ir_work_unexplained(short)), 0L)
   long <- run(24)
   tab <- sm_report(long)$table
   expect_true("b,k" %in% tab$axes)
   expect_false(grepl("one costly", tab$recomputed[tab$axes == "b,n,k"]))
-  expect_identical(nrow(smkov:::ir_work_unexplained(long)), 0L)
+  expect_identical(nrow(ir_work_unexplained(long)), 0L)
   expected <- withr::with_options(list(smkov.auto_r = FALSE), run(24))
   expect_equal(long$probability, expected$probability, tolerance = 1e-12)
   local_mocked_bindings(recompute_by_caller = function(bits) bits, .package = "smkov")
-  expect_gt(nrow(smkov:::ir_work_unexplained(run(8))), 0L)
+  expect_gt(nrow(ir_work_unexplained(run(8))), 0L)
 })
 
 test_that("the same code over another helper gets its own stage and reasons", {

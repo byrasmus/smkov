@@ -77,6 +77,30 @@ def test_a_step_table_keeps_the_value_of_the_knot_at_or_below():
     np.testing.assert_array_equal(got, [[1.0, 1.0, 3.0, 3.0, 4.0]])
 
 
+def test_interpolation_options_can_differ_by_axis_and_run_in_native_projections():
+    table = smkov.RateTable(
+        {"time": [0.0, 1.0, 2.0], "duration": [0.0, 2.0]},
+        np.array([[1.0, 3.0], [4.0, 6.0], [7.0, 9.0]]) / 100,
+        method={"time": "step"},
+        continuity={"time": "left"},
+        extrapolate={"time": "zero", "duration": "clamp"},
+    )
+    points = pl.DataFrame(
+        {"time": [-1.0, 0.0, 0.5, 1.0, 1.25, 2.0, 2.5], "duration": [0, 0, 1, 2, 4, 0, 0]}
+    )
+    np.testing.assert_allclose(table.predict(points), [0, 0.01, 0.05, 0.06, 0.09, 0.07, 0])
+
+    rate = table.intensity(lambda t, d: {"time": t, "duration": d})
+    model = SPACE.build(transitions={("alive", "dead"): rate})
+    result = smkov.solve(model, "alive", 3, 2, device="cpu", kernel="generic", threads=1)
+    assert smkov.report(result).device == "cpu"
+    # Each step uses the hazard at its midpoint, with elapsed time equal to duration.
+    rates = np.array([0.0425, 0.0475, 0.0825, 0.0875, 0, 0])
+    np.testing.assert_allclose(
+        result.probability[1:, 0, 0], np.exp(-np.cumsum(rates) * 0.5), rtol=1e-14
+    )
+
+
 def test_a_code_that_is_no_level_gives_nan(table):
     rate = table.intensity(columns)
     got = rate(0.0, np.zeros((1, 1)), age=np.full(3, 40.0), sex=np.array([0.0, 2.0, 0.5]))
@@ -141,6 +165,61 @@ def test_model_objects_constants_and_column_order():
     assert seen[0] == ["exposure", "age"]
 
 
+def test_compare_checks_held_out_points_and_inherits_tabulation_settings():
+    def fitted(frame):
+        factor = np.where(frame["sex"] == "male", 2.0, 1.0)
+        return factor * (frame["age"].to_numpy() ** 2 - frame["offset"].to_numpy())
+
+    grid = {"age": [0.0, 2.0, 4.0], "sex": ["female", "male"]}
+    table = smkov.tabulate(fitted, grid, constants={"offset": 4.0}, nonnegative=True, check=False)
+    points = pl.DataFrame({"age": [1.0, 3.5], "sex": ["female", "male"]})
+    with jax.enable_x64(False):
+        predictions = table.predict(points)
+    assert predictions.dtype == np.float64
+    np.testing.assert_array_equal(predictions, [0.0, 18.0])
+    check = table.compare(fitted, points=points)
+    assert check.points == 2
+    assert check.max_abs_error == 1.5
+    assert check.max_rel_error == pytest.approx(1.5 / 16.5)
+    assert check.max_combined_error == check.max_rel_error
+    assert check.rmse == pytest.approx(1.5 / np.sqrt(2))
+    assert check.worst == {"age": 3.5, "sex": "male", "model": 16.5, "table": 18.0}
+    assert table.compare(fitted, max_points=3).points == 3
+    with pytest.raises(ValueError, match="at 1 of 2 test points"):
+        table.compare(fitted, points=points, tolerance=0.08)
+
+
+def test_compare_can_check_a_value_table_against_a_model_with_extra_columns():
+    points = pl.DataFrame({"x": [0.25, 0.75], "exposure": [1.0, 3.0]})
+    table = smkov.RateTable({"x": [0.0, 1.0]}, np.array([4.0, 6.0]))
+    check = table.compare(lambda frame: 4 + 2 * frame["x"] * frame["exposure"], points=points)
+    assert check.worst == {"x": 0.75, "exposure": 3.0, "model": 8.5, "table": 5.5}
+
+
+def test_comparison_root_mean_square_does_not_overflow_before_the_square_root():
+    table = smkov.RateTable({"x": [0.0, 1.0]}, np.array([1e200, 1e200]))
+    check = table.compare(lambda frame: np.zeros(len(frame)))
+    assert check.rmse == 1e200
+
+
+@pytest.mark.parametrize(
+    ("points", "message"),
+    [
+        (pl.DataFrame({"x": []}), "non-empty Polars DataFrame"),
+        (pl.DataFrame({"a": [0.5]}), "missing grid columns"),
+        (pl.DataFrame({"x": [None]}), "'x' must contain finite numbers"),
+        (pl.DataFrame({"x": [np.nan]}), "'x' must contain finite numbers"),
+        (pl.DataFrame({"x": [np.inf]}), "'x' must contain finite numbers"),
+        (pl.DataFrame({"x": ["0.5"]}), "'x' must contain finite numbers"),
+        (pl.DataFrame({"x": [1.5]}), "non-finite prediction at row 0"),
+    ],
+)
+def test_table_predict_checks_held_out_data(points, message):
+    table = smkov.RateTable({"x": [0.0, 1.0]}, np.array([4.0, 6.0]))
+    with pytest.raises(ValueError, match=message):
+        table.predict(points)
+
+
 def test_tabulation_preserves_declared_polars_enum_levels():
     levels = pl.Enum(["male", "female"])
 
@@ -161,6 +240,8 @@ def test_tabulation_preserves_declared_polars_enum_levels():
         (lambda f: np.random.default_rng().uniform(size=len(f)), {}, "deterministic model"),
         (lambda f: f["x"], {"check": False, "tolerance": 1.0}, "tolerance needs check=True"),
         (lambda f: f["x"], {"method": "cubic"}, "method must be 'linear' or 'step'"),
+        (lambda f: f["x"], {"method": {"y": "step"}}, "unknown numeric axis 'y'"),
+        (lambda f: f["x"], {"continuity": {"x": "both"}}, "continuity for 'x' must be"),
         (lambda f: f["x"], {"constants": {"x": 1}}, "both grid columns and constants"),
         (lambda f: f["x"], {"check": 0}, "check must be True, False or a positive number"),
         (42, {}, "must have predict"),

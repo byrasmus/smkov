@@ -83,6 +83,7 @@ struct FactorSpec {
   int slot = -1;
   int group = -1;
   int output = 0;
+  int duration_prefix = 0;  // Positive when IR proves a constant suffix.
 };
 
 // Rows that one compiled module evaluates together, with the time and duration
@@ -98,6 +99,7 @@ struct RowGroupSpec {
   const double* par = nullptr;
   std::size_t par_len = 0;
   int outputs = 0;
+  int duration_prefix = 0;
 };
 
 // A sum of products of factors; no terms means "absent".
@@ -407,6 +409,8 @@ inline sm_kernel_group make_group(const RowGroupSpec& f, const Bounds& g) {
   out.par = f.par;
   out.outputs = f.outputs;
   out.d_distinct = distinct_durations(t, d, g);
+  if (f.duration_prefix > 0)
+    out.d_distinct = std::min(out.d_distinct, f.duration_prefix);
   return out;
 }
 
@@ -442,6 +446,8 @@ inline Factor make_factor(const FactorSpec& f, const Bounds& g) {
         (out.group >= 0 && (out.output < 0 || out.output >= g.group_outputs[out.group])))
       fail("internal: row group out of range");
     out.d_distinct = distinct_durations(out.t, out.d, g);
+    if (f.duration_prefix > 0)
+      out.d_distinct = std::min(out.d_distinct, f.duration_prefix);
     return out;
   }
   if (out.dyn < 0) {

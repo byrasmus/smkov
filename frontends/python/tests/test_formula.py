@@ -118,6 +118,7 @@ def test_a_formula_fit_predicts_from_a_table():
         (lambda: smkov.glm([1.0], data=TABLE), "needs terms"),
         (lambda: fit_formula("deaths ~ height"), "no column 'height'"),
         (lambda: fit_formula("deaths ~ age:region"), "Add age \\+ region"),
+        (lambda: fit_formula("deaths ~ age +"), "A term is missing"),
         (lambda: fit_formula("deaths ~ log(age)"), "Unknown function log"),
         (lambda: fit_formula("deaths ~ bs(age, df=__import__('os'))"), "must be literals"),
         (lambda: fit_formula("deaths ~ age", interactions=[("age", "age")]), "in the formula"),
@@ -132,3 +133,17 @@ def test_a_formula_fit_predicts_from_a_table():
 def test_formula_mistakes_are_explained(call, message):
     with pytest.raises((ValueError, TypeError), match=message):
         call()
+
+
+def test_an_intercept_only_fit_predicts_a_value_for_each_row():
+    fit = fit_formula("deaths ~ 1")
+    expected = np.exp(fit.coefficients["(Intercept)"])
+    np.testing.assert_allclose(fit.predict(TABLE), np.full(TABLE.height, expected), rtol=1e-12)
+    np.testing.assert_allclose(fit.predict({"age": [1.0, 2.0]}), [expected] * 2, rtol=1e-12)
+    with pytest.raises(ValueError, match="only an intercept"):
+        fit.predict({})
+
+
+def test_an_empty_quasi_variance_is_not_the_default():
+    with pytest.raises(ValueError, match="variance"):
+        smkov.glm("deaths ~ age", data=TABLE, family="quasi", quasi_variance="")

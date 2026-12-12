@@ -3,6 +3,7 @@
 #include <Rcpp.h>
 #include <smkov/ir/cpp_split.h>
 #include <smkov/module/background_compiler.h>
+#include <smkov/module/compile_ledger.h>
 #include <smkov/module/compiled_module_cache.h>
 #include <smkov/module/compiler_diagnostics.h>
 #include <smkov/module/header_dependencies.h>
@@ -316,9 +317,31 @@ Rcpp::List sm_bg_kernel_list() {
   return out;
 }
 
-// [[Rcpp::export(.sm_bg_kernel_forget, rng = false)]]
-void sm_bg_kernel_forget(std::string key) {
-  smkov::runtime::global_background_compiler().forget(key);
+// Adds the seconds of a solve with the generic kernel to a structure and returns whether
+// the structure is now worth a compiled kernel (smkov::runtime::kCompileAfterSeconds).
+// [[Rcpp::export(.sm_kernel_solve_time, rng = false)]]
+bool sm_kernel_solve_time(std::string key, double seconds) {
+  smkov::runtime::compile_ledger().add(key, seconds);
+  return smkov::runtime::compile_ledger().due(key);
+}
+
+// [[Rcpp::export(.sm_kernel_due, rng = false)]]
+bool sm_kernel_due(std::string key) {
+  return smkov::runtime::compile_ledger().due(key);
+}
+
+// The structures that solves asked for, with the seconds of their generic solves.
+// [[Rcpp::export(.sm_kernel_seconds, rng = false)]]
+Rcpp::NumericVector sm_kernel_seconds() {
+  const auto entries = smkov::runtime::compile_ledger().entries();
+  Rcpp::NumericVector out(static_cast<R_xlen_t>(entries.size()));
+  Rcpp::CharacterVector names(static_cast<R_xlen_t>(entries.size()));
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    names[static_cast<R_xlen_t>(i)] = entries[i].first;
+    out[static_cast<R_xlen_t>(i)] = entries[i].second;
+  }
+  out.names() = names;
+  return out;
 }
 
 // [[Rcpp::export(.sm_cpp_base_flags, rng = false)]]

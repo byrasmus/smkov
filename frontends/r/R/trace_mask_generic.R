@@ -23,6 +23,9 @@
     if (!is_sym(x)) {
       return(base::as.vector(x, mode = mode))
     }
+    if (!mode %in% c("any", "numeric", "double")) {
+      stop("as.vector() with mode '", mode, "' cannot be compiled", call. = FALSE)
+    }
     if (is_table_sym(x)) {
       tr <- x$table_ref
       return(sym_table(tr$op, tr$name, tr$len, NULL, tr$graph))

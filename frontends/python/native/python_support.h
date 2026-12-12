@@ -232,6 +232,7 @@ inline void set_entry(const Ref& dict, const char* key, Ref value) {
 Ref to_python(std::shared_ptr<double> values, std::size_t size);
 Ref to_python(std::vector<double> values);
 int add_buffer_type(PyObject* module);
+int add_float(PyObject* module, const char* name, double value);
 
 // Runs a module function and translates C++ exceptions to Python ones.
 template <class Body>
@@ -253,6 +254,7 @@ PyObject* translate_errors(Body&& body) noexcept {
 }
 
 PyObject* solve(PyObject* module, PyObject* args) noexcept;
+PyObject* prepare_projection(PyObject* module, PyObject* args) noexcept;
 PyObject* default_threads(PyObject* module, PyObject* args) noexcept;
 PyObject* devices(PyObject* module, PyObject* args) noexcept;
 PyObject* horizon_steps(PyObject* module, PyObject* args) noexcept;
@@ -275,6 +277,15 @@ smkov::model::Function read_xgboost_binding(PyObject* object, int individuals);
 PyObject* kernel_flags(PyObject* module, PyObject* args) noexcept;
 PyObject* load_kernel(PyObject* module, PyObject* args) noexcept;
 PyObject* forget_kernels(PyObject* module, PyObject* args) noexcept;
+inline constexpr const char* kNativeCapsule = "smkov.NativeFunction";
+PyObject* cpp_module(PyObject* module, PyObject* args) noexcept;
+PyObject* native_pointer(PyObject* module, PyObject* args) noexcept;
+PyObject* native_points(PyObject* module, PyObject* args) noexcept;
+PyObject* reserved_cpp_name(PyObject* module, PyObject* args) noexcept;
+PyObject* simd_available(PyObject* module, PyObject* args) noexcept;
+PyObject* cpp_split(PyObject* module, PyObject* args) noexcept;
+PyObject* cpp_identifiers(PyObject* module, PyObject* args) noexcept;
+smkov::model::Function read_native_binding(PyObject* object, int individuals);
 PyObject* parse_link(PyObject* module, PyObject* args) noexcept;
 PyObject* state_frame(PyObject* module, PyObject* args) noexcept;
 PyObject* duration_frame(PyObject* module, PyObject* args) noexcept;

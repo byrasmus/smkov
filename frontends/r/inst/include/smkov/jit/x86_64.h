@@ -102,10 +102,11 @@ inline void emit_arith(Asm& a, Op op, bool vec, int d, int x, int y) {
       return vec ? a.vmulpd(d, x, y) : a.vmulsd(d, x, y);
     case OP_DIV:
       return vec ? a.vdivpd(d, x, y) : a.vdivsd(d, x, y);
+    // Of two equal operands the instruction returns its second one and R the first.
     case OP_MIN:
-      return vec ? a.vminpd(d, x, y) : a.vminsd(d, x, y);
+      return vec ? a.vminpd(d, y, x) : a.vminsd(d, y, x);
     default:
-      return vec ? a.vmaxpd(d, x, y) : a.vmaxsd(d, x, y);
+      return vec ? a.vmaxpd(d, y, x) : a.vmaxsd(d, y, x);
   }
 }
 
@@ -2477,7 +2478,10 @@ inline bool emit_function(Asm& a, const IrProgram& prog, bool multi_output = fal
       a.vmovsd_mx(kRsp, buffer + lane * 8, kTmp0);
     copy_tail(src, 0, kRsp, buffer, kTmp1);
   };
-  pad_tail(kR12, kDbOff);
+  // A precomputed grid has padding for a full vector, and loads additional
+  // columns relative to d. Keep that base even for a partial final vector.
+  if (!prog.padded_grid)
+    pad_tail(kR12, kDbOff);
   if (prog.points_mode) {
     pad_tail(kR14, kTbOff);
     a.lea(kR14, kRsp, kTbOff);
@@ -2485,7 +2489,8 @@ inline bool emit_function(Asm& a, const IrProgram& prog, bool multi_output = fal
 
   // Point kR12 -> db, kR13 -> ob (or ob_base with 32B stride for multi_output),
   // kRbx = 0 (tail sentinel), jump into vec_body.
-  a.lea(kR12, kRsp, kDbOff);
+  if (!prog.padded_grid)
+    a.lea(kR12, kRsp, kDbOff);
   if (!multi_output) {
     a.lea(kR13, kRsp, kObOff);
   } else {

@@ -129,6 +129,7 @@ struct IrProgram {
   bool ok = false;
   bool points_mode = false;   // false: row_fn(t scalar, d vec); true: points_fn(t vec, d vec)
   bool x_batch_mode = false;  // true: x_batch_fn(0, x_soa, n, x, par, out) vectorises across x
+  bool padded_grid = false;   // JIT only: padded d followed by columns of precomputed values
   bool uses_t = false;
   bool uses_d = false;
   bool result_is_vec = false;
@@ -425,6 +426,16 @@ inline void fuse_fma(std::vector<Inst>& code, int n_slots, const std::vector<int
   const std::vector<int>& uses = su.uses;
   const std::vector<int>& def_at = su.def_at;
   std::vector<char> dead(code.size(), 0);
+  // Preserve the separately rounded phase. A one-ulp shift at large angles
+  // can change a small trigonometric residual by many relative ulps.
+  std::vector<char> phase(code.size(), 0);
+  for (const Inst& in : code) {
+    if (in.op == OP_SIN || in.op == OP_COS) {
+      const int producer = def_at[in.a];
+      if (producer >= 0)
+        phase[producer] = 1;
+    }
+  }
   auto can_fuse_mul = [&](int slot) -> int {
     if (slot < 0 || slot >= n_slots || uses[slot] != 1)
       return -1;
@@ -435,6 +446,8 @@ inline void fuse_fma(std::vector<Inst>& code, int n_slots, const std::vector<int
   };
   for (std::size_t i = 0; i < code.size(); ++i) {
     Inst& in = code[i];
+    if (phase[i])
+      continue;
     if (in.op == OP_ADD) {
       int mi = can_fuse_mul(in.a);
       if (mi >= 0) {
@@ -644,8 +657,9 @@ inline IrProgram lower_staged_ir(const smkov::ir::StagedGraph& staged,
                                  const std::vector<std::string>& data_names,
                                  const std::vector<std::string>& param_names,
                                  bool points_mode = false, const StageConfig& stage = StageConfig{},
-                                 bool x_batch_mode = false) {
+                                 bool x_batch_mode = false, int grid_tiles = 0) {
   IrProgram prog;
+  prog.padded_grid = grid_tiles > 0;
   if (x_batch_mode && (points_mode || stage.active))
     return prog;
   if (stage.active && stage.cuts.size() != stage.cut_varies_d.size())
@@ -866,7 +880,9 @@ inline IrProgram lower_staged_ir(const smkov::ir::StagedGraph& staged,
     if (cut_idx[id] >= 0) {
       const int cj = cut_idx[id];
       const int tab_par = stage.table_par(cj);
-      if (stage.cut_varies_d[cj]) {
+      if (prog.padded_grid) {
+        dst = emit_vec(OP_DATA, (cj + 1) * grid_tiles);
+      } else if (stage.cut_varies_d[cj]) {
         dst = emit_vec(OP_STAGE_ROW, tab_par, stage.b_data_col, dur_par_idx);
       } else {
         dst = emit_op(vec, OP_STAGE_SCALAR, tab_par, stage.b_data_col, -1);
@@ -893,7 +909,7 @@ inline IrProgram lower_staged_ir(const smkov::ir::StagedGraph& staged,
           slot = emit_vec(OP_DATA, prog.n_data + (base == "t" ? 0 : 1));
         dst = slot;
       } else if (o == "leaf" && base == "t") {
-        if (stage.active) {
+        if (stage.active && !prog.padded_grid) {
           if (points_mode) {
             if (t_slot_vec < 0)
               t_slot_vec = emit_vec(OP_STAGE_TIME, stage.stage_par_start);
@@ -913,7 +929,7 @@ inline IrProgram lower_staged_ir(const smkov::ir::StagedGraph& staged,
           dst = t_slot_scalar;
         }
       } else if (o == "leaf" && base == "d") {
-        if (stage.active && staged.any_duration_cut) {
+        if (stage.active && staged.any_duration_cut && !prog.padded_grid) {
           if (d_slot_vec < 0)
             d_slot_vec = emit_vec(OP_STAGE_DUR, dur_par_idx);
           dst = d_slot_vec;

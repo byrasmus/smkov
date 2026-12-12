@@ -40,6 +40,19 @@ def row_count(terms: Sequence[Term]) -> int:
     return next(iter(lengths.values()))
 
 
+def table_rows(values: Mapping[str, Any] | pl.DataFrame) -> int:
+    """The number of rows of `values`, for a fit that reads none of its columns."""
+    if not isinstance(values, Mapping):
+        return len(values)
+    lengths = {name: len(column) for name, column in values.items()}
+    if len(set(lengths.values())) != 1:
+        raise ValueError(
+            "The model has only an intercept. Give a table or columns of one length, "
+            f"with a row for each prediction, got {lengths}."
+        )
+    return next(iter(lengths.values()))
+
+
 def check_interactions(
     terms: Sequence[Term], interactions: Sequence[Sequence[str]]
 ) -> tuple[tuple[str, ...], ...]:

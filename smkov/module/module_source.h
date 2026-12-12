@@ -28,6 +28,8 @@ struct NativeModuleSpec {
   std::vector<int> ir_node_ids;
   std::vector<int> ir_node_lines;  // 1-based line numbers inside `code`
   std::vector<std::string> ir_node_ops;
+  // The header that defines the plugin interface: R's adds its pointer helpers to the engine's.
+  std::string plugin_header = "smkov_plugin.h";
 };
 
 namespace detail {
@@ -65,6 +67,36 @@ inline bool ms_contains_word(std::string_view text, std::string_view word) {
     pos += 1;
   }
   return false;
+}
+
+// The code without its comments. Text in quotes stays as it is.
+inline std::string ms_without_comments(std::string_view code) {
+  std::string out;
+  char quote = '\0';
+  for (std::size_t i = 0; i < code.size(); ++i) {
+    const char c = code[i];
+    const char next = i + 1 < code.size() ? code[i + 1] : '\0';
+    if (quote != '\0') {
+      out += c;
+      if (c == '\\' && next != '\0')
+        out += code[++i];
+      else if (c == quote)
+        quote = '\0';
+    } else if (c == '/' && (next == '/' || next == '*')) {
+      const bool line = next == '/';
+      const std::size_t end = code.find(line ? "\n" : "*/", i + 2);
+      if (end == std::string_view::npos)
+        break;
+      out += line ? '\n' : ' ';
+      i = line ? end : end + 1;
+    } else {
+      if (c == '"' ||
+          (c == '\'' && (i == 0 || !ms_is_ident(static_cast<unsigned char>(code[i - 1])))))
+        quote = c;
+      out += c;
+    }
+  }
+  return out;
 }
 
 inline bool ms_any_true(const std::vector<bool>& v) {
@@ -327,7 +359,8 @@ inline std::vector<std::string> ms_stage_user(const NativeModuleSpec& spec) {
 
 inline std::vector<std::string> ms_user_block(const NativeModuleSpec& spec) {
   if (spec.xgb_specialized) {
-    return {"#include <smkov_plugin.h>", "#include <smkov/xgboost/forest.h>", spec.code};
+    return {"#include <" + spec.plugin_header + ">", "#include <smkov/xgboost/forest.h>",
+            spec.code};
   }
   std::string body = spec.code;
   if (!spec.ir_node_lines.empty()) {
@@ -355,7 +388,9 @@ inline std::vector<std::string> ms_user_block(const NativeModuleSpec& spec) {
     body = ms_join_lines(lines);
   }
   body = ms_trim(body);
-  if (!ms_contains_word(body, "return")) {
+  const std::string plain = ms_without_comments(body);
+  if (!ms_contains_word(plain, "return")) {
+    body = ms_trim(plain);
     if (!body.empty() && body.back() == ';') {
       body.pop_back();
       while (!body.empty() && ms_is_space(static_cast<unsigned char>(body.back()))) {
@@ -367,7 +402,7 @@ inline std::vector<std::string> ms_user_block(const NativeModuleSpec& spec) {
 
   const bool staged_duration = ms_any_true(spec.stage_duration);
   std::vector<std::string> out;
-  out.push_back("#include <smkov_plugin.h>");
+  out.push_back("#include <" + spec.plugin_header + ">");
   if (!spec.ir_node_ids.empty()) {
     ms_append(out, ms_ir_support(spec.ir_node_ids.size()));
   }

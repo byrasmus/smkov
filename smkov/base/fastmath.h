@@ -60,12 +60,13 @@ constexpr double kLg6 = 1.531383769920937332e-01;
 constexpr double kLg7 = 1.479819860511658591e-01;
 constexpr double kLog1pMax = 1e300;  // above this 2^-k leaves the exponent range
 
-// sin and cos: pi / 2 in three parts and the fdlibm coefficients
+// sin and cos: pi / 2 in three parts and the fdlibm coefficients. The middle part is
+// short, so that its products are exact, and the last part is what is left of pi / 2.
 constexpr double kTrigFastMax = 823549.6;  // 2^19 * pi / 2
 constexpr double kTwoOverPi = 6.36619772367581382433e-01;
 constexpr double kPi2Hi = 1.57079632673412561417e+00;
-constexpr double kPi2Mid = 6.07710050650619224932e-11;
-constexpr double kPi2Lo = 2.02226624871116645580e-21;
+constexpr double kPi2Mid = 6.07710050630396597660e-11;
+constexpr double kPi2Lo = 2.02226624879595063154e-21;
 constexpr double kSin1 = -1.66666666666666324348e-01;
 constexpr double kSin2 = 8.33333333332248946124e-03;
 constexpr double kSin3 = -1.98412698298579493134e-04;

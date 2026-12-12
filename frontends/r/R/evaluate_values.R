@@ -192,8 +192,13 @@ table_data <- function(ev) {
 # Values of one argument on rows i0..i1 of the slow axis (all of the fast axis).
 expand_arg <- function(src, fast, slow, n_fast, n_slow, i0, i1) {
   v <- src$v
-  if (isTRUE(src$const) || !length(src$dims) || length(v) == 1L) {
+  if (isTRUE(src$const)) {
     return(v)
+  }
+  # `t` of a single step and the column of a single person are aligned with the other
+  # arguments too. With one value, ifelse(t < 1, x, 0) would give everybody the first x.
+  if (!length(src$dims) || length(v) == 1L) {
+    return(rep(v, length.out = length(v) * n_fast * (i1 - i0 + 1L)))
   }
   whole <- i0 == 1L && i1 == n_slow
   if (length(src$dims) == 2L) {

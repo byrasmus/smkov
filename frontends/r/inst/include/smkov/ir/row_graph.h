@@ -34,6 +34,12 @@ struct RowInput {
   std::size_t par_len = 0;
 };
 
+// Borrowed until group packing finishes. A table can span the whole portfolio.
+struct RowParameter {
+  const double* values;
+  std::size_t length;
+};
+
 // One graph of the rows on one grid: every row's graph imported with its leaves renamed, so that
 // equal data columns and equal parameter values are one leaf and equal subexpressions one node.
 class RowGraph {
@@ -48,17 +54,16 @@ class RowGraph {
     // The highest element of each indexed leaf this row reads.
     std::map<std::string, int> highest;
     for (const int id : nodes) {
-      if (from.op[id] == "ext") {
-        return -1;
-      }
-      if (from.op[id] == "leaf") {
+      if (from.op[id] == "leaf" || from.op[id] == "ext") {
         int& top = highest[leaf_base(from.name[id])];
         top = std::max(top, leaf_index(from.name[id]));
       }
     }
     std::map<int, int> to;
     for (const int id : nodes) {
-      if (from.op[id] != "leaf") {
+      const auto& op = from.op[id];
+      const bool table = op == "table" || op == "ext_table";
+      if (!table && op != "leaf" && op != "ext") {
         std::vector<int> args;
         for (const int arg : from.args[id]) {
           args.push_back(to.at(arg));
@@ -67,11 +72,12 @@ class RowGraph {
                             from.named[id] ? from.name[id].c_str() : nullptr);
         continue;
       }
-      const std::string renamed = rename(row, ir, highest, from.name[id]);
+      const std::string renamed = rename(row, ir, highest, from.name[id], op == "leaf", table);
       if (renamed.empty()) {
         return -1;
       }
-      to[id] = graph_.add("leaf", {}, from.val[id], renamed.c_str());
+      // Captures are parameters in the merged module, never literal constants.
+      to[id] = graph_.add(table ? "table" : "leaf", {}, from.val[id], renamed.c_str());
     }
     return to.at(ir.out);
   }
@@ -79,11 +85,11 @@ class RowGraph {
   const Graph& graph() const {
     return graph_;
   }
-  const std::vector<std::vector<double>>& columns() const {
-    return columns_;
+  std::vector<std::vector<double>> take_columns() {
+    return std::move(columns_);
   }
-  const std::vector<std::vector<double>>& params() const {
-    return params_;
+  std::vector<RowParameter> take_params() {
+    return std::move(params_);
   }
   std::vector<std::string> data_names() const {
     return names("x", columns_.size());
@@ -96,12 +102,13 @@ class RowGraph {
   // The leaf's name in the merged graph: "t" and "d" stay, a data column becomes "x<i>" and a
   // parameter "p<i>" with its index, where i numbers distinct values.
   std::string rename(const RowInput& row, const gpu::GpuIrBinding& ir,
-                     const std::map<std::string, int>& highest, const std::string& name) {
-    if (name == "t" || name == "d") {
+                     const std::map<std::string, int>& highest, const std::string& name, bool leaf,
+                     bool table) {
+    if (leaf && (name == "t" || name == "d")) {
       return name;
     }
     const auto column = ir.data_col.find(name);
-    if (column != ir.data_col.end()) {
+    if (leaf && column != ir.data_col.end()) {
       if (row.nx < 0 || column->second < 0) {
         return {};
       }
@@ -117,20 +124,36 @@ class RowGraph {
       }
       return "x" + std::to_string(find_or_add(columns_, std::move(values)));
     }
-    const std::string base = leaf_base(name);
+    const std::string base = table ? name : leaf_base(name);
     const auto param = ir.par_off.find(base);
     if (param == ir.par_off.end()) {
       return {};
     }
-    // The parameter's elements up to the highest one this row reads.
-    const int length = std::max(1, highest.at(base));
+    // Dynamic lookups can reach every knot. Never infer the end from the
+    // next offset, which may include padding or another module's bytecode.
+    const auto bound = ir.par_len_map.find(base);
+    if (table && bound == ir.par_len_map.end())
+      return {};
+    const int length = table ? bound->second : std::max(1, highest.at(base));
+    if (length <= 0 || (bound != ir.par_len_map.end() && length > bound->second))
+      return {};
     const auto first = static_cast<std::size_t>(param->second);
     if (param->second < 0 || row.par == nullptr ||
         (row.par_len > 0 && first + static_cast<std::size_t>(length) > row.par_len)) {
       return {};
     }
-    std::vector<double> values(row.par + first, row.par + first + length);
-    return "p" + std::to_string(find_or_add(params_, std::move(values))) + name.substr(base.size());
+    const auto* start = row.par + first;
+    const auto count = static_cast<std::size_t>(length);
+    std::size_t i = 0;
+    for (; i < params_.size(); ++i) {
+      if (params_[i].length == count &&
+          (params_[i].values == start ||
+           std::memcmp(params_[i].values, start, count * sizeof(double)) == 0))
+        break;
+    }
+    if (i == params_.size())
+      params_.push_back({start, count});
+    return "p" + std::to_string(i) + name.substr(base.size());
   }
 
   static std::size_t find_or_add(std::vector<std::vector<double>>& known,
@@ -158,7 +181,7 @@ class RowGraph {
   int individuals_;
   Graph graph_;
   std::vector<std::vector<double>> columns_;
-  std::vector<std::vector<double>> params_;
+  std::vector<RowParameter> params_;
 };
 
 struct SharedRowGroup {
@@ -170,11 +193,38 @@ struct SharedRowGroup {
 struct SharedRowGroups {
   Graph graph;
   std::vector<std::vector<double>> columns;
-  std::vector<std::vector<double>> params;
+  std::vector<RowParameter> params;  // borrow the buffers in RowInput
   std::vector<std::string> data_names;
   std::vector<std::string> param_names;
   std::vector<SharedRowGroup> groups;
 };
+
+// A constant data column (including a scalar capture) adds no individual
+// axis. Check bits, since a signed zero can change the expression's value.
+inline std::vector<int> shared_duration_cuts(const SharedRowGroups& rows,
+                                             const std::vector<int>& outs) {
+  std::map<std::string, Axes> leaves{{"t", {"n"}}, {"d", {"k"}}};
+  for (std::size_t j = 0; j < rows.columns.size(); ++j) {
+    const auto& col = rows.columns[j];
+    if (col.size() > 1 &&
+        std::memcmp(col.data(), col.data() + 1, (col.size() - 1) * sizeof(double)) != 0)
+      leaves.emplace(rows.data_names[j], Axes{"b"});
+  }
+  detail::StageScores s;
+  s.ax = axes(rows.graph, leaves);
+  s.nodes = reachable(rows.graph, outs);
+  detail::mark_duration_branches(rows.graph, s);
+  std::vector<int> cuts;
+  for (int i : s.nodes) {
+    if (s.ax[i].size() == 1 && s.ax[i][0] == "k" && !s.branch_blocked[i] &&
+        detail::costly_scalar(rows.graph.op[i])) {
+      cuts.push_back(i);
+      if (cuts.size() == kMaxStageRoots)
+        break;
+    }
+  }
+  return cuts;
+}
 
 // Merges rows on one grid and returns connected components of rows sharing a 3-axis non-leaf node.
 inline SharedRowGroups group_shared_rows(int individuals, const std::vector<RowInput>& rows,
@@ -193,7 +243,7 @@ inline SharedRowGroups group_shared_rows(int individuals, const std::vector<RowI
   if (input_idx.size() < 2u) {
     return result;
   }
-  const OptimizedGraph optimized = optimize(merged.graph(), roots);
+  OptimizedGraph optimized = optimize(merged.graph(), roots);
   const Graph& graph = optimized.g;
   std::map<std::string, Axes> leaf_axes{{"t", {"n"}}, {"d", {"k"}}};
   result.data_names = merged.data_names();
@@ -230,9 +280,9 @@ inline SharedRowGroups group_shared_rows(int individuals, const std::vector<RowI
   for (std::size_t r = 0; r < input_idx.size(); ++r) {
     components[find(r)].push_back(r);
   }
-  result.graph = optimized.g;
-  result.columns = merged.columns();
-  result.params = merged.params();
+  result.graph = std::move(optimized.g);
+  result.columns = merged.take_columns();
+  result.params = merged.take_params();
   for (const auto& component : components) {
     const auto& in_group = component.second;
     if (in_group.size() < 2u) {

@@ -122,19 +122,22 @@ struct TableMax {
   }
 };
 // sm_r_ops::mod() and intdiv() with rounded products.
+struct RoundedTimes {
+  template <class R>
+  SM_INLINE R operator()(const R& a, const R& b) const {
+    return rounded(a * b);
+  }
+};
 struct TableMod {
   template <class R>
   SM_INLINE R operator()(const R& a, const R& b) const {
-    const R rest = a - rounded(sm::floor(a / b) * b);
-    return rest - rounded(sm::floor(rest / b) * b);
+    return sm_r_ops::mod(a, b, RoundedTimes());
   }
 };
 struct TableIntDiv {
   template <class R>
   SM_INLINE R operator()(const R& a, const R& b) const {
-    const R q = a / b;
-    const R rest = a - rounded(sm::floor(q) * b);
-    return sm::select(b == 0.0, q, sm::floor(q) + sm::floor(rest / b));
+    return sm_r_ops::intdiv(a, b, RoundedTimes());
   }
 };
 struct TableMulAdd {

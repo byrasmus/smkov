@@ -63,13 +63,17 @@ sm_check <- function(
   if (is.factor(initial)) {
     initial <- as.character(initial)
   }
-  if (should_use_portfolio_planner(model, initial, initial_duration, horizon, data, probability)) {
+  delayedAssign(
+    "portfolio_inputs",
+    portfolio_normalize_inputs(model, initial, initial_duration, data, horizon)
+  )
+  if (should_use_portfolio_planner(initial, horizon, probability, portfolio_inputs)) {
     return(check_portfolio(
       model = model,
       initial = initial,
       horizon = horizon,
       steps_per_unit = steps_per_unit,
-      data = data,
+      norm = portfolio_inputs,
       params = params,
       initial_duration = initial_duration,
       probability = probability,

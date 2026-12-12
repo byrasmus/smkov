@@ -899,11 +899,11 @@ struct kernel {
             scheme::group_rows(c.io->groups[f.group], b, n, A_, c.Kr, kHasTail ? tl : -1, Wt,
                                c.gguard[f.group], c.dbuf, c.gpacked, points) +
             static_cast<std::size_t>(f.output) * Wt;
-        std::copy_n(row, A_, dst);
-        if (kHasTail)
-          dst[tl] = row[tl];
         if (points > 0)
           count_native(c.io, c.counts, F::index, 1, points);
+        // The group already owns a stable row for this individual and step.
+        // Consumers read it before the next step can overwrite the group.
+        return row;
       } else {
         const double* dp = f.d.p + b * f.d.sb + n * f.d.sn;
         const double tv = f.t.p[b * f.t.sb + n * f.t.sn];
@@ -4991,6 +4991,8 @@ struct kernel {
                         all_same(io->dur_trig[i], c.members, c.count);
       c.task_shared[i] = same;
       all = all && same;
+      // dur_group_step() reads one amount for the group; only the events may differ.
+      dur_ok = dur_ok && b_free;
       if (!same && !(kKinds[i] == SCHEDULED && b_free))
         sched_ok = false;
     }

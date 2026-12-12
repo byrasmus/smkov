@@ -3,10 +3,14 @@
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+
 class Buffer:
     """A one-dimensional float64 buffer that owns a native result."""
 
 BUILD_COMPILER: str
+COMPILE_AFTER: float
+MAX_KERNELS: int
 INTERVAL_LOWER_BOUND: int
 INTERVAL_NAN_LAST: int
 
@@ -49,6 +53,30 @@ def ir_function(
     /,
 ) -> Any: ...
 def forget_kernels() -> None: ...
+def cpp_module(
+    code: str,
+    data: tuple[str, ...],
+    params: tuple[str, ...],
+    includes: tuple[str, ...],
+    simd: bool,
+    flags: str,
+    include: str,
+    cache: str,
+    version_file: str,
+    compile: Callable[[str, str, str], tuple[bool, tuple[str, ...]]],
+    compiler: str,
+    /,
+) -> Any: ...
+def native_pointer(row: int, points: int, /) -> Any: ...
+def native_points(
+    module: Any, t: Any, d: Any, x: Any, parameters: tuple[Any, ...], /
+) -> memoryview: ...
+def reserved_cpp_name(name: str, /) -> bool: ...
+def simd_available() -> bool: ...
+def cpp_split(
+    code: str, data: tuple[str, ...], /
+) -> tuple[tuple[str | float, ...], ...] | None: ...
+def cpp_identifiers(code: str, /) -> tuple[str, ...]: ...
 def is_machine_code(function: Any, /) -> bool: ...
 def kernel_flags(probe: Callable[[tuple[str, ...]], bool], /) -> str: ...
 def load_kernel(
@@ -112,14 +140,16 @@ def solve(
     row_major: bool,
     horizons: Any,
     portfolio_weights: Any,
+    plan: Any = None,
     /,
 ) -> tuple[
     Any,
     Any,
     tuple[tuple[str, float], ...],
     str | None,
-    tuple[str, str, str, str, str, int, int],
+    tuple[str, str, str, str, str, int, int, bool],
 ]: ...
+def prepare_projection(*arguments: Any) -> Any: ...
 def state_frame(
     times: Any,
     wanted_times: Any,
@@ -165,3 +195,6 @@ def cashflow_frame(
     people: Any,
     /,
 ) -> tuple[bytes, bytes | None, Any, Any, Any]: ...
+def compare_table(
+    actual: np.ndarray, reference: np.ndarray, tolerance: float, /
+) -> tuple[int, int, int, float, float, float, float]: ...

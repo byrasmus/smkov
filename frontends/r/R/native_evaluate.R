@@ -111,18 +111,18 @@ native_inputs <- function(leaf, ctx, ev, specialize = FALSE, validate = TRUE) {
   inp <- ev$cache[[key]]
   if (is.null(inp)) {
     blk <- if (isTRUE(nat$table)) {
-      table_block(nat, ev$data, ev$B, leaf$label)
+      table_block(nat, ev$data, ev$B, leaf$label, ev$global, leaf$uid)
     } else {
-      native_block(nat, ev$data, ev$params, ev$B, leaf$label, rows = ev$rows)
+      native_block(nat, ev$data, ev$params, ev$B, leaf$label, rows = ev$rows, cache = ev$global)
     }
-    fns <- native_pointer(nat)
+    fns <- blk$binding %||% native_pointer(nat)
     if (!is.null(fns$ir_counter)) {
       fns$ir_counter$nodes <- nat$ir_nodes
     }
     nx <- if (isTRUE(nat$table)) {
       blk$nx
     } else {
-      length(nat$data)
+      length((blk$binding %||% nat)$data)
     }
     if (isTRUE(nat$xgboost) && nat$n_jumps > 0L) {
       blk$x <- .sm_xgboost_paths(blk$x, blk$par, ev$B, nx, default_threads())
@@ -133,6 +133,7 @@ native_inputs <- function(leaf, ctx, ev, specialize = FALSE, validate = TRUE) {
       points = fns$points,
       x = blk$x,
       par = blk$par,
+      binding = blk$binding,
       nx = nx,
       ir_counter = fns$ir_counter
     )
@@ -163,11 +164,23 @@ native_inputs <- function(leaf, ctx, ev, specialize = FALSE, validate = TRUE) {
   inp
 }
 
+# Below 32 KiB a separate binding usually costs more than a copy.
+.shared_parameter_min <- 4096L
+
 # The covariate block (one row of `nat$data` per individual) and the
 # parameter block of a compiled function for `B` individuals of `data`.
 # Values in `nat$values` (constants an R function captured, R/rcompile.R) take
 # the place of `params` entries of the same name.
-native_block <- function(nat, data, params, individuals, label, extra = list(), rows = NULL) {
+native_block <- function(
+  nat,
+  data,
+  params,
+  individuals,
+  label,
+  extra = list(),
+  rows = NULL,
+  cache = NULL
+) {
   cols <- list()
   if (length(nat$data)) {
     miss <- setdiff(nat$data, names(data))
@@ -186,15 +199,48 @@ native_block <- function(nat, data, params, individuals, label, extra = list(), 
       }
     })
   }
+  binding <- nat$shared_binding
+  shared_par <- NULL
+  if (
+    !is.null(binding) &&
+      !is.null(cache) &&
+      !length(extra) &&
+      identical(binding$params, names(params)) &&
+      .sm_ptr_valid(binding$ptr)
+  ) {
+    shared_par <- cache$packed_user
+    if (is.null(shared_par)) {
+      # An unused parameter must never introduce a new validation error.
+      eligible <- all(vapply(
+        params,
+        function(v) {
+          is.double(v) && !is.object(v) && length(v) > 0L && !anyNA(v)
+        },
+        logical(1)
+      ))
+      shared_par <- if (eligible) {
+        .sm_native_pack_block(list(), 1L, FALSE, params, native_par_layout(binding), NULL)$par
+      } else {
+        FALSE
+      }
+      cache$packed_user <- shared_par
+    }
+    if (isFALSE(shared_par)) {
+      shared_par <- NULL
+    }
+  }
   vals <- list()
-  if (length(nat$params)) {
+  if (!is.null(shared_par)) {
+    cols <- c(cols, lapply(nat$values, function(v) rep.int(as.double(v), individuals)))
+  } else if (length(nat$params)) {
     miss <- setdiff(nat$params, c(names(params), names(nat$values)))
     if (length(miss)) {
       sm_abort(label, ": '", miss[1L], "' is not in `params`.")
     }
     vals <- lapply(seq_along(nat$params), function(i) {
       nm <- nat$params[i]
-      v <- nat$values[[nm]] %||% params[[nm]]
+      captured <- nat$values[[nm]]
+      v <- captured %||% params[[nm]]
       if (!(is.numeric(v) || is.logical(v)) || !length(v)) {
         sm_abort(label, ": parameter '", nm, "' must be numeric.")
       }
@@ -212,17 +258,33 @@ native_block <- function(nat, data, params, individuals, label, extra = list(), 
           "."
         )
       }
-      if (is.double(v)) {
-        v
-      } else {
-        as.numeric(v)
+      # A plan binds the same user parameters in every batch. Captures can
+      # differ between leaves with the same name, and must be checked anew.
+      shared <- !is.null(cache) &&
+        is.null(captured) &&
+        !is.object(params) &&
+        !is.object(v) &&
+        length(v) >= .shared_parameter_min
+      if (shared) {
+        key <- paste0("parameter:", match(nm, names(params)))
+        checked <- cache[[key]]
+        if (!is.null(checked)) {
+          return(checked)
+        }
       }
+      if (!is.double(v)) {
+        v <- as.numeric(v)
+      }
+      if (anyNA(v)) {
+        sm_abort(label, ": parameters contain NA.")
+      }
+      if (shared) {
+        cache[[key]] <- v
+      }
+      v
     })
   }
   n_par <- sum(lengths(vals))
-  if (length(vals) && any(vapply(vals, anyNA, logical(1)))) {
-    sm_abort(label, ": parameters contain NA.")
-  }
   if (!is.null(nat$n_params) && nat$n_params != n_par) {
     sm_abort(
       label,
@@ -258,7 +320,11 @@ native_block <- function(nat, data, params, individuals, label, extra = list(), 
   if (packed$cov_error == covariate_error[["xgb_range"]]) {
     sm_abort(label, ": data columns must be missing or finite in single precision.")
   }
-  list(x = packed$x, par = packed$par)
+  list(
+    x = packed$x,
+    par = shared_par %||% packed$par,
+    binding = if (!is.null(shared_par)) binding
+  )
 }
 
 native_par_layout <- function(nat, layouts = engine_const()$par_layout) {

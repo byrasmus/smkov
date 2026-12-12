@@ -33,16 +33,30 @@ defines the Git workflow for people and agents.
   release pull request, finalize NEWS, and verify the tag. Publish only
   from the merged, verified commit.
 
+## Large changes
+
+Follow the [large-change workflow](docs/large-changes.md) for rewrites, changes
+across runtime layers, and changes to shared numerical or execution behavior.
+Pin a baseline, write down the contracts and evidence needed, and exercise the
+riskiest path before replacing it. Keep intermediate commits testable. Before
+review, compare the exact candidate with the baseline and an independent
+reference, verify the paths that ran, and publish the evidence in the pull
+request. Measure the baseline and candidate on identical inputs whenever a
+change can affect performance. Include the relevant
+[stress cases](docs/large-changes.md#stress-cases), especially large state
+spaces and numerically difficult GLM designs when those paths change.
+
 ## Equal frontends on one engine
 
 All frontends are equally important. R, Python, C++ and C are equal: none is the main
 frontend, and none is a port that may lag behind another. Each gets the same care for
 features, speed, error messages, examples, documentation and tests.
 
-- **Same functionality.** A feature is finished when every frontend has it, with the usual
-  names and types of its language. If one frontend has to wait, add the gap and the reason to
-  the [coverage table](docs/architecture.md#frontend-coverage) in the same change. Close a
-  gap before you add a feature that makes it wider.
+- **Same functionality is required.** A feature is finished when every frontend supports the
+  same user workflow through its public API, with the usual names, types and libraries of its
+  language. This includes behavior provided by a frontend's dependencies. If one frontend has
+  to wait, add the gap and the reason to the [coverage table](docs/architecture.md#frontend-coverage)
+  in the same change. Close a gap before you add a feature that makes it wider.
 - **Independent packages.** Each frontend builds, installs, and runs with its own
   runtime and dependencies. Use the idioms and types of each language. Share algorithms
   through the native engine and exchange fitted models through documented file formats.

@@ -17,6 +17,8 @@ from ._devices import SolveDevice
 from ._interpreter import Captured, UnsupportedFunctionError, check_captured
 from ._jact import FieldGraph, FieldRuntime, duration_width, normalise_views
 from ._lowering import InputLayout, LoweredFunction, lower_function
+from ._native import DURATION, INDIVIDUAL, TIME, BoundNative, NativeFunction, bind_native
+from ._predict import BoundPredictor, bind_predictor
 from ._probability_callback import callback_output
 from ._table_input import Table
 from ._xgboost import BoundForest
@@ -34,7 +36,7 @@ PROBABILITY_TYPES = {
 COMPONENT_KINDS = {cf.StateRate: 0, cf.TransitionLump: 1, cf.ScheduledEvent: 2, cf.DurationEvent: 3}
 VIEW_RAW_ALL, VIEW_RAW_ONE, VIEW_GROUP, VIEW_TOTAL, VIEW_BY_STATE, VIEW_BY_KIND = range(6)
 
-Amount = float | LoweredFunction | BoundForest
+Amount = float | LoweredFunction | BoundForest | BoundPredictor | BoundNative
 EventSource = Callable[..., Any] | float
 
 
@@ -156,8 +158,10 @@ class _Lowering:
         fields: FieldGraph,
         initial_states: tuple[str, ...],
         threads: int,
+        grid: Grid,
     ) -> None:
         self.layout = layout
+        self._grid = grid
         self._initial_states = initial_states
         self._inputs = inputs
         self._tree = jax.tree.structure(inputs)
@@ -175,6 +179,18 @@ class _Lowering:
             model, baseline = forest
             try:
                 return model._bind(self._inputs, self.layout.individuals, self._threads, baseline)
+            except UnsupportedFunctionError as error:
+                raise UnsupportedFunctionError(f"{label} {error}") from None
+        if isinstance(function, NativeFunction):
+            try:
+                grid = (self._grid.steps / self._grid.steps_per_unit, 1 / self._grid.steps_per_unit)
+                return bind_native(function, self._inputs, self.layout.individuals, grid)
+            except UnsupportedFunctionError as error:
+                raise UnsupportedFunctionError(f"{label} {error}") from None
+        predictor = getattr(function, "_smkov_predictor", None)
+        if predictor is not None:
+            try:
+                return bind_predictor(predictor, self._inputs, self.layout.individuals)
             except UnsupportedFunctionError as error:
                 raise UnsupportedFunctionError(f"{label} {error}") from None
 
@@ -293,7 +309,7 @@ def lower_solve(
             if isinstance(inputs[path[0].key], Table)
         ),
     )
-    lowering = _Lowering(inputs, layout, fields, initial_states, threads)
+    lowering = _Lowering(inputs, layout, fields, initial_states, threads, grid)
     program = Program(
         states=tuple(model.state_space.states),
         reachable=reachable,
@@ -355,6 +371,49 @@ def _lower_cashflows(
         views=views,
         events=tuple(lowering.events),
     )
+
+
+# The axes of a leaf of a lowered function.
+LEAF_AXES = {"column": "individual", "t": "time", "d": "duration"}
+
+
+def function_reports(program: Program) -> tuple[tuple[str, str, tuple[str, ...]], ...]:
+    """Each function of a solve: its name, how it is evaluated and the axes it varies over.
+
+    Numbers are not functions and are left out.
+    """
+    amounts: list[tuple[str, Amount]] = [
+        (f"{source} -> {target}", rate) for source, target, rate in program.transitions
+    ]
+    for name, _, payments in program.components:
+        for payment in payments:
+            where = payment.state
+            if payment.target is not None:
+                where += f" -> {payment.target}"
+            amounts.append((f"{name} in {where}", payment.amount))
+            amounts.append((f"weight of {name} in {where}", payment.weight))
+    amounts += [(f"core {name}", amount) for name, amount in program.cores]
+    amounts += [(f"weight of view {view.name}", view.weight) for view in program.views or ()]
+    return tuple(
+        (name, *_evaluation(amount)) for name, amount in amounts if not isinstance(amount, float)
+    )
+
+
+def _evaluation(amount: Amount) -> tuple[str, tuple[str, ...]]:
+    if isinstance(amount, BoundPredictor):
+        return "predict", ("individual", "time", "duration")
+    if isinstance(amount, BoundForest):
+        return "xgboost", ("individual",)
+    if isinstance(amount, BoundNative):
+        names = {INDIVIDUAL: "individual", TIME: "time", DURATION: "duration"}
+        evaluation = "c++ in parts" if amount.parts else "c++"
+        return evaluation, tuple(name for bit, name in names.items() if amount.axes & bit)
+    assert isinstance(amount, LoweredFunction)
+    found = {LEAF_AXES.get(node.leaf[0]) for node in amount.nodes if node.op == "leaf"}
+    axes = tuple(axis for axis in LEAF_AXES.values() if axis in found)
+    if amount.nodes[-1].op == "const":
+        return "constant", axes
+    return ("machine code" if amount.is_machine_code else "bytecode"), axes
 
 
 def _input_name(path: tuple[Any, ...]) -> str:

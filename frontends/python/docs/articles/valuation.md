@@ -82,7 +82,8 @@ for name, values in result.cashflows["total"].items():
 
 A scheduled event pays at the time that `when` returns, one per person; here at age 67. A
 duration event pays once when the time in the state reaches its target, here after two years
-of disability.
+of disability. A target at or beyond the horizon pays nothing, even for a person whose initial
+duration would reach it earlier.
 
 ## Views
 

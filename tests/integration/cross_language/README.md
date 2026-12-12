@@ -38,3 +38,11 @@ models at a time. The driver requires each consumer to run successfully and
 stages each fit and its cache in a separate temporary directory.
 Layer-specific tests remain responsible for malformed file structures,
 float32 tree semantics, solver edge cases, and kernel selection.
+
+## State-space JSON
+
+`python tests/integration/cross_language/verify_state_spaces.py` runs with JACT,
+the installed smkov packages and R's `jsonlite` available. Set `--rscript` or
+`SMKOV_TEST_RSCRIPT` if Rscript is outside `PATH`. It writes real topology files
+with `StateSpace.to_json()` and `ss_to_json()`, then checks state order, Unicode
+names, transitions and a single absorbing state in the other frontend.

@@ -311,7 +311,10 @@ predict.sm_table <- function(
     as.integer(mx)
   }
 
-  if (n_pts == 0L) {
+  if (n_pts == 0L || (!is.null(src) && n_src == 0L && (meta$has_by || meta$has_t_offset))) {
+    if (n_pts > 1L) {
+      sm_abort("`newdata` has no rows, but `t` or `d` has ", n_pts, " values.")
+    }
     return(numeric(0))
   }
   if (!is.null(t_vec) && length(t_vec) == 1L && n_pts > 1L) {

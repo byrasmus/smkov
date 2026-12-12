@@ -3,6 +3,7 @@
 
 #include <Rcpp.h>
 #include <smkov/solve/native_block.h>
+#include <smkov/solve/split_check.h>
 #include <smkov/table/tabulate.h>
 
 #include <cmath>
@@ -72,6 +73,44 @@ NumericVector sm_native_probe(SEXP ptr, NumericVector t, NumericVector d, Numeri
                                                   rows.begin(), static_cast<std::size_t>(n),
                                                   par.begin(), out.begin());)
   return out;
+}
+
+namespace {
+
+// A part of a split sm_cpp() function: a number, or list(ptr, x, nx, par) of a native one.
+smkov::model::Function split_part(SEXP part) {
+  if (Rf_isNumeric(part)) {
+    return smkov::model::Function(Rcpp::as<double>(part));
+  }
+  const List native(part);
+  const NumericVector x = native["x"];
+  const NumericVector par = native["par"];
+  const auto fn = smkov::sm_from_dl_func<smkov::sm_row_fn>(R_ExternalPtrAddrFn(native["ptr"]));
+  return smkov::model::Function::native(fn, nullptr, x.begin(), x.size(), as<int>(native["nx"]),
+                                        par.begin(), par.size());
+}
+
+}  // namespace
+
+// Where a split sm_cpp() function differs from the code as written, or "" (see
+// smkov::model::split_mismatch()). `labels` numbers the individuals of the blocks.
+// [[Rcpp::export(.sm_split_mismatch, rng = false)]]
+std::string sm_split_mismatch(SEXP whole, List terms, double horizon, double step,
+                              IntegerVector labels) {
+  SM_R_ERRORS({
+    smkov::model::Function::Terms read;
+    for (R_xlen_t i = 0; i < terms.size(); ++i) {
+      const List term(terms[i]);
+      auto& factors = read.emplace_back();
+      for (R_xlen_t j = 0; j < term.size(); ++j) {
+        factors.push_back(split_part(term[j]));
+      }
+    }
+    const auto split = smkov::model::Function::sum_of_products(std::move(read));
+    return smkov::model::split_mismatch(split_part(whole), split, static_cast<int>(labels.size()),
+                                        horizon, step, labels.begin());
+  })
+  return {};
 }
 
 // Check whether all rows of an individual-major covariate block are bit-equal.
@@ -212,7 +251,8 @@ List sm_native_pack_block(List cols, int individuals, bool xgboost_mode, List pa
 
   const auto layout = static_cast<smkov::runtime::ParLayout>(layout_code);
   const std::size_t par_len = smkov::runtime::par_block_size(layout, ng, total_values, bc_len);
-  NumericVector par(static_cast<R_xlen_t>(par_len));
+  // pack_par_block writes every slot, including the trailing NaN guard.
+  NumericVector par(no_init(static_cast<R_xlen_t>(par_len)));
   smkov::runtime::pack_par_block(layout, grp_ptrs.data(), grp_lens.data(), ng, bc_ptr, bc_len,
                                  par.begin());
   return List::create(_["x"] = x, _["par"] = par, _["cov_error"] = cov_err);

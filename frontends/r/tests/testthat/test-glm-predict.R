@@ -327,3 +327,43 @@ test_that("a matrix predictor with one column is named as in stats::glm()", {
   ref <- stats::glm(formula, data = data)
   expect_equal(stats::coef(fit), stats::coef(ref), tolerance = 1e-10)
 })
+
+test_that("text for a numeric predictor is an error, as in stats::glm()", {
+  train <- data.frame(x = c(1, 2, 3, 4, 5), y = c(2, 3, 5, 4, 8))
+  fit <- sm_glm(y ~ x, poisson(), train, threads = 1L)
+  reference <- stats::glm(y ~ x, poisson(), train)
+  for (x in list(c("10", "20"), factor(c("10", "20")))) {
+    expect_error(suppressWarnings(stats::predict(reference, data.frame(x = x))))
+    expect_error(predict(fit, data.frame(x = x)), "'x' was numeric in the fit")
+  }
+  expect_equal(
+    unname(predict(fit, data.frame(x = 2:3))),
+    unname(predict(reference, data.frame(x = 2:3))),
+    tolerance = 1e-8
+  )
+})
+
+test_that("predict() follows an na.action of the user", {
+  train <- data.frame(x = c(1, 2, 3, 4, 5), y = c(2, 3, 5, 4, 8))
+  fit <- sm_glm(y ~ x, poisson(), train, threads = 1L)
+  reference <- stats::glm(y ~ x, poisson(), train)
+  new <- data.frame(x = c(1, NA, 3))
+  drop <- function(object, ...) stats::na.omit(object)
+  keep <- function(object, ...) object
+  for (action in list(drop, keep)) {
+    expect_equal(
+      unname(predict(fit, new, na.action = action)),
+      unname(predict(reference, new, na.action = action)),
+      tolerance = 1e-8
+    )
+  }
+  expect_error(
+    predict(fit, new, na.action = function(object, ...) object[1:0, , drop = FALSE]),
+    "keep or drop all rows"
+  )
+})
+
+test_that("sm_glm() names an unknown GPU mode instead of ignoring it", {
+  train <- data.frame(x = c(1, 2, 3, 4, 5), y = c(2, 3, 5, 4, 8))
+  expect_error(sm_glm(y ~ x, poisson(), train, device = "gpu:7"), "gpu:7")
+})

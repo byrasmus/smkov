@@ -327,6 +327,9 @@ it exists — if it cannot defend its value, delete or merge it.**
 
 ## 6. Verification before opening a PR
 
+For a rewrite or a change that spans runtime layers, follow the
+[large-change workflow](docs/large-changes.md) from the baseline through review.
+
 Run the checks for the batch of changes locally before pushing or requesting
 review. Keep related fixes together so that each verified revision needs
 one round of CI. See the [CI and release process](docs/releasing.md) for when

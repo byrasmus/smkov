@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import jact
 import jax
@@ -12,6 +13,7 @@ import numpy as np
 import pytest
 from jact import cashflows as cf
 from jact import probability as prob
+from test_portfolio_oracle import check_integrated_hazard
 
 import smkov
 from smkov import _core, _kernels
@@ -42,9 +44,9 @@ CASHFLOWS = SPACE.cashflows(
 AGE = jnp.linspace(30.0, 60.0, 9)
 
 
-def solve(kernel, horizon=4, age=AGE, **options):
+def solve(kernel, horizon=4, age=AGE, solver=smkov.solve, **options):
     options.setdefault("probability", prob.Full())
-    return smkov.solve(
+    return solver(
         MODEL,
         initial="active",
         horizon=horizon,
@@ -59,15 +61,32 @@ def solve(kernel, horizon=4, age=AGE, **options):
 
 
 @pytest.fixture
-def fresh(monkeypatch, tmp_path):
-    """No kernel is known, in memory or on disk."""
+def isolated_kernels(monkeypatch):
+    """Start each test with an empty in-memory registry."""
     _kernels.kernels(wait=True)
     _core.forget_kernels()
     monkeypatch.setattr(_kernels, "_kernels", {})
-    monkeypatch.setenv("SMKOV_CACHE_DIR", str(tmp_path / "cache"))
     yield
     _kernels.kernels(wait=True)
     _core.forget_kernels()
+
+
+@pytest.fixture
+def fresh(isolated_kernels, monkeypatch, tmp_path):
+    """Use a cold disk cache for tests that exercise compilation itself."""
+    monkeypatch.setenv("SMKOV_CACHE_DIR", str(tmp_path / "cache"))
+
+
+@pytest.fixture(scope="module")
+def model_kernel_cache(tmp_path_factory):
+    """Keep the shared test model's kernel file available throughout this run."""
+    return tmp_path_factory.mktemp("model_kernel_cache")
+
+
+@pytest.fixture
+def cached_model_kernel(isolated_kernels, monkeypatch, model_kernel_cache):
+    monkeypatch.setenv("SMKOV_CACHE_DIR", str(model_kernel_cache))
+    return model_kernel_cache
 
 
 @pytest.fixture
@@ -95,8 +114,13 @@ def solve_and_wait(monkeypatch, fn, *args, **kwargs):
     return result
 
 
+def test_compiled_portfolio_agrees_with_integrated_hazard(fresh, monkeypatch):
+    run = partial(solve_and_wait, monkeypatch, smkov.solve, device="cpu")
+    check_integrated_hazard(19, 4, run, "compiled")
+
+
 def test_compiled_kernel_gives_the_numbers_of_the_generic_solver(
-    fresh, monkeypatch, without_kernel, same_result
+    cached_model_kernel, monkeypatch, same_result
 ):
     for people in (1, 3, 9):
         age = AGE[:people]
@@ -108,13 +132,16 @@ def test_compiled_kernel_gives_the_numbers_of_the_generic_solver(
     total = jax.jit(lambda age: solve("auto", age=age).cashflows["total"])(AGE)
     np.testing.assert_allclose(total, compiled.cashflows["total"], rtol=1e-15)
     assert {kernel.state for kernel in smkov.kernels()} == {"ready"}
+    prepared = solve("auto", solver=smkov.prepare).solve(age=AGE)
+    report = smkov.report(prepared)
+    assert report.prepared_plan and report.kernel == "compiled"
+    same_result(prepared, compiled, atol=0, rtol=0)
 
 
-# A kernel takes seconds to compile: one payment with constants, one with a part of fewer axes
-# and one whose constants are not multiplied out.
+# These payments vary the row functions while sharing the same solver structure.
 @pytest.mark.parametrize("field_payment", ["nested", "fewer_axes", "large_constants"])
 def test_a_field_of_rates_and_payments_runs_in_the_compiled_kernel(
-    fresh, monkeypatch, without_kernel, shared_field, field_payment, same_result
+    isolated_kernels, monkeypatch, shared_field, field_payment, same_result
 ):
     compiled = solve_and_wait(monkeypatch, shared_field, smkov.solve, field_payment)
     rep = smkov.report(compiled)
@@ -191,7 +218,7 @@ def test_a_structure_is_compiled_when_its_solves_have_taken_enough_time(
     assert len(without_kernel) == 3
 
 
-def test_kernels_are_found_on_disk(fresh, without_kernel, monkeypatch):
+def test_kernels_are_found_on_disk(cached_model_kernel, without_kernel, monkeypatch):
     solve_and_wait(monkeypatch, solve)
     _core.forget_kernels()
     monkeypatch.setattr(_kernels, "_kernels", {})
@@ -310,13 +337,12 @@ def test_compile_flags_probe_runs_once_under_concurrent_threads(monkeypatch):
 
 
 def test_corrupt_cached_kernel_recovers_with_single_rebuild(
-    fresh, monkeypatch, tmp_path, same_result
+    cached_model_kernel, monkeypatch, tmp_path, same_result
 ):
     expected = solve_and_wait(monkeypatch, solve)
-    cache_dir = tmp_path / "cache"
     cached = [
         p
-        for p in cache_dir.iterdir()
+        for p in cached_model_kernel.iterdir()
         if p.name.startswith("sm_") and p.suffix in {".so", ".dll", ".dylib"}
     ]
     assert len(cached) == 1

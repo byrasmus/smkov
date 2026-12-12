@@ -144,7 +144,7 @@ test_that("dynamic 1D/2D array indexing and base::/stats:: qualified calls compi
       solve_model(m, "active", 2, 6, data = df, params = pr, threads = 2L)
     )
     expect_equal(got$probability, ref$probability, tolerance = 1e-12)
-    expect_true(all(sm_report(got)$table$tier == "A"))
+    expect_identical(unique(sm_report(got)$table$tier), "A")
   }
 
   # Matrix dim change in params (3x4 -> 4x3, same length 12) invalidates cached trace cleanly
@@ -173,4 +173,85 @@ test_that("dynamic 1D/2D array indexing and base::/stats:: qualified calls compi
     )
     expect_equal(gpu$probability, ref$probability, tolerance = 1e-12)
   }
+})
+
+test_that("traced base R functions give R's own numbers at the edges", {
+  # The probe that accepts a trace compares at a few ordinary points. These are the
+  # points where a rewritten function differs: halves, negative and missing numbers,
+  # infinite and huge divisors, and numbers that are no logical values.
+  functions <- list(
+    "%% Inf" = function(x) x %% Inf,
+    "%% -Inf" = function(x) x %% -Inf,
+    "%% 1e300" = function(x) x %% 1e300,
+    "%/% Inf" = function(x) x %/% Inf,
+    "%/% 1e300" = function(x) x %/% 1e300,
+    "%/% 3" = function(x) x %/% 3,
+    "as.logical" = function(x) as.logical(x) * 0.25,
+    "as.logical of a comparison" = function(x) as.logical(x > 1) + 1,
+    "round 0" = function(x) round(x),
+    "round 1" = function(x) round(x, 1),
+    "round 2" = function(x) round(x, 2),
+    "round 12" = function(x) round(x, 12),
+    "round -1" = function(x) round(x, -1),
+    "round -5" = function(x) round(x, -5)
+  )
+  x <- c(0, 0.15, 0.25, 0.35, 0.45, 1.005, 2.5, 2.675, 5, 7.25, 15, 25, 137265.8, 1e15, 3e17)
+  x <- c(x, -x, NaN, Inf, -Inf)
+  # One kind of missing and one zero: the sign of zero does not reach a rate.
+  plain <- function(value) {
+    value <- as.double(value) + 0
+    replace(value, is.na(value), NA)
+  }
+  for (name in names(functions)) {
+    f <- functions[[name]]
+    tr <- smkov:::trace_function(f, list(x = "t"))
+    expect_true(tr$ok, info = name)
+    # R warns about the digits that %/% loses for 3e17.
+    suppressWarnings({
+      got <- smkov:::trace_eval(tr, list(x = x, params = list()), length(x))
+      want <- f(x)
+    })
+    expect_identical(plain(got), plain(want), info = name)
+  }
+})
+
+test_that("%% and %/% with huge and infinite divisors are R's in a solve", {
+  ss <- state_space(c("a", "b"), "a -> b")
+  model <- build_model(
+    ss,
+    transitions = list(
+      "a -> b" = function(t, x, none) {
+        0.1 * ((t + x) %% (1 / none)) + 0.02 * (-x %/% (1e300 * x)) + 0.05
+      }
+    )
+  )
+  data <- data.frame(x = c(0.5, 1, 2), none = 0)
+  run <- function(..., tier = "A") {
+    withr::local_options(list(smkov.kernel = "generic", smkov.report = TRUE, ...))
+    result <- solve_model(model, "a", 2, 6, data = data, threads = 1L)
+    expect_identical(unique(sm_report(result)$table$tier), tier)
+    result$probability
+  }
+  # t + x and -1, as R gives them
+  expected <- exp(-2 * (0.1 * (1 + data$x) - 0.02 + 0.05))
+  ref <- run(smkov.auto_r = FALSE, smkov.device = "cpu", tier = "C")
+  expect_equal(unname(ref[nrow(ref), , "a"]), expected, tolerance = 1e-12)
+  for (mode in c("jit", "interpret")) {
+    expect_equal(run(smkov.ir_jit = mode, smkov.device = "cpu"), ref, tolerance = 1e-12)
+  }
+  if (has_fp64_test_gpu()) {
+    gpu <- run(smkov.device = "gpu:1d", smkov.gpu_fallback = FALSE)
+    expect_equal(gpu, ref, tolerance = 1e-12)
+  }
+})
+
+test_that("tcrossprod() of a traced vector is a matrix, as in R", {
+  f <- function(t) {
+    m <- tcrossprod(c(t, 2 * t, 1))
+    m[1L, 2L] + 10 * m[3L, 2L] + 100 * nrow(m)
+  }
+  tr <- smkov:::trace_function(f, list(t = "t"))
+  expect_true(tr$ok)
+  got <- smkov:::trace_eval(tr, list(t = 0.5, params = list()), 1L)
+  expect_equal(as.vector(got), f(0.5), tolerance = 1e-14)
 })

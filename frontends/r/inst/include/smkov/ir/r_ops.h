@@ -17,18 +17,20 @@
 #include <limits>
 
 namespace sm_r_ops {
+using smkov::math::fabs;
 using smkov::math::floor;
 using smkov::math::fmax;
 using smkov::math::fmin;
 using smkov::math::select;
-// pmin() and pmax() as in R: NaN where either argument is NaN
+// pmin() and pmax() as in R: NaN where either argument is NaN, and the first of
+// two equal arguments, so that pmin(-0, 0) is -0 and pmin(0, -0) is 0.
 template <class R>
 SM_INLINE R pmin(const R& a, const R& b) {
-  return select(a != a || b != b, a + b, fmin(a, b));
+  return select(a != a || b != b, a + b, select(b < a, b, a));
 }
 template <class R>
 SM_INLINE R pmax(const R& a, const R& b) {
-  return select(a != a || b != b, a + b, fmax(a, b));
+  return select(a != a || b != b, a + b, select(b > a, b, a));
 }
 template <class R>
 SM_INLINE R sq(const R& x) {
@@ -41,17 +43,47 @@ SM_INLINE R ipow(const R& x) {
     r = r * x;
   return r;
 }
-// %% and %/% as R computes them for doubles
+// %% and %/% as R computes them for doubles. `times` multiplies a whole quotient
+// back, so that a caller can keep the product rounded.
+//
+// The quotient times the divisor has no meaning for an infinite divisor and no
+// digits left for a quotient beyond 2^52. R then uses the numbers themselves:
+// 5 %% Inf is 5, -5 %% Inf is Inf and -5 %/% Inf is -1.
+constexpr double kLargestFraction = 4503599627370496.0;  // 2^52, 1 / DBL_EPSILON
+struct Times {
+  template <class R>
+  SM_INLINE R operator()(const R& a, const R& b) const {
+    return a * b;
+  }
+};
+template <class R, class Product>
+SM_INLINE R mod(const R& a, const R& b, const Product& times) {
+  const R size = fabs(a);
+  const R limit = fabs(b);
+  const R rest = a - times(floor(a / b), b);
+  const R usual = rest - times(floor(rest / b), b);
+  const R other = select((a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0), a + b, a);
+  return select(
+      limit > kLargestFraction && size <= limit && size < std::numeric_limits<double>::infinity(),
+      select(size == limit, R(0.0), other), usual);
+}
 template <class R>
 SM_INLINE R mod(const R& a, const R& b) {
-  const R tmp = a - floor(a / b) * b;
-  return tmp - floor(tmp / b) * b;
+  return mod(a, b, Times());
+}
+template <class R, class Product>
+SM_INLINE R intdiv(const R& a, const R& b, const Product& times) {
+  const R q = a / b;
+  const R size = fabs(q);
+  const R whole = floor(q);
+  const R usual = whole + floor((a - times(whole, b)) / b);
+  const R below_one = select((a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0), R(-1.0), R(0.0));
+  return select(size < 1.0 && b != 0.0, below_one,
+                select(b != 0.0 && size <= kLargestFraction, usual, q));
 }
 template <class R>
 SM_INLINE R intdiv(const R& a, const R& b) {
-  const R q = a / b;
-  const R tmp = a - floor(q) * b;
-  return select(b == 0.0, q, floor(q) + floor(tmp / b));
+  return intdiv(a, b, Times());
 }
 // Comparisons, logical operators and ifelse() as in R for doubles that hold
 // TRUE as 1, FALSE as 0 and NA as NaN. All IR backends (JIT, bytecode,

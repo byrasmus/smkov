@@ -83,6 +83,13 @@ def test_a_cox_model_gives_the_hazard_ratios_of_xgboost():
     np.testing.assert_allclose(ratio(0.0, jnp.zeros((1, 1)), age=age)[:, 0], expected, rtol=3e-7)
 
 
+@pytest.mark.parametrize("baseline", [-0.02, np.nan, np.inf])
+@pytest.mark.parametrize("features", [None, lambda t, d, *, age: {"age": age[:, None]}])
+def test_a_number_that_is_no_baseline_is_rejected(features, baseline):
+    with pytest.raises(ValueError, match="The baseline must be finite and non-negative"):
+        smkov.read_xgboost(COX).intensity(features, baseline=baseline)
+
+
 def test_a_baseline_can_be_a_function():
     model = smkov.read_xgboost(COX)
 

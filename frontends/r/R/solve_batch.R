@@ -109,7 +109,9 @@ solve_whole_batch <- function(ptr, plan, ev, rows, ir_modules, threads) {
   } else {
     whole_kernel(ptr, plan$count_kernel)
   }
-  if (is.list(kernel) && isTRUE(kernel$pending)) {
+  # the structure's solves count towards its compile (kernel_choice())
+  waiting <- if (is.list(kernel) && isTRUE(kernel$waiting)) kernel$key
+  if (is.list(kernel) && (isTRUE(kernel$pending) || isTRUE(kernel$waiting))) {
     kernel <- NULL
   }
   reason <- kernel$reason
@@ -137,6 +139,9 @@ solve_whole_batch <- function(ptr, plan, ev, rows, ir_modules, threads) {
     on.exit(read_counts(), add = TRUE)
   }
   seconds <- .sm_run_whole(ptr, used, kernel, plan$device)
+  if (!is.null(waiting)) {
+    .sm_kernel_solve_time(waiting, seconds)
+  }
   dev_rep <- device_after_solve(plan$device)
   if (!is.null(plan$report)) {
     if (

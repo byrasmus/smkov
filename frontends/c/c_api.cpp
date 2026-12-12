@@ -7,6 +7,7 @@
 #include <smkov/solve/gpu.h>
 #include <smkov/solve/native_block.h>
 #include <smkov/solve/xgboost.h>
+#include <smkov/table/validation.h>
 #include <smkov/xgboost/json.h>
 
 #include <algorithm>
@@ -29,6 +30,11 @@ struct smkov_v1_model {
   explicit smkov_v1_model(model::Model prepared) : value(std::move(prepared)) {}
 
   model::Model value;
+};
+struct smkov_v1_projection_plan {
+  explicit smkov_v1_projection_plan(model::ProjectionPlan prepared) : value(std::move(prepared)) {}
+
+  model::ProjectionPlan value;
 };
 struct smkov_v1_result {
   smkov_v1_result(model::Result solved, std::vector<model::ExecutionReport> reports)
@@ -252,7 +258,8 @@ static gpu::SolveOptions device_options(const smkov_v1_execution_options& option
 static int32_t run_request(const smkov_v1_model* model, const smkov_v1_request* request,
                            smkov_v1_values horizons, const smkov_v1_values* weights,
                            const smkov_v1_execution_options* options, smkov_v1_result** out,
-                           char* message, size_t message_size) {
+                           char* message, size_t message_size,
+                           const model::ProjectionPlan* plan = nullptr) {
   return invoke(out, message, message_size, [&] {
     if (!model || !request)
       smkov::fail("A prepared model and a solve request are required.");
@@ -261,7 +268,7 @@ static int32_t run_request(const smkov_v1_model* model, const smkov_v1_request* 
       smkov::fail("`threads` must be non-negative (0 uses all available threads; got %d).",
                   static_cast<int>(request->threads));
     }
-    execution.threads = request->threads == 0 ? smkov::threading::max_threads() : request->threads;
+    execution.threads = request->threads == 0 ? smkov_v1_available_threads() : request->threads;
     execution.kernel_provider = smkov::runtime::builtin_kernel_provider;
     if (options && options->kernel && *options->kernel) {
       if (std::strcmp(options->kernel, "auto") == 0) {
@@ -295,7 +302,9 @@ static int32_t run_request(const smkov_v1_model* model, const smkov_v1_request* 
             reports.push_back(out_rep);
           };
     }
-    auto solved = model::solve(model->value, inputs, cashflow_request(*request), execution);
+    auto cashflows = cashflow_request(*request);
+    auto solved = plan ? model::solve_prepared(*plan, model->value, inputs, cashflows, execution)
+                       : model::solve(model->value, inputs, cashflows, execution);
     if (reports.empty()) {
       reports.push_back(solved.report);
     }
@@ -326,6 +335,41 @@ int32_t smkov_v1_solve_with_options(const smkov_v1_model* model, const smkov_v1_
   const smkov_v1_execution_options defaults{};
   const auto& opt = options ? *options : defaults;
   return run_request(model, request, opt.horizons, opt.weights, &opt, out, message, message_size);
+}
+
+int32_t smkov_v1_prepare_projection(const smkov_v1_model* model, const smkov_v1_request* request,
+                                    smkov_v1_projection_plan** out, char* message,
+                                    size_t message_size) {
+  return invoke(out, message, message_size, [&] {
+    if (!model || !request)
+      smkov::fail("A prepared model and a solve request are required.");
+    return std::make_unique<smkov_v1_projection_plan>(model::prepare_projection(
+        model->value, solve_request(*request), cashflow_request(*request)));
+  });
+}
+
+int32_t smkov_v1_solve_prepared(const smkov_v1_projection_plan* plan, const smkov_v1_model* model,
+                                const smkov_v1_request* request,
+                                const smkov_v1_execution_options* options, smkov_v1_result** out,
+                                char* message, size_t message_size) {
+  if (!plan) {
+    if (out)
+      *out = nullptr;
+    report(message, message_size, "A projection plan is required.");
+    return SMKOV_V1_ERROR;
+  }
+  const smkov_v1_execution_options defaults{};
+  const auto& opt = options ? *options : defaults;
+  return run_request(model, request, opt.horizons, opt.weights, &opt, out, message, message_size,
+                     &plan->value);
+}
+
+void smkov_v1_free_projection_plan(smkov_v1_projection_plan* plan) {
+  std::unique_ptr<smkov_v1_projection_plan> owner(plan);
+}
+
+int32_t smkov_v1_used_projection_plan(const smkov_v1_result* result) {
+  return result && result->value.report.prepared_plan;
 }
 
 size_t smkov_v1_execution_count(const smkov_v1_result* result) {
@@ -364,6 +408,22 @@ void smkov_v1_free_result(smkov_v1_result* result) {
   std::unique_ptr<smkov_v1_result> owner(result);
 }
 
+int32_t smkov_v1_compare_table(smkov_v1_values actual, smkov_v1_values reference, double tolerance,
+                               smkov_v1_table_comparison* out, char* message, size_t message_size) {
+  return invoke(message, message_size, [&] {
+    if (!out)
+      smkov::fail("A destination for the table comparison is required.");
+    check_array(actual.values, actual.count, "table predictions");
+    check_array(reference.values, reference.count, "model predictions");
+    if (actual.count != reference.count)
+      smkov::fail("Table and model predictions must have the same size.");
+    const auto stats =
+        smkov::table::compare(actual.values, reference.values, actual.count, tolerance);
+    *out = {stats.worst,   stats.first_above,  stats.above, stats.max_abs,
+            stats.max_rel, stats.max_combined, stats.rmse};
+  });
+}
+
 int32_t smkov_v1_list_devices(smkov_v1_device_list** out, char* message, size_t message_size) {
   return invoke(out, message, message_size, [] {
     auto list = std::make_unique<smkov_v1_device_list>();
@@ -374,6 +434,10 @@ int32_t smkov_v1_list_devices(smkov_v1_device_list** out, char* message, size_t 
                gpus.end());
     return list;
   });
+}
+
+int32_t smkov_v1_available_threads() {
+  return smkov::threading::max_threads();
 }
 
 size_t smkov_v1_device_count(const smkov_v1_device_list* list) {

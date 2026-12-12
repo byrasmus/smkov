@@ -70,7 +70,8 @@ inline int axis_index(const std::string& name) {
 }  // namespace detail
 
 // A scalar, a native SIMD row function, a language-agnostic IR v2 graph, or a
-// callback at time t, duration d and zero-based individual i.
+// callback at time t, duration d and zero-based individual i, called one point
+// or one block of points at a time.
 struct Function {
   enum Axis : unsigned {
     time = kTimeAxis,
@@ -79,6 +80,10 @@ struct Function {
     all = kAllAxes
   };
   using Evaluate = std::function<double(double t, double d, int i)>;
+  // Writes the values at the points (t[j], d[j], individual[j]) to out[j] for j < count.
+  // A host language with vectorised models evaluates many points per call this way.
+  using EvaluateBlock = std::function<void(const double* t, const double* d, const int* individual,
+                                           std::size_t count, double* out)>;
 
   struct NativeBinding {
     sm_row_fn row_fn = nullptr;
@@ -101,10 +106,16 @@ struct Function {
     std::vector<std::vector<double>> param_values;
   };
 
+  // A sum of products of functions, each read on the grid of its own axes: a part of `d`
+  // alone once per duration, not at every (individual, step, duration) point.
+  using Terms = std::vector<std::vector<Function>>;
+
   double value;
   Evaluate evaluate;
+  EvaluateBlock evaluate_block;
   std::shared_ptr<NativeBinding> native_binding;
   std::shared_ptr<IrBinding> ir_binding;
+  std::shared_ptr<const Terms> terms;
   unsigned axes = 0;
 
   Function(double constant = 0) : value(constant) {}
@@ -114,8 +125,40 @@ struct Function {
       fail("Invalid model function or function axes.");
   }
 
+  static Function from_block(EvaluateBlock fn, unsigned depends_on = all) {
+    if (!fn || (depends_on & ~all))
+      fail("Invalid model function or function axes.");
+    Function f(0.0);
+    f.evaluate_block = std::move(fn);
+    f.axes = depends_on;
+    return f;
+  }
+
+  bool is_callback() const noexcept {
+    return evaluate || evaluate_block;
+  }
+
   bool is_constant() const noexcept {
-    return !evaluate && !native_binding && !ir_binding;
+    return !is_callback() && !native_binding && !ir_binding && !terms;
+  }
+
+  // The sum over `terms` of the product of each term's functions. A part is a constant, a
+  // native function or an IR function; its axes are those it reads.
+  static Function sum_of_products(Terms terms) {
+    if (terms.empty())
+      fail("A sum of products needs at least one term.");
+    Function f(0.0);
+    for (const auto& term : terms) {
+      if (term.empty())
+        fail("Each term of a sum of products needs at least one function.");
+      for (const Function& part : term) {
+        if (part.is_callback() || part.terms)
+          fail("The parts of a sum of products must be constants, native or IR functions.");
+        f.axes |= part.axes;
+      }
+    }
+    f.terms = std::make_shared<const Terms>(std::move(terms));
+    return f;
   }
 
   static Function native(sm_row_fn row_fn, sm_points_fn points_fn, const double* x,
@@ -349,6 +392,7 @@ struct ExecutionReport {
   std::string fallback_reason;
   int chunks = 1;
   int row_groups = 0;  // number of shared IR row groups formed (CPU or GPU)
+  bool prepared_plan = false;
 };
 
 // Runs solve_whole() with a number of threads and returns the milliseconds it took.

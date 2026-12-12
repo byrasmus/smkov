@@ -82,12 +82,10 @@ solve_bucket_core <- function(
 # Main heterogeneous portfolio solve entry point (called from solve_model()).
 solve_portfolio <- function(
   model,
-  initial,
+  norm,
   horizon,
   steps_per_unit,
-  data,
   params,
-  initial_duration,
   probability,
   cashflows,
   views,
@@ -103,7 +101,6 @@ solve_portfolio <- function(
   selection,
   clock
 ) {
-  norm <- portfolio_normalize_inputs(model, initial, initial_duration, data, horizon)
   if (!is.null(id) && length(id) != norm$n) {
     sm_abort("`id` must have one value per individual.")
   }
@@ -399,7 +396,7 @@ check_portfolio <- function(
   initial,
   horizon,
   steps_per_unit,
-  data,
+  norm,
   params,
   initial_duration,
   probability,
@@ -413,7 +410,6 @@ check_portfolio <- function(
   device,
   selection
 ) {
-  norm <- portfolio_normalize_inputs(model, initial, initial_duration, data, horizon)
   if (!is.null(id) && length(id) != norm$n) {
     sm_abort("`id` must have one value per individual.")
   }

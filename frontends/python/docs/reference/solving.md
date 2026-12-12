@@ -7,6 +7,20 @@ See [Getting started](../articles/getting-started.md) and
 
 ::: smkov.solve
 
+## State spaces
+
+::: smkov.read_state_space
+
+## Prepared projections
+
+::: smkov.prepare
+
+::: smkov.PreparedProjection
+
+## Devices and threads
+
 ::: smkov.devices
+
+::: smkov.available_threads
 
 ::: smkov.Device

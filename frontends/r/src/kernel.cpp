@@ -132,6 +132,9 @@ void register_row_ir(const smkov::FactorSpec& row, SEXP ir, Keep& keep) {
   smkov::gpu::GpuIrBinding binding;
   binding.graph = known->second;
   binding.out = int_of(ir, "out") - 1;
+  const SEXP stage = element(ir, "stage");
+  if (!Rf_isNull(stage))
+    binding.stage = smkov_r::ir_stage_from_r(List(stage));
   const CharacterVector data(element(ir, "data"));
   const CharacterVector names(element(ir, "par_names"));
   const IntegerVector offsets(element(ir, "par_offsets"));
@@ -194,8 +197,12 @@ void sm_run(SEXP ptr, int n_from, int n_to, List dyn, int threads) {
   smkov::Solver& s = solver_of(ptr);
   std::vector<const double*> p(dyn.size());
   std::vector<std::size_t> len(dyn.size());
+  // A converted vector lives as long as its NumericVector.
+  std::vector<NumericVector> keep;
+  keep.reserve(dyn.size());
   for (R_xlen_t i = 0; i < dyn.size(); ++i) {
-    NumericVector v = dyn[i];
+    keep.emplace_back(dyn[i]);
+    const NumericVector& v = keep.back();
     p[i] = REAL(v);
     len[i] = static_cast<std::size_t>(v.size());
   }
@@ -276,21 +283,25 @@ smkov::gpu::SolveOptions read_gpu_options(int threads, bool has_counters, SEXP d
         "\"gpu:2d\", or \"gpu:cohort\".",
         mode.c_str());
   }
-  if (opt.preference != DevicePreference::Cpu) {
-    SEXP prec_opt = Rf_GetOption1(Rf_install("smkov.gpu_precision"));
-    if (!Rf_isNull(prec_opt)) {
-      if (TYPEOF(prec_opt) != STRSXP || Rf_xlength(prec_opt) != 1 ||
-          STRING_ELT(prec_opt, 0) == NA_STRING) {
-        stop("Option `smkov.gpu_precision` must be \"float64\", \"mixed\", or \"float32\".");
-      }
-      const std::string pstr = CHAR(STRING_ELT(prec_opt, 0));
-      if (!parse_precision(pstr, opt.precision)) {
-        stop(
-            "Unknown option `smkov.gpu_precision` '%s'; use \"float64\", \"mixed\", or "
-            "\"float32\".",
-            pstr.c_str());
-      }
+  SEXP prec_opt = Rf_GetOption1(Rf_install("smkov.gpu_precision"));
+  if (!Rf_isNull(prec_opt)) {
+    if (TYPEOF(prec_opt) != STRSXP || Rf_xlength(prec_opt) != 1 ||
+        STRING_ELT(prec_opt, 0) == NA_STRING) {
+      stop("Option `smkov.gpu_precision` must be \"float64\", \"mixed\", or \"float32\".");
     }
+    // A misspelled precision is an error on the CPU too, where it has no other effect.
+    Precision precision = opt.precision;
+    const std::string pstr = CHAR(STRING_ELT(prec_opt, 0));
+    if (!parse_precision(pstr, precision)) {
+      stop(
+          "Unknown option `smkov.gpu_precision` '%s'; use \"float64\", \"mixed\", or "
+          "\"float32\".",
+          pstr.c_str());
+    }
+    if (opt.preference != DevicePreference::Cpu)
+      opt.precision = precision;
+  }
+  if (opt.preference != DevicePreference::Cpu) {
     opt.device_index = r_option_int("smkov.gpu_device", -1, -1);
     opt.max_chunk_B = r_option_int("smkov.gpu_max_chunk", 0, 0);
     opt.allow_cpu_fallback = r_option_bool("smkov.gpu_fallback", true);

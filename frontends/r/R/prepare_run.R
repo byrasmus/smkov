@@ -200,10 +200,8 @@ solve_prepared <- function(
       )
     }
     if (has_init_dur) {
+      check_nonneg(initial_duration, "`initial_duration`")
       d <- as.numeric(initial_duration)
-      if (anyNA(d) || any(d < 0)) {
-        sm_abort("`initial_duration` must be non-negative.")
-      }
       init_tmp <- prep$default_init
       init_tmp$durations <- rep(list(d), length(init_tmp$states))
       if (length(d) > 1L) {
@@ -380,6 +378,8 @@ solve_prepared <- function(
   if (opts_match && !count_kernel) {
     if (!is.null(kernel)) {
       plan$prepared_kernel <- kernel
+    } else if (isTRUE(prep$kernel_box$waiting) && !strict) {
+      plan$prepared_kernel <- list(waiting = TRUE, key = prep$kernel_box$pending_key)
     } else if (!is.null(prep$kernel_box$pending_key) && !strict) {
       plan$prepared_kernel <- list(pending = TRUE)
     }

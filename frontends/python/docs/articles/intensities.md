@@ -101,7 +101,11 @@ knots to interpolate between; text columns are factors, which the rate reads as 
 of `encode()`. The table compares itself with the model at the midpoints between the
 knots, so you see at once whether the grid is fine enough, and it raises above
 `tolerance=`. Outside the knots the default stops the solve and names the person and
-time; `extrapolate="clamp"` or `"linear"` continue instead.
+time. Set `extrapolate="clamp"`, `"linear"` or `"zero"` to stay at the closest value,
+continue the boundary segment or return zero. You can set options per numeric axis.
+For example, `method={"duration": "step"}` keeps age linear and holds the lower knot's
+value between durations. Use `continuity={"duration": "left"}` to hold the upper knot's
+value instead.
 
 ```python exec="on" source="above" result="text" session="intensities"
 class Mortality:  # stands for any fitted estimator with predict()
@@ -125,6 +129,90 @@ print(result.probability[:, :, 0].round(4))
 ```
 
 `smkov.RateTable(grid, values)` makes the same rate from values you already have.
+
+Use `predict()` for rates at selected rows, and `compare()` to check agreement
+with the fitted model on those rows. The comparison also works for a table you
+created from values or tabulated with `check=False`.
+
+```python exec="on" source="above" result="text" session="intensities"
+import polars as pl
+
+held_out = pl.DataFrame({"age": [31.5, 65.5], "sex": ["female", "male"]})
+print(table.predict(held_out).round(6))
+print(table.compare(Mortality(), points=held_out, tolerance=0.005))
+```
+
+### Exact predictions of any fitted model
+
+`smkov.Predictor` calls the model at every time step, duration cell and person of the
+projection grid, with no interpolation. It skips duration cells that no mass can reach yet,
+so the model need not be defined at durations longer than the time elapsed, and it must give
+finite predictions at every other point. The native solver collects the points of each batch
+and calls
+`predict()` with up to 65,536 rows at a time, so a vectorised model is called a few times
+per solve, not once per step. The arguments of the feature function are one-dimensional
+NumPy arrays with one entry per point. Return what `predict()` takes: an array with one row
+per point, or a Polars or pandas table. Prefer a table when the model depends on few
+continuous inputs and the portfolio is large; prefer a predictor when it reads many
+continuous inputs per person or when its predictions must be exact.
+
+```python exec="on" source="above" result="text" session="intensities"
+class Hazard:  # stands for any fitted estimator with predict()
+    def predict(self, x):
+        return 0.0003 + 0.000025 * np.exp(0.096 * x[:, 0]) * (1 + 0.5 * np.exp(-x[:, 1]))
+
+
+exact = smkov.Predictor(Hazard()).intensity(lambda t, d, *, age: np.column_stack([age + t, d]))
+predicted = space.build(transitions={("alive", "dead"): exact})
+result = smkov.solve(predicted, "alive", 10, 12, record_every=60, age=age)
+print(result.probability[:, :, 0].round(4))
+```
+
+A feature function reads solve inputs that are numbers or have one value per person. The
+solve stops with the person, time and duration of the first prediction that is not finite,
+and an exception of the model reaches the caller unchanged. `jact.solve()` evaluates the same
+intensity through `jax.pure_callback()`, which makes it a reference for the native result.
+
+## Intensities written in C++
+
+Some rates are clearer as a loop or with local arrays than as a JAX expression.
+`smkov.cpp()` compiles the body of a C++ function that returns the value at one point, clock
+time `t` and duration `d`, and the solver calls it from its parallel kernel with no Python in
+between. Name the solve inputs that the code reads: `data` with one value per person,
+`params` shared by everybody. A shared parameter is a number or a `smkov.Table`; the code
+reads its first value as `p`, the array as `p_` and its length as `p_len_`.
+
+```python
+mortality = smkov.cpp(
+    "real s = 0;"
+    " for (int i = 0; i < level_len_; ++i) s += level_[i] * exp(-i * d);"
+    " return s * exp(0.096 * (age + t));",
+    data=["age"],
+    params=["level"],
+)
+model = space.build(transitions={("alive", "dead"): mortality})
+result = smkov.solve(model, "alive", 10, 12, age=age, level=smkov.Table([2.5e-5, 1.2e-5]))
+```
+
+Code that is one expression is split at its top-level `+`, `-` and `*` into parts by the
+inputs they read, each compiled on its own: in `0.0002 * exp(0.08 * (age + t)) * (1 + exp(-d))`
+the part of `d` is evaluated once per duration, not for every person and step. Each solve
+compares the parts with the code as written at a few points and stops if they differ;
+`split=False` keeps the code whole, and `rate.parts` shows the parts.
+
+The code is compiled when `cpp()` is called, so a mistake raises at once with the compiler's
+message, and the machine code is kept on disk for later sessions. Values that depend on `t` or
+`d` have the type `real`, so that the solver evaluates several durations at once with SIMD
+instructions; write `select(condition, a, b)` instead of `?:` and `if` on them. Code that
+does not allow that is compiled as scalar code with a warning, and `simd=True` makes it an
+error. `smkov.report(result).functions` shows `"c++"` or `"c++ in parts"` for such a rate and
+the axes it reads, which come from the names `t`, `d` and `data` in the code.
+
+`smkov.native()` uses a function that your own package compiled with `SM_POINT_FUNCTION` of
+`<smkov/cpu/plugin.h>` (in `smkov.include_directory()`) and loads with `ctypes`. Both run on
+the CPU: a solve that asks for the GPU runs on the CPU and records why, because OpenCL cannot
+call machine code of the host. `jact.solve()` calls the same machine code through
+`jax.pure_callback()`.
 
 ## Neural networks
 

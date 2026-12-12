@@ -1236,9 +1236,11 @@ inline FamilySpec parse_family_spec(std::string_view raw_family, std::string_vie
   auto extract_first_number = [](const std::string& s, double fallback) {
     for (std::size_t i = 0; i < s.size(); ++i) {
       if (std::isdigit(static_cast<unsigned char>(s[i]))) {
+        // Keep the sign, so that the checks of the parameter see a negative value.
+        const char* begin = s.c_str() + (i > 0 && s[i - 1] == '-' ? i - 1 : i);
         char* end = nullptr;
-        const double v = std::strtod(s.c_str() + i, &end);
-        if (end != s.c_str() + i && std::isfinite(v)) {
+        const double v = std::strtod(begin, &end);
+        if (end != begin && std::isfinite(v)) {
           return v;
         }
       }

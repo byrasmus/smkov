@@ -303,7 +303,7 @@ test_that("tables compile after unused arguments and scalar parameters are resol
   explicit <- sm_r(function(d, scale) exp(-scale * d))
   for (fn in list(f, explicit)) {
     out <- evaluate(fn)
-    expect_true(all(sm_report(out)$table$tier == "A"))
+    expect_identical(unique(sm_report(out)$table$tier), "A")
     expected <- withr::with_options(list(smkov.ir_axis_tables = FALSE), evaluate(fn))
     expect_identical(out$probability, expected$probability)
   }

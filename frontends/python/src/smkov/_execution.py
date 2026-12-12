@@ -8,7 +8,8 @@ import threading
 import warnings
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Literal
 
 import jact
@@ -28,6 +29,7 @@ from ._program import (
     Program,
     SolveArrays,
     View,
+    function_reports,
 )
 
 KIND_NAMES = ("state_rate", "transition_lump", "scheduled_event", "duration_event")
@@ -45,8 +47,8 @@ class SolveReport:
     kernel
         ``"compiled"`` for the kernel compiled for the model, or ``"generic"``.
     device
-        ``"cpu"``, or the OpenCL layout that ran: ``"gpu:1d"``, ``"gpu:2d"`` or
-        ``"gpu:cohort"``.
+        ``"cpu"``, or the OpenCL layout that ran: ``"gpu-1d"``, ``"gpu-2d-coop"`` or
+        ``"gpu-cohort"``.
     device_name
         The name of the processor or GPU.
     precision
@@ -56,7 +58,13 @@ class SolveReport:
     chunks
         GPU launches, or 0 on the CPU.
     row_groups
-        Groups of people that the engine solved once because they share every input.
+        Groups of compiled rows of time, duration and person that share a subexpression,
+        which the solver evaluated together; 0 when there were none.
+    prepared_plan
+        Whether at least one solve bucket used the plan made by ``smkov.prepare()``.
+    functions
+        How each intensity, payment and weight that is not a number was evaluated, in the
+        order of the transitions, the cashflows and the views.
     """
 
     kernel: str
@@ -66,6 +74,40 @@ class SolveReport:
     fallback_reason: str
     chunks: int
     row_groups: int
+    prepared_plan: bool = False
+    _program: Program | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    @cached_property
+    def functions(self) -> tuple[FunctionReport, ...]:
+        # Made when it is read, so that a solve does not pay for it.
+        if self._program is None:
+            return ()
+        return tuple(FunctionReport(*row) for row in function_reports(self._program))
+
+
+@dataclass(frozen=True)
+class FunctionReport:
+    """How a solve evaluated one intensity, payment or weight.
+
+    Attributes
+    ----------
+    name
+        The transition (``"healthy -> ill"``), the payment (``"benefit in ill"``), its
+        weight (``"weight of benefit in ill"``), a payment core (``"core pension"``) or the
+        weight of a view (``"weight of view present_value"``).
+    evaluation
+        ``"machine code"`` or ``"bytecode"`` for a function translated from JAX (bytecode
+        where the platform has no machine code), ``"constant"`` for one that returns a
+        number, ``"xgboost"`` for a native ``smkov.XGBoostModel``, ``"predict"`` for a
+        ``smkov.Predictor``, and ``"c++"`` for ``smkov.cpp()`` or ``smkov.native()``, or
+        ``"c++ in parts"`` when ``smkov.cpp()`` split the code by the inputs its parts read.
+    axes
+        What its values vary over: ``"individual"``, ``"time"`` and ``"duration"``.
+    """
+
+    name: str
+    evaluation: str
+    axes: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -154,6 +196,7 @@ def run_program(
     horizons: np.ndarray | None = None,
     portfolio_weights: Any = None,
     row_major: bool = False,
+    prepared_plan: Any = None,
 ) -> jact.ModelResult[Any]:
     """Solve with numbers. The result holds float64 NumPy arrays.
 
@@ -166,10 +209,58 @@ def run_program(
         totals = None
         portfolio_weights = np.ascontiguousarray(portfolio_weights, dtype=np.float64)
     durations = [_snap_duration(program, duration) for duration in arrays.durations]
+    arguments = (
+        *_projection_arguments(program, arrays, masses, durations),
+        program.threads,
+        program.kernel != "generic",
+        program.device,
+        _kernels.program_directory(os.environ.get("SMKOV_CACHE_DIR")),
+        row_major,
+        horizons,
+        portfolio_weights,
+        prepared_plan,
+    )
+    states, outputs, missing, gpu_failure, raw_report = _core.solve(*arguments)
+    if gpu_failure is not None:
+        warnings.warn(
+            f"The GPU did not finish a solve, so it ran on the CPU. {gpu_failure}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    for structure, seconds in missing:
+        _kernels.note_solve(structure, seconds)
+    collected = _collect(program, states, outputs, totals, "C" if row_major else "F")
+    grid = program.grid
+    shared = np.array([grid.steps / grid.steps_per_unit])
+    _remember(
+        collected,
+        SolveReport(*raw_report, _program=program),
+        ResultGrid(
+            grid.recorded_times,
+            shared if horizons is None else horizons,
+            grid.steps_per_unit,
+            portfolio_weights is not None,
+            program.probability if program.callback is None else None,
+            grid.probability_limit,
+            _point_starts(program, arrays, durations, portfolio_weights) if not row_major else {},
+        ),
+    )
+    return collected
+
+
+def prepare_program(program: Program, arrays: SolveArrays) -> Any:
+    masses, _ = _unit_masses(program, arrays.masses)
+    durations = [_snap_duration(program, duration) for duration in arrays.durations]
+    return _core.prepare_projection(*_projection_arguments(program, arrays, masses, durations))
+
+
+def _projection_arguments(
+    program: Program, arrays: SolveArrays, masses: list[np.ndarray], durations: list[np.ndarray]
+) -> tuple[Any, Any, Any, int, Any, Any]:
     events = [_snap_event(program, event) for event in arrays.events]
     native = _native_functions(program, arrays.inputs)
     grid = program.grid
-    arguments = (
+    return (
         (program.states, tuple((a, b, native(rate)) for a, b, rate in program.transitions)),
         (
             grid.steps,
@@ -195,39 +286,7 @@ def run_program(
                 for view in program.views or ()
             ),
         ),
-        program.threads,
-        program.kernel != "generic",
-        program.device,
-        _kernels.program_directory(os.environ.get("SMKOV_CACHE_DIR")),
-        row_major,
-        horizons,
-        portfolio_weights,
     )
-    states, outputs, missing, gpu_failure, raw_report = _core.solve(*arguments)
-    if gpu_failure is not None:
-        warnings.warn(
-            f"The GPU did not finish a solve, so it ran on the CPU. {gpu_failure}",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-    for structure, seconds in missing:
-        _kernels.note_solve(structure, seconds)
-    collected = _collect(program, states, outputs, totals, "C" if row_major else "F")
-    shared = np.array([grid.steps / grid.steps_per_unit])
-    _remember(
-        collected,
-        SolveReport(*raw_report),
-        ResultGrid(
-            grid.recorded_times,
-            shared if horizons is None else horizons,
-            grid.steps_per_unit,
-            portfolio_weights is not None,
-            program.probability if program.callback is None else None,
-            grid.probability_limit,
-            _point_starts(program, arrays, durations, portfolio_weights) if not row_major else {},
-        ),
-    )
-    return collected
 
 
 def _point_starts(

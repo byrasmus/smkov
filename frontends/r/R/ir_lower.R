@@ -259,9 +259,9 @@ ir_jit_module <- function(graph, out, native, rc, stage = NULL) {
   } else {
     ""
   }
-  tryCatch(
-    .sm_ir_compile(graph, as.integer(out), dnames, pnames, allow_jit, stage, cache_key),
-    error = function(e) NULL
+  try_fast_path(
+    "compiled graph",
+    .sm_ir_compile(graph, as.integer(out), dnames, pnames, allow_jit, stage, cache_key)
   )
 }
 

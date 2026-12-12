@@ -65,10 +65,6 @@
     .Call(`_smkov_sm_cpu_flags`)
 }
 
-.sm_simd_info <- function() {
-    .Call(`_smkov_sm_simd_info`)
-}
-
 .sm_glm_fit_defaults <- function() {
     .Call(`_smkov_sm_glm_fit_defaults`)
 }
@@ -441,8 +437,16 @@
     .Call(`_smkov_sm_bg_kernel_list`)
 }
 
-.sm_bg_kernel_forget <- function(key) {
-    invisible(.Call(`_smkov_sm_bg_kernel_forget`, key))
+.sm_kernel_solve_time <- function(key, seconds) {
+    .Call(`_smkov_sm_kernel_solve_time`, key, seconds)
+}
+
+.sm_kernel_due <- function(key) {
+    .Call(`_smkov_sm_kernel_due`, key)
+}
+
+.sm_kernel_seconds <- function() {
+    .Call(`_smkov_sm_kernel_seconds`)
 }
 
 .sm_cpp_base_flags <- function() {
@@ -553,6 +557,10 @@
     .Call(`_smkov_sm_native_probe`, ptr, t, d, x, nx, rows, par)
 }
 
+.sm_split_mismatch <- function(whole, terms, horizon, step, labels) {
+    .Call(`_smkov_sm_split_mismatch`, whole, terms, horizon, step, labels)
+}
+
 .sm_native_rows_identical <- function(x, nx, individuals) {
     .Call(`_smkov_sm_native_rows_identical`, x, nx, individuals)
 }
@@ -631,6 +639,10 @@
 
 .sm_structure_walk <- function(a, b) {
     .Call(`_smkov_sm_structure_walk`, a, b)
+}
+
+.sm_table_compare <- function(actual, reference) {
+    .Call(`_smkov_sm_table_compare`, actual, reference)
 }
 
 .sm_table_pack_rows <- function(row_order, group_starts, group_ends, group_labels, t_vals, d_vals, vals, has_t, has_d, has_by, has_t_offset, t_method, d_method, t_continuity, d_continuity, t_extrap, d_extrap, has_missing_val, missing_val) {

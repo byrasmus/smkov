@@ -34,7 +34,15 @@ PROJECT = Path(__file__).resolve().parents[1]
 REPOSITORY = PROJECT.parents[1]
 PACKAGE = PROJECT / "src" / "smkov"
 SKILL = Path("agents/smkov-python/SKILL.md")
-SOURCES = ("module.cpp", "solve.cpp", "kernels.cpp", "glm.cpp", "xgboost.cpp", "frame.cpp")
+SOURCES = (
+    "module.cpp",
+    "solve.cpp",
+    "kernels.cpp",
+    "native_functions.cpp",
+    "glm.cpp",
+    "xgboost.cpp",
+    "frame.cpp",
+)
 INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', re.MULTILINE)
 LIMITED_API = "0x030C0000"
 EXTENSION = "_core.pyd" if sys.platform == "win32" else "_core.abi3.so"
@@ -86,10 +94,16 @@ def _build_compiler_define(compiler: list[str], record: bool) -> str:
 
 
 def _kernel_headers() -> dict[str, Path]:
-    """The headers that a kernel is compiled from, by their path below the include directory."""
+    """The headers that kernels and C++ functions (`smkov.cpp()`) are compiled from, by their
+    path below the include directory: what `header_scope_roots()` of the engine lists."""
     found: dict[str, Path] = {}
     roots = _include_directories()
-    pending = ["smkov/cpu/fused.h"]
+    pending = [
+        "smkov/cpu/fused.h",
+        "smkov/cpu/plugin.h",
+        "smkov/ir/r_ops.h",
+        "smkov/xgboost/forest.h",
+    ]
     while pending:
         name = posixpath.normpath(pending.pop())
         if name in found:

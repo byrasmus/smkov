@@ -82,6 +82,22 @@ predict.sm_glm <- function(
   )
 }
 
+# Whether `na_fn` drops the rows with missing values. A function of the user is
+# asked with a data frame that has as many complete and missing rows.
+glm_drops_missing_rows <- function(na_fn, n_valid, n_raw) {
+  if (is.null(na_fn) || identical(na_fn, stats::na.pass)) {
+    return(FALSE)
+  }
+  if (identical(na_fn, stats::na.omit) || identical(na_fn, stats::na.exclude)) {
+    return(TRUE)
+  }
+  kept <- na_fn(data.frame(x = rep(c(1, NA), c(n_valid, n_raw - n_valid))))
+  if (!is.data.frame(kept) || !nrow(kept) %in% c(n_valid, n_raw)) {
+    sm_abort("`na.action` must keep or drop all rows with missing values.")
+  }
+  nrow(kept) == n_valid
+}
+
 # Predictions on the rows of `newdata`, in which the expressions of
 # `spec$predvars` and `call_offset` are evaluated.
 glm_predict_rows <- function(
@@ -124,7 +140,7 @@ glm_predict_rows <- function(
   if (has_na && identical(na_fn, stats::na.fail)) {
     sm_abort("Missing values in `newdata` (`na.action = na.fail`).")
   }
-  drop_na <- has_na && (identical(na_fn, stats::na.omit) || identical(na_fn, stats::na.exclude))
+  drop_na <- has_na && glm_drops_missing_rows(na_fn, built$n_valid, built$n_raw)
 
   if (identical(type, "terms")) {
     return(glm_predict_terms_run(

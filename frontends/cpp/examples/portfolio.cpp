@@ -105,7 +105,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--aggregate") {
       request.aggregation = model::Aggregation{{2, 1, 3}};
     }
-    const auto result = model::solve(disability, request, flows);
+    const auto plan = model::prepare_projection(disability, request, flows);
+    const auto result = model::solve_prepared(plan, disability, request, flows);
     print_summary(result);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

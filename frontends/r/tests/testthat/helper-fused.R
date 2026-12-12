@@ -76,7 +76,10 @@ n_fused <- function() {
 }
 worst_diff <- function(a, e) {
   if (is.list(e)) {
-    return(max(0, vapply(names(e), function(nm) worst_diff(a[[nm]], e[[nm]]), 0)))
+    if (length(a) != length(e) || !identical(names(a), names(e))) {
+      return(Inf)
+    }
+    return(max(0, vapply(seq_along(e), function(i) worst_diff(a[[i]], e[[i]]), 0)))
   }
   a <- as.numeric(a)
   e <- as.numeric(e)

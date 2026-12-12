@@ -61,7 +61,7 @@ r_compile_tables <- function(tables, env, data, params, fields) {
       if (is.null(mod)) {
         mod <- native_module(nat, NA)
       }
-      cpp_loaded(nat, mod)
+      r_bound_module(nat, mod, rc, params)
     })
   })
 }
@@ -90,7 +90,7 @@ r_bind_stage <- function(leaf, env, data, params, fields, shared_tables, grid, n
       native <- r_bind(rc, env, data, params, fields)
       mod <- ir_jit_module(rc$ir_graph, rc$ir_out, native, rc)
       if (!is.null(mod)) {
-        native <- cpp_loaded(native, mod)
+        native <- r_bound_module(native, mod, rc, params)
       }
       native$simd <- TRUE
       native
@@ -106,6 +106,12 @@ r_bind_stage <- function(leaf, env, data, params, fields, shared_tables, grid, n
       mod <- ir_jit_module(stage$row$ir_graph, stage$row$ir_out, row, stage$row, stage = st_cfg)
       if (!is.null(mod)) {
         row <- cpp_loaded(row, mod)
+        if (isTRUE(mod$jit) && length(row$values) && !is.object(params)) {
+          user <- setdiff(row$params, names(row$values))
+          if (!any(grepl("[,|]", c(row$data, user))) && !any(startsWith(user, "ext:"))) {
+            row <- r_shared_module(row, stage$row, user, staged = TRUE)
+          }
+        }
       }
     }
     tables <- Map(
@@ -140,7 +146,8 @@ r_compile_leaf <- function(
   n,
   batch_size,
   separate = FALSE,
-  shared_tables = NULL
+  shared_tables = NULL,
+  cache = NULL
 ) {
   # A plain R function translated automatically can go back to R at bind
   # time. An explicit sm_r() function still requires valid bindings.
@@ -184,12 +191,15 @@ r_compile_leaf <- function(
   }
   env <- environment(leaf$fn)
   tables <- if (separate && length(leaf$rc$tables)) {
-    tryCatch(r_compile_tables(leaf$rc$tables, env, data, params, fields), error = function(e) NULL)
+    try_fast_path(
+      "separate tables",
+      r_compile_tables(leaf$rc$tables, env, data, params, fields)
+    )
   }
   compile_whole <- function() {
     jit_mod <- ir_jit_module(rc$ir_graph, rc$ir_out, native, rc)
     if (!is.null(jit_mod)) {
-      return(cpp_loaded(native, jit_mod))
+      return(r_bound_module(native, jit_mod, rc, params))
     }
     mod <- tryCatch(native_module(native, NA), error = function(e) e)
     if (inherits(mod, "error")) {
@@ -213,6 +223,7 @@ r_compile_leaf <- function(
     n,
     batch_size,
     parts = tables,
+    cache = cache,
     output = leaf$output,
     outputs = leaf$outputs
   )
@@ -234,6 +245,7 @@ r_compile_leaf <- function(
       n,
       batch_size,
       parts = NULL,
+      cache = cache,
       output = leaf$output,
       outputs = leaf$outputs
     )

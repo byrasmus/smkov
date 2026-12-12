@@ -1,5 +1,69 @@
 # smkov (development version)
 
+- CPU solves can reuse the last value of a rate or payment when its expression
+  proves that longer durations give the same value. Functions with different
+  captured scalars can share packed lookup tables and precomputed grids.
+  Within a batch, states with the same starting durations share their grid.
+  Long tables on a common grid evaluate repeated data rows once.
+- A compiled CPU kernel is no longer slower than the generic one for models without cycles,
+  with 192 to 383 steps and at least four people whose intensities differ. Both now use the
+  FFT solver, up to 3.9 times as fast in the measured models.
+- Workstation and laptop GPUs such as the Quadro P1000 and the RTX A1000 are no longer taken
+  for datacenter GPUs when the device is chosen automatically.
+- Fixed wrong results without a message:
+  - `glm_to_r()` left out a constant offset written as a vector, such as
+    `offset(rep(log(2), n))`, so the rate was wrong by that factor. An offset that differs
+    between the training rows, or an `offset` that is missing or infinite, is now an error.
+  - People with a payment after a waiting time (`cf_duration_event()`) got the amount of
+    the first person in their group when both amounts and waiting times were individual,
+    the only view was cumulated and the compiled CPU kernel ran.
+  - With a duration limit, the generic kernel used a wrong hazard for arrivals after a
+    pause in which everybody in the state had passed the limit. The probabilities then
+    added up to more than one.
+  - `AIC()` of a weighted binomial `sm_glm()` fit with proportions had the wrong sign in
+    one term when fitted values were not kept, as is the default for large data.
+  - `%%` and `%/%` with an infinite or huge divisor, `round(x, digits)` at ties,
+    `round()` of infinite values and `as.logical()` of a number now give the values of
+    base R in compiled functions.
+  - `sm_glm(na.action = na.pass)` dropped rows with missing values. It is now an error, as
+    for every function other than `na.omit()`, `na.exclude()` and `na.fail()`.
+  - `sm_glm.fit()` finds a column of ones anywhere in `x`. Before, the null deviance and
+    its degrees of freedom were those of a model without an intercept unless the column
+    was the first one.
+  - `predict()` of an `sm_glm()` fit read text or factor codes as numbers when `newdata`
+    had them for a numeric predictor. It is now an error, as for `stats::glm()`. A function
+    of your own as `na.action` is followed instead of ignored.
+  - The traced form of a function is refused when it gives `Inf` where R gives `-Inf`, and
+    `as.vector(x, mode = "integer")` no longer compiles without the truncation.
+  - Functions that run in R at each time step (`options(smkov.allow_fallback = TRUE)`) got
+    one value of `t` and not a vector as long as the other arguments. `ifelse(t < 1, x, 0)`
+    then gave everybody the `x` of the first person. Write `ifelse()` and not `if` for
+    conditions on `t`, as in compiled functions.
+  - The same functions used the rate of a short duration for people beyond the duration
+    limit when nobody in the state was below it.
+  - A prepared model accepted an infinite `initial_duration`. `cf_duration_event()` used the
+    first of two targets for the same state.
+- Compiled functions keep the first of two equal zeros in `pmin()` and `pmax()`, as base R
+  does. Before, the check against R rejected a function that divided by such a zero, and it
+  ran in R.
+- `predict()` for a table gives `numeric(0)` for data without rows.
+- Misspelled names are errors: an unknown state in `ss_has_transition()`, a `device` such as
+  `"gpu:7"` in `sm_glm()`, and `options(smkov.gpu_precision)` also when the CPU runs.
+- `sm_cpp(params = )` explains lengths above the largest integer. Results with two
+  full probability outputs list each duration once.
+- A long compiler or driver message is no longer cut off after 1,023 characters, and a
+  background compilation stops at its time limit also while the compiler writes output.
+- A damaged OpenCL program in the disk cache is replaced on Windows. Before, the program was
+  built again in each session.
+- `sm_glm.fit()` warns when the algorithm does not converge.
+- `tcrossprod()` of a vector compiles. A comment that contains the word `return` no longer
+  stops `sm_cpp()` from compiling an expression.
+- `sin()` and `cos()` are accurate to the last digits close to their zeros.
+- `sm_table_check()` computes interpolation errors in the native engine. The root mean
+  square error stays finite when intermediate squared differences exceed double precision.
+- The check that a split `sm_cpp()` function gives the values of the code as written now
+  runs in the shared engine with the same test points, tolerance and diagnostic.
+
 - GLM fits reject non-finite `etastart` and `mustart` values before fitting.
 - `sm_glm()` respects `options(smkov.gpu_fallback = FALSE)` when the selected GPU
   fails and when an explicit GPU request would estimate negative-binomial theta
@@ -29,14 +93,12 @@
   subexpressions across calculation steps in `fused` / `strict` mode (on both
   CPU SIMD/JIT and OpenCL GPU).
 - `options(smkov.kernel = "auto")` is now the default: `sm_prepare()` and the
-  first `solve_model()` return immediately with the generic kernel (or a
-  built-in/disk-cached fused kernel) while unseen model structures compile in a
-  background thread and upgrade automatically once ready. Use
+  first `solve_model()` use the generic kernel if no built-in or cached kernel is ready.
+  After a model structure has run generic solves for 0.5 seconds, compilation starts in
+  the background. Later solves use the compiled kernel as soon as it is ready. Use
   `sm_kernels(wait = TRUE)` to inspect or wait for background compilations.
-- `options(smkov.kernel = )` accepts only `"auto"` and `"generic"`, as in Python,
-  C++ and C; `"fused"`, which forced a synchronous compile, is gone.
-  `attr(result, "kernel")` and `sm_report()$kernel` now name a compiled kernel
-  `"compiled"` instead of `"fused"`, the same value as in the other frontends.
+- `options(smkov.kernel = )` accepts `"auto"` and `"generic"`.
+  `attr(result, "kernel")` and `sm_report()$kernel` report `"compiled"` for a compiled kernel.
 - `sm_prepare()` now enforces an explicit parameter and environment-capture
   shape contract on reuse: fresh numeric values with matching dimensions flow
   through, 1D runtime table parameters adapt dynamically to new lengths, and

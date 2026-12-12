@@ -13,6 +13,23 @@ native_model <- function(spec) {
   )
 }
 
+test_that("large parameter checks are local to the solve and exclude captures", {
+  block <- function(params, cache, captured = NULL, size = 4096L) {
+    nat <- list(params = "curve", values = captured, param_lengths = size)
+    smkov:::native_block(nat, list(), params, 1L, "curve test", cache = cache)$par
+  }
+  cache <- new.env(parent = emptyenv())
+  params <- list(curve = seq_len(4096L))
+  expected <- block(params, NULL)
+  expect_identical(block(params, cache), expected)
+  expect_identical(block(params, cache), expected)
+  expect_error(block(params, cache, size = 4095L), "declared with")
+  bad <- params
+  bad$curve[4096L] <- NA_integer_
+  expect_error(block(params, cache, bad), "parameters contain NA")
+  expect_error(block(bad, new.env(parent = emptyenv())), "parameters contain NA")
+})
+
 test_that("GPU IR registration rejects missing and collapsed node IDs", {
   pointer <- smkov:::.sm_test_pointer(0L, smkov:::.sm_plugin_abi(), 0L, 0L, TRUE)
   register <- function(graph, stage = NULL) {

@@ -44,7 +44,60 @@ smkov::ir::Graph read_graph(PyObject* object) {
 constexpr const char* kFunctionCapsule = "smkov.IrFunction";
 using FunctionHandle = std::shared_ptr<const model::IrFunction>;
 
-// A number, or (function handle, data columns, parameter vectors) in the order of its names.
+// The exception that a Python callback raised while the engine ran without the interpreter
+// lock. The solve raises it again once it holds the lock.
+thread_local PyObject* pending_callback_error = nullptr;
+
+void restore_callback_error() {
+  if (pending_callback_error != nullptr) {
+    PyErr_SetRaisedException(pending_callback_error);
+    pending_callback_error = nullptr;
+  } else if (!PyErr_Occurred()) {
+    PyErr_SetString(PyExc_RuntimeError, "internal: a model callback failed without an error.");
+  }
+}
+
+// ("callback", evaluate, axes): evaluate(t, d, individual, out) gets read-only memoryviews of
+// float64 times and durations and int32 individuals, and fills the writable float64 `out`.
+// The tuple, and so `evaluate`, lives as long as the solve that reads it.
+model::Function read_callback(const TupleView& parts) {
+  PyObject* evaluate = parts[1];
+  if (!PyCallable_Check(evaluate)) {
+    smkov::fail("internal: a model callback is not callable.");
+  }
+  const int axes = to_int(parts[2]);
+  return model::Function::from_block(
+      [evaluate](const double* t, const double* d, const int* individual, std::size_t count,
+                 double* out) {
+        const PyGILState_STATE state = PyGILState_Ensure();
+        bool failed = false;
+        try {
+          const auto view = [count](const void* data, std::size_t width, int flags) {
+            return Ref(PyMemoryView_FromMemory(static_cast<char*>(const_cast<void*>(data)),
+                                               static_cast<Py_ssize_t>(count * width), flags));
+          };
+          const Ref t_view = view(t, sizeof(double), PyBUF_READ);
+          const Ref d_view = view(d, sizeof(double), PyBUF_READ);
+          const Ref individual_view = view(individual, sizeof(int), PyBUF_READ);
+          const Ref out_view = view(out, sizeof(double), PyBUF_WRITE);
+          const Ref result(PyObject_CallFunctionObjArgs(evaluate, t_view.get(), d_view.get(),
+                                                        individual_view.get(), out_view.get(),
+                                                        nullptr));
+        } catch (const PythonError&) {
+          failed = true;
+          Py_XDECREF(pending_callback_error);
+          pending_callback_error = PyErr_GetRaisedException();
+        }
+        PyGILState_Release(state);
+        if (failed) {
+          throw PythonError{};
+        }
+      },
+      static_cast<unsigned>(axes));
+}
+
+// A number, (function handle, data columns, parameter vectors) in the order of its names,
+// a forest, or a callback.
 model::Function read_function(PyObject* object, int individuals) {
   if (!PyTuple_Check(object)) {
     return model::Function(to_double(object));
@@ -52,6 +105,15 @@ model::Function read_function(PyObject* object, int individuals) {
   const TupleView parts(object);
   if (PyCapsule_IsValid(parts[0], kXgboostCapsule))
     return read_xgboost_binding(object, individuals);
+  if (PyUnicode_Check(parts[0])) {
+    const std::string kind = to_string(parts[0]);
+    if (kind == "native" || kind == "split")
+      return read_native_binding(object, individuals);
+    if (kind != "callback") {
+      smkov::fail("internal: unknown model function kind.");
+    }
+    return read_callback(parts);
+  }
   auto* handle = static_cast<FunctionHandle*>(PyCapsule_GetPointer(parts[0], kFunctionCapsule));
   if (handle == nullptr) {
     throw PythonError{};
@@ -284,9 +346,10 @@ Ref result_to_python(PreparedResult result, Ref missing_kernels, Ref gpu_failure
                                [&](std::size_t i) { return array_to_python(arrays[i]); });
            }));
   const auto& rep = result.report;
-  Ref exec_report(Py_BuildValue("(sssssii)", rep.kernel.c_str(), rep.device.c_str(),
+  Ref exec_report(Py_BuildValue("(sssssiiO)", rep.kernel.c_str(), rep.device.c_str(),
                                 rep.device_name.c_str(), rep.precision.c_str(),
-                                rep.fallback_reason.c_str(), rep.chunks, rep.row_groups));
+                                rep.fallback_reason.c_str(), rep.chunks, rep.row_groups,
+                                rep.prepared_plan ? Py_True : Py_False));
   set_item(out.get(), 4, std::move(exec_report));
   return out;
 }
@@ -311,25 +374,57 @@ smkov::gpu::SolveOptions read_device(PyObject* object) {
   return options;
 }
 
+constexpr const char* kProjectionCapsule = "smkov.ProjectionPlan";
+
+struct ProjectionInputs {
+  model::Model model;
+  model::SolveRequest request;
+  model::Cashflows cashflows;
+};
+
+ProjectionInputs read_projection(const TupleView& parts) {
+  const int individuals = to_int(parts[3]);
+  model::SolveRequest request;
+  request.individuals = individuals;
+  request.grid = read_grid(parts[1]);
+  request.initial = read_initial(parts[2]);
+  request.outputs = read_outputs(parts[5], individuals);
+  if (parts.size() > 11 && !is_none(parts[11])) {
+    request.horizons = ArrayView<double>(parts[11]).copy();
+  }
+  if (parts.size() > 12 && !is_none(parts[12])) {
+    request.aggregation = model::Aggregation{ArrayView<double>(parts[12]).copy()};
+  }
+  return {read_model(parts[0], individuals), std::move(request),
+          read_cashflows(parts[4], individuals)};
+}
+
 }  // namespace
+
+PyObject* prepare_projection(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const auto projection = read_projection(TupleView(args));
+    auto plan = std::make_unique<model::ProjectionPlan>(
+        model::prepare_projection(projection.model, projection.request, projection.cashflows));
+    Ref capsule(PyCapsule_New(plan.get(), kProjectionCapsule, [](PyObject* object) {
+      delete static_cast<model::ProjectionPlan*>(PyCapsule_GetPointer(object, kProjectionCapsule));
+    }));
+    plan.release();
+    return capsule;
+  });
+}
 
 PyObject* solve(PyObject*, PyObject* args) noexcept {
   return translate_errors([args] {
     const TupleView parts(args);
-    const int individuals = to_int(parts[3]);
-    model::SolveRequest request;
-    request.individuals = individuals;
-    request.grid = read_grid(parts[1]);
-    request.initial = read_initial(parts[2]);
-    request.outputs = read_outputs(parts[5], individuals);
-    if (!is_none(parts[11])) {
-      request.horizons = ArrayView<double>(parts[11]).copy();
+    const auto projection = read_projection(parts);
+    const model::ProjectionPlan* plan = nullptr;
+    if (parts.size() > 13 && !is_none(parts[13])) {
+      plan =
+          static_cast<model::ProjectionPlan*>(PyCapsule_GetPointer(parts[13], kProjectionCapsule));
+      if (plan == nullptr)
+        throw PythonError{};
     }
-    if (!is_none(parts[12])) {
-      request.aggregation = model::Aggregation{ArrayView<double>(parts[12]).copy()};
-    }
-    const model::Model prepared = read_model(parts[0], individuals);
-    const model::Cashflows cashflows = read_cashflows(parts[4], individuals);
 
     model::Execution execution(to_int(parts[6]));
     // The structures that have no compiled kernel, and the seconds that each took. A portfolio
@@ -376,7 +471,7 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
     Ref failure(Py_NewRef(Py_None));
     std::optional<std::string> gpu_failure;
     PreparedResult prepared_result;
-    {
+    try {
       AllowThreads unlocked;
       execution.interrupt = [&unlocked] { unlocked.check_signals(); };
       if (device.preference != smkov::gpu::DevicePreference::Cpu) {
@@ -389,8 +484,15 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
           }
         };
       }
-      model::Result result = model::solve(prepared, request, cashflows, execution);
+      model::Result result =
+          plan
+              ? model::solve_prepared(*plan, projection.model, projection.request,
+                                      projection.cashflows, execution)
+              : model::solve(projection.model, projection.request, projection.cashflows, execution);
       prepared_result = prepare_result(std::move(result), execution.threads, row_major);
+    } catch (const PythonError&) {
+      restore_callback_error();
+      throw;
     }
     end_bucket();
     Ref missing_kernels = make_tuple(missing.size(), [&](std::size_t bucket) {
