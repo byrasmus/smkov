@@ -91,9 +91,7 @@ def test_benchmark_rejects_an_unverified_execution(monkeypatch, report, message)
 def test_replay_exit_status(monkeypatch, tmp_path, measurements, strict, status):
     spec = sweep.targeted_specs()[0] | {"people": 19}
     receipt = tmp_path / "timing.jsonl"
-    receipt.write_text(
-        json.dumps({"spec": spec, "error": "old run"}) + "\n", encoding="utf-8"
-    )
+    receipt.write_text(json.dumps({"spec": spec, "error": "old run"}) + "\n", encoding="utf-8")
 
     def measure(actual, budget):
         assert actual == spec
@@ -126,10 +124,6 @@ def test_empty_sweep_exits_with_an_error(monkeypatch, capsys):
 
 
 def test_outline_workload_keeps_more_than_32_reachable_states():
-    outline = next(
-        spec for spec in sweep.targeted_specs() if spec["name"] == "outline_late"
-    )
-    direct = {
-        int(pair.split(">")[1]) for pair in outline["rates"] if pair.startswith("0>")
-    }
+    outline = next(spec for spec in sweep.targeted_specs() if spec["name"] == "outline_late")
+    direct = {int(pair.split(">")[1]) for pair in outline["rates"] if pair.startswith("0>")}
     assert len(direct | {0}) > 32

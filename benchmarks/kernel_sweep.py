@@ -83,32 +83,24 @@ def shared_field(kind: str, mlp):
     return lambda t, d, x: jnp.sin(3.0 * (d + x[:, None] + 0.1 * t) ** 2)
 
 
-def rate_function(
-    kind: str, rng: np.random.Generator, mlp, field, level: float, horizon: float
-):
+def rate_function(kind: str, rng: np.random.Generator, mlp, field, level: float, horizon: float):
     """A positive rate of kind `kind` around `level`."""
     a = level * rng.uniform(0.5, 1.5)
     if kind == "const":
         return lambda t, d, **_: a + 0.0 * d
     if kind == "age":
         k = rng.uniform(0.03, 0.09)
-        return lambda t, d, *, age, **_: (
-            a * jnp.exp(k * (age[:, None] + t - 40.0)) + 0.0 * d
-        )
+        return lambda t, d, *, age, **_: a * jnp.exp(k * (age[:, None] + t - 40.0)) + 0.0 * d
     if kind == "duration":
         b = rng.uniform(0.3, 1.5)
         return lambda t, d, **_: a * (1.0 + 3.0 * jnp.exp(-b * d))
     if kind == "smooth":
-        return lambda t, d, *, x, **_: (
-            a * (1.0 + 0.5 * jnp.sin(t + 2.0 * d + x[:, None]))
-        )
+        return lambda t, d, *, x, **_: a * (1.0 + 0.5 * jnp.sin(t + 2.0 * d + x[:, None]))
     if kind == "time_switch":
         t0 = rng.uniform(0.2, 0.9)
 
         def switched(t, d, *, x, **_):
-            return jnp.where(
-                t >= t0 * horizon, a * (1.0 + 0.5 * jnp.cos(d + x[:, None])), 0.0
-            )
+            return jnp.where(t >= t0 * horizon, a * (1.0 + 0.5 * jnp.cos(d + x[:, None])), 0.0)
 
         return switched
     if kind == "duration_switch":
@@ -285,9 +277,7 @@ def build(spec: dict):
         if shared_exit_fn is not None and kind == "shared":
             transitions[(names[i], names[j])] = shared_exit_fn
         else:
-            transitions[(names[i], names[j])] = rate_function(
-                kind, rng, mlp, field, 0.08, horizon
-            )
+            transitions[(names[i], names[j])] = rate_function(kind, rng, mlp, field, 0.08, horizon)
     model = space.build(transitions=transitions)
     components = {}
     for key, kind in spec["payments"].items():
@@ -350,9 +340,7 @@ def largest_difference(actual, expected) -> float:
     actual_leaves, actual_tree = jax.tree_util.tree_flatten_with_path(actual)
     expected_leaves, expected_tree = jax.tree_util.tree_flatten_with_path(expected)
     if actual_tree != expected_tree or not actual_leaves:
-        raise ValueError(
-            f"different or empty result structure: {actual_tree} vs {expected_tree}"
-        )
+        raise ValueError(f"different or empty result structure: {actual_tree} vs {expected_tree}")
     worst = 0.0
     for (path, a), (_, b) in zip(actual_leaves, expected_leaves, strict=True):
         x, y = np.asarray(a), np.asarray(b)
@@ -370,9 +358,7 @@ def largest_difference(actual, expected) -> float:
         error = np.abs(x - y) / (PARITY_ATOL + PARITY_RTOL * np.abs(y))
         if np.any(error > 1):
             index = np.unravel_index(error.argmax(), error.shape)
-            raise ValueError(
-                f"{label}{index}: compiled {x[index]:.17g}, generic {y[index]:.17g}"
-            )
+            raise ValueError(f"{label}{index}: compiled {x[index]:.17g}, generic {y[index]:.17g}")
         worst = max(worst, float(error.max(initial=0)))
     return worst
 
@@ -441,9 +427,7 @@ def measure(spec: dict, budget: float) -> dict:
         except Exception as error:  # noqa: BLE001 - recorded per model
             out["error"] = f"{type(error).__name__}: {error}"
             return out
-    fallbacks = [
-        str(w.message) for w in caught if isinstance(w.message, smkov.FallbackWarning)
-    ]
+    fallbacks = [str(w.message) for w in caught if isinstance(w.message, smkov.FallbackWarning)]
     if fallbacks:
         out["fallback"] = fallbacks
         return out
@@ -477,17 +461,11 @@ def main() -> int:
     parser.add_argument("--models", type=int, default=40)
     parser.add_argument("--seed", type=int, default=1, help="seed of the first model")
     parser.add_argument("--budget", type=float, default=0.6, help="seconds per model")
-    parser.add_argument(
-        "--ratio", type=float, default=1.10, help="ratio that counts as slower"
-    )
+    parser.add_argument("--ratio", type=float, default=1.10, help="ratio that counts as slower")
     parser.add_argument("--margin-ms", type=float, default=0.2)
-    parser.add_argument(
-        "--strict", action="store_true", help="fail on measured slowdowns"
-    )
+    parser.add_argument("--strict", action="store_true", help="fail on measured slowdowns")
     parser.add_argument("--out", default=None, help="JSONL file for one line per model")
-    parser.add_argument(
-        "--replay", default=None, help="remeasure the models of a JSONL file"
-    )
+    parser.add_argument("--replay", default=None, help="remeasure the models of a JSONL file")
     parser.add_argument("--only", default=None, help="comma-separated seeds to run")
     parser.add_argument(
         "--targeted",
@@ -514,9 +492,7 @@ def main() -> int:
                 spec = row.get("spec", row)
                 specs[spec["seed"]] = spec
     else:
-        specs.update(
-            (seed, generate(seed)) for seed in range(args.seed, args.seed + args.models)
-        )
+        specs.update((seed, generate(seed)) for seed in range(args.seed, args.seed + args.models))
     if args.only:
         try:
             wanted = {int(s) for s in args.only.split(",")}
