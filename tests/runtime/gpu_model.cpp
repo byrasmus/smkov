@@ -126,6 +126,67 @@ model::Result solve_shared_state(const std::vector<double>& age, const model::Ex
   return model::solve(disability, request, flows, execution);
 }
 
+// %% and %/% by an infinite and a huge number on the device. The rate varies with all
+// three axes, so the kernel computes it, as the launch below checks in its source.
+void check_gpu_division(const model::Execution& device, const gpu::SolveReport& report) {
+  std::vector<double> age;
+  for (int person = 0; person < kPeople; ++person)
+    age.push_back(0.5 + 0.25 * person);
+  // A parameter has to be finite, so the function divides by its inverse.
+  for (const double inverse : {0.0, -0.0, 1e-300, 0.5}) {
+    ir::Graph graph;
+    const double none = ir::missing_value();
+    const int t = graph.add("leaf", {}, none, "t");
+    const int d = graph.add("leaf", {}, none, "d");
+    const int x = graph.add("leaf", {}, none, "age");
+    const int by =
+        graph.add("/", {graph.add("const", {}, 1.0), graph.add("leaf", {}, none, "inverse")});
+    const int sum = graph.add("+", {graph.add("*", {x, t}), graph.add("*", {d, x})});
+    // The remainder by -Inf is -Inf for a positive number, so keep the rate finite.
+    const int rest = graph.add(
+        "pmin", {graph.add("abs", {graph.add("%%", {sum, by})}), graph.add("const", {}, 9.0)});
+    const int whole = graph.add(
+        "pmin", {graph.add("abs", {graph.add("%/%", {sum, by})}), graph.add("const", {}, 9.0)});
+    const int out = graph.add("+", {graph.add("*", {graph.add("const", {}, 0.1), rest}),
+                                    graph.add("*", {graph.add("const", {}, 0.02), whole})});
+    const model::Function leave = model::Function::from_ir(
+        graph, out, {"age"}, {age.data()}, kPeople, {"inverse"}, {{inverse}}, true, false);
+    const model::Transition onset{"healthy", "disabled"};
+    const model::Transition death{"disabled", "dead"};
+    const model::Model disability({"healthy", "disabled", "dead"}, {onset, death},
+                                  {{onset, rate(age, -1.0, 0.05)}, {death, leave}});
+    model::SolveRequest request;
+    request.initial = {{"healthy"}};
+    request.grid.horizon = 3;
+    request.grid.steps_per_unit = 8;
+    request.grid.record_every = 8;
+    request.individuals = kPeople;
+    request.outputs = {model::ProbabilityOutput{"occupancy"}};
+
+    bool on_device = false;
+    model::Execution inspect;
+    inspect.device = [&](smkov::Solver& solver, const std::vector<model::RowFunction>& rows,
+                         const model::RunOnCpu& run_cpu) {
+      gpu::IrRegistry functions;
+      model::detail::register_rows(rows, functions);
+      const std::string source = gpu::generate_opencl_kernel(solver, gpu::LaunchMode::Gpu1D,
+                                                             gpu::Precision::Float64, &functions)
+                                     .source;
+      const std::size_t defined = source.find("sm_mod(");
+      on_device =
+          defined != std::string::npos && source.find("sm_mod(", defined + 1) != std::string::npos;
+      run_cpu(1);
+    };
+    const model::Result expected = model::solve(disability, request, {}, inspect);
+    check(on_device, "the kernel computes %% itself");
+    for (const double value : expected.outputs[0].arrays[0].values)
+      check(std::isfinite(value), "the CPU gives finite probabilities");
+    expect_equal(model::solve(disability, request, {}, device), expected);
+    check(report.executed_mode != gpu::LaunchMode::Cpu && !report.fell_back_to_cpu,
+          "the division ran on the GPU");
+  }
+}
+
 void check_gpu_row_group_codegen(const std::vector<double>& age) {
   // Build a Solver directly with shared-field exits and payment in state 1 and verify that
   // generate_opencl_kernel emits a multi-output `sm_ir_grp_0` helper for 1D, 2D and Cohort.
@@ -157,7 +218,8 @@ void check_gpu_row_group_codegen(const std::vector<double>& age) {
           gpu::generate_opencl_kernel(solver, mode, gpu::Precision::Float64, &functions);
       check(gk.source.find("static void sm_ir_grp_0(") != std::string::npos,
             "GPU kernel did not emit a merged multi-output IR row group");
-      check(gk.source.find("sm_ir_grp_0(") != std::string::npos,
+      const std::size_t first = gk.source.find("sm_ir_grp_0(");
+      check(gk.source.find("sm_ir_grp_0(", first + 1) != std::string::npos,
             "GPU kernel did not call the merged multi-output IR row group");
     }
     checked = true;
@@ -186,7 +248,7 @@ int main() {
 
     if (!gpu::global_runner().has_fp64_gpu()) {
       std::puts("Checked the automatic choice. No float64 GPU, so nothing ran on one.");
-      return 0;
+      return 77;  // CTest reports a skipped test
     }
     gpu::SolveOptions options;
     options.preference = gpu::DevicePreference::Gpu;
@@ -199,6 +261,7 @@ int main() {
       check(report.executed_mode != gpu::LaunchMode::Cpu && !report.fell_back_to_cpu,
             "the solve ran on the GPU");
     }
+    check_gpu_division(device, report);
     // Shared 3-axis row groups on GPU: cyclic (1D + 2D) and acyclic (Cohort + 1D + 2D).
     const model::Result cpu_cyclic = solve_shared_state(age, {}, false);
     const model::Result cpu_acyclic = solve_shared_state(age, {}, true);

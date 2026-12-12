@@ -4,7 +4,9 @@
 // group tuple matching.
 
 #include <smkov/table/table.h>
+#include <smkov/table/validation.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -284,6 +286,52 @@ int main() {
     check_true(caught_code, "group_rows_rejects_out_of_range_code");
   }
 
+  // Classify only the data passed to this function. The first occurrence
+  // can be on another thread, and signed zeros name different profiles.
+  {
+    static std::atomic<int> calls{0};
+    constexpr int nb = 257, n = 65;
+    std::vector<double> x(2 * nb), grid(n), out(nb * n);
+    for (int b = 0; b < nb; ++b) {
+      x[2 * b] = b % 3;
+      x[2 * b + 1] = b % 2 ? -0.0 : 0.0;
+    }
+    for (int i = 0; i < n; ++i)
+      grid[i] = i;
+    const smkov::table::TableCoord t{grid.data(), n, 0, 1, 0};
+    const smkov::table::TableCoord d{grid.data(), n, 0, 0, 1};
+    const auto row = [](double, const double* k, int count, const double* v, const double*,
+                        double* dst) {
+      ++calls;
+      for (int i = 0; i < count; ++i)
+        dst[i] = std::copysign(v[0] + k[i], v[1]);
+    };
+    const auto points = [](const double* time, const double*, int count, const double* v,
+                           const double*, double* dst) {
+      ++calls;
+      for (int i = 0; i < count; ++i)
+        dst[i] = std::copysign(v[0] + time[i], v[1]);
+    };
+    int map[n];
+    for (int i = 0; i < n; ++i)
+      map[i] = n - 1 - i;
+    for (int layout : {0, 1, 2}) {
+      calls = 0;
+      smkov::table::tabulate_rows(row, points, t, d, x.data(), x.size(), 2, grid.data(), n, nb,
+                                  layout == 0 ? n : 1, layout == 0 ? 1 : n, 4, out.data(),
+                                  layout == 2 ? map : nullptr, n);
+      check_true(calls == 6, "only six distinct inputs");
+      for (int b = 0; b < nb; ++b) {
+        for (int i = 0; i < n; ++i) {
+          const double value = out[b * n + i];
+          check_true(std::abs(value) == b % 3 + (layout == 2 ? map[i] : i) &&
+                         std::signbit(value) == (b % 2 != 0),
+                     "scattered profile or sign of zero");
+        }
+      }
+    }
+  }
+
   // Row functions see each selected duration from a strided coordinate.
   {
     const double values[] = {0.0, 1.0, 2.0, 3.0};
@@ -391,6 +439,27 @@ int main() {
 
     run_group_edge_case(true, expect_with_missing, "group_code_edge_with_missing");
     run_group_edge_case(false, expect_no_missing, "group_code_edge_no_missing");
+  }
+
+  {
+    const double actual[] = {7.0, 3.0, 5e-14};
+    const double reference[] = {5.0, 2.0, 0.0};
+    const auto found = smkov::table::compare(actual, reference, 3, 0.45);
+    check_true(found.worst == 0 && found.first_above == 1 && found.above == 1,
+               "comparison distinguishes largest absolute error from failed tolerance");
+    check_near(found.max_abs, 2.0, 0.0, "comparison absolute error");
+    check_near(found.max_rel, 0.5, 0.0, "comparison relative error");
+    check_near(found.max_combined, 0.5, 0.0, "comparison combined error");
+    check_near(found.rmse, std::sqrt(5.0 / 3), 1e-15, "comparison root mean square error");
+    const auto near_zero = smkov::table::compare(actual + 2, reference + 2, 1);
+    check_near(near_zero.max_rel, 0.05, 1e-16, "comparison relative error near zero");
+
+    const double large_actual[] = {1e308, 0.0, 0.0, 0.0};
+    const double large_reference[] = {-1e308, 0.0, 0.0, 0.0};
+    const auto large = smkov::table::compare(large_actual, large_reference, 4);
+    check_true(std::isinf(large.max_abs), "comparison overflow in absolute difference");
+    check_near(large.max_rel, 2.0, 0.0, "comparison overflow does not affect relative error");
+    check_near(large.rmse / 1e308, 1.0, 1e-15, "comparison scaled root mean square error");
   }
 
   if (failures > 0) {

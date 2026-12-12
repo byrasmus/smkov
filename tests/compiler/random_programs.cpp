@@ -131,14 +131,25 @@ double remainder(double a, double q, double b, bool fused) {
   return a - product;
 }
 // R's %% and %/%. A fused product moves 3 %% 0.1 from 0 to almost 0.1: either
-// answer is right to rounding.
+// answer is right to rounding. For divisors and quotients beyond 2^52, and for
+// quotients below one, R uses the numbers themselves and not the product.
+constexpr double kWhole = 4503599627370496.0;
 double modulo(double a, double b, bool fused) {
+  if (std::isfinite(a) && std::fabs(b) > kWhole && std::fabs(a) <= std::fabs(b)) {
+    if (std::fabs(a) == std::fabs(b))
+      return 0.0;
+    return a != 0.0 && (a < 0.0) != (b < 0.0) ? a + b : a;
+  }
   const double rest = remainder(a, std::floor(a / b), b, fused);
   return remainder(rest, std::floor(rest / b), b, fused);
 }
 double integer_quotient(double a, double b, bool fused) {
   const double q = a / b;
-  return b == 0.0 ? q : std::floor(q) + std::floor(remainder(a, std::floor(q), b, fused) / b);
+  if (std::fabs(q) < 1.0)
+    return a != 0.0 && (a < 0.0) != (b < 0.0) ? -1.0 : 0.0;
+  return b == 0.0 || !std::isfinite(q) || std::fabs(q) > kWhole
+             ? q
+             : std::floor(q) + std::floor(remainder(a, std::floor(q), b, fused) / b);
 }
 
 double leaf_value(const std::string& name, double t, double d) {
@@ -214,8 +225,7 @@ bool cancels(const std::string& op, const std::vector<double>& args, double sum)
 
 // Every node of the graph at one point. `noise` perturbs every rounded result and the terms of every dot product,
 // relative to their size. It also takes the other right answer now and then:
-// fused products in %% and %/%, zero for a sum that cancels, and the second of
-// two equal zeros in pmin and pmax, whose signs can differ.
+// fused products in %% and %/%, and zero for a sum that cancels.
 std::vector<double> reference(const ir::Graph& graph, double t, double d, double noise,
                               std::mt19937& rng) {
   const auto perturb = [&](double* x) {
@@ -239,8 +249,6 @@ std::vector<double> reference(const ir::Graph& graph, double t, double d, double
       perturb(&args[i]);
     bool rounded = false;
     const bool other = noise != 0.0 && rng() % 2 == 0;
-    if (other && (op == "pmin" || op == "pmax"))
-      std::swap(args[0], args[1]);
     value[node] = node_value(op, args, other, &rounded);
     if (other && cancels(op, args, value[node]))
       value[node] = 0.0;
@@ -502,12 +510,22 @@ int main(int argc, char** argv) {
   const int programs = argc > 1 ? std::atoi(argv[1]) : 1000;
   const unsigned first_seed = argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 1000u;
   Tally tally;
+  int not_lowered = 0;
   for (int i = 0; i < programs; ++i) {
     const unsigned seed = first_seed + static_cast<unsigned>(i);
     const Program program = Generator(seed).run(seed % 3 == 0);
     Comparison comparison(program, seed, &tally);
     for (const bool use_jit : {true, false})
       comparison.run(use_jit);
+    // The whole function would hide a shared table that could not be built.
+    ir::Trace trace;
+    trace.g = program.graph;
+    trace.out = {program.outputs[0]};
+    const ir::Lowered lowered = ir::lower(trace, {"t", "d", "x", "y", "p", "w"}, kDataNames, false);
+    if (!lowered.failure.empty()) {
+      ++not_lowered;
+      std::printf("FAILED: seed %u, shared tables: %s\n", seed, lowered.failure.c_str());
+    }
   }
   std::printf(
       "%d programs (%lld as machine code): %lld values compared, %lld left to rounding, "
@@ -525,5 +543,6 @@ int main(int argc, char** argv) {
   if (!batched)
     std::printf("FAILED: only %lld of %lld programs ran over individuals\n", tally.by_individual,
                 tally.varying);
-  return programs > 0 && covered && compiled && batched && tally.wrong == 0 ? 0 : 1;
+  return programs > 0 && covered && compiled && batched && not_lowered == 0 && tally.wrong == 0 ? 0
+                                                                                                : 1;
 }

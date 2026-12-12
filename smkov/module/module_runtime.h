@@ -192,7 +192,11 @@ inline ModuleArtifactResult build_module_artifact(const std::string& source,
                                                   ProtectedFn&& is_protected) {
   ModuleArtifactResult result;
   std::error_code ec;
-  if (!cfg.cache_dir.empty() && !std::filesystem::is_directory(cfg.cache_dir, ec)) {
+  // An empty path is the working directory, whose files are not ours to prune.
+  if (cfg.cache_dir.empty()) {
+    fail("internal: a compiled module needs a cache directory");
+  }
+  if (!std::filesystem::is_directory(cfg.cache_dir, ec)) {
     std::filesystem::create_directories(cfg.cache_dir, ec);
   }
   const std::string hash = md5_lines_hex({source});

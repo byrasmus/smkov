@@ -63,6 +63,9 @@ inline std::array<long, 3> factor_strides(std::size_t values, const std::array<i
     strides[axis] = static_cast<long>(span);
     span *= size;
   }
+  if (span != values) {
+    fail("internal: a factor has more values than its dimensions");
+  }
   return strides;
 }
 

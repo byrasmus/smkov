@@ -110,10 +110,10 @@ cpp_split_build <- function(whole, par, simd, verbose) {
 }
 
 # Returns a function that compares, once per solve, every split sm_cpp()
-# function among the leaves of a spec with the function as written: at a few
-# points (t, d) for the first, a middle and the last individual. They agree up
-# to rounding (smkov::runtime::kCppSplitRelTol of the sum of the terms' sizes)
-# or the solve stops.
+# function among the leaves of a spec with the function as written, with the
+# engine's smkov::model::split_mismatch(): at a few points (t, d) for the
+# first, a middle and the last individual. They agree up to rounding or the
+# solve stops.
 cpp_split_checker <- function(data, params, grid, n) {
   done <- new.env(parent = emptyenv())
   function(spec) {
@@ -145,56 +145,27 @@ cpp_split_checker <- function(data, params, grid, n) {
 }
 
 cpp_split_check <- function(split, data, params, grid, n) {
-  horizon <- grid$N * grid$h
-  pts <- c(0, 0.5 * grid$h, 0.5 * horizon, horizon)
   rows <- unique(c(1L, (n + 1L) %/% 2L, n))
-  # every individual at every (t, d)
-  nr <- length(rows)
-  np <- length(pts)
-  g <- list(
-    k = rep(seq_len(nr), times = np * np),
-    t = rep(rep(pts, each = nr), times = np),
-    d = rep(pts, each = nr * np)
-  )
-  value <- function(nat) {
+  part <- function(nat) {
     if (is.numeric(nat)) {
-      return(rep(nat, length(g$k)))
+      return(nat)
     }
-    sub <- lapply(data[nat$data], function(v) v[rows])
     blk <- native_block(
       nat,
-      sub,
+      lapply(data[nat$data], function(v) v[rows]),
       params,
       length(rows),
       "sm_cpp() function",
       rows = data_origin_rows(data, rows)
     )
-    .sm_native_probe(native_pointer(nat)$ptr, g$t, g$d, blk$x, length(nat$data), g$k - 1L, blk$par)
+    list(ptr = native_pointer(nat)$ptr, x = blk$x, nx = length(nat$data), par = blk$par)
   }
-  whole <- value(split$whole)
-  total <- size <- numeric(length(g$k))
-  for (term in split$terms) {
-    v <- Reduce(`*`, lapply(term, value))
-    total <- total + v
-    size <- size + abs(v)
-  }
-  fin <- is.finite(whole) & is.finite(total)
-  same <- ifelse(
-    fin,
-    abs(whole - total) <= engine_const("split_rel_tol") * pmax(size, abs(whole)),
-    !is.finite(whole) & !is.finite(total)
+  bad <- .sm_split_mismatch(
+    part(split$whole),
+    lapply(split$terms, function(term) lapply(term, part)),
+    grid$N * grid$h,
+    grid$h,
+    rows
   )
-  i <- which(!same)
-  if (!length(i)) {
-    return(NULL)
-  }
-  i <- i[1L]
-  sprintf(
-    "at t = %s, d = %s for individual %d: %s as written, %s split",
-    format(g$t[i]),
-    format(g$d[i]),
-    rows[g$k[i]],
-    format(whole[i], digits = 17L),
-    format(total[i], digits = 17L)
-  )
+  if (nzchar(bad)) bad else NULL
 }

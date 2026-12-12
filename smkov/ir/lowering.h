@@ -49,6 +49,9 @@ struct Lowered {
   int recompute = 0;
   int stage_recompute = 0;
   int extended_recompute = 0;
+  // Why shared tables that the function could have had were left out. The function
+  // is then evaluated whole, with the same values.
+  std::string failure;
 };
 
 inline Lowered lower(const Trace& tr, const std::vector<std::string>& formals,
@@ -107,7 +110,8 @@ inline Lowered lower(const Trace& tr, const std::vector<std::string>& formals,
         lw.table_graph = std::move(split_tr.g);
         lw.has_table_graph = true;
       }
-    } catch (const error&) {
+    } catch (const error& problem) {
+      lw.failure = problem.what();
     }
     return lw;
   }
@@ -133,7 +137,8 @@ inline Lowered lower(const Trace& tr, const std::vector<std::string>& formals,
       s->duration_cuts = duration;
       s->row = to_cpp(tr, out, formals, true, at, duration, emit_code);
       return s;
-    } catch (const error&) {
+    } catch (const error& problem) {
+      lw.failure = problem.what();
       return nullptr;
     }
   };

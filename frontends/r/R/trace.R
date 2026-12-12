@@ -523,9 +523,18 @@ trace_check <- function(tr, values, point_count, tol = engine_const("probe_rel_t
   if (length(want) != length(got)) {
     return(FALSE)
   }
+  trace_check_values(got, want, tol)
+}
+
+# Whether two vectors agree within `tol`, with the same missing and infinite values.
+trace_check_values <- function(got, want, tol) {
   w <- as.vector(want)
   v <- as.vector(got)
   if (!identical(is.na(w), is.na(v)) || !identical(is.finite(w), is.finite(v))) {
+    return(FALSE)
+  }
+  infinite <- is.infinite(w)
+  if (any(w[infinite] != v[infinite])) {
     return(FALSE)
   }
   fin <- is.finite(w)

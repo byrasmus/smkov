@@ -174,6 +174,7 @@ inline double compute_null_deviance(const FamilySpec& spec, bool has_intercept, 
   std::vector<double> t_h(static_cast<std::size_t>(team), 0.0);
   std::vector<double> t_g(static_cast<std::size_t>(team), 0.0);
   std::vector<double> t_d(static_cast<std::size_t>(team), 0.0);
+  double last_dev = cur_dev;
   for (int it = 0; it < 25; ++it) {
     smkov::threading::for_static(team, n, [&](int tid, std::size_t beg, std::size_t end) {
       double lh = 0.0;
@@ -208,6 +209,7 @@ inline double compute_null_deviance(const FamilySpec& spec, bool has_intercept, 
       return dev;
     }
     cur_dev = dev;
+    last_dev = dev;
     if (h <= 1e-30 || !std::isfinite(g)) {
       break;
     }
@@ -248,12 +250,14 @@ inline double compute_null_deviance(const FamilySpec& spec, bool has_intercept, 
       }
       if (ok && cdev <= cur_dev + 1e-10 * (1.0 + std::fabs(cur_dev))) {
         b0 = cand;
+        last_dev = cdev;
         break;
       }
       step *= 0.5;
     }
   }
-  return cur_dev;
+  // After the last allowed step, the deviance is that of the intercept it accepted.
+  return last_dev;
 }
 
 // Training column means (length p) for centred type = "terms". Prior weights do
@@ -1691,7 +1695,7 @@ inline void compute_post_fit_stats(const DesignMatrix& dm_orig, const double* y_
   if (!keep_f && spec.family == FamilyKind::kBinomial) {
     res.dispersion = 1.0;
     if (want_aic) {
-      // Exact identity: -2 * LL = deviance - 2 * sum_{w>0} (log_comb - w*(y*log(y) + (1-y)*log(1-y))).
+      // Exact identity: -2 * LL = deviance - 2 * sum_{w>0} (log_comb + w*(y*log(y) + (1-y)*log(1-y))).
       const double adj_tot =
           positive_weight_sum(post_team, n, pw_orig, [&](std::size_t i, double pw_i) {
             const double yi = y_orig[i];
@@ -1710,7 +1714,7 @@ inline void compute_post_fit_stats(const DesignMatrix& dm_orig, const double* y_
             if (yi < 1.0) {
               ent += (1.0 - yi) * smkov::math::log(1.0 - yi);
             }
-            return log_c - pw_i * ent;
+            return log_c + pw_i * ent;
           });
       res.aic = res.deviance - 2.0 * adj_tot + 2.0 * static_cast<double>(res.rank);
     }

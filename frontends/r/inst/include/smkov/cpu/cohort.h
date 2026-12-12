@@ -545,7 +545,7 @@ SM_INLINE void solve_one_cohort(SolverT& s, const Topology& topo, int b, CohortS
       Pack4 mass = Pack4::load(m4);
       for (int n = n_sync; n < N; ++n) {
         const int k0 = n - c;  // lanes hold k = k0, k0-1, k0-2, k0-3
-        Pack4 tot(0.0), em(0.0), tf(1.0);
+        Pack4 tot(0.0), em(0.0), tf(1.0), mf(1.0);
         Pack4 dh4[16];
         for (int j = 0; j < n_ex; ++j) {
           const int e = sd.exits[j];
@@ -557,13 +557,19 @@ SM_INLINE void solve_one_cohort(SolverT& s, const Topology& topo, int b, CohortS
           if (__builtin_expect(smkov::simd::all(tot < kPolyMax), 1)) {
             tf = transfer_poly(tot);
             em = -tot * tf;
+            if (!c_tasks.empty())
+              mf = smkov::math::sqrt(one4 + em);
           } else {
             double ema[4];
             double tfa[4];
-            for (int lane = 0; lane < 4; ++lane)
+            double mfa[4];
+            for (int lane = 0; lane < 4; ++lane) {
               survival_one(tot[lane], ema[lane], tfa[lane]);
+              mfa[lane] = half_survival(tot[lane], ema[lane]);
+            }
             em = Pack4::load(ema);
             tf = Pack4::load(tfa);
+            mf = Pack4::load(mfa);
           }
           for (int j = 0; j < n_ex; ++j) {
             const int e = sd.exits[j];
@@ -573,11 +579,6 @@ SM_INLINE void solve_one_cohort(SolverT& s, const Topology& topo, int b, CohortS
           }
         }
         if (!c_tasks.empty()) {
-          Pack4 mf(1.0);
-          if (n_ex > 0) {
-            const Pack4 s1 = one4 + em;
-            mf = smkov::math::sqrt(smkov::simd::select(s1 < zero4, zero4, s1));
-          }
           for (int ti : c_tasks) {
             const auto& tk = s.tasks[ti];
             Pack4 add(0.0);

@@ -87,7 +87,7 @@ def export_torch_rate(
     elementwise = {nn.Tanh: "tanh", nn.ReLU: "relu", nn.Sigmoid: "sigmoid"}
     for layer in model:
         layer_type = type(layer)
-        if layer_type is nn.Linear:
+        if type(layer) is nn.Linear:
             parameters = (layer.weight,) if layer.bias is None else (layer.weight, layer.bias)
             if any(parameter.dtype != torch.float64 for parameter in parameters):
                 raise ValueError("Train and export the network in torch.float64.")

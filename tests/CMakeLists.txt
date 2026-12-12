@@ -5,6 +5,7 @@ function(smkov_add_test name source library)
 endfunction()
 
 smkov_add_test(fused_groups core/fused_groups.cpp smkov)
+smkov_add_test(duration_windows core/duration_windows.cpp smkov)
 smkov_add_test(row_groups core/row_groups.cpp smkov)
 smkov_add_test(glm core/glm.cpp smkov)
 smkov_add_test(memory core/memory.cpp smkov)
@@ -27,9 +28,9 @@ smkov_add_test(planning integration/planning.cpp smkov)
 
 if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
    CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
-  # These two compare the machine code, which Windows builds leave out unless
+  # These compare the machine code, which Windows builds leave out unless
   # the assembler emits unaligned 256-bit moves.
-  foreach(test ir random_programs)
+  foreach(test ir ir_row_groups random_programs)
     target_compile_options(smkov_${test} PRIVATE
       -DSMKOV_WIN_AVX2 -Wa,-muse-unaligned-vector-move)
   endforeach()
@@ -50,4 +51,6 @@ endif()
 if(SMKOV_BUILD_GPU_EXAMPLES)
   smkov_add_test(gpu_solve runtime/gpu_solve.cpp smkov)
   smkov_add_test(gpu_model runtime/gpu_model.cpp smkov)
+  # Without a float64 GPU they check only the choice of device, and say so.
+  set_tests_properties(gpu_solve gpu_model PROPERTIES SKIP_RETURN_CODE 77)
 endif()

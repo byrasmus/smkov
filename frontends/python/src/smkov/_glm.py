@@ -303,7 +303,7 @@ class GLMFit:
         known = tuple(
             term.encode(_design.require(terms, term.name), threads=threads) for term in self._terms
         )
-        rows = _design.row_count(known)
+        rows = _design.row_count(known) if known else _design.table_rows(terms)
         design = _design.build(
             known,
             self._interactions,
@@ -572,7 +572,7 @@ def glm(
             raise ValueError(
                 f"quasi_variance is only used with family='quasi', got family={family!r}."
             )
-        if not isinstance(quasi_variance, str):
+        if not isinstance(quasi_variance, str) or not quasi_variance.strip():
             raise ValueError("quasi_variance must name a variance function.")
     if not isinstance(keep_fitted, (bool, np.bool_)):
         if not isinstance(keep_fitted, str) or keep_fitted != "auto":
@@ -594,7 +594,9 @@ def glm(
     products = _design.check_interactions(known, interactions)
     design = _design.build(known, products, intercept, len(response), threads)
     estimate_theta = family == "negbin" and theta is None
-    variance = (quasi_variance or "constant") if family == "quasi" else None
+    variance = None
+    if family == "quasi":
+        variance = "constant" if quasi_variance is None else quasi_variance
     fit = _core.fit_glm(
         design.native,
         response,

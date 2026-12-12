@@ -88,7 +88,7 @@ def _split_sums(text: str) -> list[tuple[str, str]]:
             item = text[start:position].strip()
             if item:
                 parts.append((sign, item))
-            elif position != 0 and position != len(text):
+            elif position != 0:
                 raise ValueError(f"A term is missing in {text!r}.")
             sign, start = char, position + 1
     if depth != 0:

@@ -62,3 +62,27 @@ README table agrees with the log. It compares file contents, so the evidence
 stays valid when a squash merge replaces the measured commit.
 The [documentation check](../CONTRIBUTING.md#documentation-checks) executes the
 live notebook before a push.
+
+## Check Python CPU kernels
+
+Install the Python build under test and make a C++17 compiler available. Run
+the sweep on a quiet machine from the repository root.
+
+```sh
+python benchmarks/kernel_sweep.py --targeted --models 12 --strict --out timing.jsonl
+```
+
+The sweep alternates the order of warm calls through `generic` and `auto`,
+waits for the compiled kernel, and checks the execution report on each timed
+call. It fails on different output structures, numerical mismatches, or
+fallbacks. With `--strict`, it also fails on slowdowns that exceed both the
+median ratio and the minimum-time ratio (10% by default) and the median
+absolute margin (0.2 ms by default). CI tests those decisions with fixed
+timings. Use a quiet host for the wall-clock results.
+
+`--out` records each model specification and separates first-call, kernel
+readiness, and warm timings. Each warm pair records the generic and compiled
+times in milliseconds. Use `--replay timing.jsonl --only=-1` to rerun the fixed
+acyclic duration model on either build. A slowdown shared by both kernels
+requires timing the same model on the baseline and candidate builds. Use the
+paired R runner above for the published R workloads.

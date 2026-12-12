@@ -173,7 +173,8 @@ test_that("axis tables handle captures, indexed params and scalar tables without
     list(smkov.auto_r = FALSE),
     solve_model(m1, "a", 3, 4, params = list(w = c(0.1, 0.2)))
   )
-  expect_false(any(sm_report(r1)$findings$code == "N02"))
+  expect_identical(sm_report(r1)$table$tier, "A")
+  expect_false(sm_report(r1_ref)$table$tier == "A")
   expect_tree_equal(r1$probability, r1_ref$probability, tol = 1e-12)
 
   # Updated environment binding takes effect on rebuild
@@ -188,13 +189,13 @@ test_that("axis tables handle captures, indexed params and scalar tables without
   # 0/2-axis plain R with unused arguments stays native
   m0 <- build_model(ss, transitions = list("a -> b" = function(t, d, age) 0.01))
   r0 <- solve_model(m0, "a", 2, 4, params = list(age = 40))
-  expect_false(any(sm_report(r0)$findings$code == "N02"))
+  expect_identical(sm_report(r0)$table$tier, "A")
 
   # Length-1 parameter table in sm_interp stays native
   m_len1 <- build_model(ss, transitions = list("a -> b" = function(d, tab) sm_interp(tab, d)))
   r_len1 <- solve_model(m_len1, "a", 2, 4, params = list(tab = 0.02))
   r_len1_ref <- solve_model(build_model(ss, transitions = list("a -> b" = 0.02)), "a", 2, 4)
-  expect_false(any(sm_report(r_len1)$findings$code == "N02"))
+  expect_identical(sm_report(r_len1)$table$tier, "A")
   expect_tree_equal(r_len1$probability, r_len1_ref$probability, tol = 1e-12)
 })
 
@@ -256,8 +257,8 @@ test_that("in-process IR JIT compiles 2-axis and 3-axis R functions without a C+
   ref <- run_mode("off", auto = FALSE)
   res_jit <- run_mode("jit")
   res_int <- run_mode("interpret")
-  expect_true(all(sm_report(res_jit)$table$tier == "A"))
-  expect_true(all(sm_report(res_int)$table$tier == "A"))
+  expect_identical(unique(sm_report(res_jit)$table$tier), "A")
+  expect_identical(unique(sm_report(res_int)$table$tier), "A")
   expect_equal(res_jit$probability, ref$probability, tolerance = 1e-12)
   expect_equal(res_int$probability, ref$probability, tolerance = 1e-12)
   expect_equal(res_jit$cashflows, ref$cashflows, tolerance = 1e-12)
@@ -296,14 +297,17 @@ test_that("in-process JIT stages 3-axis subexpressions and re-specializes static
       solve_model(m_st, "active", 2, 10, data = dat, threads = 2L)
     )
   }
+  # Without this, a failing shared table would only show as a slower solve.
+  assign("fast_path_failures", NULL, envir = smkov:::.sm_env)
   ref_st <- run_st("off", auto = FALSE)
   jit_st <- run_st("jit")
   int_st <- run_st("interpret")
-  expect_true(all(sm_report(jit_st)$table$tier == "A"))
-  expect_true(all(sm_report(int_st)$table$tier == "A"))
+  expect_identical(unique(sm_report(jit_st)$table$tier), "A")
+  expect_identical(unique(sm_report(int_st)$table$tier), "A")
   expect_equal(jit_st$probability, ref_st$probability, tolerance = 1e-12)
   expect_equal(int_st$probability, ref_st$probability, tolerance = 1e-12)
   expect_equal(jit_st$probability, int_st$probability, tolerance = 1e-12)
+  expect_null(smkov:::.sm_env$fast_path_failures)
 
   # (b) Automatic static specialization for captured loop bounds & parameter flags
   env <- new.env(parent = asNamespace("stats"))
@@ -328,14 +332,14 @@ test_that("in-process JIT stages 3-axis subexpressions and re-specializes static
   }
   r_a <- run_ctrl(list(flag = 1L, scale = 0.04))
   r_a_ref <- run_ctrl(list(flag = 1L, scale = 0.04), auto = FALSE)
-  expect_true(all(sm_report(r_a)$table$tier == "A"))
+  expect_identical(unique(sm_report(r_a)$table$tier), "A")
   expect_equal(r_a$probability, r_a_ref$probability, tolerance = 1e-12)
 
   # Changing static capture + static param flag re-traces and re-JITs automatically
   env$n_layers <- 3L
   r_b <- run_ctrl(list(flag = 0L, scale = 0.04))
   r_b_ref <- run_ctrl(list(flag = 0L, scale = 0.04), auto = FALSE)
-  expect_true(all(sm_report(r_b)$table$tier == "A"))
+  expect_identical(unique(sm_report(r_b)$table$tier), "A")
   expect_equal(r_b$probability, r_b_ref$probability, tolerance = 1e-12)
   expect_false(isTRUE(all.equal(r_a$probability, r_b$probability)))
 
@@ -460,7 +464,7 @@ test_that("sm_warm() pre-traces and JIT-compiles models and cashflows for instan
       cashflows = cf_fresh,
       threads = 2L
     )
-    expect_true(all(sm_report(res_fresh)$table$tier == "A"))
+    expect_identical(unique(sm_report(res_fresh)$table$tier), "A")
     expect_equal(res_fresh$probability, ref$probability, tolerance = 1e-12)
     expect_equal(res_fresh$cashflows, ref$cashflows, tolerance = 1e-12)
 
@@ -504,7 +508,22 @@ test_that("sm_warm() pre-traces and JIT-compiles models and cashflows for instan
     list(smkov.auto_r = FALSE),
     solve_model(m, "healthy", 2, 6, data = dat, params = par_changed, cashflows = cf, threads = 2L)
   )
-  expect_true(all(sm_report(res_chg)$table$tier == "A"))
+  expect_identical(unique(sm_report(res_chg)$table$tier), "A")
   expect_equal(res_chg$probability, ref_chg$probability, tolerance = 1e-12)
   expect_equal(res_chg$cashflows, ref_chg$cashflows, tolerance = 1e-12)
+})
+
+test_that("pmin() and pmax() keep the first of two equal zeros, as in R", {
+  withr::local_options(smkov.hints = FALSE, smkov.report = TRUE)
+  zeros <- data.frame(x = c(0, -1 / Inf, 0, -1 / Inf), y = c(-1 / Inf, 0, 0, -1 / Inf))
+  ss <- state_space(c("a", "b"), "a -> b")
+  for (f in list(
+    function(t, d, x, y) ifelse(1 / pmin(x * (1 + t * d), y * (1 + t * d)) < 0, 0.5, 0.1),
+    function(t, d, x, y) ifelse(1 / pmax(x * (1 + t * d), y * (1 + t * d)) < 0, 0.5, 0.1)
+  )) {
+    result <- solve_model(build_model(ss, list("a -> b" = f)), "a", 2, 12, data = zeros)
+    expect_identical(unique(sm_report(result)$table$tier), "A")
+    rate <- f(0, 0, zeros$x, zeros$y)
+    expect_equal(unname(result$probability[25L, , 1L]), exp(-2 * rate), tolerance = 1e-12)
+  }
 })

@@ -76,6 +76,8 @@ test_that("vector horizons match per-policy solves through their partial final i
   )
 
   # Exact parity between generic and fused kernels
+  expect_identical(attr(res_fus, "kernel"), "compiled")
+  expect_identical(attr(res_gen, "kernel"), "generic")
   expect_equal(res_fus$probability, res_gen$probability, tolerance = 1e-12)
   expect_equal(res_fus$cashflows, res_gen$cashflows, tolerance = 1e-12)
   expect_identical(res_gen$times, c(0, 1, 2, 3, 4))
@@ -217,6 +219,33 @@ test_that("heterogeneous initial states prune states and preserve each probabili
     }
     expect_equal(length(res$cashflows$pv), 4L)
     expect_true(all(is.finite(res$cashflows$pv)))
+  }
+})
+
+test_that("solve and preflight normalize portfolio inputs once", {
+  withr::local_options(smkov.hints = FALSE, smkov.kernel = "generic")
+  ss <- state_space(c("healthy", "dead"), "healthy -> dead")
+  model <- build_model(ss, transitions = list("healthy -> dead" = 0.1))
+  normalize <- smkov:::portfolio_normalize_inputs
+  calls <- 0L
+  local_mocked_bindings(
+    portfolio_normalize_inputs = function(...) {
+      calls <<- calls + 1L
+      normalize(...)
+    },
+    .package = "smkov"
+  )
+
+  for (run in list(solve_model, sm_check)) {
+    calls <- 0L
+    run(model, "healthy", 2, 4, threads = 1, device = "cpu")
+    expect_identical(calls, 0L)
+
+    run(model, "healthy", c(1, 2), 4, threads = 1, device = "cpu")
+    expect_identical(calls, 1L)
+
+    run(model, c("healthy", "dead"), 2, 4, threads = 1, device = "cpu")
+    expect_identical(calls, 2L)
   }
 })
 

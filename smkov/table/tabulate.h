@@ -26,9 +26,8 @@ namespace table {
 inline constexpr double kTableProbeRelTol = 1e-12;
 
 // Compare a host reference value and a tabulated candidate value using the
-// shared relative tolerance (exact equality covers 0 == 0 and +/-Inf == +/-Inf
-// only when finite is checked afterwards; non-finite values always disagree
-// unless bit-equal).
+// shared relative tolerance. Infinities agree when their signs do, and NaN
+// agrees with nothing.
 inline bool probe_values_agree(double reference, double candidate,
                                double rel_tol = kTableProbeRelTol) {
   if (reference == candidate) {
@@ -71,7 +70,11 @@ template <class CheckBlock>
 inline bool check_table_blocks(int rows, int cols, int block_rows, CheckBlock&& check_block) {
   const int step = block_rows < 1 ? 1 : block_rows;
   for (int r0 = 0; r0 < rows; r0 += step) {
-    const int block_size = std::min(step, rows - r0) * cols;
+    const std::int64_t points_in_block =
+        static_cast<std::int64_t>(std::min(step, rows - r0)) * cols;
+    if (points_in_block > std::numeric_limits<int>::max())
+      fail("internal: a table block holds too many points to check");
+    const int block_size = static_cast<int>(points_in_block);
     int points[3];
     const int count = table_probe_indices(block_size, points);
     if (!check_block(static_cast<std::size_t>(r0) * static_cast<std::size_t>(cols), points,

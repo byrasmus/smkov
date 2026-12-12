@@ -11,6 +11,10 @@ description: Use the versioned smkov C ABI for semi-Markov projections from C or
 - Use `smkov_v1_prepare()` and `smkov_v1_solve()`. Read the layout from the
   result accessors. `frontends/c/examples/portfolio.c` projects the same scenario and
   outputs as the C++, R, and Python examples.
+- For repeated projections, call `smkov_v1_prepare_projection()` with an existing model
+  and a representative request. Call `smkov_v1_solve_prepared()` with fresh request values
+  and inspect `smkov_v1_used_projection_plan()`. Release the reusable routing with
+  `smkov_v1_free_projection_plan()`.
 - Pass an `smkov_v1_values` array to `smkov_v1_solve_portfolio()` to set one horizon
   per person. Use time units that span whole grid steps. Probabilities after each
   horizon are `NaN`, and cashflow totals stop at the person's horizon.
@@ -20,6 +24,11 @@ description: Use the versioned smkov C ABI for semi-Markov projections from C or
 - Enumerate the CPU and detected OpenCL GPUs with `smkov_v1_list_devices()`.
   Check precision support and reason strings on each `smkov_v1_device` row.
   Free the snapshot with `smkov_v1_free_device_list()`.
+  `smkov_v1_available_threads()` gives the CPU thread limit used with `request.threads = 0`.
+- Check a table against a fitted model on the same points with
+  `smkov_v1_compare_table(actual, reference, tolerance, &comparison, message, sizeof(message))`.
+  It reports absolute and relative errors, RMSE, the worst row and the number of rows
+  exceeding tolerance in both measures. Pass `INFINITY` to collect statistics without a cutoff.
 - Use `smkov_v1_solve_with_options()` for automatic, CPU or OpenCL projections.
   Bind functions through IR or XGBoost for GPU evaluation. Set `require_device = 1`
   when testing a GPU request and check each batch with `smkov_v1_get_execution()`.

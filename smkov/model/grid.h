@@ -337,9 +337,11 @@ inline void scheduled_steps(const EventGrid& g, const double* when, std::size_t 
   detail::check_count(n_when, B, "event times");
   for (std::size_t b = 0; b < B; ++b) {
     const double et = when[n_when == 1 ? 0 : b];
+    if (std::isnan(et))
+      fail("%s gave NaN; use a finite time, or a negative one for no event.", label);
     const double idx = snap(et, g.h);
     int s = -1;
-    if (!std::isnan(et) && et >= 0) {
+    if (et >= 0) {
       if (std::isnan(idx))
         fail("%s gave %g, a time too large to place on the time grid; use a finite time.", label,
              et);
@@ -358,11 +360,13 @@ struct DurationTarget {
   double effective;
 };
 inline DurationTarget duration_target(const EventGrid& g, double at, const char* label) {
+  if (std::isnan(at))
+    fail("%s gave NaN; use a finite duration, or a negative one for no event.", label);
   DurationTarget out;
   out.index = snap(at, g.h);
   out.effective = rounded(out.index * g.h);
   out.in_horizon = false;
-  if (!std::isnan(at) && at >= 0) {
+  if (at >= 0) {
     if (std::isnan(out.index)) {
       fail("%s gave %g, a duration too large to place on the time grid; use a finite duration.",
            label, at);

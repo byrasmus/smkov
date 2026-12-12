@@ -14,7 +14,9 @@
 #' @param offset Optional numeric offset vector of length `n`.
 #' @param family GLM family object (default [stats::gaussian()]).
 #' @param control Control list as from [stats::glm.control()].
-#' @param intercept Logical indicating whether `x` contains an intercept column.
+#' @param intercept Logical indicating whether `x` contains an intercept column: one
+#'   named `(Intercept)`, or otherwise the first column of ones. Without such a column
+#'   the null model has no intercept.
 #' @param threads Number of CPU threads (default `NULL` uses all available cores).
 #' @param device Execution device: `"auto"` (default), `"cpu"`, or `"gpu"`.
 #' @param compress Compression mode: `"auto"`, `"on"`, or `"off"`.
@@ -69,6 +71,7 @@ sm_glm.fit <- function(
     keep_fitted = glm_resolve_keep_fitted(keep_fitted, design$n_obs)
   )
   raw <- glm_fit_design(design, response, fam_parsed$spec, options)
+  glm_warn_not_converged(raw, ctrl, "sm_glm.fit()")
   glm_matrix_fit_result(raw, design$col_names, ctrl$rank_tol, fam_parsed$family_obj, response)
 }
 
@@ -112,8 +115,13 @@ glm_prepare_matrix_design <- function(x, y, weights, offset, etastart, mustart, 
     hit <- match("(Intercept)", col_names, nomatch = 0L)
     if (hit > 0L) {
       intercept_col <- hit - 1L
-    } else if (isTRUE(all(x[, 1L] == 1.0))) {
-      intercept_col <- 0L
+    } else {
+      for (column in which(x[1L, ] == 1)) {
+        if (isTRUE(all(x[, column] == 1))) {
+          intercept_col <- column - 1L
+          break
+        }
+      }
     }
   }
 
@@ -232,6 +240,18 @@ glm_matrix_fit_result <- function(raw, col_names, rank_tol, family, response) {
 
 # ---- internal helpers for sm_glm() ------------------------------------------
 
+glm_warn_not_converged <- function(raw, ctrl, caller) {
+  if (!raw$converged && ctrl$maxit > 1L) {
+    warning(
+      caller,
+      ": algorithm did not converge in ",
+      ctrl$maxit,
+      " iterations.",
+      call. = FALSE
+    )
+  }
+}
+
 glm_fit_constants <- function() {
   constants <- .sm_env$glm_fit_constants
   if (is.null(constants)) {
@@ -247,7 +267,8 @@ glm_parse_device <- function(device) {
     sm_abort("`device` must be 'auto', 'cpu', or 'gpu'.")
   }
   d <- tolower(trimws(d))
-  if (startsWith(d, "gpu:")) {
+  # The launch modes of the option `smkov.device` concern solves only.
+  if (d %in% c("gpu:1d", "gpu:2d", "gpu:cohort")) {
     d <- "gpu"
   }
   devices <- glm_fit_constants()$devices

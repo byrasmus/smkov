@@ -230,6 +230,21 @@ glm_to_r_order_formals <- function(vars) {
   c(lead, rest)
 }
 
+# The one number that a constant offset adds to every linear predictor. An offset
+# that differs between the rows of the fit belongs to those rows only.
+glm_constant_offset <- function(value, label) {
+  value <- unique(as.numeric(value))
+  if (length(value) != 1L || !is.finite(value)) {
+    sm_abort(
+      "glm_to_r(): ",
+      label,
+      " must be one finite number, or an expression of the model's inputs such as ",
+      "log(exposure). Pass the value to use for new data in `offset`."
+    )
+  }
+  value
+}
+
 # Extract per-variable basis columns as R expression strings, then combine
 # across terms and interactions into linear predictor `eta`.
 glm_to_r_emit_linear <- function(object, tt, coefs, subs, offset_override, factor_coding) {
@@ -363,7 +378,8 @@ glm_to_r_emit_linear <- function(object, tt, coefs, subs, offset_override, facto
 
   # Handle offset terms (explicit override or formula offset(...)).
   if (!is.null(offset_override)) {
-    if (is.numeric(offset_override) && length(offset_override) == 1L) {
+    if (is.numeric(offset_override)) {
+      offset_override <- glm_constant_offset(offset_override, "`offset`")
       if (offset_override != 0) {
         eta_terms <- c(eta_terms, glm_fmt_num(offset_override))
       }
@@ -388,8 +404,11 @@ glm_to_r_emit_linear <- function(object, tt, coefs, subs, offset_override, facto
       sub_off <- glm_to_r_subst_expr(inner, subs)
       rem_vars <- all.vars(sub_off)
       if (!length(rem_vars)) {
-        val <- as.numeric(eval(sub_off, envir = baseenv()))
-        if (length(val) == 1L && is.finite(val) && val != 0) {
+        val <- glm_constant_offset(
+          eval(sub_off, envir = baseenv()),
+          paste0("The offset `", deparse1(inner), "`")
+        )
+        if (val != 0) {
           eta_terms <- c(eta_terms, glm_fmt_num(val))
         }
       } else {

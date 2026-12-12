@@ -87,6 +87,43 @@ def _predict_from_r(file, tmp_path, expected):
     np.testing.assert_allclose(np.loadtxt(output), expected, rtol=1e-12, atol=1e-14)
 
 
+@pytest.mark.parametrize(
+    ("operation", "arguments", "expected"),
+    [
+        ("<", (np.nan, 1.0), np.nan),
+        ("==", (np.nan, 1.0), np.nan),
+        ("!=", (np.nan, 1.0), np.nan),
+        ("not", (np.nan,), np.nan),
+        ("&", (np.nan, 1.0), np.nan),
+        ("&", (np.nan, 0.0), 0.0),
+        ("|", (np.nan, 0.0), np.nan),
+        ("|", (np.nan, 1.0), 1.0),
+        ("|", (0.0, 0.0), 0.0),
+        ("ifelse", (np.nan, 1.0, 2.0), np.nan),
+        ("ifelse", (2.0, 1.0, np.nan), 1.0),
+    ],
+)
+def test_a_missing_value_stays_missing_in_a_rate(tmp_path, operation, arguments, expected):
+    # Otherwise a person without an age gets the rate of some age.
+    names = [f"x{index}" for index in range(1, len(arguments) + 1)]
+    nodes = [f"leaf {name}" for name in names]
+    nodes.append(" ".join([operation, *(str(index + 1) for index in range(len(names)))]))
+    file = tmp_path / "rate.smrate"
+    file.write_text("\n".join(["smkov-rate 1", str(len(nodes)), *nodes, ""]), newline="\n")
+    value = smkov.read_rate(file).predict(**dict(zip(names, arguments, strict=True)))
+    np.testing.assert_equal(float(value), expected)
+
+
+def test_a_table_rate_clamps_its_index_and_keeps_a_missing_one(tmp_path):
+    file = tmp_path / "table.smrate"
+    file.write_text(
+        "smkov-rate 1\n4\nleaf age\nconst 0.25\nconst 0.5\nsm_lookup 1 2 3\n", newline="\n"
+    )
+    age = np.array([np.nan, -np.inf, -1.0, 0.9, 1.0, 5.0, 1e30, np.inf])
+    expected = [np.nan, 0.25, 0.25, 0.25, 0.5, 0.5, 0.5, 0.5]
+    np.testing.assert_array_equal(smkov.read_rate(file).predict(age=age), expected)
+
+
 def test_python_glm_is_readable_in_r(python_glm, tmp_path):
     file, _, expected = python_glm
     _predict_from_r(file, tmp_path, expected)

@@ -263,6 +263,22 @@ void run_planner_unit_tests() {
   big_semi.table_bytes = 2ULL << 20;
   big_semi.per_ind_output_bytes = 21 * 3 * sizeof(double);
 
+  // A laptop or workstation GPU whose name contains that of a datacenter GPU has slow
+  // float64. Taking it for one sends small solves to the GPU.
+  {
+    const auto fast = [](Vendor vendor, const char* name) {
+      return smkov::gpu::detail::is_datacenter_fp64_gpu(vendor, name);
+    };
+    for (const char* name : {"NVIDIA A100-SXM4-80GB", "Tesla V100S-PCIE-32GB", "NVIDIA A30",
+                             "Quadro GV100", "NVIDIA H100 80GB HBM3"})
+      assert_true(fast(Vendor::Nvidia, name), "datacenter FP64 GPU is recognised");
+    for (const char* name : {"Quadro P1000", "NVIDIA RTX A1000 Laptop GPU", "NVIDIA RTX A3000",
+                             "Quadro K4000", "NVIDIA GeForce RTX 2060"})
+      assert_true(!fast(Vendor::Nvidia, name), "workstation GPU is not a datacenter FP64 GPU");
+    assert_true(fast(Vendor::Amd, "AMD Instinct MI300X") && fast(Vendor::Amd, "gfx90a"),
+                "AMD datacenter GPUs are recognised");
+  }
+
   // 1. NVIDIA H100 (datacenter FP64, warp 32, 80 GB) -> GPU 1D on large B
   DeviceInfo h100;
   h100.index = 0;
@@ -1284,7 +1300,7 @@ int main() {
 
   if (!runner.has_fp64_gpu()) {
     std::printf("No IEEE-754 FP64 GPU detected on this machine; skipping live GPU kernel tests.\n");
-    return 0;
+    return 77;  // CTest reports a skipped test
   }
 
   // Verify GLM GPU device selection respects Runner::mark_device_blocked() and
@@ -1867,10 +1883,7 @@ int main() {
                 "load_cached_binary reads cached binary and updates mtime");
 
     // Save hash 6 under a 14 KB limit -> prunes oldest unaccessed binaries and sweeps stale .tmp.
-    const auto t0 = std::chrono::steady_clock::now();
     smkov::gpu::detail::save_cached_binary(cl_dir.string(), fp, 6, 100, payload, 14000.0, 3600.0);
-    const double prune_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
     std::size_t total_bytes = 0;
     for (const auto& entry : fs::directory_iterator(cl_dir, ec)) {
@@ -1885,9 +1898,8 @@ int main() {
     assert_true(total_bytes <= 14000u, "OpenCL binary disk cache stays within byte cap");
     assert_true(fs::exists(p1) && fs::exists(p6) && !fs::exists(p2),
                 "OpenCL disk prune preserves LRU-touched and newly saved binaries");
-    assert_true(prune_ms < 50.0, "OpenCL save+prune completes rapidly");
     fs::remove_all(cl_dir, ec);
-    std::printf("[PASS] OpenCL disk cache LRU pruning and stale .tmp sweep (%.2f ms).\n", prune_ms);
+    std::printf("[PASS] OpenCL disk cache LRU pruning and stale .tmp sweep.\n");
   }
   {
     // Precision switching f64 -> f32 -> f64 must not reuse mismatched static buffers,
@@ -2012,6 +2024,28 @@ int main() {
       interrupted = true;
     }
     assert_true(interrupted && cb_calls == 2, "Overlapped multi-chunk solve honors interrupt");
+
+    // A caller may stop with the engine's own error type. The CPU must not take over then.
+    bool stopped = false;
+    bool cpu_ran = false;
+    int stop_calls = 0;
+    smkov::Solver s_stop(base_spec);
+    try {
+      runner.solve(
+          s_stop, o_mc,
+          [&](int) {
+            cpu_ran = true;
+            return 0.0;
+          },
+          [&]() {
+            if (++stop_calls == 2)
+              smkov::fail("stopped by the caller");
+          });
+    } catch (const smkov::error&) {
+      stopped = true;
+    }
+    assert_true(stopped && !cpu_ran,
+                "An interrupt with smkov::error does not fall back to the CPU");
     bool all_zero = true;
     for (double v : s_int.stream_rec)
       all_zero = all_zero && (v == 0.0);

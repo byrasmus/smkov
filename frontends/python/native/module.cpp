@@ -1,6 +1,8 @@
 // The smkov._core extension module: method table and the result buffer type.
 
 #include <smkov/base/fastmath.h>
+#include <smkov/module/compile_ledger.h>
+#include <smkov/table/validation.h>
 
 #include "python_support.h"
 
@@ -44,8 +46,24 @@ int buffer_get(PyObject* self, Py_buffer* view, int flags) {
   return 0;
 }
 
+PyObject* compare_table(PyObject*, PyObject* args) noexcept {
+  return translate_errors([&] {
+    TupleView fields(args);
+    ArrayView<double> actual(fields[0]);
+    ArrayView<double> reference(fields[1]);
+    if (actual.size() != reference.size())
+      throw smkov::error("Table and model predictions must have the same size.");
+    const auto out =
+        smkov::table::compare(actual.data(), reference.data(), actual.size(), to_double(fields[2]));
+    return Ref(Py_BuildValue(
+        "(nnndddd)", static_cast<Py_ssize_t>(out.worst), static_cast<Py_ssize_t>(out.first_above),
+        static_cast<Py_ssize_t>(out.above), out.max_abs, out.max_rel, out.max_combined, out.rmse));
+  });
+}
+
 PyMethodDef methods[] = {
     {"solve", solve, METH_VARARGS, "Solve a model given as names, IR nodes and arrays."},
+    {"prepare_projection", prepare_projection, METH_VARARGS, "Prepare a native projection plan."},
     {"default_threads", default_threads, METH_NOARGS,
      "All processors, or the limit that OMP_NUM_THREADS and OMP_THREAD_LIMIT set."},
     {"devices", devices, METH_NOARGS, "Return CPU and OpenCL hardware information."},
@@ -56,6 +74,7 @@ PyMethodDef methods[] = {
     {"encode_rate", encode_rate, METH_VARARGS, "Encode a scalar rate graph."},
     {"encode_rate_network", encode_rate_network, METH_VARARGS, "Encode a fitted rate network."},
     {"decode_rate", decode_rate, METH_O, "Decode and validate a scalar rate file."},
+    {"compare_table", compare_table, METH_VARARGS, "Compare table and model predictions."},
     {"is_machine_code", is_machine_code, METH_VARARGS,
      "Whether an IR function runs as machine code on this computer."},
     {"kernel_flags", kernel_flags, METH_VARARGS,
@@ -63,6 +82,17 @@ PyMethodDef methods[] = {
     {"load_kernel", load_kernel, METH_VARARGS,
      "Load the kernel of a model structure from disk, or compile it."},
     {"forget_kernels", forget_kernels, METH_NOARGS, "Unload the compiled kernels."},
+    {"cpp_module", cpp_module, METH_VARARGS, "Compile and load an intensity written in C++."},
+    {"native_pointer", native_pointer, METH_VARARGS,
+     "Wrap the row and points functions of another library."},
+    {"cpp_split", cpp_split, METH_VARARGS,
+     "Split a C++ expression into a sum of products by the inputs its parts read."},
+    {"cpp_identifiers", cpp_identifiers, METH_VARARGS, "The identifiers in C++ code."},
+    {"native_points", native_points, METH_VARARGS, "Evaluate a C++ function at points."},
+    {"reserved_cpp_name", reserved_cpp_name, METH_VARARGS,
+     "Whether a name is reserved in the code of a C++ function."},
+    {"simd_available", simd_available, METH_NOARGS,
+     "Whether C++ functions are compiled with SIMD instructions on this computer."},
     {"fit_glm", fit_glm, METH_VARARGS, "Fit a GLM on structured design blocks."},
     {"predict_glm", predict_glm, METH_VARARGS, "Evaluate a fitted GLM on design blocks."},
     {"predict_glm_terms", predict_glm_terms, METH_VARARGS,
@@ -91,6 +121,16 @@ PyModuleDef definition = {PyModuleDef_HEAD_INIT,
                           nullptr};
 
 }  // namespace
+
+int add_float(PyObject* module, const char* name, double value) {
+  PyObject* number = PyFloat_FromDouble(value);
+  if (number == nullptr) {
+    return -1;
+  }
+  const int status = PyModule_AddObjectRef(module, name, number);
+  Py_DECREF(number);
+  return status;
+}
 
 Ref to_python(std::shared_ptr<double> values, std::size_t size) {
   auto* type = reinterpret_cast<PyTypeObject*>(buffer_type);
@@ -130,7 +170,12 @@ PyMODINIT_FUNC PyInit__core() {
        PyModule_AddIntConstant(module, "INTERVAL_LOWER_BOUND", smkov::math::kIntervalLowerBound) !=
            0 ||
        PyModule_AddIntConstant(module, "INTERVAL_NAN_LAST", smkov::math::kIntervalNanLast) != 0 ||
-       PyModule_AddStringConstant(module, "BUILD_COMPILER", SMKOV_BUILD_COMPILER) != 0)) {
+       PyModule_AddStringConstant(module, "BUILD_COMPILER", SMKOV_BUILD_COMPILER) != 0 ||
+       smkov_python::add_float(module, "COMPILE_AFTER", smkov::runtime::kCompileAfterSeconds) !=
+           0 ||
+       PyModule_AddIntConstant(module, "MAX_KERNELS",
+                               static_cast<long>(smkov::runtime::CompileLedger::kMaxStructures)) !=
+           0)) {
     Py_DECREF(module);
     return nullptr;
   }

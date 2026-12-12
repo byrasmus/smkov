@@ -14,6 +14,8 @@ expect_stored <- function(
   if (!is.null(stored$states) && !is.null(result$states)) {
     testthat::expect_identical(result$states, stored$states, info = label)
   }
+  # A stored entry without any of the parts would compare nothing.
+  testthat::expect_true(any(parts %in% names(stored)), info = label)
   for (part in parts) {
     if (!is.null(stored[[part]])) {
       expect_tree_equal(result[[part]], stored[[part]], tol = tol, path = paste0(label, "$", part))

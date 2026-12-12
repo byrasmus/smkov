@@ -14,6 +14,7 @@
 #include <smkov/jit/jit.h>
 #include <smkov/table/tabulate.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -33,6 +34,79 @@ void check(bool ok, const char* what) {
 
 bool contains(const std::string& s, const std::string& part) {
   return s.find(part) != std::string::npos;
+}
+
+// Splitting exp(c * (a + b) + e) adds nodes while the sum is being read. The graph
+// is full here, so the first new node moves all the others.
+void check_split_in_full_graph() {
+  smkov::ir::Graph g;
+  const int t = g.add("leaf", {}, smkov::ir::missing_value(), "t");
+  const int d = g.add("leaf", {}, smkov::ir::missing_value(), "d");
+  const int c = g.add("const", {}, 0.25);
+  const int e = g.add("sin", {t});
+  const int sum = g.add("+", {g.add("*", {c, g.add("+", {t, d})}), e});
+  const int root = g.add("exp", {sum});
+  g.op.shrink_to_fit();
+  g.args.shrink_to_fit();
+  const int before = g.size();
+  const auto roots = smkov::ir::split_table_roots(g, root, {{"t", {"n"}}, {"d", {"k"}}});
+  bool keeps_e = false;
+  for (int id = before; id < g.size(); ++id)
+    keeps_e = keeps_e || (g.op[id] == "+" && std::count(g.args[id].begin(), g.args[id].end(), e));
+  check(!roots.empty() && keeps_e, "a split keeps every term when the graph has to grow");
+}
+
+// Values printed by R for divisors that are infinite or much larger than the
+// dividend, and for quotients that are tiny or beyond 2^52. Multiplying the
+// quotient back gives NaN or the wrong whole number there.
+void check_r_division() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  struct Case {
+    double a;
+    double b;
+    double mod;
+    double intdiv;
+  };
+  const Case cases[] = {{5, inf, 5, 0},
+                        {-5, inf, inf, -1},
+                        {5, -inf, -inf, -1},
+                        {-5, -inf, -5, 0},
+                        {0, inf, 0, 0},
+                        {inf, inf, nan, nan},
+                        {inf, 2, nan, inf},
+                        {nan, inf, nan, nan},
+                        {5, 0, nan, inf},
+                        {3, 1e300, 3, 0},
+                        {-3, 1e300, 1e300, -1},
+                        {1e300, 1e300, 0, 1},
+                        {-1e-300, 1e300, 1e300, -1},
+                        {-1e-20, 1, 0, -1},
+                        {1e17, 3, nan, 33333333333333332.0},
+                        {7.5, 2, 1.5, 3},
+                        {-7.5, 2, 0.5, -4}};
+  const auto same = [](double got, double want) {
+    return got == want || (std::isnan(got) && std::isnan(want));
+  };
+  for (const Case& c : cases) {
+    const bool lost = c.a == 1e17;  // R warns that the remainder has no digits left
+    bool ok = same(sm_r_ops::intdiv<double>(c.a, c.b), c.intdiv) &&
+              same(smkov::table::detail::TableIntDiv()(c.a, c.b), c.intdiv) &&
+              (lost || (same(sm_r_ops::mod<double>(c.a, c.b), c.mod) &&
+                        same(smkov::table::detail::TableMod()(c.a, c.b), c.mod)));
+#if SM_HAVE_SIMD
+    using Pack = smkov::simd::pack<2>;
+    double mod[2];
+    double intdiv[2];
+    sm_r_ops::mod(Pack(c.a), Pack(c.b)).store(mod);
+    sm_r_ops::intdiv(Pack(c.a), Pack(c.b)).store(intdiv);
+    ok = ok && same(intdiv[1], c.intdiv) && (lost || same(mod[1], c.mod));
+#endif
+    if (!ok)
+      std::fprintf(stderr, "%g and %g: %%%% gives %g, %%/%% gives %g\n", c.a, c.b,
+                   sm_r_ops::mod<double>(c.a, c.b), sm_r_ops::intdiv<double>(c.a, c.b));
+    check(ok, "R's %% and %/% for large and infinite divisors");
+  }
 }
 
 }  // namespace
@@ -190,6 +264,8 @@ int main() {
   // R: 5.5 %% -2 is -0.5, -5.5 %/% 2 is -3
   check(sm_r_ops::mod<double>(5.5, -2.0) == -0.5 && sm_r_ops::intdiv<double>(-5.5, 2.0) == -3.0,
         "R's %% and %/%");
+  check_r_division();
+  check_split_in_full_graph();
 
   // Negating -0.0 must parenthesize the literal so C++ never sees (--0.0).
   {
@@ -328,6 +404,7 @@ int main() {
     auto m_int = smkov::jit::compile(jg, jout, {"age"}, {"w", "q"}, false);
     check(m_jit && m_jit->ok() && m_int && m_int->ok() && !m_int->is_jit(),
           "jit compiles 3-axis IR");
+    check(m_jit->is_jit() == smkov::jit::jit_available(), "3-axis IR runs as machine code");
 
     const std::vector<std::vector<double>> pvals{{0.01, 0.02, 0.15}, {0.1, 0.4, 0.9}};
     const auto par_jit = make_par(pvals, m_jit->is_jit() ? nullptr : &m_jit->bytecode());
@@ -367,6 +444,7 @@ int main() {
       const int xout = xg.add("exp", {xg.add("tanh", {xg.add("dot", {x0, x1, w0, w1})})});
       auto mx_jit = smkov::jit::compile(xg, xout, {"a", "b"}, {"w"}, true);
       check(mx_jit && mx_jit->ok(), "x-only IR compiles");
+      check(mx_jit->is_jit() == smkov::jit::jit_available(), "x-only IR runs as machine code");
       if (mx_jit->is_jit()) {
         check(mx_jit->x_batch_fn() != nullptr, "x-only JIT emits x_batch_fn");
         const auto px = make_par({{0.3, -0.5}}, nullptr);
@@ -466,6 +544,29 @@ int main() {
     for (int k = 0; k < 5; ++k) {
       check(nearly_equal(soj[k], 1.08) && nearly_equal(soi[k], 1.08),
             "scalar prologue pmax/cmp/logic/ifelse");
+    }
+
+    // A one-ulp phase change can dominate a small residual after sin or cos.
+    for (const char* op : {"sin", "cos"}) {
+      ir::Graph phase;
+      const int duration = phase.add("leaf", {}, none, "d");
+      const int time = phase.add("leaf", {}, none, "t");
+      const int product = phase.add("*", {phase.add("const", {}, 22.0), duration});
+      const int wave = phase.add(op, {phase.add("+", {time, product})});
+      const double step = 1.0 / 24;
+      const std::vector<double> durations(5, 629.0 / 24);
+      volatile double rounded = 22.0 * durations[0];
+      const double angle = step + rounded;
+      const double expected = std::string(op) == "sin" ? std::sin(angle) : std::cos(angle);
+      for (bool use_jit : {true, false}) {
+        const auto module = smkov::jit::compile(phase, wave, {}, {}, use_jit);
+        check(module->is_jit() == (use_jit && smkov::jit::jit_available()), "phase dispatch");
+        const auto params = make_par({}, module->is_jit() ? nullptr : &module->bytecode());
+        double result[5];
+        module->row_fn()(step, durations.data(), 5, &step, params.data(), result);
+        for (double value : result)
+          check(std::abs(value - expected) < 1e-15, "preserve rounded trigonometric phase");
+      }
     }
 
     // (b2) A product without duration that one sum and the duration loop both
@@ -940,6 +1041,39 @@ int main() {
         } else {
           check(got == want && std::signbit(got) == std::signbit(want),
                 "scalar pow special value matches std::pow");
+        }
+      }
+    }
+
+    // pmin and pmax return the first of two equal arguments, as in R, so the
+    // sign of zero is the same in machine code, in bytecode and in every lane.
+    for (const char* op : {"pmin", "pmax"}) {
+      for (const bool swapped : {false, true}) {
+        smkov::ir::Graph zeros;
+        const int duration = zeros.add("leaf", {}, none, "d");
+        const int negated = zeros.add("neg", {duration});
+        const int first = swapped ? negated : duration;
+        const int second = swapped ? duration : negated;
+        const int smallest = zeros.add(op, {first, second});
+        for (const bool allow_jit : {false, true}) {
+          const auto module = smkov::jit::compile(zeros, smallest, {}, {}, allow_jit);
+          check(module && module->ok(), "a minimum of two zeros compiles");
+          if (!module || !module->ok())
+            continue;
+          const auto params = make_par({}, module->is_jit() ? nullptr : &module->bytecode());
+          const double unused = 0.0;
+          for (const int length : {1, 3, 5, 19}) {
+            std::vector<double> durations(static_cast<std::size_t>(length));
+            for (int k = 0; k < length; ++k)
+              durations[static_cast<std::size_t>(k)] = k % 2 == 0 ? 0.0 : -0.0;
+            std::vector<double> values(durations.size(), 1.0);
+            module->row_fn()(0.0, durations.data(), length, &unused, params.data(), values.data());
+            for (std::size_t k = 0; k < values.size(); ++k) {
+              const bool negative = std::signbit(swapped ? -durations[k] : durations[k]);
+              check(values[k] == 0.0 && std::signbit(values[k]) == negative,
+                    "pmin and pmax keep the first of two equal zeros");
+            }
+          }
         }
       }
     }

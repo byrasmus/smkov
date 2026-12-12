@@ -235,8 +235,9 @@ inline std::vector<std::vector<int>> split_table_roots(
                                auto&& self) -> void {
     if (out.size() > kMaxSplitItems)
       return;
-    const std::string& o = g.op[id];
-    const auto& a = g.args[id];
+    // Copies, as the calls below can add nodes and move the ones in the graph.
+    const std::string o = g.op[id];
+    const std::vector<int> a = g.args[id];
     if (o == "+" && a.size() == 2) {
       self(a[0], neg, out, self);
       self(a[1], neg, out, self);
@@ -497,14 +498,7 @@ struct StageScores {
   int candidates = 0;
 };
 
-inline StageScores stage_scores(const Graph& g, int out,
-                                const std::map<std::string, Axes>& leaf_axes) {
-  check_id(g, out);
-  StageScores s;
-  s.ax = axes(g, leaf_axes);
-  if (s.ax[out].size() != 3)
-    return s;
-  s.nodes = reachable(g, {out});
+inline std::vector<char> mark_duration_branches(const Graph& g, StageScores& s) {
   const int n = g.size();
   std::vector<char> duration(n, 0);
   for (int i = 0; i < n; ++i)
@@ -546,6 +540,24 @@ inline StageScores stage_scores(const Graph& g, int out,
     for (int a : g.args[cur])
       mark_blocked(a);
   }
+  return duration;
+}
+
+inline bool costly_scalar(const std::string& op) {
+  return op == "exp" || op == "expm1" || op == "log" || op == "log1p" || op == "sin" ||
+         op == "cos" || op == "tanh" || op == "sm_lookup" || op == "sm_interp";
+}
+
+inline StageScores stage_scores(const Graph& g, int out,
+                                const std::map<std::string, Axes>& leaf_axes) {
+  check_id(g, out);
+  StageScores s;
+  s.ax = axes(g, leaf_axes);
+  if (s.ax[out].size() != 3)
+    return s;
+  s.nodes = reachable(g, {out});
+  const auto duration = mark_duration_branches(g, s);
+  const int n = g.size();
   const auto is_any = [&](int i, std::initializer_list<const char*> ops) {
     for (const char* o : ops)
       if (g.op[i] == o)
@@ -555,10 +567,7 @@ inline StageScores stage_scores(const Graph& g, int out,
   std::vector<int> weight(n, 0);
   std::vector<char> costly(n, 0);
   for (int i = 0; i < n; ++i) {
-    weight[i] =
-        is_any(i, {"exp", "expm1", "log", "log1p", "sin", "cos", "tanh", "sm_lookup", "sm_interp"})
-            ? 1
-            : 0;
+    weight[i] = costly_scalar(g.op[i]) ? 1 : 0;
     if (g.op[i] == "sm_find_interval" || (g.op[i] == "dot" && g.args[i].size() >= 32))
       weight[i] = 2;
     costly[i] = is_any(i, {"log", "log1p", "sin", "cos", "tanh", "dot", "sm_lookup", "sm_interp",

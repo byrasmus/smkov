@@ -19,6 +19,7 @@
 #include <smkov/jit/program.h>
 #include <smkov/jit/x86_64.h>
 
+#include <climits>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -185,14 +186,24 @@ class CompiledMultiIr {
     }
   }
 
-  static std::shared_ptr<CompiledMultiIr> build(const smkov::ir::Graph& g,
-                                                const std::vector<int>& outs,
-                                                const std::vector<std::string>& data_names,
-                                                const std::vector<std::string>& param_names,
-                                                bool allow_jit = true,
-                                                const StageConfig& stage = StageConfig{}) {
+  static std::shared_ptr<CompiledMultiIr> build(
+      const smkov::ir::Graph& g, const std::vector<int>& outs,
+      const std::vector<std::string>& data_names, const std::vector<std::string>& param_names,
+      bool allow_jit = true, const StageConfig& stage = StageConfig{}, int grid_tiles = 0) {
     auto mod = std::make_shared<CompiledMultiIr>();
-    mod->prog_ = lower_ir_multi(g, outs, data_names, param_names, /*points_mode=*/false, stage);
+    if (grid_tiles > 0) {
+      if (!stage.active || stage.cuts.empty() || stage.cuts.size() != stage.cut_varies_d.size() ||
+          stage.cuts.size() >
+              static_cast<std::size_t>((INT_MAX - 32) / 8 / kXBatchTile / grid_tiles))
+        return mod;
+      for (char varies : stage.cut_varies_d)
+        if (!varies)
+          return mod;
+      mod->prog_ = lower_staged_ir(smkov::ir::staged_graph(g, outs, stage), data_names, param_names,
+                                   false, stage, false, grid_tiles);
+    } else {
+      mod->prog_ = lower_ir_multi(g, outs, data_names, param_names, false, stage);
+    }
     if (!mod->prog_.ok)
       return mod;
 
@@ -213,6 +224,8 @@ class CompiledMultiIr {
     (void)allow_jit;
 #endif
 
+    if (grid_tiles > 0)
+      return mod;  // The caller keeps its ordinary row module on platforms without JIT.
     mod->bytecode_ = encode_multi_bytecode(mod->prog_);
     mod->has_bc_ = detail::view_one(mod->bytecode_.data() + 2, mod->bc_);
     mod->multi_row_fn_ = mod->has_bc_ ? &ir_multi_row_eval : nullptr;

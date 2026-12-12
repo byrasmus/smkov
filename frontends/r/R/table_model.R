@@ -262,8 +262,10 @@ sm_table_from_model <- function(
 #' @param clamp_nonneg Logical; if `NULL` (default), inherits the setting saved
 #'   by [sm_table_from_model()] (otherwise `FALSE`).
 #' @return An object of class `sm_table_check` with fields `n`, `max_abs_err`,
-#'   `max_rel_err`, `rmse`, and `worst` (one-row `data.frame` at the largest
-#'   absolute error).
+#'   `max_rel_err`, `max_combined_err`, `rmse`, and `worst` (one-row `data.frame`
+#'   at the largest absolute error). Relative error uses a minimum denominator
+#'   of `1e-12`. The combined error is the largest of the per-point minima of
+#'   absolute and relative error.
 #' @seealso [sm_table_from_model()], [sm_table()], [predict.sm_table()]
 #' @examples
 #' fn <- function(df) 0.01 * exp(0.05 * df$t)

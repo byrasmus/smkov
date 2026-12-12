@@ -46,6 +46,11 @@ IR builder (`smkov_v1_ir_*`), in-process JIT (`smkov_v1_bind_ir`), and native
 row-function bindings (`smkov_v1_bind_native`) backed by built-in fused
 kernels.
 
+Run `smkov_portfolio_c --prepared` to build a routing plan with
+`smkov_v1_prepare_projection()`. The example passes it to `smkov_v1_solve_prepared()`
+and checks `smkov_v1_used_projection_plan()`. The output is the same portfolio table.
+Free the plan with `smkov_v1_free_projection_plan()` after the last solve.
+
 On Unix, the example and the ABI test link the math library because they
 call `exp()` directly.
 

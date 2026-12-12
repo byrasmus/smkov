@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
 
 namespace smkov {
 
@@ -27,9 +28,19 @@ inline void fail(const char* fmt, ...) {
   char buf[1024];
   va_list ap;
   va_start(ap, fmt);
-  std::vsnprintf(buf, sizeof buf, fmt, ap);
+  va_list again;
+  va_copy(again, ap);
+  const int length = std::vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  throw error(buf);
+  std::string message(buf);
+  // Compiler and driver logs can be longer than the buffer.
+  if (length >= static_cast<int>(sizeof buf)) {
+    message.resize(static_cast<std::size_t>(length) + 1u);
+    std::vsnprintf(&message[0], message.size(), fmt, again);
+    message.resize(static_cast<std::size_t>(length));
+  }
+  va_end(again);
+  throw error(message);
 }
 
 }  // namespace smkov

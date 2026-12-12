@@ -316,25 +316,43 @@ trace_math_derived <- function(generic, x, extra) {
   ) {
     stop("round() digits must be a finite scalar integer", call. = FALSE)
   }
-  y <- if (digits == 0) {
-    x
-  } else if (digits > 0) {
-    x * (10^digits)
-  } else {
-    x / (10^(-digits))
-  }
-  lo <- floor(y)
-  frac <- y - lo
-  lo_even <- (lo %% 2) == 0
-  half <- trace_masks$ifelse(lo_even, lo, lo + 1)
-  r <- trace_masks$ifelse(frac > 0.5, lo + 1, trace_masks$ifelse(frac == 0.5, half, lo))
   if (digits == 0) {
-    r
-  } else if (digits > 0) {
-    r / (10^digits)
-  } else {
-    r * (10^(-digits))
+    lo <- floor(x)
+    frac <- x - lo
+    half <- trace_masks$ifelse((lo %% 2) == 0, lo, lo + 1)
+    nearest <- trace_masks$ifelse(frac > 0.5, lo + 1, trace_masks$ifelse(frac == 0.5, half, lo))
+    # An infinite number is whole, but has no fraction to compare.
+    return(trace_masks$ifelse(lo == x, x, nearest))
   }
+  trace_round_digits(x, digits)
+}
+
+# round(x, digits) as R 4.0.0 and later: the closer of the two neighbours with that
+# many decimals, or the even one at the same distance. A number with no more than 15
+# significant digits is already rounded.
+trace_round_digits <- function(x, digits) {
+  if (abs(digits) > 300) {
+    stop("round() to more than 300 digits cannot be compiled", call. = FALSE)
+  }
+  scale <- if (digits > 0) {
+    10^digits
+  } else {
+    1 / 10^-digits
+  }
+  size <- abs(x)
+  below <- floor(size * scale)
+  low <- below / scale
+  high <- ceiling(size * scale) / scale
+  to_low <- size - low
+  to_high <- high - size
+  nearest <- trace_masks$ifelse(
+    to_low < to_high | (to_low == to_high & below %% 2 == 0),
+    low,
+    high
+  )
+  exact_from <- 2^(floor((15 - digits) / log10(2) - 0.5) + 1)
+  rounded <- trace_masks$ifelse(size >= exact_from, size, nearest)
+  trace_masks$ifelse(x < 0, -rounded, rounded)
 }
 ir_math <- c(
   "exp",
@@ -510,7 +528,7 @@ t.sm_sym <- function(x) {
   r <- t(v)
   sym(as.vector(r), dim(r))
 }
-# a comparison is already 1 or 0 in the graph; `if` does not dispatch and fails
+# `if` does not dispatch and fails
 #' @export
 as.double.sm_sym <- function(x, ...) sym(sym_ids(x))
 #' @export
@@ -518,7 +536,19 @@ as.integer.sm_sym <- function(x, ...) {
   sym(vapply(sym_ids(x), function(i) ir_node(.sm_env$trace_graph, "trunc", i), integer(1)))
 }
 #' @export
-as.logical.sm_sym <- function(x, ...) sym(sym_ids(x))
+as.logical.sm_sym <- function(x, ...) {
+  g <- .sm_env$trace_graph
+  sym(vapply(
+    sym_ids(x),
+    function(i) {
+      if (g$op[i] %in% c("<", "<=", ">", ">=", "==", "!=", "&", "|", "not")) {
+        return(as.integer(i))
+      }
+      ir_node(g, "!=", c(i, ir_node(g, "const", val = 0)))
+    },
+    integer(1)
+  ))
+}
 #' @export
 print.sm_sym <- function(x, ...) {
   cat("<symbolic value, ", length(x), " node(s)>\n", sep = "")

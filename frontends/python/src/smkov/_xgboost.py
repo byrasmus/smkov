@@ -144,6 +144,11 @@ class XGBoostModel:
                 "A survival:cox model predicts hazard ratios. Give the baseline hazard."
             )
 
+        if baseline is not None and not callable(baseline):
+            baseline = float(baseline)
+            if not np.isfinite(baseline) or baseline < 0:
+                raise ValueError("The baseline must be finite and non-negative.")
+
         direct = features is None
 
         def intensity(t: Any, d: Any, **inputs: Any) -> jax.Array:
@@ -181,9 +186,7 @@ class XGBoostModel:
             return rate * (baseline(t, d, **inputs) if callable(baseline) else baseline)
 
         if direct and not callable(baseline):
-            scale = 1.0 if baseline is None else float(baseline)
-            if not np.isfinite(scale) or scale < 0:
-                raise ValueError("The baseline must be finite and non-negative.")
+            scale = 1.0 if baseline is None else baseline
             intensity._smkov_forest = (self, scale)  # pyright: ignore[reportFunctionMemberAccess]
         return intensity
 

@@ -303,6 +303,73 @@ void test_gaussian_exact_and_aliasing() {
   }
 }
 
+// The standard error of a fitted mean against the textbook formula for one covariate:
+// s * sqrt(1 / n + (x - mean)^2 / Sxx), with s^2 the residual sum of squares over n - 2.
+void test_gaussian_standard_errors() {
+  using namespace smkov::glm;
+  const std::size_t n = 60;
+  std::vector<double> x(n);
+  std::vector<double> y(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    x[i] = 0.1 * static_cast<double>(i);
+    y[i] = 1.0 + 2.0 * x[i] + std::sin(7.0 * static_cast<double>(i));
+  }
+  double mean_x = 0.0;
+  double mean_y = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    mean_x += x[i] / n;
+    mean_y += y[i] / n;
+  }
+  double sxx = 0.0;
+  double sxy = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    sxx += (x[i] - mean_x) * (x[i] - mean_x);
+    sxy += (x[i] - mean_x) * (y[i] - mean_y);
+  }
+  const double slope = sxy / sxx;
+  double residual = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double left = y[i] - mean_y - slope * (x[i] - mean_x);
+    residual += left * left;
+  }
+
+  DesignMatrix dm;
+  dm.n_rows = n;
+  dm.n_cols = 2;
+  dm.n_terms = 2;
+  dm.has_intercept = true;
+  dm.intercept_col = 0;
+  DesignBlock intercept;
+  intercept.kind = BlockKind::kIntercept;
+  intercept.col_offset = 0;
+  intercept.n_cols = 1;
+  dm.blocks.push_back(intercept);
+  DesignBlock line;
+  line.kind = BlockKind::kDense;
+  line.col_offset = 1;
+  line.n_cols = 1;
+  line.term_index = 1;
+  line.num_cols = {x.data()};
+  dm.blocks.push_back(line);
+  FamilySpec fam;
+  fam.family = FamilyKind::kGaussian;
+  fam.link = LinkKind::kIdentity;
+  FitOptions opt;
+  opt.threads = 1;
+  const FitResult res = fit_glm(dm, y.data(), nullptr, nullptr, fam, opt);
+  check(near(res.dispersion, residual / (n - 2), 1e-10), "gaussian dispersion");
+  std::vector<double> pred(n);
+  std::vector<double> se(n);
+  predict_glm(dm, res.coefficients.data(), nullptr, fam, true, res.r_mat.data(), res.pivot.data(),
+              res.rank, res.dispersion, 1, pred.data(), se.data());
+  for (std::size_t i = 0; i < n; ++i) {
+    const double from_mean = x[i] - mean_x;
+    const double want = std::sqrt(residual / (n - 2) * (1.0 / n + from_mean * from_mean / sxx));
+    check(near(pred[i], mean_y + slope * from_mean, 1e-10), "gaussian prediction");
+    check(near(se[i], want, 1e-10), "gaussian standard error");
+  }
+}
+
 void test_poisson_compression_and_threads() {
   using namespace smkov::glm;
   // Repeated discrete grid with varying arbitrary offsets: exact compression
@@ -703,6 +770,16 @@ void test_family_parser_and_contrast_classifier() {
   check(tw.family == FamilyKind::kTweedie && tw.link == LinkKind::kLog &&
             near(tw.var_power, 1.4, 1e-12),
         "parse_family_spec tweedie");
+  // A negative parameter keeps its sign, so that the validation refuses it.
+  for (const char* family : {"tweedie(-1.5)", "negbin(-2)"}) {
+    bool refused = false;
+    try {
+      smkov::glm::detail::validate_family(parse_family_spec(family, "log"));
+    } catch (const smkov::error&) {
+      refused = true;
+    }
+    check(refused, "a negative family parameter is refused");
+  }
   const FamilySpec pw = parse_family_spec("quasi", "mu^0.25", "mu^2");
   check(pw.family == FamilyKind::kQuasi && pw.link == LinkKind::kPower &&
             near(pw.link_power, 0.25, 1e-12) && pw.quasi_var_kind == 3,
@@ -1037,6 +1114,65 @@ void test_prediction_of_weighted_and_saturated_fits() {
                     se);
   check(near(fit[1], 1.0, 1e-12) && std::isnan(se[0]) && std::isnan(se[1]),
         "unknown dispersion gives unknown term errors");
+}
+
+// Without fitted values the AIC comes from the deviance and not from a pass over
+// the rows. The reference is the sum of the log densities, written out here.
+void test_weighted_binomial_aic() {
+  using namespace smkov::glm;
+  constexpr std::size_t n = 400;
+  Rng rng;
+  std::vector<double> x(n);
+  std::vector<double> share(n);
+  std::vector<double> weights(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    x[i] = -1.0 + 2.0 * rng.uniform();
+    weights[i] = static_cast<double>(i % 5);  // the first of five is left out
+    const double p = 1.0 / (1.0 + std::exp(0.3 - 0.8 * x[i]));
+    double events = 0.0;
+    for (int trial = 0; trial < static_cast<int>(weights[i]); ++trial)
+      events += rng.uniform() < p ? 1.0 : 0.0;
+    share[i] = weights[i] > 0.0 ? events / weights[i] : 0.0;
+  }
+  DesignMatrix dm;
+  dm.n_rows = n;
+  dm.n_cols = 2;
+  dm.n_terms = 1;
+  dm.has_intercept = true;
+  dm.intercept_col = 0;
+  DesignBlock intercept;
+  intercept.kind = BlockKind::kIntercept;
+  intercept.n_cols = 1;
+  dm.blocks.push_back(intercept);
+  DesignBlock slope;
+  slope.kind = BlockKind::kDense;
+  slope.col_offset = 1;
+  slope.n_cols = 1;
+  slope.term_index = 1;
+  slope.num_cols = {x.data()};
+  dm.blocks.push_back(slope);
+  FamilySpec family;
+  family.family = FamilyKind::kBinomial;
+  family.link = LinkKind::kLogit;
+  for (const bool keep_fitted : {false, true}) {
+    FitOptions opt;
+    opt.threads = 1;
+    opt.compute_aic = true;
+    opt.keep_fitted = keep_fitted;
+    const FitResult fit = fit_glm(dm, share.data(), weights.data(), nullptr, family, opt);
+    double log_likelihood = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const double p = 1.0 / (1.0 + std::exp(-fit.coefficients[0] - fit.coefficients[1] * x[i]));
+      const double events = weights[i] * share[i];
+      const double rest = weights[i] - events;
+      log_likelihood += std::lgamma(weights[i] + 1.0) - std::lgamma(events + 1.0) -
+                        std::lgamma(rest + 1.0) + events * std::log(p) + rest * std::log(1.0 - p);
+    }
+    const double want = 4.0 - 2.0 * log_likelihood;
+    check(near(fit.aic, want, 1e-9 * want), keep_fitted
+                                                ? "weighted binomial AIC with fitted values"
+                                                : "weighted binomial AIC without fitted values");
+  }
 }
 
 void test_tsqr_reconstructs_gram_in_original_column_order() {
@@ -1578,7 +1714,7 @@ void test_parallel_predict_validation_deterministic() {
   const DesignMatrix dm_nan = make_dm();
   const std::string e1_nan = capture_err(dm_nan, off.data(), 1);
   const std::string e4_nan = capture_err(dm_nan, off.data(), 4);
-  check(!e1_nan.empty() && e1_nan == e4_nan,
+  check(e1_nan.find("71235") != std::string::npos && e1_nan == e4_nan,
         "parallel predict_glm validation reports deterministic first NaN row");
   x[71234] = 0.25;
   x[89999] = 0.25;
@@ -1588,7 +1724,7 @@ void test_parallel_predict_validation_deterministic() {
   f[95000] = 0;
   const std::string e1_cat = capture_err(dm_nan, off.data(), 1);
   const std::string e4_cat = capture_err(dm_nan, off.data(), 4);
-  check(!e1_cat.empty() && e1_cat == e4_cat,
+  check(e1_cat.find("68001") != std::string::npos && e1_cat == e4_cat,
         "parallel predict_glm validation reports deterministic first invalid factor code");
   f[68000] = 1;
   f[95000] = 1;
@@ -1598,7 +1734,7 @@ void test_parallel_predict_validation_deterministic() {
   off[99000] = std::numeric_limits<double>::infinity();
   const std::string e1_off = capture_err(dm_nan, off.data(), 1);
   const std::string e4_off = capture_err(dm_nan, off.data(), 4);
-  check(!e1_off.empty() && e1_off == e4_off,
+  check(e1_off.find("75001") != std::string::npos && e1_off == e4_off,
         "parallel predict_glm offset validation reports deterministic first bad row");
 }
 
@@ -2495,6 +2631,7 @@ int main() {
   test_prediction_rejects_invalid_design_before_writing();
   test_interaction_expansion();
   test_gaussian_exact_and_aliasing();
+  test_gaussian_standard_errors();
   test_poisson_compression_and_threads();
   test_observation_starts_survive_compression_request();
   test_binomial_separation_and_regularisation();
@@ -2503,6 +2640,7 @@ int main() {
   test_tweedie_and_negbin();
   test_prep_and_structured_predict();
   test_prediction_of_weighted_and_saturated_fits();
+  test_weighted_binomial_aic();
   test_tsqr_reconstructs_gram_in_original_column_order();
   test_tsqr_ill_conditioned_designs();
   test_extreme_scales_fractional_poisson_and_rank_polishing();

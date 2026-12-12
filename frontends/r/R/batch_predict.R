@@ -109,7 +109,7 @@ sm_predict <- function(
   ) {
     sm_abort("`block_size` must be a positive integer.")
   }
-  block_size <- as.integer(block_size)
+  block_size <- as.integer(min(block_size, .Machine$integer.max))
   check_flag(clamp_nonneg, "`clamp_nonneg`")
   check_flag(check_deterministic, "`check_deterministic`")
 

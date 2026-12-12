@@ -147,8 +147,11 @@ inline void save_cached_binary(const std::string& dir, const std::string& finger
       return;
     }
   }
-  if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-    // Another process may have populated the cache concurrently; discard temp file.
+  // std::rename() does not replace an existing file on Windows, so a damaged entry would stay.
+  std::error_code rename_error;
+  std::filesystem::rename(std::filesystem::u8path(tmp), std::filesystem::u8path(path),
+                          rename_error);
+  if (rename_error) {
     std::remove(tmp.c_str());
   }
   if (cache_limit_bytes > 0.0) {

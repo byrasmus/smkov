@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 
 namespace smkov {
 namespace gpu {
@@ -352,9 +353,23 @@ inline void collect_gpu_row_groups(const smkov::Solver& s, const IrRegistry* reg
         base_binding.data_col.emplace(shared.data_names[j], static_cast<int>(j));
       }
       std::vector<double> flat_par;
+      std::size_t total = 0;
+      constexpr auto max_offset = static_cast<std::size_t>(std::numeric_limits<int>::max());
+      for (const auto& param : shared.params) {
+        if (param.length > max_offset - total) {
+          total = max_offset + 1;
+          break;
+        }
+        total += param.length;
+      }
+      if (total > max_offset)
+        continue;
+      flat_par.reserve(total);
       for (std::size_t p = 0; p < shared.params.size(); ++p) {
+        const auto& param = shared.params[p];
         base_binding.par_off.emplace(shared.param_names[p], static_cast<int>(flat_par.size()));
-        flat_par.insert(flat_par.end(), shared.params[p].begin(), shared.params[p].end());
+        base_binding.par_len_map.emplace(shared.param_names[p], static_cast<int>(param.length));
+        flat_par.insert(flat_par.end(), param.values, param.values + param.length);
       }
       if (flat_par.empty())
         flat_par.push_back(0.0);
@@ -672,7 +687,7 @@ inline std::string math_preamble(Precision prec) {
         "#define SM_C(x) ((float)(x))\n"
         "typedef float sm_eval;\n"
         "#define SM_EC(x) ((float)(x))\n\n"
-        "// Degree-6 Estrin polynomial: max truncation error < 4.5e-10 on [0, 0.25), well below "
+        "// Degree-6 Estrin polynomial: max truncation error < 1.6e-9 on [0, 0.25), well below "
         "float32 eps.\n"
         "static sm_real sm_transfer_poly(sm_real x) {\n"
         "  const sm_real y = -x;\n"

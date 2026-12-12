@@ -50,7 +50,8 @@ variables in the model.}
 \item{subset}{Optional vector specifying a subset of observations to use.}
 
 \item{na.action}{Function indicating how to handle \code{NA}s (default from
-\code{getOption("na.action")}, usually \code{\link[stats:na.fail]{stats::na.omit()}}).}
+\code{getOption("na.action")}, usually \code{\link[stats:na.fail]{stats::na.omit()}}). \code{\link[stats:na.fail]{stats::na.exclude()}} and
+\code{\link[stats:na.fail]{stats::na.fail()}} also work. Any other function is an error if values are missing.}
 
 \item{start}{Optional finite starting value for each design column.}
 

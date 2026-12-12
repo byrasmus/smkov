@@ -20,7 +20,9 @@
 
 # The kernel for the whole-horizon solver `ptr`: NULL (the generic kernel in
 # src/kernel.cpp), list(pending = TRUE, key = ...) when a background compile
-# is running under `options(smkov.kernel = "auto")`, or list(solve, work,
+# is running under `options(smkov.kernel = "auto")`, list(waiting = TRUE,
+# key = ...) while the structure's solves have taken too little time to be
+# worth a compile (the solve then adds its seconds), or list(solve, work,
 # check, lanes, group) of a compiled kernel. A failed attempt returns a list
 # with its `reason`.
 whole_kernel <- function(ptr, counters = FALSE, wait = FALSE) {
@@ -66,7 +68,7 @@ whole_kernel <- function(ptr, counters = FALSE, wait = FALSE) {
       is.null(.sm_env$recording)
     if (is.null(out) && async_ok) {
       out <- fused_try_async(key, structure)
-      if (is.list(out) && isTRUE(out$pending)) {
+      if (is.list(out) && (isTRUE(out$pending) || isTRUE(out$waiting))) {
         return(out)
       }
     }
@@ -100,8 +102,9 @@ whole_kernel <- function(ptr, counters = FALSE, wait = FALSE) {
 }
 
 # options(smkov.kernel = "auto" | "generic"); "auto" is the default:
-# loads built-in or disk-cached kernels immediately and compiles new structures
-# on a background worker thread without blocking prepare or the first solve.
+# loads built-in or disk-cached kernels immediately and compiles a new
+# structure on a background worker thread once its solves have taken
+# smkov::runtime::kCompileAfterSeconds, without blocking any solve.
 kernel_choice <- function() {
   k <- getOption("smkov.kernel", "auto")
   if (!is.character(k) || length(k) != 1L || !k %in% c("auto", "generic")) {
@@ -155,8 +158,9 @@ fused_bg_result_to_kernel <- function(bg, counters = FALSE) {
 }
 
 # Non-blocking check for `auto` mode: load from disk cache if already built,
-# check a finished background compile, or submit a background build and return
-# list(pending = TRUE, key = key) immediately.
+# check a finished background compile, return list(waiting = TRUE, key = key)
+# while the structure is not yet worth a compile, or submit a background build
+# and return list(pending = TRUE, key = key) immediately.
 fused_try_async <- function(key, structure) {
   bg <- .sm_bg_kernel_poll(key)
   if (identical(bg$state, "ready") || identical(bg$state, "failed")) {
@@ -165,15 +169,29 @@ fused_try_async <- function(key, structure) {
   if (identical(bg$state, "compiling")) {
     return(list(pending = TRUE, key = key))
   }
+  waiting <- list(waiting = TRUE, key = key)
+  probed <- .sm_env$kernel_probed %||% character()
+  if (key %in% probed && !.sm_kernel_due(key)) {
+    return(waiting)
+  }
   flags <- fused_flags(FALSE)
   src <- fused_source(structure, flags)
-  # Fast disk-cache probe (zero compiler invocation).
-  cached <- tryCatch(build_module(src, flags, cached_only = TRUE), error = function(e) NULL)
-  if (is.list(cached) && isTRUE(cached$ok) && nzchar(cached$dll %||% "")) {
-    loaded <- tryCatch(fused_load(cached$dll, FALSE), error = identity)
-    if (!inherits(loaded, "error")) {
-      return(loaded)
+  # Fast disk-cache probe (zero compiler invocation), once per structure until
+  # it is worth a compile.
+  if (!key %in% probed) {
+    cached <- tryCatch(build_module(src, flags, cached_only = TRUE), error = function(e) NULL)
+    if (is.list(cached) && isTRUE(cached$ok) && nzchar(cached$dll %||% "")) {
+      loaded <- tryCatch(fused_load(cached$dll, FALSE), error = identity)
+      if (!inherits(loaded, "error")) {
+        return(loaded)
+      }
     }
+    # as many as the engine's ledger keeps (CompileLedger::kMaxStructures)
+    probed <- c(probed, key)
+    .sm_env$kernel_probed <- probed[max(1L, length(probed) - 1023L):length(probed)]
+  }
+  if (!.sm_kernel_due(key)) {
+    return(waiting)
   }
   if (isTRUE(.sm_env$fused_no_toolchain)) {
     return(list(reason = report_no_toolchain(), cacheable = TRUE))
@@ -224,8 +242,10 @@ fused_wait_bg <- function(key, structure, counters = FALSE) {
 #' Inspect or wait for background-compiled model kernels
 #'
 #' Under the default `options(smkov.kernel = "auto")`, [sm_prepare()] and
-#' [solve_model()] return immediately with the generic kernel while new model
-#' structures compile on a background worker thread. Once ready, later solves
+#' [solve_model()] use a built-in or disk-cached kernel at once and otherwise
+#' the generic kernel. Once the solves of a model structure have taken 0.5
+#' seconds, its kernel compiles on a background worker thread, so short
+#' sessions compile nothing they would not gain from. Once ready, later solves
 #' switch automatically to the compiled kernel and reuse it from the disk cache
 #' across sessions.
 #'
@@ -236,8 +256,11 @@ fused_wait_bg <- function(key, structure, counters = FALSE) {
 #'   finish (or until `timeout` seconds elapse).
 #' @param timeout Optional positive number of seconds to wait when `wait = TRUE`.
 #'   `NULL` waits without a time limit.
-#' @return A data frame with columns `state` (`"compiling"`, `"ready"`, or
-#'   `"failed"`), `status`, `dll`, `reason`, and `structure`.
+#' @return A data frame with columns `state` (`"waiting"` while the
+#'   structure's solves have taken too little time to compile it,
+#'   `"compiling"`, `"ready"` or `"failed"`), `status`, `dll`, `reason`,
+#'   `structure`, and `seconds`, the time its solves took with the generic
+#'   kernel.
 #' @examples
 #' sm_kernels()
 #' @export
@@ -254,6 +277,13 @@ sm_kernels <- function(wait = FALSE, timeout = NULL) {
     .sm_bg_kernel_wait("", timeout_ms)
   }
   items <- .sm_bg_kernel_list()
+  seconds <- .sm_kernel_seconds()
+  started <- vapply(items, function(x) as.character(x$key %||% ""), "")
+  waiting <- setdiff(names(seconds), started)
+  items <- c(
+    items,
+    lapply(waiting, function(key) list(state = "waiting", status = "", key = key, structure = key))
+  )
   if (!length(items)) {
     return(data.frame(
       state = character(),
@@ -261,6 +291,7 @@ sm_kernels <- function(wait = FALSE, timeout = NULL) {
       dll = character(),
       reason = character(),
       structure = character(),
+      seconds = numeric(),
       stringsAsFactors = FALSE
     ))
   }
@@ -280,6 +311,14 @@ sm_kernels <- function(wait = FALSE, timeout = NULL) {
       ""
     ),
     structure = vapply(items, function(x) as.character(x$structure %||% ""), ""),
+    seconds = vapply(
+      items,
+      function(x) {
+        s <- unname(seconds[as.character(x$key %||% "")])
+        if (is.na(s)) 0 else s
+      },
+      0
+    ),
     stringsAsFactors = FALSE
   )
 }

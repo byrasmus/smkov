@@ -330,3 +330,21 @@ test_that("sm_predict runs on OpenCL GPU with exact FP64 parity when GPU is avai
   expect_equal(r_gpu$probability, r_cpu$probability, tolerance = 1e-12)
   expect_equal(r_gpu$cashflows$pv, r_cpu$cashflows$pv, tolerance = 1e-12)
 })
+
+test_that("clamp_nonneg turns negative predictions into zero in a solve", {
+  withr::local_options(smkov.kernel = "generic")
+  fit <- stats::lm(y ~ d, data.frame(d = c(0, 1, 2), y = c(0.5, 0, -0.5)))
+  features <- function(d) data.frame(d = d)
+  clamped <- sm_predict(fit, features = features, clamp_nonneg = TRUE)
+  points <- data.frame(d = c(0, 0.5, 1.5, 2))
+  expect_equal(predict(clamped, points), c(0.5, 0.25, 0, 0), tolerance = 1e-12)
+  ss <- state_space(c("a", "b"), "a -> b")
+  solve_with <- function(rate) {
+    solve_model(build_model(ss, list("a -> b" = rate)), "a", 2, 12, threads = 1)$probability
+  }
+  expect_equal(
+    solve_with(clamped),
+    solve_with(function(d) pmax(0.5 - 0.5 * d, 0)),
+    tolerance = 1e-12
+  )
+})

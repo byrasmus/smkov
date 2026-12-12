@@ -225,7 +225,7 @@ parse_cpp_params <- function(params) {
       is.null(nms) ||
         any(!nzchar(nms)) ||
         anyNA(params) ||
-        any(params < 1) ||
+        any(params < 1 | params > .Machine$integer.max) ||
         any(params != round(params))
     ) {
       sm_abort(msg)

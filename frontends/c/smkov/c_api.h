@@ -22,6 +22,7 @@ extern "C" {
  * pairs. An empty array may use NULL. Names and indices are zero-based
  * where applicable. */
 typedef struct smkov_v1_model smkov_v1_model;
+typedef struct smkov_v1_projection_plan smkov_v1_projection_plan;
 typedef struct smkov_v1_result smkov_v1_result;
 typedef struct smkov_v1_ir smkov_v1_ir;
 typedef struct smkov_v1_compiled_fn smkov_v1_compiled_fn;
@@ -53,7 +54,8 @@ typedef int32_t (*smkov_v1_cancel)(void* user); /* nonzero requests cancellation
 
 typedef struct {
   double constant; /* used when evaluate is NULL */
-  uint32_t axes;   /* bitmask of inputs read by evaluate */
+  uint32_t axes;   /* bitmask of inputs read by evaluate; durations that no mass can reach
+                      yet are not evaluated */
   smkov_v1_eval evaluate;
   void* user;
 } smkov_v1_function;
@@ -68,6 +70,23 @@ typedef struct {
   const double* values;
   size_t count;
 } smkov_v1_values;
+
+typedef struct {
+  size_t worst;       /* zero-based row with the largest absolute error */
+  size_t first_above; /* zero-based row exceeding tolerance, or 0 when above is 0 */
+  size_t above;       /* rows above tolerance in both absolute and relative error */
+  double max_abs;
+  double max_rel;
+  double max_combined; /* largest per-row minimum of absolute and relative error */
+  double rmse;
+} smkov_v1_table_comparison;
+
+/* Compare paired finite predictions on the same points. Use positive infinity for
+ * tolerance to compute statistics alone. Relative error uses a denominator of at least
+ * 1e-12. On failure, returns SMKOV_V1_ERROR, writes message and leaves out untouched. */
+SMKOV_C_API int32_t smkov_v1_compare_table(smkov_v1_values actual, smkov_v1_values reference,
+                                           double tolerance, smkov_v1_table_comparison* out,
+                                           char* message, size_t message_size);
 
 typedef struct {
   size_t rows;
@@ -327,6 +346,24 @@ SMKOV_C_API int32_t smkov_v1_solve_with_options(const smkov_v1_model* model,
                                                 const smkov_v1_execution_options* options,
                                                 smkov_v1_result** out, char* message,
                                                 size_t message_size);
+/* Prepare reusable topology and output routing without running model functions.
+ * Rerunning uses the current model functions, request values, and execution options.
+ * If routing changes, solve_prepared builds a plan for that call.
+ * Free each owning plan with smkov_v1_free_projection_plan(). */
+SMKOV_C_API int32_t smkov_v1_prepare_projection(const smkov_v1_model* model,
+                                                const smkov_v1_request* request,
+                                                smkov_v1_projection_plan** out, char* message,
+                                                size_t message_size);
+SMKOV_C_API int32_t smkov_v1_solve_prepared(const smkov_v1_projection_plan* plan,
+                                            const smkov_v1_model* model,
+                                            const smkov_v1_request* request,
+                                            const smkov_v1_execution_options* options,
+                                            smkov_v1_result** out, char* message,
+                                            size_t message_size);
+SMKOV_C_API void smkov_v1_free_projection_plan(smkov_v1_projection_plan* plan);
+/* 1 if the plan supplied to solve_prepared matched the routing and was used. */
+SMKOV_C_API int32_t smkov_v1_used_projection_plan(const smkov_v1_result* result);
+
 SMKOV_C_API void smkov_v1_free_model(smkov_v1_model* model);
 SMKOV_C_API void smkov_v1_free_result(smkov_v1_result* result);
 
@@ -384,6 +421,8 @@ typedef struct {
  * handle or position gives 0 from get_device. A valid row gives 1. */
 SMKOV_C_API int32_t smkov_v1_list_devices(smkov_v1_device_list** out, char* message,
                                           size_t message_size);
+/* Default CPU thread limit used when request->threads is 0. */
+SMKOV_C_API int32_t smkov_v1_available_threads(void);
 SMKOV_C_API size_t smkov_v1_device_count(const smkov_v1_device_list* list);
 SMKOV_C_API int32_t smkov_v1_get_device(const smkov_v1_device_list* list, size_t position,
                                         smkov_v1_device* out);

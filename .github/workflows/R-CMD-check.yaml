@@ -56,6 +56,8 @@ jobs:
         run: Rscript frontends/r/tools/sync-core.R --check
       - name: C++ headers obey the flat layout and layer order
         run: Rscript tests/release/check-layers.R
+      - name: the R tests use options and report fields that exist
+        run: Rscript --vanilla tests/release/check-test-options.R
       - name: Install R dependencies
         run: Rscript tests/release/install-r-deps.R
       - name: standalone C++17 tests and C ABI examples
@@ -131,6 +133,7 @@ jobs:
       NOT_CRAN: "true"
       TESTTHAT_PARALLEL: "TRUE"
       TESTTHAT_CPUS: "3"
+      SM_TEST_SLOW: "1"
       MAKEFLAGS: -j3
     steps:
       - uses: actions/checkout@v4

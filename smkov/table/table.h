@@ -25,6 +25,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -269,7 +270,6 @@ inline void tabulate_rows(sm_row_fn fn, sm_points_fn pts, const TableCoord& t, c
     if (cells_out > kMaxTableCells)
       fail("A table of %.0f values is too large; use a smaller `batch_size`.", cells_out);
   }
-  const std::ptrdiff_t rows = static_cast<std::ptrdiff_t>(nb) * nn;
   if (threads < 1)
     threads = 1;
   const int max_useful = cells < 4096.0 ? 1 : std::max(1, static_cast<int>(cells / 4096.0));
@@ -306,6 +306,39 @@ inline void tabulate_rows(sm_row_fn fn, sm_points_fn pts, const TableCoord& t, c
     });
     return;
   }
+  // Only the columns bound to this function enter its key. Byte equality
+  // preserves signed zero and NaN payloads. Compute directly into each first
+  // occurrence, then scatter from those immutable rows after the team joins.
+  std::vector<int> first, source;
+  const std::size_t width = static_cast<std::size_t>(nn) * nk;
+  if (nb > 1 && !t.sb && !d.sb && width >= 64 && width >= static_cast<std::size_t>(nx)) {
+    std::unordered_map<std::string_view, int> seen;
+    seen.reserve(nb);
+    first.reserve(nb);
+    source.reserve(nb);
+    for (int b = 0; b < nb; ++b) {
+      const auto* start = x + static_cast<std::size_t>(b) * nx;
+      const std::string_view key(reinterpret_cast<const char*>(start), nx * sizeof(double));
+      const auto entry = seen.emplace(key, b);
+      if (entry.second)
+        first.push_back(b);
+      source.push_back(entry.first->second);
+    }
+    if (static_cast<int>(first.size()) == nb)
+      first.clear();
+  }
+  const int count = first.empty() ? nb : static_cast<int>(first.size());
+  const auto scatter = [&] {
+    if (first.empty())
+      return;
+    const auto len = static_cast<std::size_t>(nn) * (k_map ? nk_out : nk);
+    smkov::threading::for_static(std::min(team_all, nb), nb, [&](int, int begin, int end) {
+      for (int b = begin; b < end; ++b) {
+        if (b != source[b])
+          std::copy_n(out + source[b] * len, len, out + b * len);
+      }
+    });
+  };
   if (pts != nullptr && nk == 1 && nn > 1 && k_map == nullptr) {
     // One value per (individual, time step): time and duration both run
     // along the time axis, so a whole individual is one list of points.
@@ -313,10 +346,11 @@ inline void tabulate_rows(sm_row_fn fn, sm_points_fn pts, const TableCoord& t, c
     const bool d_run = d.sn == 1;
     if ((t_run || t.sn == 0) && (d_run || d.sn == 0)) {
       // for_static() runs a team of one in the calling thread
-      const int team = std::min(team_all, nb);
-      smkov::threading::for_static(team, nb, [&](int, int b_beg, int b_end) {
+      const int team = std::min(team_all, count);
+      smkov::threading::for_static(team, count, [&](int, int b_beg, int b_end) {
         std::vector<double> tb(t_run ? 0 : nn), db(d_run ? 0 : nn);
-        for (int b = b_beg; b < b_end; ++b) {
+        for (int j = b_beg; j < b_end; ++j) {
+          const int b = first.empty() ? j : first[j];
           const double* tp = t.p + static_cast<std::ptrdiff_t>(b * t.sb);
           const double* dp = d.p + static_cast<std::ptrdiff_t>(b * d.sb);
           if (!t_run) {
@@ -331,9 +365,11 @@ inline void tabulate_rows(sm_row_fn fn, sm_points_fn pts, const TableCoord& t, c
               out + static_cast<std::ptrdiff_t>(b) * nn);
         }
       });
+      scatter();
       return;
     }
   }
+  const std::ptrdiff_t rows = static_cast<std::ptrdiff_t>(count) * nn;
   const int team = rows < 8 ? 1 : std::min(team_all, static_cast<int>(rows));
   using Layout = detail::TableRowLayout;
   const auto run_rows = [&](auto row_layout) {
@@ -342,9 +378,10 @@ inline void tabulate_rows(sm_row_fn fn, sm_points_fn pts, const TableCoord& t, c
     // Axis legend: b is the individual, n is the time step, k is the duration cell.
     smkov::threading::for_static(team, rows, [&](int, std::ptrdiff_t begin, std::ptrdiff_t end) {
       std::vector<double> scratch(kLayout == Layout::Mapped || kLayout == Layout::Strided ? nk : 0);
-      for (std::ptrdiff_t r = begin; r < end; ++r) {
-        const std::ptrdiff_t b = r / nn;
-        const std::ptrdiff_t n = r % nn;
+      for (std::ptrdiff_t j = begin; j < end; ++j) {
+        const std::ptrdiff_t b = first.empty() ? j / nn : first[j / nn];
+        const std::ptrdiff_t n = j % nn;
+        const std::ptrdiff_t r = b * nn + n;
         const auto base_t = static_cast<std::ptrdiff_t>(b * t.sb + n * t.sn);
         const auto base_d = static_cast<std::ptrdiff_t>(b * d.sb + n * d.sn);
         const double* duration = d.p + base_d;
@@ -377,6 +414,7 @@ inline void tabulate_rows(sm_row_fn fn, sm_points_fn pts, const TableCoord& t, c
   } else {
     run_rows(std::integral_constant<Layout, Layout::Strided>{});
   }
+  scatter();
 }
 
 }  // namespace table

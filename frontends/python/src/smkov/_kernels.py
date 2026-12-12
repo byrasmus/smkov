@@ -25,12 +25,13 @@ from pathlib import Path
 
 from . import _core
 
-# A structure is worth a compilation when its solves have taken this many seconds.
-COMPILE_AFTER = 0.5
+# A structure is worth a compilation when its solves have taken this many seconds: the
+# engine's rule, which R follows as well.
+COMPILE_AFTER = _core.COMPILE_AFTER
 # No compiler call may run longer than this.
 COMPILE_TIMEOUT = 900.0
 # Structures to keep a status for. One that is dropped starts over, with a look on disk.
-MAX_KERNELS = 1024
+MAX_KERNELS = _core.MAX_KERNELS
 PACKAGE = Path(__file__).resolve().parent
 
 

@@ -59,6 +59,21 @@ REDUCTIONS = {
 IDENTITIES = {"copy", "copy_p", "optimization_barrier", "stop_gradient"}
 NESTED = {"checkpoint", "closed_call", "core_call", "custom_jvp_call", "custom_vjp_call"}
 NESTED |= {"jit", "pjit", "remat", "remat2"}
+# Nested functions of a fitted rate that stand for one IR operation. JAX needs several
+# operations for the same numbers, since its comparisons are false for NaN.
+RATE_OPERATIONS = {
+    "smkov_rate_less": "<",
+    "smkov_rate_less_equal": "<=",
+    "smkov_rate_greater": ">",
+    "smkov_rate_greater_equal": ">=",
+    "smkov_rate_equal": "==",
+    "smkov_rate_not_equal": "!=",
+    "smkov_rate_not": "not",
+    "smkov_rate_and": "&",
+    "smkov_rate_or": "|",
+    "smkov_rate_ifelse": "ifelse",
+    "smkov_rate_lookup": "sm_lookup",
+}
 # Operations that only move elements. They work on numbers and nodes alike.
 STRUCTURAL = {"broadcast_in_dim", "reshape", "rev", "slice", "squeeze", "transpose"}
 # Operations that return NaN whenever one of their arguments is NaN.
@@ -211,7 +226,12 @@ class Interpreter:
         name = equation.primitive.name
         params = equation.params
         if name in NESTED:
-            return self._run_nested(params, inputs)
+            operation = RATE_OPERATIONS.get(params.get("name", ""))
+            if operation is None or not any(map(is_symbolic, inputs)):
+                return self._run_nested(params, inputs)
+            if operation == "sm_lookup":
+                inputs = [inputs[0], *inputs[1]]
+            return [self.map(operation, *inputs)]
         if name in IDENTITIES:
             return inputs
         if name == "call_hi_primitive":
@@ -272,6 +292,9 @@ class Interpreter:
             slices = [np.asarray(sequence[step]) for sequence in sequences]
             outputs = self._run_nested(params, [*fixed, *carry, *slices])
             carry, collected[step] = outputs[: len(carry)], outputs[len(carry) :]
+        if length == 0:
+            outputs = params["jaxpr"].out_avals[len(carry) :]
+            return [*carry, *(np.zeros((0, *output.shape), output.dtype) for output in outputs)]
         stacked = [
             np.stack([self.lift(array) for array in column])
             for column in zip(*collected, strict=True)
@@ -421,7 +444,7 @@ class Interpreter:
         if source == target or source == np.bool_:
             return array
         if target == np.bool_:
-            return self._lower_ne(None, None, array, np.asarray(0.0))
+            return self._compare("!=", source, array, np.asarray(0.0))
         if target not in (np.int32, np.int64, np.float32, np.float64):
             raise UnsupportedFunctionError(f"converts numbers to {target}")
         if np.issubdtype(source, np.floating) and np.issubdtype(target, np.integer):

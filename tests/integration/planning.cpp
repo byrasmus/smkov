@@ -172,6 +172,28 @@ void check_device_calibration_revision() {
   cache.record_cpu("new workload", 0.25);
   check(cache.revision() > snapshot_revision,
         "the first measurement for another backend advances the persisted snapshot");
+
+  // A clock that fails gives no measurement, so it must not decide between the backends.
+  const auto revision = cache.revision();
+  for (const double bad :
+       {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(), -1.0}) {
+    cache.record_cpu("bad clock", bad);
+    cache.record_gpu("bad clock", gpu::LaunchMode::Gpu1D, bad);
+  }
+  gpu::CalibrationEntry found;
+  check(!cache.lookup("bad clock", found) && cache.revision() == revision,
+        "an unusable wall time is not recorded as a measurement");
+}
+
+void check_long_error_message() {
+  const std::string log(5000, 'x');
+  std::string message;
+  try {
+    smkov::fail("start %s end", log.c_str());
+  } catch (const smkov::error& failure) {
+    message = failure.what();
+  }
+  check(message == "start " + log + " end", "a long message keeps its end");
 }
 
 void check_group_thread_calibration() {
@@ -404,6 +426,8 @@ void check_factor_layout() {
         "a scalar broadcasts over all axes");
   check(throws([] { smkov::plan::factor_strides(23, {0, 1, 2}, 3, {2, 3, 4}); }),
         "a factor with insufficient storage is rejected");
+  check(throws([] { smkov::plan::factor_strides(25, {0, 1, 2}, 3, {2, 3, 4}); }),
+        "a factor with values outside its axes is rejected");
 }
 
 void grid() {
@@ -470,6 +494,9 @@ void events() {
   const double inf = std::numeric_limits<double>::infinity();
   check(throws([&] { plan::scheduled_steps(g, &inf, 1, 1, "`when`", step, time); }),
         "infinite event time");
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  check(throws([&] { plan::scheduled_steps(g, &nan, 1, 1, "`when`", step, time); }),
+        "a missing event time is an error, not a person without the event");
 
   const double at[] = {0.5, 2.0, -0.25};
   int cell[3];
@@ -481,6 +508,9 @@ void events() {
   const double d0[] = {0.25, 0.25, 0.25};
   plan::duration_triggers(g, at, 3, d0, 3, 3, "A duration target", trig);
   check(trig[0] == 1 && trig[1] == 7 && trig[2] == -1, "duration triggers");
+  check(throws([&] { plan::duration_targets(g, &nan, 1, 1, "A target", cell, duration); }) &&
+            throws([&] { plan::duration_triggers(g, &nan, 1, d0, 1, 1, "A target", trig); }),
+        "a missing duration target is an error");
 
   check(plan::record_mask(plan::OUTPUT_FULL, true) == (16 | 4 | 8), "record mask");
   check(plan::needs_density(plan::OUTPUT_TAIL) && !plan::needs_density(plan::OUTPUT_STATE),
@@ -769,6 +799,31 @@ void batch() {
   const std::vector<double>& occ = smkov::recorded(s, 0);
   // (time, individual, state): alive at time 2 is exp(-0.2) for both
   check(close(occ[4], std::exp(-0.2)) && close(occ[9], std::exp(-0.2)), "solved through a batch");
+
+  m.states[0].mass = {0, 1};
+  m.states[1].mass = {1, 0};
+  m.states[1].has_point = true;
+  m.states[1].d0 = m.states[0].d0;
+  m.states[1].exit_target = {0};
+  smkov::batch::Batch same(g, m, 2, true);
+  same.place_events({});
+  const int shared = same.state_requests()[0].context;
+  check(same.state_requests()[2].context == shared && same.task_requests()[1].context == shared,
+        "equal starting durations share one point grid across states and uses");
+  smkov::batch::Batch apart(g, m, 2, false);
+  check(apart.state_requests()[0].context != apart.state_requests()[2].context,
+        "point grids respect disabled reuse");
+  auto limited = g;
+  limited.payment.set = true;
+  limited.payment.value = 0.25;
+  smkov::batch::Batch clipped(limited, m, 2, true);
+  clipped.place_events({});
+  check(clipped.state_requests()[2].context != clipped.task_requests()[1].context,
+        "different point limits never share");
+  m.states[1].d0[0] = 0.1;
+  smkov::batch::Batch changed(g, m, 2, true);
+  check(changed.state_requests()[0].context != changed.state_requests()[2].context,
+        "different starting durations never share");
 }
 
 // Exits in solver order, and the tasks of cashflow components: payments of
@@ -1080,14 +1135,16 @@ void simd_and_math() {
     // Nested run_team must never deadlock
     int nested = 0;
     std::atomic<int> nest_sum{0};
+    std::atomic<int> outer_sum{0};
     smkov::threading::run_team(4, [&](int tid, int) {
+      outer_sum.fetch_add(tid + 1, std::memory_order_relaxed);
       smkov::threading::run_team(4, [&](int itid, int int_n) {
         if (itid == 0 && int_n >= 1)
           nest_sum.fetch_add(tid + 1, std::memory_order_relaxed);
       });
     });
     nested = nest_sum.load();
-    check(par_ok && nested > 0, "parallel static/dynamic/nested");
+    check(par_ok && nested > 0 && nested == outer_sum.load(), "parallel static/dynamic/nested");
   }
   // Cyclic time-homogeneous FFT Volterra solver: verify exactness (<= 1e-12)
   // against direct solve_one() across probabilities (with tail), streamed and
@@ -1219,7 +1276,8 @@ void simd_and_math() {
   // Parametrized horizon boundary (191/192 threshold and 255/256/257 power-of-2 wrap)
   // plus identical-individuals fast path and mid-solve interruption coverage.
   {
-    auto run_case = [&](int N, int B, bool identical, int threads, const char* label) {
+    auto run_case = [&](int N, int B, bool identical, int threads, const char* label,
+                        bool cyclic = true) {
       constexpr int S = 3;
       constexpr int Kr = 64;
       constexpr int Wt = 65;
@@ -1275,7 +1333,8 @@ void simd_and_math() {
       spec.states[0].exits.push_back({1, tab1(h01_k, 0, 0, 1), tab1(h01_k, 0, 0, 0)});
       spec.states[0].exits.push_back(
           {2, tab1(h02_b, identical ? 0 : 1, 0, 0), tab1(h02_b, identical ? 0 : 1, 0, 0)});
-      spec.states[1].exits.push_back({0, tab1(h10_k, 0, 0, 1), tab1(h10_k, 0, 0, 0)});
+      if (cyclic)
+        spec.states[1].exits.push_back({0, tab1(h10_k, 0, 0, 1), tab1(h10_k, 0, 0, 0)});
       spec.states[1].exits.push_back({2, tab1(h12_k, 0, 0, 1), tab1(h12_k, 0, 0, 0)});
       smkov::TaskSpec t0;
       t0.kind = 0;
@@ -1295,6 +1354,10 @@ void simd_and_math() {
         return;
       }
       check(smkov::fft_volterra::eligible(s_fft, false), label);
+      // Below 384 steps a compiled kernel is the faster one, except for an acyclic model
+      // of several people with hazards of their own.
+      check(smkov::fft_volterra::eligible(s_fft, true) == (!cyclic && !identical && B >= 4),
+            "fft_volterra replaces a compiled kernel only where it is faster");
       if (identical) {
         check(smkov::fft_volterra::outputs_identical_across_individuals(s_fft),
               "outputs_identical_across_individuals true for identical B=4 batch");
@@ -1325,6 +1388,10 @@ void simd_and_math() {
       run_case(N, 4, false, 2, "fft_volterra horizon boundary distinct B=4");
     }
     run_case(256, 4, true, 2, "fft_volterra identical-individuals B=4 copy path");
+    for (int people : {1, 3, 4, 9}) {
+      run_case(256, people, false, 2, "fft_volterra acyclic model", false);
+    }
+    run_case(256, 4, true, 2, "fft_volterra acyclic model of identical people", false);
 
     // Mid-solve interruption inside single-individual FFT Volterra CDQ (N = 8192).
     const int N_int = 8192;
@@ -1472,6 +1539,12 @@ void check_module_source_and_calibration_store() {
             simd_src.find("return (0.02 * exp(0.05 * (age + t)) * (1.0 + scale * d));") !=
                 std::string::npos,
         "emit_native_module wraps expressions and emits SIMD entry points");
+
+  rt::NativeModuleSpec commented = spec;
+  commented.code = "0.02 * exp(0.05 * age) /* we return it */;  // return the rate";
+  check(rt::emit_native_module(commented, true).find("return (0.02 * exp(0.05 * age));") !=
+            std::string::npos,
+        "a comment that says return does not stop an expression from being wrapped");
 
   const std::string pre_src =
       rt::emit_precompiled_native_module("sm_n1", spec, true, "// generated");
@@ -1646,6 +1719,16 @@ void check_extracted_core_services() {
     check(close_to(out[1], 2.0 * 2.0 + 4.0 * 3.0, 1e-14), "weighted NA sum [1,0]");
     check(close_to(out[2], 10.0 * 2.0 + 30.0 * 3.0 + 50.0 * 4.0, 1e-14), "weighted NA sum [0,1]");
     check(close_to(out[3], 20.0 * 2.0 + 60.0 * 4.0, 1e-14), "weighted NA sum [1,1]");
+    // One weight for everybody is a branch of its own. Without `na_as_zero` a NaN stays.
+    const double shared = 2.5;
+    smkov::aggregate::sum_individuals_weighted_cm(in, 2, 3, 2, &shared, 1, true, out);
+    const double totals[4] = {1.0 + 5.0, 2.0 + 4.0, 10.0 + 30.0 + 50.0, 20.0 + 60.0};
+    for (int i = 0; i < 4; ++i)
+      check(close_to(out[i], shared * totals[i], 1e-14), "one weight for all, without NaN");
+    smkov::aggregate::sum_individuals_weighted_cm(in, 2, 3, 2, &shared, 1, false, out);
+    check(std::isnan(out[0]) && std::isnan(out[1]) && std::isnan(out[3]),
+          "one weight for all keeps NaN");
+    check(close_to(out[2], shared * totals[2], 1e-14), "one weight for all, complete cell");
   }
   {
     // Concatenate [2, 2, 2] and [2, 1, 2] -> [2, 3, 2].
@@ -1722,6 +1805,14 @@ void check_extracted_core_services() {
   // 4. Runtime MD5, compiler diagnostics, reserved C++ names, and IR recompute text.
   check(smkov::runtime::md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e", "md5 empty RFC 1321");
   check(smkov::runtime::md5_hex("abc") == "900150983cd24fb0d6963f7d28e17f72", "md5 abc RFC 1321");
+  // The padding moves to a block of its own at 56 bytes, and 80 bytes fill two blocks.
+  check(smkov::runtime::md5_hex("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") ==
+            "d174ab98d277d9f5a5611c2c9f419d9f",
+        "md5 62 bytes RFC 1321");
+  check(
+      smkov::runtime::md5_hex("1234567890123456789012345678901234567890123456789012345678901234567"
+                              "8901234567890") == "57edf4a22be3c955ac49da2e2107b67a",
+      "md5 80 bytes RFC 1321");
   check(smkov::runtime::is_toolchain_missing({"sh: g++: command not found"}),
         "is_toolchain_missing g++");
   check(smkov::runtime::is_compiler_oom({"cc1plus: out of memory allocating 65536 bytes"}),
@@ -2395,6 +2486,14 @@ void check_background_compiler() {
   check(all.size() == 1 && all[0].key == "test_missing_cxx", "bg compiler list");
   bg.forget("test_missing_cxx");
   check(bg.poll("test_missing_cxx").state == rt::BgCompileState::kMissing, "bg compiler forget");
+
+  // Jobs that still wait in the queue at shutdown do not stay "compiling" for ever.
+  for (int i = 0; i < 20; ++i) {
+    job.key = "queued_" + std::to_string(i);
+    bg.submit(job);
+  }
+  bg.shutdown();
+  check(bg.wait("", 1000), "bg compiler shutdown finishes the queued jobs");
   std::filesystem::remove_all(dir, ec);
 }
 
@@ -2409,6 +2508,7 @@ int main() {
   check_portable_host_plan();
   check_opencl_device_selection();
   check_device_calibration_revision();
+  check_long_error_message();
   check_group_thread_calibration();
   check_compiled_module_eviction();
   check_module_header_dependencies();

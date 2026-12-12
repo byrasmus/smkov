@@ -265,23 +265,13 @@ table_verify_midpoints <- function(tbl, meta, model, type, dots, clamp_nonneg, m
 }
 
 table_error_summary <- function(df, got, want) {
-  abs_err <- abs(got - want)
-  denom <- pmax(abs(want), 1e-12)
-  rel_err <- abs_err / denom
-  wi <- which.max(abs_err)
+  metrics <- .sm_table_compare(got, want)
+  wi <- metrics$row
+  metrics$row <- NULL
   worst <- df[wi, , drop = FALSE]
   worst$model <- want[wi]
   worst$table <- got[wi]
-  worst$abs_err <- abs_err[wi]
-  structure(
-    list(
-      n = length(got),
-      max_abs_err = max(abs_err),
-      max_rel_err = max(rel_err),
-      max_combined_err = max(pmin(abs_err, rel_err)),
-      rmse = sqrt(mean(abs_err^2)),
-      worst = worst
-    ),
-    class = "sm_table_check"
-  )
+  worst$abs_err <- metrics$max_abs_err
+  metrics$worst <- worst
+  structure(metrics, class = "sm_table_check")
 }

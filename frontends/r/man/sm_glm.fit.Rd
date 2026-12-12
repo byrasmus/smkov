@@ -43,7 +43,9 @@ predictor and mean.}
 
 \item{control}{Control list as from \code{\link[stats:glm.control]{stats::glm.control()}}.}
 
-\item{intercept}{Logical indicating whether \code{x} contains an intercept column.}
+\item{intercept}{Logical indicating whether \code{x} contains an intercept column: one
+named \code{(Intercept)}, or otherwise the first column of ones. Without such a column
+the null model has no intercept.}
 
 \item{threads}{Number of CPU threads (default \code{NULL} uses all available cores).}
 

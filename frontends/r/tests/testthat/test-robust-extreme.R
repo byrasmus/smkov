@@ -1,5 +1,5 @@
 # Extreme robustness, compiler-contract, and parity tests:
-# - 20-state Danish-FSA-inspired semi-Markov model over 40 years x 12 steps/yr (480 steps)
+# - 20-state semi-Markov model over 40 years x 12 steps/yr (480 steps)
 # - O(1) runtime table references (sm_lookup, sm_interp, tbl[idx], mat[i, j], mat[cbind(i, j)])
 # - Direct vs runtime table lookup vs split-expression element-wise parity per stream & profile
 # - A -> B -> A prepared plan reuse against fresh plans + explicit dimension/static rejection
@@ -15,7 +15,7 @@ test_that("20-state 40y x 12/yr model matches direct and table-lookup rates exac
   )
   on.exit(options(old), add = TRUE)
 
-  sc <- make_danish_fsa_20state(n_profiles = 8L, horizon = 40L, steps_per_unit = 12L)
+  sc <- make_model_20state(n_profiles = 8L, horizon = 40L, steps_per_unit = 12L)
 
   # Instant non-blocking prepare under default kernel = "auto"
   prep_direct <- sm_prepare(
@@ -88,7 +88,7 @@ test_that("20-state 40y x 12/yr model matches direct and table-lookup rates exac
   )
 
   # Independent reference (generic kernel, auto_r = FALSE) on a 5y horizon for fast CI
-  sc_short <- make_danish_fsa_20state(n_profiles = 4L, horizon = 5L, steps_per_unit = 12L)
+  sc_short <- make_model_20state(n_profiles = 4L, horizon = 5L, steps_per_unit = 12L)
   options(smkov.strict = FALSE, smkov.kernel = "generic", smkov.auto_r = FALSE)
   ref <- solve_model(
     sc_short$model,
@@ -130,8 +130,8 @@ test_that("sm_prepare() A -> B -> A reuse matches fresh plans and checks shapes"
   )
   on.exit(options(old), add = TRUE)
 
-  sc_a <- make_danish_fsa_20state(n_profiles = 6L, horizon = 5L, steps_per_unit = 12L)
-  sc_b <- make_danish_fsa_20state(n_profiles = 6L, horizon = 5L, steps_per_unit = 12L)
+  sc_a <- make_model_20state(n_profiles = 6L, horizon = 5L, steps_per_unit = 12L)
+  sc_b <- make_model_20state(n_profiles = 6L, horizon = 5L, steps_per_unit = 12L)
   sc_b$data$age <- sc_a$data$age + 7
   sc_b$data$salary <- sc_a$data$salary * 1.45
   sc_b$data$risk_mult <- sc_a$data$risk_mult * 1.6

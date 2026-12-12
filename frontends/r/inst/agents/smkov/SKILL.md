@@ -33,7 +33,8 @@ See [Answering questions](#answering-questions) for the corresponding guides.
 - For supplied rates, use scalars, vectorized functions, or `sm_table()`.
   `intensity_from_model()` accepts a compatible predictor and a feature
   function. For an expensive predictor, consider `sm_table_from_model()`
-  with `sm_table_check()`, or `sm_predict()` for batched predictions. Use
+  with `sm_table_check(table, model, newdata = points)` for accuracy on held-out
+  rows, or `sm_predict()` for batched predictions. Use
   `sm_xgboost()` or `sm_read_rate()` for compatible boosters saved as
   standard XGBoost JSON in any language.
 - Rate arguments declare inputs. `t` is elapsed projection time, `d` resets

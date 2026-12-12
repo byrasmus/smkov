@@ -81,11 +81,9 @@ inline std::string ir_compile_cache_key(const ir::Graph& graph, const std::vecto
   std::string key = ir::key_text(graph, outs);
   for (const auto* names : {&data_names, &param_names}) {
     key += "|";
-    for (std::size_t i = 0; i < names->size(); ++i) {
-      if (i > 0) {
-        key += ",";
-      }
-      key += (*names)[i];
+    // A column name may hold any character, so each name carries its length.
+    for (const auto& name : *names) {
+      key += std::to_string(name.size()) + ":" + name;
     }
   }
   key += allow_jit ? "|1" : "|0";

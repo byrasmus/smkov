@@ -316,6 +316,7 @@ test_that("tables work prepared, aggregated, per policy horizon and through view
 test_that("table declarations and columns are validated", {
   expect_error(view_table(), "needs named columns")
   expect_error(view_table(~disability), "needs named columns")
+  expect_error(view_table(~disability, from = ~premium), "needs named columns")
   expect_error(view_table(a = ~disability, a = ~premium), "two columns named 'a'")
   expect_error(view_table(a = "disability"), "column 'a' must be a formula")
   expect_error(view_table(a = ~disability, keep = "b"), "'b', which is not a column. Columns: a")

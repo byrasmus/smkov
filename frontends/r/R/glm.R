@@ -37,7 +37,8 @@
 #' @param weights Optional vector of non-negative prior weights.
 #' @param subset Optional vector specifying a subset of observations to use.
 #' @param na.action Function indicating how to handle `NA`s (default from
-#'   `getOption("na.action")`, usually [stats::na.omit()]).
+#'   `getOption("na.action")`, usually [stats::na.omit()]). [stats::na.exclude()] and
+#'   [stats::na.fail()] also work. Any other function is an error if values are missing.
 #' @param start Optional finite starting value for each design column.
 #' @param etastart Optional finite starting values for the linear
 #'   predictor, evaluated in `data` with one value per observation before
@@ -282,8 +283,6 @@ sm_glm <- function(
   if (isTRUE(raw$fell_back_to_cpu) && dev_mode == glm_fit_constants()$devices[["gpu"]]) {
     warning("sm_glm(device = 'gpu'): fell back to CPU (", raw$device_reason, ").", call. = FALSE)
   }
-  if (!raw$converged && ctrl$maxit > 1L) {
-    warning("sm_glm(): algorithm did not converge in ", ctrl$maxit, " iterations.", call. = FALSE)
-  }
+  glm_warn_not_converged(raw, ctrl, "sm_glm()")
   obj
 }

@@ -14,13 +14,18 @@ finish (or until \code{timeout} seconds elapse).}
 \code{NULL} waits without a time limit.}
 }
 \value{
-A data frame with columns \code{state} (\code{"compiling"}, \code{"ready"}, or
-\code{"failed"}), \code{status}, \code{dll}, \code{reason}, and \code{structure}.
+A data frame with columns \code{state} (\code{"waiting"} while the
+structure's solves have taken too little time to compile it,
+\code{"compiling"}, \code{"ready"} or \code{"failed"}), \code{status}, \code{dll}, \code{reason},
+\code{structure}, and \code{seconds}, the time its solves took with the generic
+kernel.
 }
 \description{
 Under the default \code{options(smkov.kernel = "auto")}, \code{\link[=sm_prepare]{sm_prepare()}} and
-\code{\link[=solve_model]{solve_model()}} return immediately with the generic kernel while new model
-structures compile on a background worker thread. Once ready, later solves
+\code{\link[=solve_model]{solve_model()}} use a built-in or disk-cached kernel at once and otherwise
+the generic kernel. Once the solves of a model structure have taken 0.5
+seconds, its kernel compiles on a background worker thread, so short
+sessions compile nothing they would not gain from. Once ready, later solves
 switch automatically to the compiled kernel and reuse it from the disk cache
 across sessions.
 }

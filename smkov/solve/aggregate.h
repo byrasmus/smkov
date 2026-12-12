@@ -16,7 +16,12 @@ struct AggregateKeys {
   void add(const Function& function, std::size_t individuals) {
     if (!(function.axes & Function::individual) || !seen.insert(&function).second)
       return;
-    if (function.ir_binding) {
+    if (function.terms) {
+      for (const auto& term : *function.terms) {
+        for (const Function& part : term)
+          add(part, individuals);
+      }
+    } else if (function.ir_binding) {
       const auto& binding = *function.ir_binding;
       add_rows(binding.x_packed.data(), binding.x_packed.size(),
                binding.function->data_names().size(), individuals);

@@ -22,6 +22,73 @@ static int within(double value, double expected) {
   return value > expected - 1e-12 && value < expected + 1e-12;
 }
 
+static int check_table_comparison(void) {
+  const double actual[] = {7.0, 3.0};
+  const double model[] = {5.0, 2.0};
+  const smkov_v1_values table_values = {actual, 2};
+  const smkov_v1_values model_values = {model, 2};
+  smkov_v1_table_comparison out;
+  char message[128] = "";
+  if (smkov_v1_compare_table(table_values, model_values, 0.45, &out, message, sizeof(message)) !=
+      SMKOV_V1_OK)
+    return 0;
+  if (out.worst != 0 || out.above != 1 || out.first_above != 1 || out.max_abs != 2.0 ||
+      out.max_rel != 0.5 || out.max_combined != 0.5 || !within(out.rmse, sqrt(2.5)))
+    return 0;
+  const smkov_v1_values short_model = {model, 1};
+  return smkov_v1_compare_table(table_values, short_model, 1.0, &out, message, sizeof(message)) ==
+             SMKOV_V1_ERROR &&
+         strstr(message, "same size") != NULL && out.above == 1;
+}
+
+static int check_prepared_projection(void) {
+  const char* states[] = {"alive", "dead"};
+  double rate = 0.1;
+  const smkov_v1_transition edge = {"alive", "dead", {0.0, 0, constant, &rate}};
+  const double mass = 1.0;
+  smkov_v1_initial initial = {"alive", {&mass, 1}, {NULL, 0}};
+  smkov_v1_request request = {0};
+  request.horizon = 2;
+  request.steps_per_unit = request.record_every = 4;
+  request.individuals = request.threads = 1;
+  request.initial = &initial;
+  request.initial_count = 1;
+  smkov_v1_execution_options options = {0};
+  options.device = "cpu";
+  options.kernel = "generic";
+  smkov_v1_model* model = NULL;
+  smkov_v1_projection_plan* plan = NULL;
+  char message[128] = "";
+  int ok =
+      smkov_v1_prepare(states, 2, &edge, 1, &model, message, sizeof(message)) == SMKOV_V1_OK &&
+      smkov_v1_prepare_projection(model, &request, &plan, message, sizeof(message)) == SMKOV_V1_OK;
+
+  const double rates[] = {0.1, 0.2, 0.1};
+  for (size_t i = 0; ok && i < sizeof(rates) / sizeof(*rates); ++i) {
+    rate = rates[i];
+    smkov_v1_result* result = NULL;
+    smkov_v1_array probability;
+    ok = smkov_v1_solve_prepared(plan, model, &request, &options, &result, message,
+                                 sizeof(message)) == SMKOV_V1_OK &&
+         smkov_v1_used_projection_plan(result) && smkov_v1_get_array(result, 0, 0, &probability) &&
+         probability.data.count == 6 && within(probability.data.values[2], exp(-2 * rates[i]));
+    smkov_v1_free_result(result);
+  }
+  if (ok) {
+    initial.state = "dead";
+    smkov_v1_result* result = NULL;
+    smkov_v1_array probability;
+    ok = smkov_v1_solve_prepared(plan, model, &request, &options, &result, message,
+                                 sizeof(message)) == SMKOV_V1_OK &&
+         !smkov_v1_used_projection_plan(result) && strcmp(smkov_v1_state(result, 0), "dead") == 0 &&
+         smkov_v1_get_array(result, 0, 0, &probability) && probability.data.values[2] == 1.0;
+    smkov_v1_free_result(result);
+  }
+  smkov_v1_free_projection_plan(plan);
+  smkov_v1_free_model(model);
+  return ok;
+}
+
 static int check_devices(void) {
   smkov_v1_device_list* list = NULL;
   char message[128] = "";
@@ -31,9 +98,9 @@ static int check_devices(void) {
   }
   smkov_v1_device row;
   size_t count = smkov_v1_device_count(list);
-  int ok = count > 0 && smkov_v1_get_device(list, 0, &row) && row.index == -1 &&
-           strncmp(row.name, "CPU (", 5) == 0 && row.compute_units > 0 && row.supports_float64 &&
-           row.supports_float32 && !smkov_v1_get_device(list, count, &row);
+  int ok = smkov_v1_available_threads() > 0 && count > 0 && smkov_v1_get_device(list, 0, &row) &&
+           row.index == -1 && strncmp(row.name, "CPU (", 5) == 0 && row.compute_units > 0 &&
+           row.supports_float64 && row.supports_float32 && !smkov_v1_get_device(list, count, &row);
   for (size_t position = 1; ok && position < count; ++position) {
     ok = smkov_v1_get_device(list, position, &row) && row.index >= 0 && *row.name &&
          row.supports_float64 == (*row.float64_reason == '\0') &&
@@ -715,7 +782,8 @@ int main(void) {
   smkov_v1_free_model(model);
   if (ok) {
     ok = check_c_abi_ir_and_native() && check_rate_file() && check_saved_xgboost() &&
-         check_ir_last_error() && check_mid_solve_cancel() && check_devices() && check_opencl();
+         check_ir_last_error() && check_mid_solve_cancel() && check_devices() &&
+         check_table_comparison() && check_prepared_projection() && check_opencl();
   }
   if (!ok)
     fprintf(stderr, "C ABI check failed (%s).\n", message);

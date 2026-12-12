@@ -16,6 +16,7 @@ K = jnp.asarray([-3, -2, -1, 0, 0, 1, 2, 3, 4, 5, 6])
 FUNCTIONS = {
     "abs": lambda x, k: jnp.abs(x),
     "arithmetic": lambda x, k: (x - 1) * (x + 2) / (x * x + 1) - -x,
+    "bool cast": lambda x, k: x.astype(bool) + 2 * k.astype(bool),
     "ceil": lambda x, k: jnp.ceil(x),
     "clip": lambda x, k: jnp.clip(x, -1, 2),
     "comparisons": lambda x, k: (x < 1) + 2 * (x <= 1) + 4 * (x > 1) + 8 * (x >= 1) + 16 * (x == 1),
@@ -27,6 +28,7 @@ FUNCTIONS = {
     "exp2": lambda x, k: jnp.exp2(x),
     "expm1": lambda x, k: jnp.expm1(x),
     "float modulo": lambda x, k: jnp.mod(x, 0.75),
+    "float modulo infinity": lambda x, k: jnp.fmod(x, jnp.where(k < 99, jnp.inf, x)),
     "floor": lambda x, k: jnp.floor(x),
     "floor divide": lambda x, k: x // 0.75,
     "int cast": lambda x, k: x.astype(int),
@@ -100,3 +102,12 @@ def evaluate(function, engine="smkov"):
 def test_function_equals_jax(function):
     expected = np.asarray(function(X[:, None], K[:, None]), dtype=float)[:, 0]
     np.testing.assert_allclose(evaluate(function), expected, rtol=1e-14, atol=1e-14)
+
+
+def test_a_loop_without_steps_returns_its_start():
+    def function(x, k):
+        carry, steps = jax.lax.scan(lambda c, _: (c * 2.0, c), x + k, None, length=0)
+        return carry + jnp.sum(steps, axis=0)
+
+    expected = np.asarray(function(X[:, None], K[:, None]), dtype=float)[:, 0]
+    np.testing.assert_allclose(evaluate(function), expected, rtol=1e-14)

@@ -164,12 +164,23 @@ inline std::uint32_t infer_subgroup_width(Vendor vendor, const std::string& name
   }
 }
 
+// Whether `low` names the model `tag`. A digit after the tag makes another model: "a100"
+// is in "a100-sxm4" and in "rtx a1000", a laptop GPU.
+inline bool names_model(const std::string& low, const std::string& tag) {
+  for (std::size_t at = low.find(tag); at != std::string::npos; at = low.find(tag, at + 1)) {
+    const std::size_t end = at + tag.size();
+    if (end == low.size() || std::isdigit(static_cast<unsigned char>(low[end])) == 0)
+      return true;
+  }
+  return false;
+}
+
 inline bool is_datacenter_fp64_gpu(Vendor vendor, const std::string& name) {
   const std::string low = to_lower(name);
   if (vendor == Vendor::Nvidia) {
     for (const char* tag : {"tesla", "gv100", "v100", "p100", "a100", "a30", "h100", "h200", "b100",
                             "b200", "b300", "gb200", "gb300", "gh200", "titan v", "k80", "k40"}) {
-      if (low.find(tag) != std::string::npos)
+      if (names_model(low, tag))
         return true;
     }
     return false;
@@ -178,14 +189,14 @@ inline bool is_datacenter_fp64_gpu(Vendor vendor, const std::string& name) {
     for (const char* tag :
          {"instinct", "mi50", "mi60", "mi100", "mi210", "mi250", "mi300", "mi325", "mi350", "mi355",
           "radeon vii", "gfx90a", "gfx942", "gfx908", "gfx906"}) {
-      if (low.find(tag) != std::string::npos)
+      if (names_model(low, tag))
         return true;
     }
     return false;
   }
   if (vendor == Vendor::Intel) {
     for (const char* tag : {"data center gpu max", "ponte vecchio", "max 1100", "max 1550"}) {
-      if (low.find(tag) != std::string::npos)
+      if (names_model(low, tag))
         return true;
     }
     return false;

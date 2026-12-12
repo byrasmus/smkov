@@ -1,6 +1,7 @@
-# 20-state Danish-FSA-inspired semi-Markov fixture shared by the robustness tests.
+# 20-state semi-Markov model shared by the robustness tests. Rates mix closed forms,
+# interpolated curves and runtime tables.
 
-make_danish_fsa_20state <- function(n_profiles = 8L, horizon = 40L, steps_per_unit = 12L) {
+make_model_20state <- function(n_profiles = 8L, horizon = 40L, steps_per_unit = 12L) {
   states <- c(
     "active",
     "free_policy",
@@ -80,7 +81,7 @@ make_danish_fsa_20state <- function(n_profiles = 8L, horizon = 40L, steps_per_un
   )
   ss <- state_space(states, edges)
 
-  # 481-knot Danish-FSA-style mortality improvement curve (approxfun closure)
+  # 481-knot mortality improvement curve (approxfun closure)
   t_knots <- seq(0, horizon, length.out = horizon * steps_per_unit + 1L)
   mort_impr_vals <- exp(-0.012 * t_knots) * (1 + 0.03 * sin(0.25 * t_knots))
   mort_impr_fn <- stats::approxfun(t_knots, mort_impr_vals, method = "linear", rule = 2)

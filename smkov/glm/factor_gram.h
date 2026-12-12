@@ -406,7 +406,7 @@ inline BlockPlan build_block_plan(const DesignMatrix& dm) {
 
   // 1. Register small CatCat blocks as L1/L2 CatCatTables.
   for (const auto& fc : raw_catcats) {
-    const int n_cells = fc.n_levels_a * fc.n_levels_b;
+    const std::int64_t n_cells = static_cast<std::int64_t>(fc.n_levels_a) * fc.n_levels_b;
     if (fc.codes_a != fc.codes_b && n_cells <= kMaxTableLevels &&
         plan.n_num_dense <= kMaxTableDense) {
       const int ga = find_or_add_group(plan.groups, fc.codes_a, fc.n_levels_a, fc.ref_a);

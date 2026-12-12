@@ -32,7 +32,6 @@ using Answer = std::function<ExprSpec(const Expression&, const batch::Context&)>
 using EventValues = std::function<std::vector<double>(int component, int payment)>;
 
 struct Solution {
-  Planned plan;
   std::unique_ptr<batch::Batch> batch;
   runtime::RowGroupStore row_groups;  // before the solver, which reads it
   std::unique_ptr<Solver> solver;
@@ -64,14 +63,12 @@ inline void register_rows(const std::vector<RowFunction>& rows, gpu::IrRegistry&
 // throw to stop a long solve (smkov::solve_whole()). `rows` are the functions
 // of the answers that the solver calls, for `execution.device`. `stop_steps` are the last
 // steps of the individuals, if they differ.
-inline Solution run(const Description& d, const plan::Grid& grid, int B,
+inline Solution run(const Description& d, const Planned& p, const plan::Grid& grid, int B,
                     const std::vector<InitialState>& initial, const Answer& answer, int output,
                     const EventValues& events, const Execution& execution,
                     const std::vector<RowFunction>& rows = {},
                     const std::vector<int>& stop_steps = {}) {
   Solution s;
-  s.plan = plan_model(d);
-  const Planned& p = s.plan;
   const int S = static_cast<int>(p.states.size());
   batch::Model m;
   m.states.resize(S);
@@ -209,6 +206,27 @@ inline Solution run(const Description& d, const plan::Grid& grid, int B,
 
 inline ExprSpec tabulate(const Function& fn, const batch::Context& ctx, SolveStorage& storage,
                          int threads = 1) {
+  if (fn.terms) {
+    storage.owners.push_back(fn.terms);
+    ExprSpec sum;
+    for (const auto& term : *fn.terms) {
+      // The product of the parts, multiplied out over the terms that each part has.
+      ExprSpec product{{{}}};
+      for (const Function& part : term) {
+        const ExprSpec factor = tabulate(part, ctx, storage, threads);
+        ExprSpec next;
+        for (const auto& left : product.terms) {
+          for (const auto& right : factor.terms) {
+            auto& joined = next.terms.emplace_back(left);
+            joined.insert(joined.end(), right.begin(), right.end());
+          }
+        }
+        product = std::move(next);
+      }
+      sum.terms.insert(sum.terms.end(), product.terms.begin(), product.terms.end());
+    }
+    return sum;
+  }
   if (fn.ir_binding) {
     storage.owners.push_back(fn.ir_binding);
     return evaluate_ir_function(*fn.ir_binding, ctx, threads, storage);
@@ -224,7 +242,7 @@ inline ExprSpec tabulate(const Function& fn, const batch::Context& ctx, SolveSto
     return {{{forest}}};
   }
   FactorSpec factor;
-  if (!fn.evaluate) {
+  if (!fn.is_callback()) {
     if (!std::isfinite(fn.value))
       fail("Model expression has a non-finite constant.");
     factor.v = &fn.value;
@@ -239,24 +257,66 @@ inline ExprSpec tabulate(const Function& fn, const batch::Context& ctx, SolveSto
       (fn.axes & Function::time) ? context_array(ctx.t, layout.sizes, storage.zero) : zero;
   const auto duration =
       (fn.axes & Function::duration) ? context_array(ctx.d, layout.sizes, storage.zero) : zero;
-  auto& values = storage.tables.emplace_back();
-  values.reserve(static_cast<std::size_t>(count));
+  // Cells that hold no mass at their step stay 0 and are never evaluated, so a model need
+  // not be defined at durations longer than the time elapsed.
+  const bool on_grid = layout.used[1] && layout.used[2];
+  auto& values = storage.tables.emplace_back(static_cast<std::size_t>(count), 0.0);
+  // A block callback gets the points in blocks of this many, so that a host language calls its
+  // model a few times per batch while the coordinates stay small next to the table.
+  constexpr std::size_t kBlockPoints = 1 << 16;
+  std::vector<double> block_t;
+  std::vector<double> block_d;
+  std::vector<int> block_individual;
+  std::vector<int> block_row;
+  std::vector<std::size_t> block_cell;
+  std::vector<double> block_values;
+  const auto flush = [&] {
+    if (block_t.empty())
+      return;
+    block_values.resize(block_t.size());
+    fn.evaluate_block(block_t.data(), block_d.data(), block_individual.data(), block_t.size(),
+                      block_values.data());
+    for (std::size_t j = 0; j < block_t.size(); ++j) {
+      if (!std::isfinite(block_values[j]))
+        fail_non_finite(storage, block_row[j], block_t[j], block_d[j]);
+      values[block_cell[j]] = block_values[j];
+    }
+    block_t.clear();
+    block_d.clear();
+    block_individual.clear();
+    block_row.clear();
+    block_cell.clear();
+  };
   // Axis legend: b is the individual, n is the time step, k is the duration cell.
+  std::size_t cell = 0;
   for (int b = 0; b < rows[0]; ++b) {
     const int individual = (fn.axes & Function::individual) ? b : 0;
     for (int n = 0; n < rows[1]; ++n) {
       const auto* time_row = time.v + b * time.sb + n * time.sn;
       const auto* duration_row = duration.v + b * duration.sb + n * duration.sn;
-      for (int k = 0; k < rows[2]; ++k) {
+      for (int k = 0; k < rows[2]; ++k, ++cell) {
+        if (on_grid && !batch::holds_mass(ctx, n, k))
+          continue;
         const double t = time_row[k * time.sk];
         const double d = duration_row[k * duration.sk];
-        const double value = fn.evaluate(t, d, individual);
-        if (!std::isfinite(value))
-          fail_non_finite(storage, b, t, d);
-        values.push_back(value);
+        if (!fn.evaluate_block) {
+          const double value = fn.evaluate(t, d, individual);
+          if (!std::isfinite(value))
+            fail_non_finite(storage, b, t, d);
+          values[cell] = value;
+          continue;
+        }
+        block_t.push_back(t);
+        block_d.push_back(d);
+        block_individual.push_back(individual);
+        block_row.push_back(b);
+        block_cell.push_back(cell);
+        if (block_t.size() == kBlockPoints)
+          flush();
       }
     }
   }
+  flush();
   factor.v = values.data();
   factor.len = values.size();
   return {{{factor}}};
@@ -340,15 +400,15 @@ inline void describe_cashflows(Description& description, const Cashflows& cashfl
   }
 }
 
-inline Result collect(Solution& solved, const Description& d, const SolveRequest& request,
-                      const plan::Grid& grid, int threads) {
+inline Result collect(Solution& solved, const Description& d, const Planned& planned,
+                      const SolveRequest& request, const plan::Grid& grid, int threads) {
   Solver& s = *solved.solver;
   Result result;
   result.report = std::move(solved.report);
   const int intervals = plan::recording_intervals(grid.N, grid.record_every);
   // Probabilities after a horizon are NaN, and so are those of an unfinished interval.
   const bool complete = !s.has_stop_step && grid.N % grid.record_every == 0;
-  for (int index : solved.plan.states)
+  for (int index : planned.states)
     result.states.push_back(d.ss.states[index]);
   for (int i = 0; i <= intervals; ++i)
     result.times.push_back(i * grid.record_every * grid.h);
@@ -372,7 +432,8 @@ inline Result collect(Solution& solved, const Description& d, const SolveRequest
         if (type == 4) {
           array.axes.push_back("duration");
           array.dimensions.push_back(grid.Kr);
-          for (int k = 0; k < grid.Kr; ++k)
+          // The outputs of a solve share one duration axis.
+          for (int k = static_cast<int>(result.durations.size()); k < grid.Kr; ++k)
             result.durations.push_back((k + 0.5) * grid.h);
         }
         if (type == 3) {
@@ -385,7 +446,7 @@ inline Result collect(Solution& solved, const Description& d, const SolveRequest
       result.outputs.push_back(std::move(values));
       continue;
     }
-    const PlannedView& view = solved.plan.views[view_index++];
+    const PlannedView& view = planned.views[view_index++];
     OutputResult values{view.name, {}};
     values.arrays.reserve(view.leaves.size());
     for (const std::string& name : view.leaves) {

@@ -250,3 +250,69 @@ test_that("the native GLM rejects nonfinite observation starts", {
     fixed = TRUE
   )
 })
+
+test_that("an na.action that keeps missing rows is an error, as in stats::glm()", {
+  data <- data.frame(x = c(1, 2, NA, 4, 5), y = c(1, 3, 2, 5, 4))
+  for (keeps in list(stats::na.pass, "na.pass", function(object, ...) object)) {
+    expect_error(
+      sm_glm(y ~ x, data = data, na.action = keeps, threads = 1L),
+      "`na.action` must be na.omit, na.exclude or na.fail",
+      fixed = TRUE
+    )
+  }
+  omitted <- sm_glm(y ~ x, data = data, na.action = "na.omit", threads = 1L)
+  expect_equal(coef(omitted), coef(stats::glm(y ~ x, data = data)), tolerance = 1e-12)
+  # Without missing values there is nothing to act on.
+  complete <- data[-3, ]
+  kept <- sm_glm(y ~ x, data = complete, na.action = stats::na.pass, threads = 1L)
+  expect_equal(coef(kept), coef(omitted), tolerance = 1e-12)
+})
+
+test_that("sm_glm.fit() finds the intercept in every column", {
+  x <- c(1, 2, 3, 4, 5)
+  y <- c(1, 3, 2, 5, 4)
+  for (design in list(cbind(1, x), cbind(x, 1), cbind(x, 1, x^2))) {
+    fit <- sm_glm.fit(design, y, threads = 1L, device = "cpu")
+    ref <- stats::glm.fit(design, y)
+    expect_equal(fit$null.deviance, ref$null.deviance, tolerance = 1e-12)
+    expect_identical(as.numeric(fit$df.null), as.numeric(ref$df.null))
+    expect_equal(unname(fit$coefficients), unname(ref$coefficients), tolerance = 1e-10)
+  }
+})
+
+test_that("sm_glm.fit() warns when it does not converge", {
+  x <- seq(-2, 2, length.out = 40)
+  y <- round(exp(1 + x) + 2)
+  expect_warning(
+    sm_glm.fit(
+      cbind(1, x),
+      y,
+      family = stats::poisson(),
+      control = list(maxit = 2, epsilon = 1e-14),
+      threads = 1L,
+      device = "cpu"
+    ),
+    "sm_glm.fit(): algorithm did not converge in 2 iterations",
+    fixed = TRUE
+  )
+})
+
+test_that("a weighted binomial has the AIC of stats::glm() with and without fitted values", {
+  n <- 300
+  x <- seq(-1, 1, length.out = n)
+  size <- rep(1:5, length.out = n)
+  events <- pmin(size, floor(size * stats::plogis(0.8 * x) + 0.5 + 0.4 * sin(seq_len(n))))
+  df <- data.frame(x = x, share = pmax(events, 0) / size, size = size)
+  ref <- stats::glm(share ~ x, stats::binomial(), df, weights = size)
+  for (keep in c(TRUE, FALSE)) {
+    fit <- sm_glm(
+      share ~ x,
+      stats::binomial(),
+      df,
+      weights = size,
+      keep_fitted = keep,
+      threads = 1L
+    )
+    expect_equal(fit$aic, ref$aic, tolerance = 1e-9)
+  }
+})

@@ -302,6 +302,13 @@ glm_apply_na_action <- function(keep_mask, na_action) {
   if (identical(na_fn, stats::na.fail)) {
     sm_abort("Missing values in observations (`na.action = na.fail`).")
   }
+  if (!identical(na_fn, stats::na.omit) && !identical(na_fn, stats::na.exclude)) {
+    sm_abort(
+      "`data` has missing values in ",
+      length(omit),
+      " row(s), and `na.action` must be na.omit, na.exclude or na.fail to handle them."
+    )
+  }
   cls <- if (identical(na_fn, stats::na.exclude)) {
     "exclude"
   } else {

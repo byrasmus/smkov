@@ -37,6 +37,8 @@
 #include <cstddef>
 #include <map>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -66,7 +68,21 @@ struct Context {
   int nk = 0;
   Coordinate t;
   Coordinate d;
+  // When positive, the cells of a duration grid that mass enters at step 0: at step n mass
+  // can only be in cells k <= min(n, regular_cells - 1), and with `tail` in the last cell
+  // from step regular_cells - 1 on. A table need not be evaluated in the other cells.
+  int regular_cells = 0;
+  bool tail = false;
 };
+
+// Whether mass can be in duration cell k at step n of context c.
+inline bool holds_mass(const Context& c, int n, int k) {
+  if (c.regular_cells <= 0)
+    return true;
+  if (k <= std::min(n, c.regular_cells - 1))
+    return true;
+  return c.tail && k == c.nk - 1 && n >= c.regular_cells - 1;
+}
 
 // A context's signature: its id, sizes, and the axes and key of t and d.
 // Two contexts of one batch with the same signature have the same
@@ -190,7 +206,10 @@ class Batch {
     if (B < 1)
       fail("internal: a batch needs at least one individual");
     const int S = static_cast<int>(model_.states.size());
-    for (auto& st : model_.states) {
+    point_source_.resize(S);
+    std::unordered_map<std::string_view, int> durations;
+    for (int s = 0; s < S; ++s) {
+      auto& st = model_.states[s];
       if (!st.has_point)
         continue;
       if (st.mass.size() != 1 && st.mass.size() != static_cast<std::size_t>(B))
@@ -199,6 +218,9 @@ class Batch {
         fail("internal: initial durations");
       st.mass = per_individual(st.mass);
       st.d0 = per_individual(st.d0);
+      const std::string_view key(reinterpret_cast<const char*>(st.d0.data()),
+                                 st.d0.size() * sizeof(double));
+      point_source_[s] = reuse_ ? durations.emplace(key, s).first->second : s;
     }
     for (const Task& tk : model_.tasks) {
       if (tk.state < 0 || tk.state >= S)
@@ -220,6 +242,10 @@ class Batch {
     pay_ = add({"pay_mid", B, N, grid_.Wt, t_mid_,
                 coordinate({"k"}, grid_.d_mid_pay, "dmid" + limit_key(grid_.payment), true,
                            share(grid_.payment, "pay"))});
+    for (const int grid_context : {haz_, pay_}) {
+      contexts_[grid_context].regular_cells = grid_.Kr;
+      contexts_[grid_context].tail = grid_.has_tail;
+    }
     inflow_ = add({"pay_inflow", B, N, 1, t_mid_,
                    coordinate({}, {grid_.d_inflow}, "dc" + ir::format17(grid_.d_inflow), true)});
     chain_ = add({"pay_chain", B, N, 1, t_mid_, coordinate({}, {0.0}, "dc0", true)});
@@ -308,7 +334,7 @@ class Batch {
         if (dens)
           request(TASK_CHAIN, chain_);
       } else if (tk.kind == TASK_SCHEDULED) {
-        const Schedule& sc = schedule(tk.input, input_of(inputs, tk.input), eg, dens);
+        const Schedule& sc = schedule(tk.input, input_of(inputs, tk.input, B), eg, dens);
         ev.ev_idx = sc.step;
         if (dens)
           request(TASK_GRID, sc.grid);
@@ -324,7 +350,7 @@ class Batch {
           request(TASK_POINT, ctx);
         }
       } else if (tk.kind == TASK_DURATION) {
-        const Target& tg = target(tk.input, input_of(inputs, tk.input), eg);
+        const Target& tg = target(tk.input, input_of(inputs, tk.input, B), eg);
         ev.dur_cell = tg.cell;
         ev.dur_trig.assign(B, -1);
         if (st.has_point) {
@@ -514,9 +540,13 @@ class Batch {
     return -1;
   }
 
-  // one context per state and use (`use` "hp" for hazards, "pp" for
-  // payments), shared by all its exits and payments
+  // The coordinates depend on starting durations, time and the limit.
+  // Initial masses and the source of each request stay separate.
   int point_context(int s, const Coordinate& tc, const plan::Limit& limit, const char* use) {
+    s = point_source_[s];
+    if (reuse_ && grid_.intensity.set == grid_.payment.set &&
+        (!grid_.intensity.set || scheme::same_duration(grid_.intensity.value, grid_.payment.value)))
+      use = "hp";
     const std::string id = std::string(use) + std::to_string(s + 1);
     const int hit = find(id);
     if (hit >= 0)
@@ -542,10 +572,13 @@ class Batch {
   }
 
   static const std::vector<double>& input_of(const std::map<int, std::vector<double>>& inputs,
-                                             int id) {
+                                             int id, int individuals) {
     const auto it = inputs.find(id);
     if (it == inputs.end())
       fail("internal: event input %d not given", id);
+    if (it->second.size() != 1u && it->second.size() != static_cast<std::size_t>(individuals))
+      fail("An event needs one time or one per individual (%d), not %d.", individuals,
+           static_cast<int>(it->second.size()));
     return it->second;
   }
 
@@ -605,6 +638,7 @@ class Batch {
   std::vector<Request> state_requests_;
   std::vector<Request> task_requests_;
   std::vector<double> point_init_;
+  std::vector<int> point_source_;
   std::vector<TaskEvents> events_;
   std::map<int, Schedule> schedules_;
   std::map<int, Target> targets_;

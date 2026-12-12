@@ -184,6 +184,7 @@ sm_prepare <- function(
   kernel_box <- new.env(parent = emptyenv())
   kernel_box$kernel <- NULL
   kernel_box$pending_key <- NULL
+  kernel_box$waiting <- FALSE
   kernel_box$structure <- NULL
   kernel_opt <- kernel_choice()
   if (!callback && !identical(kernel_opt, "generic")) {
@@ -201,8 +202,9 @@ sm_prepare <- function(
     )
     if (!is.null(probe_ptr)) {
       k <- whole_kernel(probe_ptr, FALSE)
-      if (is.list(k) && isTRUE(k$pending)) {
+      if (is.list(k) && (isTRUE(k$pending) || isTRUE(k$waiting))) {
         kernel_box$pending_key <- k$key
+        kernel_box$waiting <- isTRUE(k$waiting)
         kernel_box$structure <- .sm_structure(probe_ptr)
       } else if (is.list(k) && is.null(k$reason)) {
         kernel_box$kernel <- k
@@ -446,6 +448,33 @@ prepared_resolve_kernel <- function(prep, wait = FALSE) {
   if (is.null(key)) {
     return(NULL)
   }
+  if (isTRUE(box$waiting)) {
+    # the prepared solves count towards the structure's compile (kernel_choice())
+    if (!isTRUE(wait) && !.sm_kernel_due(key)) {
+      return(NULL)
+    }
+    # a caller that waits for the kernel (smkov.strict) builds it now
+    started <- if (isTRUE(wait)) {
+      fused_build(box$structure, FALSE)
+    } else {
+      fused_try_async(key, box$structure)
+    }
+    box$waiting <- is.list(started) && isTRUE(started$waiting)
+    if (is.list(started) && is.null(started$reason) && !is.null(started$solve)) {
+      fused_store(key, started)
+      k <- c(started, list(group = prep$reuse_opt))
+      box$kernel <- k
+      box$pending_key <- NULL
+      return(k)
+    }
+    if (is.null(started) || (is.list(started) && !is.null(started$reason))) {
+      box$pending_key <- NULL
+      return(NULL)
+    }
+    if (box$waiting) {
+      return(NULL)
+    }
+  }
   bg <- .sm_bg_kernel_poll(key)
   if (isTRUE(wait) && identical(bg$state, "compiling")) {
     .sm_bg_kernel_wait(key, -1L)
@@ -475,6 +504,8 @@ print.sm_prepared <- function(x, ...) {
   k <- prepared_resolve_kernel(x, wait = FALSE)
   k_label <- if (!is.null(k)) {
     "compiled"
+  } else if (isTRUE(x$kernel_box$waiting)) {
+    "generic (compiles once its solves have taken 0.5 s)"
   } else if (!is.null(x$kernel_box$pending_key)) {
     "compiling (background)"
   } else {

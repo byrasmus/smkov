@@ -29,7 +29,9 @@ is paid for negative times or for times from the horizon onwards.}
 
 \item{at}{Named list of target durations per state, each a number or a
 function of individual inputs. A negative target pays nothing, and
-neither does initial mass that starts in the state beyond its target.}
+neither does initial mass that starts in the state beyond its target.
+A target at or beyond the horizon pays nothing, even when mass with a
+starting duration would reach it earlier: use a longer horizon.}
 }
 \value{
 An \code{sm_cf_component} for \code{\link[=cashflows]{cashflows()}}.

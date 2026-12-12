@@ -68,7 +68,7 @@ flowchart LR
 | [`frontends/cpp/`](../frontends/cpp/README.md) | C++ quickstarts, standalone examples, engine README, and C++ agent skill. | Standalone executables |
 | [`frontends/r/`](../frontends/r/README.md) | R API and tracing, thin native adapters, CRAN build, examples and package tests. | `R CMD build frontends/r` |
 | [`frontends/python/`](../frontends/python/README.md) | Python API, translation of JAX functions to the IR, CPython extension, build backend, example and tests. | `pip wheel frontends/python` |
-| [`tests/`](../tests/CMakeLists.txt) | Native contracts, layer checks (`tests/release/check-layers.R`), cross-language integration and documentation rendering. | CTest and the [render check](../tests/docs/render.R) |
+| [`tests/`](../tests/CMakeLists.txt) | Native contracts, layer checks (`tests/release/check-layers.R`), a check that the R tests use existing options (`tests/release/check-test-options.R`), cross-language integration and documentation rendering. | CTest and the [render check](../tests/docs/render.R) |
 | [`benchmarks/`](../benchmarks/) | Reproducible README benchmark runner, scenarios and published measurements. | [Benchmark protocol](benchmark.md) |
 | `docs/` | Mathematical method, architecture and benchmark protocol. | Repository documentation |
 
@@ -179,7 +179,8 @@ exports only `<smkov/c_api.h>`.
   - `_kernels.py` compiles fused kernels in a background thread and keeps them on disk.
   - `_glm.py`, `_design.py` and `_terms.py` fit and evaluate GLMs. `_rate_file.py` provides
     fitted model exchange. `_xgboost.py` binds saved tree models to the native evaluator.
-    Its JAX callable also runs in JACT.
+    Its JAX callable also runs in JACT. `_predict.py` binds any fitted model's `predict()`
+    as a block callback that the engine calls with the points of each table.
 - **`build_backend/`:** PEP 517 backend without dependencies. A checkout compiles against
   the native trees, and a source archive contains a copy of their headers. Wheels ship the
   extension, runtime kernel headers, agent skill, and examples. The
@@ -240,7 +241,8 @@ frontend's entry points and remaining gaps.
 
 | Capability | R | Python | C++ | C |
 |---|---|---|---|---|
-| Compiled C++ rate functions | `sm_cpp()`, `sm_native()` | Missing a Python-facing binding for native functions. JAX callables use the IR path. | `Function::from_point()` | `smkov_v1_bind_native()` |
+| State-space JSON exchange | `ss_to_json()` and `ss_from_json()` | `jact.StateSpace.to_json()` and `smkov.read_state_space()` preserve UTF-8 state names. | Topology declaration from names and edges. A JSON API is pending. | Model declaration takes arrays of states and transitions. A JSON API is pending. |
+| Compiled C++ rate functions | `sm_cpp()`, `sm_native()` | `smkov.cpp()`, `smkov.native()` | `Function::from_point()`, `Function::sum_of_products()`, `split_mismatch()` | `smkov_v1_bind_native()` |
 | GLM fits and predictions | `sm_glm()`, `predict()` | `smkov.glm()`, `GLMFit.predict()` | `glm::fit_glm()`, `glm::predict_glm()` | `smkov_v1_fit_glm()`, `smkov_v1_predict_glm()` on numeric design columns |
 | Compressed GLM factor and interaction designs | Formula terms and contrasts | Formulas on a Polars `DataFrame` (`C()`, `bs()`, `cr()`, `bins()`, `a:b`, `a*b`) or `Factor`, `Bins` and `Spline` terms; explicit columns for custom contrasts | `glm::DesignMatrix` | callers supply expanded numeric columns |
 | GLM initial values, rank tolerance, row compression and working quantities | `start`, `etastart`, `mustart`, `control$rank_tol`, `compress`, `keep_fitted` | `start=`, `etastart=`, `mustart=`, `rank_tolerance=`, `compress=`, `keep_fitted=` | `glm::FitOptions`, `glm::FitResult` | `smkov_v1_glm_control`, `smkov_v1_get_glm_diagnostics()` |
@@ -253,24 +255,25 @@ frontend's entry points and remaining gaps.
 | Projections on an OpenCL GPU | `device =` | `device=` | `gpu::use_device()` | `smkov_v1_solve_with_options()` |
 | GPU layout, device index, precision, chunk size and CPU fallback settings | `device =`, `smkov.gpu_*` options | `device=`, `gpu_*` arguments | `gpu::SolveOptions` | `smkov_v1_execution_options` |
 | List of devices | `sm_devices()` | `smkov.devices()` | `threading::num_procs()`, `gpu::available_devices()` | `smkov_v1_list_devices()` |
+| CPU threads a solve uses by default | `sm_threads_available()` | `smkov.available_threads()` | `threading::max_threads()` | `smkov_v1_available_threads()` |
 | Kernels compiled for a model | automatic | automatic | with a kernel provider | built-in kernels only |
 | Kernel modes `auto` (default) and `generic`, reported as `"generic"` or `"compiled"` | `options(smkov.kernel = )`; `sm_kernels(wait = TRUE)`; `sm_report()$kernel` | `kernel=`; `smkov.kernels(wait=True)`; `smkov.report()` | `model::KernelMode`; `model::ExecutionReport::kernel` | `smkov_v1_execution_options.kernel`; `smkov_v1_get_execution()` |
-| Runtime-bound O(1) IR tables & `findInterval` | `sm_lookup()`, `sm_interp()`, `tbl[idx]`, `tbl[i, j]`, `findInterval()`, `approx()`, `approxfun()` | JAX `gather`/`dynamic_slice` as native `sm_lookup` nodes and `jnp.searchsorted()` as a branchless binary search over them; tables are constants of the program, no runtime-bound `table` node or `sm_find_interval` node | `smkov::ir::Graph` (`"table"`, `"sm_find_interval"`) | `smkov_v1_bind_ir()` |
+| Runtime-bound O(1) IR tables & `findInterval` | `sm_lookup()`, `sm_interp()`, `tbl[idx]`, `tbl[i, j]`, `findInterval()`, `approx()`, `approxfun()` | `smkov.Table` inputs become runtime `"table"` nodes that a solve binds afresh; `jnp.searchsorted()` on one becomes `sm_find_interval`. Indexing, `jnp.take()` and `jnp.interp()` read them. A table that the function closes over is a constant of the program | `smkov::ir::Graph` (`"table"`, `"sm_find_interval"`) | `smkov_v1_bind_ir()` |
 | Reject unintended slow host fallbacks by default | default (`options(smkov.allow_fallback = FALSE)`), opt-out `TRUE` | `engine="smkov"` (default), optional `"auto"` warns | native only | native only |
 | One horizon per person | `solve_model(horizon = )` | `solve(horizon=...)` | `SolveRequest::horizons` | `smkov_v1_solve_portfolio()` |
 | Weighted totals and exact aggregation before solving | `solve_model(aggregate = , weights = )` | `solve(aggregate=True, portfolio_weights=...)` | `SolveRequest::aggregation` | `smkov_v1_solve_aggregate()` |
-| Prepare a projection and reuse its plan | `sm_prepare()`, `solve_model(prepared, ...)` | automatic JAX program cache, no public prepared solve | reusable `model::Model`, plan built per call | `smkov_v1_prepare()` copies model structure, plan built per call |
+| Prepare a projection and reuse its plan | `sm_prepare()`, `solve_model(prepared, ...)` | `prepare()` and `PreparedProjection.solve()` reuse the lowered program and native routing for a shared integer horizon with concrete inputs. Use `solve()` for per-individual horizons and JAX transformations. | `model::prepare_projection()` and `model::solve_prepared()` reuse native routing. | `smkov_v1_prepare_projection()` and `smkov_v1_solve_prepared()` reuse native routing. `smkov_v1_used_projection_plan()` reports reuse. |
 | Preflight output sizes and execution diagnostics | `sm_check()` | `smkov.check()` | `plan::describe_grid()` (grid sizes) | missing |
 | Results as tables with keys | `as.data.frame()`, `summary()`, `view_table()`, `prob_full(as_df = TRUE)` and the other probability output constructors | `smkov.to_frame()` returns Polars tables of state and duration probabilities, marginal components, or cashflows, with selections and portfolio totals. | `smkov/model/prob_frame.h`, `smkov/model/view_frame.h` | Missing a table ABI. |
-| Report on how a solve ran | `sm_report()` | `smkov.report()` (kernel, device, precision, fallback); no per-function tiers | `gpu::SolveReport` only | `smkov_v1_get_execution()` device report |
+| Report on how a solve ran | `sm_report()` | `smkov.report()` (kernel, device, precision, fallback, row groups) and `.functions`, one `FunctionReport` per function with its evaluation and axes. Python raises for a function it cannot translate, so R's tiers for functions evaluated in R, and their evaluation counts, timings and rewrite advice, do not occur | `gpu::SolveReport` only | `smkov_v1_get_execution()` device report |
 | Custom probability functions | `solve_model(probability = )` | `solve(probability=)` | missing | missing |
 | Derivatives | missing | `jax.grad` | missing | missing |
 | Rates built from separable parts | `sm_sum()`, `sm_product()`, `sm_loglinear()`, `sm_exp()`, `sm_discount()` | plain JAX expressions; the lowering finds the axes of each factor | `smkov::ir::Graph` | `smkov_v1_bind_ir()` |
 | Translate a plain function before the first solve | `sm_r()`, `sm_warm()` | `smkov.check()` lowers the model and populates the same program cache as `solve()` for matching input shapes and settings. | `smkov::ir::Graph` | `smkov_v1_bind_ir()` |
-| Interpolation tables of rates | `sm_table()`, `tbl[idx]`, `approx()` | `smkov.RateTable`, `jnp.interp()` and indexing on a fixed grid | `interp_table::` and IR `"table"` nodes | `smkov_v1_bind_ir()` |
-| Tabulate any fitted model on a grid | `sm_table_from_model()`, `sm_table_check()` | `smkov.tabulate()`, `RateTable.check` | missing | missing |
-| Exact evaluation of any model's `predict()` | `sm_predict()` evaluates it on every active point before a native solve | `jax.pure_callback()` with `engine="auto"` runs the model in JACT with a `FallbackWarning`; native exact evaluation missing, use `smkov.tabulate()` | missing | missing |
-| Import an externally fitted rate | `as_sm_glm()` for R fits and `sm_read_rate()` for portable files | `read_rate()` loads a portable fit independently of its training library | Portable rate decoder | Portable rate decoder |
+| Interpolation tables of rates | `sm_table()`, `tbl[idx]`, `approx()` | `smkov.RateTable` supports per-axis linear and step interpolation, continuity and extrapolation. A numeric fallback for a missing group is pending. | `interp_table::` and IR `"table"` nodes | `smkov_v1_bind_ir()` |
+| Tabulate any fitted model on a grid and check interpolation on selected points | `sm_table_from_model()`, `predict()`, `sm_table_check()` | `smkov.tabulate()`, `RateTable.predict()`, `RateTable.compare()` | Packed interpolation tables and `table::compare()`. An estimator-to-grid convenience API is pending. | `smkov_v1_compare_table()` checks evaluated rates. A public table construction and evaluation API is pending. |
+| Exact evaluation of any model's `predict()` | `sm_predict()` evaluates it on every active point before a native solve | `smkov.Predictor(model).intensity(features)` calls `predict()` natively on every active point, in blocks of up to 65,536 points | `Function::from_block()` | `smkov_v1_function.evaluate`, one point per call |
+| Import an externally fitted rate | `as_sm_glm()` converts R GLMs in memory. `sm_read_rate()` loads portable files. | `read_rate()` loads portable files. `Predictor` calls a fitted estimator. In-memory GLM conversion with native prediction and fit diagnostics is pending. | Portable rate decoder | Portable rate decoder |
 | A fitted GLM as a function of the language | `glm_to_r()` | `GLMFit.intensity()` | `glm::predict_glm()` | `smkov_v1_predict_glm()` |
 | Compile model code when a dependent package is built | `sm_precompile()`, `sm_package_flags()` | not applicable: wheels ship the engine and kernels compile at run time | not applicable | not applicable |
 | Plot a solve | `plot()` | Polars tables from `smkov.to_frame()` support plotting with Altair. | not applicable | not applicable |
@@ -278,19 +281,24 @@ frontend's entry points and remaining gaps.
 
 Portfolio aggregation uses the native equivalence classes in every frontend. The high-level
 native runtime also sums each finished batch directly into the result. A callback that can
-read the original person index keeps its original rows. Prepared solves and reports require
-the runtime to expose the reusable plan and the path that ran. Python's JAX program cache
-stores translations only. Python returns JACT result arrays, and the C ABI exposes arrays
-with axis names.
+read the original person index keeps its original rows. Python's program cache stores
+translations. `prepare()` also keeps the native routing plan for repeated projections.
+With `kernel="auto"`, R and Python use a built-in or cached kernel as soon as it is available.
+They start background compilation after 0.5 seconds of solves for a new structure. Python
+returns JACT result arrays, and the C ABI exposes arrays with axis names.
 Keyed views still need typed table interfaces in the C++ and C bindings. Derivatives use the JACT
 derivative rule for a shared integer horizon. Individual horizons have static output shapes
 under `jax.jit` and currently have no derivative rule.
 
 The package trees include different amounts of source. R ships a byte-identical engine
-header mirror for standalone CRAN builds. R also owns S3 methods, closure tracing and
-bindings for packages that compile C++ code. Python uses JACT's model objects and JAX's
-tracer, then lowers expressions to the shared engine. Compare the coverage and contract
-tests to identify missing features. Count the engine mirror only once when auditing
+header mirror for standalone CRAN builds. Counting handwritten implementation lines
+in the R and Python bindings gives roughly 28,600 and 7,700 respectively. This count excludes
+the engine mirror, generated bindings, documentation and tests. JACT defines the state spaces,
+cash flows, views and initial distributions that R defines itself, and JAX traces Python
+functions to expressions. R parses and traces its own closures and evaluates the functions
+it cannot trace. R also owns S3
+methods, compiles user C++ code and builds packages that ship it. Compare the coverage and
+contract tests to identify missing features. Count the engine mirror only once when auditing
 duplicated code.
 
 The R formula interface retains GLM working quantities by default for up to 10,000 rows.

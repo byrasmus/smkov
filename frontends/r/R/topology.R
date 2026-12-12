@@ -54,6 +54,22 @@ state_space <- function(states, transitions) {
 }
 
 .sm_env <- new.env(parent = emptyenv())
+
+# The value of `expr`, or NULL when an optional fast path fails. The caller then takes
+# the general path with the same numbers. The last error of each `path` is kept, so that
+# the tests can require that there are none.
+try_fast_path <- function(path, expr) {
+  tryCatch(expr, error = function(e) {
+    note_fast_path(path, conditionMessage(e))
+    NULL
+  })
+}
+
+note_fast_path <- function(path, reason) {
+  failures <- .sm_env$fast_path_failures %||% character(0)
+  failures[[path]] <- reason
+  .sm_env$fast_path_failures <- failures
+}
 .sm_env$counter <- 0L
 
 # Unique identifiers without touching the user's random number stream.
@@ -113,7 +129,7 @@ check_state <- function(ss, state) {
 #' * `ss_absorbing()`, `ss_transient()`: states without / with exits.
 #' * `ss_exits()`: transition strings leaving `state`, ordered by target.
 #' * `ss_targets()`, `ss_sources()`: neighbouring states in state order.
-#' * `ss_has_transition()`: logical.
+#' * `ss_has_transition()`: logical. A state that the model does not have is an error.
 #' * `ss_state_index()`: one-based position of `state`.
 #' * `ss_reachable_from()`: `state` followed by every state reachable from
 #'   it, in declared order.
@@ -178,6 +194,10 @@ ss_has_transition <- function(ss, from, to) {
   if (anyNA(to)) {
     sm_abort("`to` contains NA. Use a state name.")
   }
+  unknown <- setdiff(c(from, to), ss$states)
+  if (length(unknown)) {
+    sm_abort("Unknown state: ", paste(unknown, collapse = ", "), ".")
+  }
   transition_key(from, to) %in% ss$keys
 }
 
@@ -208,6 +228,7 @@ ss_reachable_from <- function(ss, state) {
 #' The file is a JSON object with an array `states` of state names and an
 #' array `transitions` of `[from, to]` pairs. `ss_from_json()` reads exactly
 #' this layout and reports a file that deviates from it.
+#' `smkov.read_state_space()` reads this topology in Python as a JACT state space.
 #'
 #' @param ss An `sm_state_space`.
 #' @param path File path.

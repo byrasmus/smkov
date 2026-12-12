@@ -37,17 +37,24 @@ inline const std::string kIrOpenclHelpers =
     "\n#define SM_INTERVAL_INSIDE " + std::to_string(math::kIntervalInside) +
     "\n#define SM_INTERVAL_LOWER " + std::to_string(math::kIntervalLowerBound) +
     "\n#define SM_INTERVAL_NAN_LAST " + std::to_string(math::kIntervalNanLast) + R"CL(
-static sm_eval sm_pmin(sm_eval a, sm_eval b) { return (isnan(a) || isnan(b)) ? (a + b) : fmin(a, b); }
-static sm_eval sm_pmax(sm_eval a, sm_eval b) { return (isnan(a) || isnan(b)) ? (a + b) : fmax(a, b); }
+static sm_eval sm_pmin(sm_eval a, sm_eval b) { return (isnan(a) || isnan(b)) ? (a + b) : (b < a ? b : a); }
+static sm_eval sm_pmax(sm_eval a, sm_eval b) { return (isnan(a) || isnan(b)) ? (a + b) : (b > a ? b : a); }
 static sm_eval sm_mod(sm_eval a, sm_eval b) {
   if (b == SM_EC(0.0) || isnan(a) || isnan(b) || isinf(a)) return SM_EC(0.0) / SM_EC(0.0);
+  if (fabs(b) > SM_EC(4503599627370496.0) && fabs(a) <= fabs(b)) {
+    if (fabs(a) == fabs(b)) return SM_EC(0.0);
+    return ((a < SM_EC(0.0) && b > SM_EC(0.0)) || (a > SM_EC(0.0) && b < SM_EC(0.0))) ? a + b : a;
+  }
   const sm_eval tmp = a - floor(a / b) * b;
   return tmp - floor(tmp / b) * b;
 }
 static sm_eval sm_idiv(sm_eval a, sm_eval b) {
   if (isnan(a) || isnan(b)) return SM_EC(0.0) / SM_EC(0.0);
   const sm_eval q = a / b;
-  if (b == SM_EC(0.0) || isinf(q)) return q;
+  if (b == SM_EC(0.0) || isnan(q) || fabs(q) > SM_EC(4503599627370496.0)) return q;
+  if (fabs(q) < SM_EC(1.0))
+    return ((a < SM_EC(0.0) && b > SM_EC(0.0)) || (a > SM_EC(0.0) && b < SM_EC(0.0))) ? SM_EC(-1.0)
+                                                                                     : SM_EC(0.0);
   const sm_eval tmp = a - floor(q) * b;
   return floor(q) + floor(tmp / b);
 }

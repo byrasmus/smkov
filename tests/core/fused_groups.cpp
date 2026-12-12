@@ -266,13 +266,17 @@ bool check_sched_group_weighted_views() {
          close_vec(ref.terminal, grouped.terminal, 1e-12);
 }
 
-bool check_dur_group_weighted_views() {
+// With `varies_amount`, every individual also has an amount of their own. The
+// shared payment step reads one amount for the whole group, so it must not run.
+bool check_dur_group_weighted_views(bool varies_amount) {
 #ifndef SMKOV_COUNTERS
   static_assert(kernel<DurWeightedModel>::kDurGroupEligible,
                 "fixture must exercise dur_group_step");
 #endif
   constexpr int kInd = 17;
-  const double amount = 100.0;
+  std::vector<double> amounts(varies_amount ? kInd : 1);
+  for (std::size_t i = 0; i < amounts.size(); ++i)
+    amounts[i] = 100.0 + 10.0 * static_cast<double>(i);
   std::vector<double> exit_rates(kSteps);
   for (int cell = 0; cell < kSteps; ++cell)
     exit_rates[cell] = 0.05 + 0.002 * cell;
@@ -301,7 +305,7 @@ bool check_dur_group_weighted_views() {
   smkov::TaskSpec dur;
   dur.kind = DURATION;
   dur.state = 1;
-  dur.value = Fixture::table(&amount, 1, 0, 0);
+  dur.value = Fixture::table(amounts.data(), amounts.size(), varies_amount ? 1 : 0, 0);
   dur.dur_cell.resize(kInd);
   dur.dur_trig.assign(kInd, -1);
   for (int individual = 0; individual < kInd; ++individual)
@@ -487,9 +491,12 @@ int main() {
     std::fputs("sched_group_step weighted view outputs differ from generic solver\n", stderr);
     return 1;
   }
-  if (!check_dur_group_weighted_views()) {
-    std::fputs("dur_group_step weighted view outputs differ from generic solver\n", stderr);
-    return 1;
+  for (const bool varies_amount : {false, true}) {
+    if (!check_dur_group_weighted_views(varies_amount)) {
+      std::fprintf(stderr, "dur_group_step outputs differ from generic solver (%s amounts)\n",
+                   varies_amount ? "individual" : "shared");
+      return 1;
+    }
   }
   if (!check_fused_nan_survival()) {
     std::fputs("fused NaN survival mass was silently zeroed instead of propagating NaN\n", stderr);

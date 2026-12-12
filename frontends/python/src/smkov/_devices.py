@@ -112,3 +112,18 @@ def devices() -> tuple[Device, ...]:
     isa, cores, gpu_rows = _core.devices()
     cpu = Device(None, f"CPU ({isa})", "host", "", cores, None, True, True, "", "")
     return (cpu, *(Device(*row) for row in gpu_rows))
+
+
+def available_threads() -> int:
+    """The number of CPU threads that a solve uses when ``threads`` is not given.
+
+    It follows ``OMP_NUM_THREADS`` and ``OMP_THREAD_LIMIT`` when they are set, and
+    otherwise counts the logical processors.
+
+    Examples
+    --------
+    >>> import smkov
+    >>> smkov.available_threads() >= 1
+    True
+    """
+    return _core.default_threads()
