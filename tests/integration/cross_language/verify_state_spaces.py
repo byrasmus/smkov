@@ -34,24 +34,17 @@ def verify(rscript: str, folder: Path) -> None:
         space.to_json(str(folder / f"python-{index}.json"))
     script = folder / "exchange.R"
     script.write_text(driver, encoding="ascii")
-    subprocess.run(
-        [rscript, "--vanilla", str(script), str(folder)], check=True, timeout=30
-    )
+    subprocess.run([rscript, "--vanilla", str(script), str(folder)], check=True, timeout=30)
     for index, expected in enumerate(spaces, start=1):
         path = folder / f"r-{index}.json"
         actual = smkov.read_state_space(path)
-        if (
-            actual.states != expected.states
-            or actual.transitions != expected.transitions
-        ):
+        if actual.states != expected.states or actual.transitions != expected.transitions:
             raise RuntimeError(f"JACT read a different state space from {path.name}.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--rscript", default=os.environ.get("SMKOV_TEST_RSCRIPT", "Rscript")
-    )
+    parser.add_argument("--rscript", default=os.environ.get("SMKOV_TEST_RSCRIPT", "Rscript"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temporary:
         verify(args.rscript, Path(temporary))
