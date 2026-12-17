@@ -279,11 +279,10 @@ Pass `features=` in fitted column order to supply or rename feature names.
 
 ## Compiled kernels and GPUs
 
-The engine has one solver for every model. When the solves of a model have taken half a
-second, a background thread compiles a faster solver for its structure, and later solves use
-it. This needs GCC or Clang on the computer. `kernel="compiled"` compiles it before the
-first solve, and `kernel="generic"` never does. `smkov.kernels()` lists the kernels and the
-reason if one failed.
+The engine runs one unified compiled solver for every model, with in-process JIT
+compilation for expressions and no external C++ compiler required for projections.
+GCC or Clang is only needed if you supply explicit user C++ functions via
+`smkov.cpp()`.
 
 Large solves run on an OpenCL GPU with float64 when that is expected to be faster.
 For a projection, use `device="cpu"` or `device="gpu"`, with optional layouts

@@ -143,13 +143,13 @@ void test_cohort_nan_and_negative_clamping() {
 
     smkov::Solver s_ref(spec);
     check_true(smkov::cohort_cpu::detect(s_ref).eligible, "cohort_nan: cohort_cpu eligible");
-    check_true(!smkov::fft_volterra::eligible(s_ref, false), "cohort_nan: fft_volterra ineligible");
-    check_true(!smkov::markov_soa::eligible(s_ref, false), "cohort_nan: markov_soa ineligible");
+    check_true(!smkov::fft_volterra::eligible(s_ref), "cohort_nan: fft_volterra ineligible");
+    check_true(!smkov::markov_soa::eligible(s_ref), "cohort_nan: markov_soa ineligible");
     check_true(!smkov::time_scan::eligible(s_ref, 4), "cohort_nan: time_scan ineligible");
 
     // Independent reference: bypass cohort_cpu and invoke generic Solver::solve_one directly.
     const bool ref_ok =
-        s_ref.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+        s_ref.run_whole(0, B, 1, false);
     check_true(ref_ok, "cohort_nan: reference solve_one succeeded");
 
     // Reference must contain NaN in state 2 occupancy and STATE_RATE cashflows.
@@ -169,7 +169,7 @@ void test_cohort_nan_and_negative_clamping() {
 
     for (int threads : {1, 4}) {
       smkov::Solver s_got(spec);
-      smkov::solve_whole(s_got, threads, nullptr, [] {});
+      smkov::solve_whole(s_got, threads, [] {});
       const char* tag_occ = (threads == 1) ? "cohort_nan_occ_1t" : "cohort_nan_occ_4t";
       const char* tag_str = (threads == 1) ? "cohort_nan_stream_1t" : "cohort_nan_stream_4t";
       const char* tag_trm = (threads == 1) ? "cohort_nan_term_1t" : "cohort_nan_term_4t";
@@ -184,9 +184,9 @@ void test_cohort_nan_and_negative_clamping() {
     const auto r12 = build_rates(-0.5);
     const auto spec = make_spec(r12);
     smkov::Solver s_ref(spec);
-    s_ref.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+    s_ref.run_whole(0, B, 1, false);
     smkov::Solver s_got(spec);
-    smkov::solve_whole(s_got, 4, nullptr, [] {});
+    smkov::solve_whole(s_got, 4, [] {});
     check_parity_with_nan(s_ref.rec[0], s_got.rec[0], 1e-12, "cohort_neg_clamp_occ");
     check_parity_with_nan(s_ref.stream_rec, s_got.stream_rec, 1e-12, "cohort_neg_clamp_stream");
     check_parity_with_nan(s_ref.terminal, s_got.terminal, 1e-12, "cohort_neg_clamp_term");
@@ -198,9 +198,9 @@ void test_cohort_nan_and_negative_clamping() {
     const auto r12 = build_rates(280.0);
     const auto spec = make_spec(r12);
     smkov::Solver s_ref(spec);
-    s_ref.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+    s_ref.run_whole(0, B, 1, false);
     smkov::Solver s_got(spec);
-    smkov::solve_whole(s_got, 1, nullptr, [] {});
+    smkov::solve_whole(s_got, 1, [] {});
     check_parity_with_nan(s_ref.stream_rec, s_got.stream_rec, 1e-15, "cohort_large_hazard_stream");
     check_parity_with_nan(s_ref.terminal, s_got.terminal, 1e-15, "cohort_large_hazard_term");
   }
@@ -271,7 +271,7 @@ void test_time_scan_nan_and_negative_clamping() {
       check_true(smkov::time_scan::eligible(s_ref, 4), "time_scan_nan: eligible 4t");
     }
     const bool ref_ok =
-        s_ref.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+        s_ref.run_whole(0, B, 1, false);
     check_true(ref_ok, "time_scan_nan: reference solve_one succeeded");
     check_true(std::isnan(s_ref.terminal[0]), "time_scan_nan: reference terminal is NaN");
 
@@ -280,7 +280,7 @@ void test_time_scan_nan_and_negative_clamping() {
       if (threads == 1) {
         smkov::time_scan::solve_point_parallel(s_got, 1, [] {});
       } else {
-        smkov::solve_whole(s_got, threads, nullptr, [] {});
+        smkov::solve_whole(s_got, threads, [] {});
       }
       const char* tag_p = (threads == 1) ? "time_scan_nan_pt_1t" : "time_scan_nan_pt_4t";
       const char* tag_o = (threads == 1) ? "time_scan_nan_occ_1t" : "time_scan_nan_occ_4t";
@@ -296,9 +296,9 @@ void test_time_scan_nan_and_negative_clamping() {
     const auto r01 = build_rates(-0.5, 96);
     const auto spec = make_spec(r01);
     smkov::Solver s_ref(spec);
-    s_ref.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+    s_ref.run_whole(0, B, 1, false);
     smkov::Solver s_got(spec);
-    smkov::solve_whole(s_got, 4, nullptr, [] {});
+    smkov::solve_whole(s_got, 4, [] {});
     check_parity_with_nan(s_ref.rec[0], s_got.rec[0], 1e-12, "time_scan_neg_clamp_pt");
     check_parity_with_nan(s_ref.rec[2], s_got.rec[2], 1e-12, "time_scan_neg_clamp_occ");
     check_parity_with_nan(s_ref.terminal, s_got.terminal, 1e-12, "time_scan_neg_clamp_term");
@@ -446,14 +446,14 @@ void test_time_scan_gates_and_terminals() {
       return spec;
     };
     smkov::Solver sm_ok(make_mk(N_m, 16, false));
-    check_true(smkov::time_scan::markov_eligible(sm_ok, 4, false),
+    check_true(smkov::time_scan::markov_eligible(sm_ok, 4),
                "markov_eligible: N >= 2*kMinStepsPerWorker accepted");
     smkov::Solver sm_r1(make_mk(N_m, N_m, true));
-    check_true(!smkov::time_scan::markov_eligible(sm_r1, 4, false),
+    check_true(!smkov::time_scan::markov_eligible(sm_r1, 4),
                "markov_eligible: n_stream > 0 && R == 1 rejected");
     if (kMinStep >= 1024) {
       smkov::Solver sm_short(make_mk(kMinStep, 16, false));
-      check_true(!smkov::time_scan::markov_eligible(sm_short, 4, false),
+      check_true(!smkov::time_scan::markov_eligible(sm_short, 4),
                  "markov_eligible: N < 2*kMinStepsPerWorker rejected");
     }
   }
@@ -499,7 +499,7 @@ void test_time_scan_gates_and_terminals() {
     spec.views.push_back({{}, {}, true, srcs});
 
     smkov::Solver s_ref(spec);
-    s_ref.run_whole(0, 1, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+    s_ref.run_whole(0, 1, 1, false);
     smkov::Solver s_t1(spec);
     smkov::time_scan::solve_point_parallel(s_t1, 1, [] {});
     smkov::Solver s_t4(spec);
@@ -587,15 +587,15 @@ void test_markov_soa_remainder_and_scratch() {
     // Baseline at B = 32 (full packs only on SSE2/NEON/AVX2/AVX-512).
     const auto spec32 = build_spec(32);
     smkov::Solver s32(spec32);
-    check_true(smkov::markov_soa::eligible(s32, false), "markov_soa eligible at B=32");
+    check_true(smkov::markov_soa::eligible(s32), "markov_soa eligible at B=32");
     smkov::markov_soa::solve_parallel(s32, 4, [] {});
 
     for (int B : {4, 5, 7, 9, 15, 32}) {
       const auto spec = build_spec(B);
       smkov::Solver s_ref(spec);
-      s_ref.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+      s_ref.run_whole(0, B, 1, false);
       smkov::Solver s_got(spec);
-      check_true(smkov::markov_soa::eligible(s_got, false), "markov_soa eligible for remainder B");
+      check_true(smkov::markov_soa::eligible(s_got), "markov_soa eligible for remainder B");
       smkov::markov_soa::solve_parallel(s_got, 4, [] {});
       check_parity_with_nan(s_ref.rec[0], s_got.rec[0], 1e-12, "markov_soa_occ_vs_ref");
       check_parity_with_nan(s_ref.stream_rec, s_got.stream_rec, 1e-12, "markov_soa_stream_vs_ref");
@@ -720,7 +720,7 @@ void test_c17_nan_survival_and_prob_frame_weights() {
     };
 
     smkov::Solver s_gen(spec);
-    s_gen.run_whole(0, B, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+    s_gen.run_whole(0, B, 1, false);
     check_state1_nan(s_gen, "C17 generic: surviving state 1 occupancy is NaN");
 
     smkov::Solver s_coh(spec);
@@ -769,7 +769,7 @@ void test_c17_nan_survival_and_prob_frame_weights() {
     spec.states[3].incoming = true;
 
     smkov::Solver s_mk(spec);
-    check_true(smkov::markov_soa::eligible(s_mk, false), "C17 markov_soa eligible");
+    check_true(smkov::markov_soa::eligible(s_mk), "C17 markov_soa eligible");
     smkov::markov_soa::solve_parallel(s_mk, 1, [] {});
     const int rows = N + 1;
     const std::size_t off_s1 = static_cast<std::size_t>(1) * B * rows;

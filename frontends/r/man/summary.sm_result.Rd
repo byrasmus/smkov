@@ -34,7 +34,6 @@ component's total over the horizon. Individuals can be weighted, for
 example by the number of policies a model point stands for.
 }
 \examples{
-old <- options(smkov.kernel = "generic")  # no compiling (see ?solve_model)
 ss <- state_space(c("alive", "dead"), "alive -> dead")
 m <- build_model(ss, transitions = list("alive -> dead" = 0.1))
 cf <- cashflows(ss, pension = cf_state_rate(alive = 1000))
@@ -46,5 +45,4 @@ res <- solve_model(m, "alive", horizon = 3, steps_per_unit = 12, record_interval
 s <- summary(res, weights = c(10, 25))
 s
 s$cashflows
-options(old)
 }

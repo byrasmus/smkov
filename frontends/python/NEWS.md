@@ -2,13 +2,29 @@
 
 First release of the Python package.
 
+- `smkov.solve()` and `PreparedProjection.solve()` accept `progress=True` (prints per-batch
+  progress to stderr) or a `progress=callback` receiving a `smkov.ProgressEvent` after each
+  solved batch; `smkov.report(result).batches` retains the per-batch summaries.
+- `smkov.RateTable` and `smkov.tabulate()` accept `missing=` (a finite numeric fallback
+  returned for unseen factor levels or invalid group codes across `encode()`, `predict()`,
+  `intensity()`, and native solves).
+- `smkov.solve()` now always runs one unified compiled CPU solver with in-process JIT
+  expression evaluation (or OpenCL GPU when requested/selected) without background C++
+  model compilation. The `kernel=` option, `smkov.kernels()`, and `smkov.KernelStatus`
+  have been removed; `smkov.cpp()` continues to support explicit user C++ functions.
+- Cold IR compilation, deferred small-table batching, row-group preparation,
+  covariate packing, portfolio classification/planning/scattering, equivalence-class
+  aggregation, row-major NumPy output transposition (2D cache-tiled), state-frame
+  extraction, and GLM column centering/scaling now run in parallel across `threads`
+  with bit-identical results across thread counts, and Poisson log-offset GLM row
+  compression computes its reference deviance in a single pass.
 - CPU solves can reuse the last value of a rate or payment when its expression
   proves that longer durations give the same value.
   Within a batch, states with the same starting durations share their grid.
   Long tables on a common grid evaluate repeated data rows once.
-- A compiled CPU kernel is no longer slower than the generic one for models without cycles,
-  with 192 to 383 steps and at least four people whose intensities differ. Both now use the
-  FFT solver, up to 3.9 times as fast in the measured models.
+- Models without cycles, with 192 to 383 steps and at least four people whose intensities
+  differ now use the FFT solver in the unified compiled CPU engine, up to 3.9 times as fast
+  in the measured models.
 - Workstation and laptop GPUs such as the Quadro P1000 and the RTX A1000 are no longer taken
   for datacenter GPUs when the device is chosen automatically.
 - Fixed wrong results without a message:
@@ -88,8 +104,7 @@ First release of the Python package.
   to allow a JACT solve with a `smkov.FallbackWarning` naming the function and reason.
 - `smkov.solve()` selects CPU threads and OpenCL layout, device, precision, and chunk
   limits. GPU failure warns and uses the CPU by default. Pass `gpu_fallback=False`
-  to require OpenCL with an explicit GPU request. `kernel=` chooses the generic or
-  model-specific CPU kernel. `smkov.kernels()` reports background compilations.
+  to require OpenCL with an explicit GPU request.
 - `solve(horizon=...)` accepts one projection length per person, including fractional
   time units on the grid. The shared planner groups the projections, masks probabilities
   after each person's horizon, and accumulates their cashflows up to that horizon.

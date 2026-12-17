@@ -20,7 +20,7 @@ from jact.probability import StateProbability
 
 from . import _core, _jact
 from ._devices import SolveDevice
-from ._execution import result_structure, run_program
+from ._execution import ProgressEvent, normalize_progress, result_structure, run_program
 from ._interpreter import UnsupportedFunctionError
 from ._program import (
     PROBABILITY_TYPES,
@@ -61,7 +61,6 @@ def solve(
     derived: jact.typing.Derived | None = None,
     threads: int | None = None,
     engine: str = "smkov",
-    kernel: str = "auto",
     device: str = "auto",
     gpu_device: int | None = None,
     gpu_precision: str = "float64",
@@ -69,6 +68,7 @@ def solve(
     gpu_fallback: bool = True,
     aggregate: bool = False,
     portfolio_weights: float | Sequence[float] | np.ndarray | jax.Array | None = None,
+    progress: Callable[[ProgressEvent], Any] | bool = False,
     **inputs: Any,
 ) -> jact.ModelResult[Any]:
     """Solve a JACT model on the native smkov engine.
@@ -125,12 +125,6 @@ def solve(
         ``"smkov"`` (default) raises ``UnsupportedFunctionError`` when a function
         cannot be translated to a formula per individual and duration. ``"auto"`` allows
         a shared integer horizon solve to run in JACT with a ``FallbackWarning``.
-    kernel
-        With ``"auto"`` a background thread compiles the solver for the structure of the
-        model when its solves have taken half a second, and later solves use it. It can
-        change the last digits of the results. A failed compilation is no error: solves keep
-        the generic kernel. ``"generic"`` never compiles. ``kernels(wait=True)`` waits for
-        the kernel and shows what happened, and ``report()`` which kernel ran.
     device
         ``"auto"`` uses OpenCL when predicted to be faster. ``"cpu"`` runs on the CPU.
         ``"gpu"`` requests OpenCL, optionally with ``"gpu:1d"``, ``"gpu:2d"`` or
@@ -152,6 +146,10 @@ def solve(
     portfolio_weights
         With ``aggregate=True``, a finite nonnegative weight or an array with one weight per
         person. The default assigns unit weights.
+    progress
+        Batch progress reporting for concrete solves: ``False`` (default) disables it, ``True``
+        prints a summary line to stderr after each solved batch, or pass a callable receiving a
+        ``ProgressEvent`` after each batch.
     **inputs
         Solve inputs, passed by name to the functions that declare them. Arrays have one
         value per person along their first axis; scalars and ``smkov.Table`` values are
@@ -195,6 +193,7 @@ def solve(
     """
     if engine not in ("auto", "smkov"):
         raise ValueError(f"engine must be 'auto' or 'smkov', got {engine!r}.")
+    progress_cb = normalize_progress(progress)
     settings = checked_settings(
         model,
         horizon,
@@ -206,7 +205,6 @@ def solve(
         cashflow_views,
         derived,
         threads,
-        kernel,
         SolveDevice.checked(device, gpu_device, gpu_precision, gpu_max_chunk, gpu_fallback),
         aggregate,
         portfolio_weights,
@@ -237,7 +235,7 @@ def solve(
             distribution.validate_for_model(states)
             initial_states = tuple(distribution.active_initial_states(states))
             individuals = _individuals(start, values, horizons)
-            static = (probability, cashflows, cashflow_views, grid, threads, kernel, backend)
+            static = (probability, cashflows, cashflow_views, grid, threads, backend)
 
             def lower() -> Program:
                 nonlocal captured
@@ -256,6 +254,7 @@ def solve(
                             _arrays(start, values, fields, events),
                             horizons=horizons,
                             portfolio_weights=weights,
+                            progress=progress_cb,
                         )
             else:
                 program = lower()
@@ -340,15 +339,12 @@ def checked_settings(
     cashflow_views: Any,
     derived: Any,
     threads: int | None,
-    kernel: str,
     backend: SolveDevice,
     aggregate: bool,
     portfolio_weights: Any,
     inputs: dict[str, Any],
 ) -> Settings:
     """Validate the options of a solve. `limits`: probability, intensity, payment."""
-    if kernel not in ("auto", "generic"):
-        raise ValueError(f"kernel must be 'auto' or 'generic', got {kernel!r}.")
     if "devices" in inputs:
         raise TypeError("smkov.solve() takes threads= and device= instead of devices=.")
     threads = _core.default_threads() if threads is None else threads
@@ -366,6 +362,46 @@ def checked_settings(
         model.derived, None if cashflows is None else cashflows.derived, derived, inputs
     )
     return Settings(grid, horizons, weights, threads, backend, fields)
+
+
+def concrete_program(
+    model: jact.Model,
+    initial: Any,
+    initial_duration: Any,
+    settings: Settings,
+    probability: Any,
+    cashflows: Any,
+    cashflow_views: Any,
+    inputs: dict[str, Any],
+    *,
+    use_cache: bool,
+) -> tuple[Program, Any, dict[str, Any], tuple[EventSource, ...]]:
+    """Lower a concrete projection and prepare engine inputs, shared by check() and prepare()."""
+    states = tuple(model.state_space.states)
+    distribution, start = concrete_start(states, initial, initial_duration)
+    distribution.validate_for_model(states)
+    values = {name: _concrete_field_value(value, name) for name, value in inputs.items()}
+    initial_states = tuple(distribution.active_initial_states(states))
+    individuals = _individuals(start, values, settings.horizons)
+    static = (
+        probability,
+        cashflows,
+        cashflow_views,
+        settings.grid,
+        settings.threads,
+        settings.backend,
+    )
+
+    def lower() -> Program:
+        return lower_solve(model, initial_states, values, individuals, settings.fields, *static)[0]
+
+    if use_cache:
+        known = (initial_states, individuals, settings.fields.nodes, *static)
+        program = cached_program(model, inputs_key(values), known, lower)
+    else:
+        program = lower()
+    events = event_sources(program, cashflows)
+    return program, _arrays(start, values, settings.fields, events), values, events
 
 
 def _projection_horizons(horizon: Any) -> np.ndarray | None:

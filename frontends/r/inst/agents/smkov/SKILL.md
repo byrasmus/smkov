@@ -104,7 +104,7 @@ present_values
 
 Keep three things separate: **native execution**, **numerical correctness**,
 and **actual speed**. `sm_report(res)$optimal` proves that `smkov` ran the
-model natively on the fused kernel without R fallback; it does **not** prove
+model natively on the compiled kernel without R fallback; it does **not** prove
 that your formula is written in the fastest mathematical form.
 
 1. **Map `(profile, time, duration)` dependencies first.** For every expensive
@@ -121,8 +121,8 @@ that your formula is written in the fastest mathematical form.
      `params` and index it natively with `sm_lookup()`, `sm_interp()`,
      `tbl[idx]`, or `mat[cbind(i, j)]` (use `cbind(i, j)` rather than
      `mat[i, j]` so vectorized R evaluation returns one value per point). Runtime table references
-     bind as data in O(1) IR nodes without compile-time expansion and stay
-     inside `fused` / `strict` mode while time-dependent factors remain native.
+     bind as data in O(1) IR nodes without compile-time expansion and stay on
+     the native compiled path while time-dependent factors remain native.
    - Use `approx()`, `approxfun()`, `findInterval()`, `sm_lookup()`,
      `sm_interp()`, or `sm_table()` for curves and tables of any knot count; all
      lower directly to native O(log M) / O(1) SIMD and OpenCL operations.
@@ -134,11 +134,13 @@ that your formula is written in the fastest mathematical form.
    (or `options(smkov.auto_r = FALSE)`) when you explicitly accept slow R
    execution. Explicit `intensity_from_model()`, `sm_predict()`, and custom
    `probability` callbacks remain allowed.
-3. **Instant `sm_prepare()` and reuse contract.** Under the default
-   `options(smkov.kernel = "auto")`, `sm_prepare()` and the first
-   `solve_model()` return immediately while unseen model structures compile on a
-   background thread and switch automatically once ready. Call
-   `sm_kernels(wait = TRUE)` before timing warm fused solves. On reuse, fresh
+3. **Instant `sm_prepare()`, automatic parallelism, and reuse contract.** `sm_prepare()` and
+   `solve_model()` always run the unified compiled kernel with in-process JIT
+   evaluation—no external C++ kernel build or wait step is required. Cold IR
+   compilation, small-table batching, row-group preparation, portfolio
+   planning/scattering, aggregation, state-frame summation, and GLM column
+   centering/scaling parallelize automatically across `threads` with bit-identical
+   results across thread counts. On reuse, fresh
    numeric values with matching dimensions flow through; 1D runtime table
    parameters adapt dynamically to new lengths; changed matrix dimensions,
    fixed-shape parameter lengths, or specialized static parameters are rejected
@@ -184,6 +186,15 @@ that your formula is written in the fastest mathematical form.
 - To diagnose a solve, enable `options(smkov.report = TRUE)` and run
   `sm_report(res)`. Validate unfamiliar models on a small case before
   scaling. Inspect probability mass and reconcile views to their components.
+- To see where a long solve spends its time, run it with
+  `options(smkov.report = TRUE)` and follow the "To do" lines
+  (`sm_report(res)$actions`). Each batch sends a message (class
+  `"sm_progress"`) with individuals done, `tabulate` and `solve` seconds, the
+  estimated time left and the kernel. Afterwards read `sm_report(res)$batches`:
+  much `tabulate` time points to the functions in `sm_report(res)$table`
+  (tiers `C` and `D`). Stop early and fix the
+  cause if the first batches predict too long a run. With
+  `aggregate = TRUE`, a report keeps all batch results in memory.
 
 ## Answering questions
 

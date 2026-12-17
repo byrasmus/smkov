@@ -11,10 +11,13 @@
 #include <smkov/solve/engine.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -44,22 +47,32 @@ struct People {
 };
 
 inline std::vector<double> select_rows(const std::vector<double>& values,
-                                       const std::vector<int>& rows, std::size_t width = 1) {
-  std::vector<double> out;
-  out.reserve(rows.size() * width);
-  for (int row : rows) {
-    const auto first = values.begin() + static_cast<std::ptrdiff_t>(row * width);
-    out.insert(out.end(), first, first + static_cast<std::ptrdiff_t>(width));
-  }
+                                       const std::vector<int>& rows, std::size_t width = 1,
+                                       int threads = 1) {
+  const std::size_t total = rows.size() * width;
+  std::vector<double> out(total);
+  const double* src = values.data();
+  double* dst = out.data();
+  const int team = threading::memory_team(threads, total);
+  threading::for_static(team, rows.size(), [&](int, std::size_t beg, std::size_t end) {
+    if (width == 1u) {
+      for (std::size_t i = beg; i < end; ++i)
+        dst[i] = src[rows[i]];
+    } else {
+      const std::size_t row_bytes = width * sizeof(double);
+      for (std::size_t i = beg; i < end; ++i)
+        std::memcpy(dst + i * width, src + static_cast<std::size_t>(rows[i]) * width, row_bytes);
+    }
+  });
   return out;
 }
 
 // One value for everybody, or the values of the selected people.
 inline std::vector<double> select_values(const std::vector<double>& values,
-                                         const std::vector<int>* rows) {
+                                         const std::vector<int>* rows, int threads = 1) {
   if (values.size() == 1)
     return {values.front()};
-  return rows == nullptr ? values : select_rows(values, *rows);
+  return rows == nullptr ? values : select_rows(values, *rows, 1u, threads);
 }
 
 inline void check_bound_rows(const double* values, std::size_t size, std::size_t width,
@@ -69,8 +82,12 @@ inline void check_bound_rows(const double* values, std::size_t size, std::size_t
   }
 }
 
+using CovariateSliceCache =
+    std::unordered_map<const std::vector<double>*, Function::SharedCovariates>;
+
 // The same function for the selected people only.
-inline Function select_function(const Function& function, const std::vector<int>& rows) {
+inline Function select_function(const Function& function, const std::vector<int>& rows,
+                                CovariateSliceCache* slice_cache = nullptr, int threads = 1) {
   Function out = function;
   if ((function.axes & Function::individual) == 0) {
     return out;
@@ -79,7 +96,7 @@ inline Function select_function(const Function& function, const std::vector<int>
     Function::Terms terms = *function.terms;
     for (auto& term : terms) {
       for (Function& part : term)
-        part = select_function(part, rows);
+        part = select_function(part, rows, slice_cache, threads);
     }
     out.terms = std::make_shared<const Function::Terms>(std::move(terms));
   } else if (function.ir_binding) {
@@ -89,10 +106,24 @@ inline Function select_function(const Function& function, const std::vector<int>
     const auto& data = function.ir_binding->x_packed;
     const std::size_t width = binding->function->data_names().size();
     if (width != 0) {
+      const std::vector<double>* key = data.get();
+      if (slice_cache != nullptr && key != nullptr) {
+        auto it = slice_cache->find(key);
+        if (it != slice_cache->end()) {
+          binding->x_packed = it->second;
+          out.ir_binding = std::move(binding);
+          return out;
+        }
+      }
       const auto required =
           static_cast<std::size_t>(*std::max_element(rows.begin(), rows.end())) + 1;
-      check_bound_rows(data.data(), data.size(), width, required);
-      binding->x_packed = select_rows(data, rows, width);
+      check_bound_rows(data ? data->data() : nullptr, data ? data->size() : 0u, width, required);
+      auto sliced =
+          std::make_shared<const std::vector<double>>(select_rows(*data, rows, width, threads));
+      if (slice_cache != nullptr && key != nullptr) {
+        slice_cache->emplace(key, sliced);
+      }
+      binding->x_packed = std::move(sliced);
     }
     out.ir_binding = std::move(binding);
   } else if (function.native_binding) {
@@ -109,11 +140,17 @@ inline Function select_function(const Function& function, const std::vector<int>
     check_bound_rows(source.x, source.x_len, width, required);
     auto selected = std::make_shared<Rows>();
     selected->source = function.native_binding;
-    selected->x.reserve(rows.size() * width);
-    for (int row : rows) {
-      const double* first = source.x + static_cast<std::size_t>(row) * width;
-      selected->x.insert(selected->x.end(), first, first + width);
-    }
+    const std::size_t total = rows.size() * width;
+    selected->x.resize(total);
+    double* dst = selected->x.data();
+    const int team = threading::memory_team(threads, total);
+    const std::size_t row_bytes = width * sizeof(double);
+    threading::for_static(team, rows.size(), [&](int, std::size_t beg, std::size_t end) {
+      for (std::size_t i = beg; i < end; ++i) {
+        const double* first = source.x + static_cast<std::size_t>(rows[i]) * width;
+        std::memcpy(dst + i * width, first, row_bytes);
+      }
+    });
     auto binding = std::make_shared<Function::NativeBinding>(source);
     binding->x = selected->x.data();
     binding->x_len = selected->x.size();
@@ -136,7 +173,60 @@ inline Function select_function(const Function& function, const std::vector<int>
   return out;
 }
 
-inline Result solve_people(const Problem& problem, const People& people) {
+inline void collect_uncompiled_ir(const Function& fn,
+                                  std::unordered_set<const IrFunction*>& seen,
+                                  std::vector<const IrFunction*>& out) {
+  if (fn.terms) {
+    for (const auto& term : *fn.terms) {
+      for (const Function& part : term) {
+        collect_uncompiled_ir(part, seen, out);
+      }
+    }
+  } else if (fn.ir_binding && fn.ir_binding->function) {
+    const IrFunction* ptr = fn.ir_binding->function.get();
+    if (!ptr->is_compiled() && seen.insert(ptr).second) {
+      out.push_back(ptr);
+    }
+  }
+}
+
+inline void precompile_ir_functions(const Problem& problem, const Planned& planned, int threads) {
+  if (threads <= 1) {
+    return;
+  }
+  std::unordered_set<const IrFunction*> seen;
+  std::vector<const IrFunction*> pending;
+  for (const PlannedExit& exit : planned.exits) {
+    collect_uncompiled_ir(problem.model.intensity(exit.transition), seen, pending);
+  }
+  const auto& cashflows = problem.cashflows;
+  for (const Task& task : planned.cf.tasks) {
+    const auto& payment = cashflows.components[task.component].payments[task.payment];
+    collect_uncompiled_ir(
+        task.core >= 0 ? cashflows.cores.at(payment.shared_core) : payment.amount, seen, pending);
+  }
+  for (const Attachment& att : planned.cf.atts) {
+    if (att.weighted) {
+      collect_uncompiled_ir(cashflows.components[att.component].payments[att.payment].weight, seen,
+                            pending);
+    }
+  }
+  for (const auto* view : problem.views) {
+    collect_uncompiled_ir(view->weight, seen, pending);
+  }
+  if (pending.size() < 2u) {
+    return;
+  }
+  const int team = std::min<int>(threads, static_cast<int>(pending.size()));
+  threading::for_static(team, pending.size(), [&](int, std::size_t beg, std::size_t end) {
+    for (std::size_t i = beg; i < end; ++i) {
+      (void)pending[i]->terms();
+    }
+  });
+}
+
+inline Result solve_people(const Problem& problem, const People& people,
+                           ParBlockStore* shared_pars = nullptr) {
   Description description = problem.description;
   description.initial.clear();
   for (const InitialState& start : people.initial) {
@@ -155,31 +245,40 @@ inline Result solve_people(const Problem& problem, const People& people) {
       return cashflows.cores.at(payment.shared_core);
     return payment.amount;
   };
-  SolveStorage storage;
-  storage.people = people.rows;
-  std::map<const Function*, Function> selected;
   const int threads = problem.execution.threads;
+  SolveStorage storage;
+  if (shared_pars != nullptr)
+    storage.par_store = shared_pars;
+  storage.people = people.rows;
+  storage.index_base = problem.execution.index_base;
+  storage.defer_small_tables = (threads > 1);
+  std::map<const Function*, Function> selected;
+  CovariateSliceCache slice_cache;
   const Answer answer = [&](const Expression& x, const batch::Context& context) {
     const Function* asked = &function(x);
     if (people.rows != nullptr) {
       auto known = selected.find(asked);
       if (known == selected.end()) {
-        known = selected.emplace(asked, select_function(*asked, *people.rows)).first;
+        known = selected.emplace(asked, select_function(*asked, *people.rows, &slice_cache, threads))
+                    .first;
       }
       asked = &known->second;
     }
     return tabulate(*asked, context, storage, threads);
   };
   const EventValues events = [&](int component, int payment) {
-    return select_values(cashflows.components[component].payments[payment].event, people.rows);
+    return select_values(cashflows.components[component].payments[payment].event, people.rows,
+                         threads);
   };
   const plan::Grid grid = plan::make_grid(people.grid);
   const bool reuse = problem.prepared && description.initial == problem.description.initial;
   const Planned local = reuse ? Planned{} : plan_model(description);
   const Planned& planned = reuse ? *problem.prepared : local;
-  auto solved =
-      run(description, planned, grid, people.count, people.initial, answer, problem.probability,
-          events, problem.execution, storage.row_functions, people.stop_steps);
+  precompile_ir_functions(problem, planned, threads);
+  auto solved = run(description, planned, grid, people.count, people.initial, answer,
+                    problem.probability, events, problem.execution, storage.row_functions,
+                    people.stop_steps, people.rows,
+                    [&] { flush_pending_tables(storage, threads); });
   solved.report.prepared_plan = reuse;
   return collect(solved, description, planned, problem.request, grid, threads);
 }
@@ -205,10 +304,11 @@ inline Division divide(const Problem& problem, const People& people, int max_ste
   Division out;
   portfolio::PlanInput input;
   input.initial_group.resize(individuals);
-  out.groups = portfolio::classify_initial_groups(static_cast<int>(space.states.size()), space.from,
-                                                  space.to, start, masses,
-                                                  input.initial_group.data(), individuals);
-  if (!out.groups.can_prune) {
+  out.groups = portfolio::classify_initial_groups(
+      static_cast<int>(space.states.size()), space.from, space.to, start, masses,
+      input.initial_group.data(), individuals, problem.execution.threads);
+  if (!out.groups.can_prune || problem.execution.on_record) {
+    out.groups.can_prune = false;
     std::fill(input.initial_group.begin(), input.initial_group.end(), 0);
     out.groups.groups.assign(1, {start, static_cast<int>(out.groups.all_states.size()), false});
   }
@@ -225,13 +325,13 @@ inline Division divide(const Problem& problem, const People& people, int max_ste
       plan::portfolio_max_kr(max_steps, people.grid.steps_per_unit, people.grid.probability);
   input.has_duration_states = !space.from.empty();
   input.max_batch = problem.execution.batch_size;
-  input.prefer_gpu = static_cast<bool>(problem.execution.device);
+  input.prefer_gpu = problem.execution.prefer_gpu || static_cast<bool>(problem.execution.device);
   // Full duration density without a fixed probability_limit folds cell N into N-1,
   // so keep buckets horizon-uniform to match single-individual density bit-for-bit.
   input.exact_horizons_only =
       (problem.probability == plan::OUTPUT_DENSITY || problem.probability == plan::OUTPUT_FULL) &&
       !people.grid.probability.set;
-  out.plan = portfolio::plan_portfolio(input);
+  out.plan = portfolio::plan_portfolio(input, problem.execution.threads);
   return out;
 }
 
@@ -285,12 +385,12 @@ inline Result allocate_portfolio_result(const Problem& problem, const Planned& w
             portfolio::probability_assembly_size(individuals, intervals + 1, states, cells);
         if (type == 3) {
           values.arrays.push_back(
-              {"tail_duration", axes, dims, std::vector<double>(size, grid.probability.value)});
+              {"tail_duration", axes, dims,
+               threading::make_filled(size, grid.probability.value, threads)});
         }
-        std::vector<double> buf(size);
-        portfolio::detail::fill_output(buf.data(), size, unrecorded, threads);
         values.arrays.push_back(
-            {prob_names[type], std::move(axes), std::move(dims), std::move(buf)});
+            {prob_names[type], std::move(axes), std::move(dims),
+             threading::make_filled(size, unrecorded, threads)});
       }
       out.outputs.push_back(std::move(values));
       continue;
@@ -320,7 +420,7 @@ inline Result allocate_portfolio_result(const Problem& problem, const Planned& w
 // and its sliced People descriptor to `on_bucket` without retaining prior buckets.
 template <class OnBucket>
 inline void for_each_bucket_in_order(const StateSpace& space, const People& everybody,
-                                     const Division& division, OnBucket&& on_bucket) {
+                                     const Division& division, int threads, OnBucket&& on_bucket) {
   const auto& buckets = division.plan.buckets;
   for (int position : division.plan.solve_order) {
     const portfolio::Bucket& bucket = buckets[static_cast<std::size_t>(position)];
@@ -328,10 +428,13 @@ inline void for_each_bucket_in_order(const StateSpace& space, const People& ever
     people.rows = &bucket.indices;
     std::vector<int> source_rows;
     if (everybody.rows != nullptr) {
-      source_rows.reserve(bucket.indices.size());
-      for (int row : bucket.indices) {
-        source_rows.push_back((*everybody.rows)[row]);
-      }
+      source_rows.resize(bucket.indices.size());
+      const int team = threading::memory_team(threads, bucket.indices.size());
+      threading::for_static(team, bucket.indices.size(), [&](int, std::size_t beg, std::size_t end) {
+        for (std::size_t i = beg; i < end; ++i) {
+          source_rows[i] = (*everybody.rows)[bucket.indices[i]];
+        }
+      });
       people.rows = &source_rows;
     }
     people.count = static_cast<int>(bucket.indices.size());
@@ -343,15 +446,19 @@ inline void for_each_bucket_in_order(const StateSpace& space, const People& ever
       const std::string& name = space.states[static_cast<std::size_t>(state)];
       for (const InitialState& start : everybody.initial) {
         if (start.state == name) {
-          people.initial.push_back({name, select_values(start.mass, &bucket.indices),
-                                    select_values(start.duration, &bucket.indices)});
+          people.initial.push_back({name, select_values(start.mass, &bucket.indices, threads),
+                                    select_values(start.duration, &bucket.indices, threads)});
         }
       }
     }
     if (!bucket.uniform_horizon) {
-      for (int row : bucket.indices) {
-        people.stop_steps.push_back(division.steps[static_cast<std::size_t>(row)]);
-      }
+      people.stop_steps.resize(bucket.indices.size());
+      const int team = threading::memory_team(threads, bucket.indices.size());
+      threading::for_static(team, bucket.indices.size(), [&](int, std::size_t beg, std::size_t end) {
+        for (std::size_t i = beg; i < end; ++i) {
+          people.stop_steps[i] = division.steps[static_cast<std::size_t>(bucket.indices[i])];
+        }
+      });
     }
     on_bucket(bucket, people);
   }
@@ -383,11 +490,20 @@ inline Result solve_division(const Problem& problem, const Planned& whole, const
   Result out = allocate_portfolio_result(problem, whole, longest_grid, individuals, unrecorded);
   const int states = static_cast<int>(out.states.size());
 
+  ParBlockStore shared_pars;
   bool have_report = false;
+  const double start_time = smkov::detail::wall_time();
+  const int total_batches = static_cast<int>(division.plan.solve_order.size());
+  const int total_individuals = everybody.count;
+  int batch_idx = 0;
+  int individuals_done = 0;
+  std::vector<ProgressEvent> batch_events;
+  batch_events.reserve(static_cast<std::size_t>(total_batches));
   for_each_bucket_in_order(
-      problem.description.ss, everybody, division,
+      problem.description.ss, everybody, division, problem.execution.threads,
       [&](const portfolio::Bucket& bucket, const People& people) {
-        const Result part = solve_people(problem, people);
+        const double t0 = smkov::detail::wall_time();
+        const Result part = solve_people(problem, people, &shared_pars);
         if (!have_report) {
           out.report = part.report;
           have_report = true;
@@ -429,10 +545,10 @@ inline Result solve_division(const Problem& problem, const Planned& whole, const
                 view.s_bk = src_arr->dimensions[2];
                 view.kr_bk = by_duration ? src_arr->dimensions[3] : 1;
               }
-              if (!portfolio::scatter_probability_bucket<Sum>(view, recorded_rows.data(),
-                                                              individuals, t_max, states, cells,
-                                                              dst_arr.values.data())) {
-                fail("Output '%s' contains a non-finite value.", dst_out.name.c_str());
+              if (!portfolio::scatter_probability_bucket<Sum>(
+                      view, recorded_rows.data(), individuals, t_max, states, cells,
+                      dst_arr.values.data(), problem.execution.threads)) {
+                fail("The solve produced non-finite values in '%s'.", dst_out.name.c_str());
               }
             }
           } else {
@@ -448,15 +564,31 @@ inline Result solve_division(const Problem& problem, const Planned& whole, const
               }
               const bool ok =
                   terminal ? portfolio::scatter_cashflow_1d_bucket<Sum>(view, dst_arr.values.data())
-                           : portfolio::scatter_cashflow_2d_bucket<Sum>(view, intervals,
-                                                                        dst_arr.values.data());
+                           : portfolio::scatter_cashflow_2d_bucket<Sum>(
+                                 view, intervals, dst_arr.values.data(), problem.execution.threads);
               if (!ok) {
-                fail("Output '%s' contains a non-finite value.", dst_out.name.c_str());
+                fail("The solve produced non-finite values in '%s'.", dst_out.name.c_str());
               }
             }
           }
         }
+        const double t1 = smkov::detail::wall_time();
+        individuals_done += static_cast<int>(bucket.indices.size());
+        const double elapsed = t1 - start_time;
+        const double eta = (individuals_done > 0 && individuals_done < total_individuals)
+                               ? elapsed *
+                                     static_cast<double>(total_individuals - individuals_done) /
+                                     static_cast<double>(individuals_done)
+                               : 0.0;
+        ProgressEvent ev{++batch_idx,      total_batches, individuals_done, total_individuals,
+                         t1 - t0,          elapsed,       eta,              part.report.kernel,
+                         part.report.device};
+        batch_events.push_back(ev);
+        if (problem.execution.on_progress) {
+          problem.execution.on_progress(ev);
+        }
       });
+  out.report.batches = std::move(batch_events);
   if constexpr (Sum) {
     for (const auto& output : out.outputs) {
       for (const auto& array : output.arrays) {

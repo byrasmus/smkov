@@ -10,18 +10,13 @@ sm_report(x)
 \item{x}{A result of \code{\link[=solve_model]{solve_model()}}.}
 }
 \value{
-An object of class \code{sm_report}: a list with \code{kernel} (\code{"compiled"},
-\code{"generic"} or \code{"mixed"} if batches used both), \code{kernel_layout} (for a
-fused kernel, \code{"inlined"}, or \code{"separate"} for a model with more than 32
-states, whose kernel compiles each state's code as a function of its own
-so that compile time grows about linearly with the model; \code{NULL} for the
-generic kernel), \code{device} (\code{"cpu"}, \code{"gpu-1d"}, \code{"gpu-2d-coop"},
-\code{"gpu-cohort"}, or \code{"mixed"}), \code{device_name} (human-readable device
-description), \code{row_groups} (how many groups of compiled rows that share a
-subexpression of time, duration and individual the solver evaluated
-together; 0 when there were none), \code{optimal} (\code{TRUE} when
-every batch used the fused kernel and the report found no per-step R
-functions or tracing limitations), and
+An object of class \code{sm_report}: a list with \code{kernel} (\code{"compiled"}),
+\code{kernel_layout} (\code{NULL} or layout label when reported), \code{device} (\code{"cpu"},
+\code{"gpu-1d"}, \code{"gpu-2d-coop"}, \code{"gpu-cohort"}, or \code{"mixed"}), \code{device_name}
+(human-readable device description), \code{row_groups} (how many groups of
+compiled rows that share a subexpression of time, duration and individual
+the solver evaluated together; 0 when there were none), \code{optimal} (\code{TRUE}
+when the report found no per-step R functions or tracing limitations), and
 \code{table}, a data frame with one row per function: \code{leaf}, \code{tier}, \code{axes},
 \code{evaluations}, \code{seconds}, \code{share}, \code{traceable}, \code{code}, \code{advice} and
 \code{recomputed}. \code{recomputed} says why a compiled function computes parts
@@ -35,10 +30,9 @@ value, which must see the exact value), \code{"table limit"},
 \code{"compiled table"} (a compiled function tabulated on fewer than three
 axes). \code{"unexplained"} marks a part the package should have tabulated.
 It is empty for functions that compute each part once on its own axes.
-\code{kernel_reason} gives the first reason code and advice when a requested
-fused kernel cannot be built or loaded, including when the compiler runs
-out of memory on a very large model (\code{N17}). It is \code{NULL} when there was
-no such failure.
+\code{kernel_reason} is \code{NULL} unless a kernel build error was recorded.
+\code{actions} says what you can do to make the solve faster (empty when the
+report knows nothing to do).
 }
 \description{
 For every function evaluated for the requested outputs, how it was
@@ -71,9 +65,7 @@ Set \code{options(smkov.strict = TRUE)} to record the report and turn an
 path and does not measure speed or prove that every operation is necessary.
 }
 \examples{
-# solved in R without compiling (see ?solve_model)
-old <- options(smkov.kernel = "generic", smkov.auto_r = FALSE,
-               smkov.report = TRUE)
+old <- options(smkov.auto_r = FALSE, smkov.report = TRUE)
 ss <- state_space(c("alive", "dead"), "alive -> dead")
 mortality <- function(t, age) 0.001 * exp(0.08 * (age + t - 40))
 m <- build_model(ss, transitions = list("alive -> dead" = mortality))

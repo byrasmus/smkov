@@ -2,6 +2,7 @@
 #define SMKOV_MODEL_PROB_FRAME_H
 
 #include <smkov/base/error.h>
+#include <smkov/base/parallel.h>
 #include <smkov/model/plan.h>
 
 #include <algorithm>
@@ -391,23 +392,29 @@ inline std::size_t state_rows(const StateSource& source, bool portfolio, std::si
 
 // Write a per-individual state probability frame (occupancy, marginal density,
 // or components) in (state, individual, time) order: stride-1 along time.
+// Callers may pass `threads > 1` only when `write_id` and `write_state` are
+// thread-safe for disjoint `row` indices.
 template <class WriteId, class WriteState>
 inline void fill_state_frame(const StateSource& source, WriteId&& write_id,
                              WriteState&& write_state, double* time_out, double* value_out,
-                             double* point_out = nullptr) {
+                             double* point_out = nullptr, int threads = 1) {
   detail::check_state(source);
   const detail::AxisSelection ax = detail::select_axes(source);
   const bool has_point = point_out != nullptr && !source.point.empty();
   const bool weighted = source.weights != nullptr;
-  std::size_t row = 0;
-  for (std::size_t is = 0; is < ax.n_s; ++is) {
-    const std::size_t s = ax.all_s ? is : source.states_sel[is];
-    const double* state_base = source.values + source.times * source.individuals * s;
-    const double* point_state = has_point ? source.point[s] : nullptr;
-    for (std::size_t ib = 0; ib < ax.n_b; ++ib) {
+  const std::size_t total_pairs = ax.n_s * ax.n_b;
+  const std::size_t total_rows = total_pairs * ax.n_t;
+  const int team = threading::memory_team(threads, total_rows);
+  threading::for_static(team, total_pairs, [&](int, std::size_t p_beg, std::size_t p_end) {
+    for (std::size_t pair = p_beg; pair < p_end; ++pair) {
+      const std::size_t is = pair / ax.n_b;
+      const std::size_t ib = pair % ax.n_b;
+      const std::size_t s = ax.all_s ? is : source.states_sel[is];
       const std::size_t b = ax.all_b ? ib : source.individuals_sel[ib];
-      const double* col = state_base + source.times * b;
+      const double* col = source.values + source.times * (source.individuals * s + b);
+      const double* point_state = has_point ? source.point[s] : nullptr;
       const double w = weighted ? source.weights[source.weight_count == 1 ? 0 : b] : 1.0;
+      const std::size_t row = pair * ax.n_t;
       if (ax.all_t) {
         std::memcpy(time_out + row, source.time, ax.n_t * sizeof(double));
         if (!weighted) {
@@ -434,77 +441,87 @@ inline void fill_state_frame(const StateSource& source, WriteId&& write_id,
           write_id(row + t, b);
           write_state(row + t, s);
         }
-        row += ax.n_t;
       } else {
         const double* pcol = point_state != nullptr ? point_state + source.times * b : nullptr;
-        for (std::size_t it = 0; it < ax.n_t; ++it, ++row) {
+        for (std::size_t it = 0; it < ax.n_t; ++it) {
           const std::size_t t = source.recordings[it];
           const double v = col[t];
-          time_out[row] = source.time[t];
-          value_out[row] = weighted ? v * w : v;
+          time_out[row + it] = source.time[t];
+          value_out[row + it] = weighted ? v * w : v;
           if (point_out != nullptr) {
-            point_out[row] =
+            point_out[row + it] =
                 pcol != nullptr ? (weighted ? pcol[t] * w : pcol[t]) : (std::isnan(v) ? v : 0.0);
           }
-          write_id(row, b);
-          write_state(row, s);
+          write_id(row + it, b);
+          write_state(row + it, s);
         }
       }
     }
-  }
+  });
 }
 
 // Write a portfolio-summed state probability frame in (state, time) order,
-// treating NaN entries (past individual horizons) as zero.
+// treating NaN entries (past individual horizons) as zero. Numeric summation
+// runs in parallel across states while `write_state` runs on the calling thread.
 template <class WriteState>
 inline void fill_portfolio_state_frame(const StateSource& source, WriteState&& write_state,
-                                       double* time_out, double* expected_out) {
+                                       double* time_out, double* expected_out,
+                                       int threads = threading::max_threads()) {
   detail::check_state(source);
   const detail::AxisSelection ax = detail::select_axes(source);
   const bool scalar_w = source.weights != nullptr && source.weight_count == 1;
   const bool per_ind_w = source.weights != nullptr && source.weight_count > 1;
   const double w0 = scalar_w ? source.weights[0] : 1.0;
-  std::size_t base = 0;
   for (std::size_t is = 0; is < ax.n_s; ++is) {
     const std::size_t s = ax.all_s ? is : source.states_sel[is];
-    const double* state_base = source.values + source.times * source.individuals * s;
-    double* dst = expected_out + base;
+    const std::size_t base = is * ax.n_t;
     for (std::size_t it = 0; it < ax.n_t; ++it) {
       const std::size_t t = ax.all_t ? it : source.recordings[it];
       time_out[base + it] = source.time[t];
       write_state(base + it, s);
-      dst[it] = 0.0;
     }
-    const auto accum = [&](const double* col, double scale, bool weighted) {
-      if (ax.all_t) {
-        for (std::size_t t = 0; t < ax.n_t; ++t) {
-          const double v = col[t];
-          if (!std::isnan(v))
-            dst[t] += weighted ? scale * v : v;
+  }
+  const std::size_t total_ops = ax.n_s * ax.n_b * ax.n_t;
+  const int team = (threads > 1 && ax.n_s >= 2u && total_ops >= threading::kParallelMinValues)
+                       ? std::min<int>(threads, static_cast<int>(ax.n_s))
+                       : 1;
+  threading::for_static(team, ax.n_s, [&](int, std::size_t s_beg, std::size_t s_end) {
+    for (std::size_t is = s_beg; is < s_end; ++is) {
+      const std::size_t s = ax.all_s ? is : source.states_sel[is];
+      const double* state_base = source.values + source.times * source.individuals * s;
+      double* dst = expected_out + is * ax.n_t;
+      std::fill(dst, dst + ax.n_t, 0.0);
+      const auto accum = [&](const double* col, double scale, bool weighted) {
+        if (ax.all_t) {
+          for (std::size_t t = 0; t < ax.n_t; ++t) {
+            const double v = col[t];
+            if (!std::isnan(v))
+              dst[t] += weighted ? scale * v : v;
+          }
+        } else {
+          for (std::size_t it = 0; it < ax.n_t; ++it) {
+            const double v = col[source.recordings[it]];
+            if (!std::isnan(v))
+              dst[it] += weighted ? scale * v : v;
+          }
+        }
+      };
+      if (!per_ind_w) {
+        for (std::size_t ib = 0; ib < ax.n_b; ++ib)
+          accum(state_base + source.times * (ax.all_b ? ib : source.individuals_sel[ib]), 1.0,
+                false);
+        if (scalar_w) {
+          for (std::size_t it = 0; it < ax.n_t; ++it)
+            dst[it] *= w0;
         }
       } else {
-        for (std::size_t it = 0; it < ax.n_t; ++it) {
-          const double v = col[source.recordings[it]];
-          if (!std::isnan(v))
-            dst[it] += weighted ? scale * v : v;
+        for (std::size_t ib = 0; ib < ax.n_b; ++ib) {
+          const std::size_t b = ax.all_b ? ib : source.individuals_sel[ib];
+          accum(state_base + source.times * b, source.weights[b], true);
         }
       }
-    };
-    if (!per_ind_w) {
-      for (std::size_t ib = 0; ib < ax.n_b; ++ib)
-        accum(state_base + source.times * (ax.all_b ? ib : source.individuals_sel[ib]), 1.0, false);
-      if (scalar_w) {
-        for (std::size_t it = 0; it < ax.n_t; ++it)
-          dst[it] *= w0;
-      }
-    } else {
-      for (std::size_t ib = 0; ib < ax.n_b; ++ib) {
-        const std::size_t b = ax.all_b ? ib : source.individuals_sel[ib];
-        accum(state_base + source.times * b, source.weights[b], true);
-      }
     }
-    base += ax.n_t;
-  }
+  });
 }
 
 }  // namespace prob_frame

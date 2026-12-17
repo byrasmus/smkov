@@ -109,7 +109,6 @@ rec <- sm_predict(
 )
 predict(rec, data.frame(t = c(0, 1), d = c(0.5, 1.5), age = c(40, 50), bmi = c(24, 28)))
 
-old <- options(smkov.kernel = "generic")
 ss <- state_space(c("healthy", "disabled"), c("healthy -> disabled", "disabled -> healthy"))
 m <- build_model(ss, transitions = list(
   "healthy -> disabled" = 0.02,
@@ -119,7 +118,6 @@ res <- solve_model(m, "healthy", horizon = 2, steps_per_unit = 6,
                    data = data.frame(age = c(40, 55), bmi = c(24, 28)),
                    record_interval = 1, threads = 1)
 res$probability[, , "disabled"]
-options(old)
 }
 \seealso{
 \code{\link[=sm_table_from_model]{sm_table_from_model()}}, \code{\link[=sm_table]{sm_table()}}, \code{\link[=intensity_from_model]{intensity_from_model()}}

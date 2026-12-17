@@ -111,7 +111,6 @@ prepared = smkov.prepare(
     steps_per_unit=12,
     record_every=12,
     device="cpu",
-    kernel="generic",
     rate=np.array([0.02, 0.04]),
 )
 result = prepared.solve(rate=np.array([0.03, 0.06]))
@@ -127,25 +126,10 @@ are cached independently on disk using the rules below.
 
 ## A kernel compiled for the model
 
-The engine has one generic solver for every model. When the solves of a model structure have
-taken half a second, a background thread compiles a solver for its states, transitions,
-payments and outputs, but none of its numbers, and later solves use it. A solve never waits
-for the compiler. Kernels are kept on disk for later sessions; no results are stored. This
-needs GCC or Clang on the computer. The compiled kernel gives the numbers of the generic
-one, to the last digits (about 1e-16).
-
-| `kernel=` | Behaviour |
-|---|---|
-| `"auto"` (default) | Switch to the compiled kernel as soon as it is ready |
-| `"generic"` | Never compile, for identical results to the last digit within a session, or for debugging |
-
-[`smkov.kernels()`][smkov.kernels] reports each structure, its state and the reason if a
-compilation failed. `wait=True` waits for the compilations that have started.
-
-```python exec="on" source="above" result="text" session="performance"
-for status in smkov.kernels(wait=True, timeout=120):
-    print(status.state, f"{status.seconds:.2f} s without kernel", status.reason or "")
-```
+The engine runs one unified compiled solver for every model, with in-process JIT
+compilation for expressions and SIMD duration loops. Projections require no external
+C++ compiler and switch on immediately from the first solve; GCC or Clang is only
+needed for explicit user C++ functions via `smkov.cpp()`.
 
 | Environment variable | Effect |
 |---|---|

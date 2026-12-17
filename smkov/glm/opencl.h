@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -363,14 +364,9 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
   const double* y_act = active.response;
   const double* pw_act = active.weights;
   const double* off_act = active.offset;
-  const bool intercept_penalised = glm::detail::is_intercept_penalised(dm_act, opt);
-  glm::detail::CentredDesignData centred;
-  bool centred_active =
-      glm::detail::maybe_centre_dense_columns(dm_act, pw_act, intercept_penalised, centred, false);
-  const glm::DesignMatrix* dm_solve_ptr = centred_active ? &centred.design : &dm_act;
 
-  const int p = dm_solve_ptr->n_cols;
-  const std::size_t n_act = dm_solve_ptr->n_rows;
+  const int p = dm_act.n_cols;
+  const std::size_t n_act = dm_act.n_rows;
 
   // Determine VRAM-safe chunk size (at most 40% of VRAM and max_mem_alloc_bytes).
   const std::size_t bytes_per_row = static_cast<std::size_t>(p + 6) * sizeof(double);
@@ -401,12 +397,11 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
     }
     return true;
   };
-  bool direct_dense_cm = check_direct_dense_cm(*dm_solve_ptr);
-
+  const glm::DesignMatrix* dm_solve_ptr = &dm_act;
+  bool direct_dense_cm = false;
+  const double* cur_init_eta_ptr = nullptr;
+  bool cur_use_init_eta_first = false;
   std::vector<double> h_x_stage;
-  if (!direct_dense_cm) {
-    h_x_stage.resize(buf_n * static_cast<std::size_t>(p));
-  }
 
   // Borrow pooled VRAM buffers when uncontended; fall back to local pool for concurrent fits.
   std::unique_lock<std::mutex> pool_lock(st->pool_mu, std::try_to_lock);
@@ -469,15 +464,6 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
   const auto& d_H_out = bp.d_H_out.buf;
   const auto& d_g_out = bp.d_g_out.buf;
 
-  // Initial eta / beta setup (shared with CPU fit_glm_fixed_family).
-  std::vector<double> init_beta;
-  std::vector<double> init_eta;
-  bool use_init_eta_first = false;
-  glm::detail::init_beta_and_eta(
-      *dm_solve_ptr, y_act, pw_act, spec, opt, rows.compressed, centred.has_shifts,
-      centred.has_shifts ? &centred.col_shifts : nullptr,
-      centred.has_scales ? &centred.col_scales : nullptr, init_beta, init_eta, use_init_eta_first);
-
   auto upload_chunk = [&](std::size_t row_beg, std::size_t cnt) -> bool {
     const double* x_src = nullptr;
     if (direct_dense_cm) {
@@ -494,17 +480,10 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
         write(d_X, x_src, cnt * static_cast<std::size_t>(p)) && write(d_y, y_act + row_beg, cnt) &&
         (pw_act == nullptr || write(d_pw, pw_act + row_beg, cnt)) &&
         (off_act == nullptr || write(d_off, off_act + row_beg, cnt)) &&
-        (!use_init_eta_first || write(d_init_eta, init_eta.data() + row_beg, cnt));
+        (!cur_use_init_eta_first || write(d_init_eta, cur_init_eta_ptr + row_beg, cnt));
     // Drain queued writes even if a later upload failed, before host buffers can be released.
     return a.Finish(st->queue.get()) == cl::kSuccess && uploaded;
   };
-
-  if (resident) {
-    if (!upload_chunk(0, n_act)) {
-      fail_reason = "OpenCL H2D upload failed";
-      return false;
-    }
-  }
 
   const int fam_id = static_cast<int>(spec.family);
   const int link_id = static_cast<int>(spec.link);
@@ -659,54 +638,26 @@ inline bool run_glm_opencl(GlmClState* st, const glm::detail::PreparedFitRows& r
     return true;
   };
 
-  glm::detail::IrlsDriverState state;
-  if (!glm::detail::run_irls_driver(
-          *dm_solve_ptr, y_act, pw_act, off_act, spec, opt, rows.compression_deviance,
-          rows.weight_sum, centred.has_shifts, centred.has_shifts ? &centred.col_shifts : nullptr,
-          centred.has_scales ? &centred.col_scales : nullptr, init_beta,
-          init_eta.empty() ? nullptr : init_eta.data(), use_init_eta_first, checked_irls_pass,
-          checked_dev_pass, state, /*allow_full_scale_retry=*/true)) {
-    return false;
-  }
-
-  if (state.needs_full_scale_retry) {
-    glm::detail::CentredDesignData centred_full;
-    const bool active_full = glm::detail::maybe_centre_dense_columns(
-        dm_act, pw_act, intercept_penalised, centred_full, true);
-    bool used_retry = false;
-    if (centred_full.has_scales) {
-      centred = std::move(centred_full);
-      centred_active = active_full;
-      dm_solve_ptr = centred_active ? &centred.design : &dm_act;
-      direct_dense_cm = check_direct_dense_cm(*dm_solve_ptr);
-      if (!direct_dense_cm && h_x_stage.empty()) {
-        h_x_stage.resize(buf_n * static_cast<std::size_t>(p));
-      }
-      glm::detail::init_beta_and_eta(*dm_solve_ptr, y_act, pw_act, spec, opt, rows.compressed,
-                                     centred.has_shifts,
-                                     centred.has_shifts ? &centred.col_shifts : nullptr,
-                                     centred.has_scales ? &centred.col_scales : nullptr, init_beta,
-                                     init_eta, use_init_eta_first);
-      if (resident && !upload_chunk(0, n_act)) {
-        fail_reason = "OpenCL H2D upload failed";
-        return false;
-      }
-      used_retry = true;
-    }
-    state = glm::detail::IrlsDriverState{};
-    if (!glm::detail::run_irls_driver(
-            *dm_solve_ptr, y_act, pw_act, off_act, spec, opt, rows.compression_deviance,
-            rows.weight_sum, centred.has_shifts, centred.has_shifts ? &centred.col_shifts : nullptr,
-            centred.has_scales ? &centred.col_scales : nullptr, init_beta,
-            init_eta.empty() ? nullptr : init_eta.data(), use_init_eta_first, checked_irls_pass,
-            checked_dev_pass, state, /*allow_full_scale_retry=*/false)) {
-      return false;
-    }
-    state.used_full_scale_retry = used_retry;
-  }
-
-  res_out = glm::detail::finish_fit(std::move(state), rows, spec, opt);
-  return true;
+  return glm::detail::run_centred_irls_fit(
+      rows, spec, opt, rows.compression_deviance, /*allow_default_init_eta=*/true,
+      [&](const glm::DesignMatrix& dm_solve, const std::vector<double>& init_eta,
+          bool use_init_eta_first, bool design_changed, auto&& invoke_driver) -> bool {
+        if (design_changed) {
+          dm_solve_ptr = &dm_solve;
+          cur_init_eta_ptr = init_eta.empty() ? nullptr : init_eta.data();
+          cur_use_init_eta_first = use_init_eta_first;
+          direct_dense_cm = check_direct_dense_cm(*dm_solve_ptr);
+          if (!direct_dense_cm && h_x_stage.empty()) {
+            h_x_stage.resize(buf_n * static_cast<std::size_t>(p));
+          }
+          if (resident && !upload_chunk(0, n_act)) {
+            fail_reason = "OpenCL H2D upload failed";
+            return false;
+          }
+        }
+        return invoke_driver(checked_irls_pass, checked_dev_pass);
+      },
+      res_out);
 }
 
 }  // namespace detail
@@ -717,6 +668,13 @@ namespace smkov {
 namespace gpu {
 
 enum class GlmDeviceMode : int { kAuto = 0, kCpu = 1, kGpu = 2 };
+
+inline GlmDeviceMode parse_glm_device_mode(std::string_view mode) {
+  if (mode == "auto") return GlmDeviceMode::kAuto;
+  if (mode == "cpu") return GlmDeviceMode::kCpu;
+  if (mode == "gpu") return GlmDeviceMode::kGpu;
+  smkov::fail("GLM device must be 'auto', 'cpu' or 'gpu'.");
+}
 
 struct GlmGpuOptions {
   GlmDeviceMode mode = GlmDeviceMode::kAuto;

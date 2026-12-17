@@ -132,7 +132,8 @@ PyObject* state_frame(PyObject*, PyObject* args) noexcept {
       prob_frame::fill_state_frame(
           source,
           [&person](std::size_t row, std::size_t b) { person[row] = static_cast<std::int32_t>(b); },
-          write_state, time.data(), value.data(), points.size() == 0 ? nullptr : point.data());
+          write_state, time.data(), value.data(), points.size() == 0 ? nullptr : point.data(),
+          smkov::threading::max_threads());
     }
     Ref out(PyTuple_New(5));
     set_item(out.get(), 0, to_python(std::move(time)));

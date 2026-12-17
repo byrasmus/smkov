@@ -227,7 +227,6 @@ portfolio = smkov.solve(
     cashflow_views={"yearly": cf.Total(), "total": cf.Total(terminal=True)},
     age=age,
     salary=salary,
-    kernel="generic",
 )
 print(portfolio.probability[:, :, 0].round(4))
 print(portfolio.cashflows["yearly"].round(2))
@@ -258,7 +257,6 @@ totals = smkov.solve(
     salary=salary,
     aggregate=True,
     portfolio_weights=[2, 3],
-    kernel="generic",
 )
 print(totals.probability[:, 0, :].sum(axis=-1).round(8))
 print(totals.cashflows["total"].round(2))

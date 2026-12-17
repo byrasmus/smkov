@@ -461,7 +461,6 @@ test_that("a view weight can be a table, a combinator or a fitted model", {
 
 test_that("a view weight is tabulated, not evaluated in R", {
   local_report()
-  withr::local_options(smkov.kernel = "generic")
   # the weight is the only function of this model
   tiers <- function(r) sm_report(r)$table$tier
   people <- weight_people

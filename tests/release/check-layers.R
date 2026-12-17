@@ -126,6 +126,20 @@ for (rel in headers) {
         )
       )
     }
+    if (
+      identical(inc, "smkov/ir/emit_opencl.h") &&
+        (identical(topic, "ir") || identical(rel, "solve/row_groups.h"))
+    ) {
+      errors <- c(
+        errors,
+        sprintf(
+          "smkov/%s:%d: backend coupling (shared header must not include <%s>)",
+          rel,
+          i,
+          inc
+        )
+      )
+    }
   }
 }
 

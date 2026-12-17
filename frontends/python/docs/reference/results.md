@@ -21,4 +21,6 @@ density and point mass.
 
 ::: smkov.SolveReport
 
+::: smkov.ProgressEvent
+
 ::: smkov.FunctionReport

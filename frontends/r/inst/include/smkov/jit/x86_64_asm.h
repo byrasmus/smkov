@@ -240,7 +240,11 @@ constexpr int kTmp2 = 15;
   X(Cos3, fm::kCos3)                               \
   X(Cos4, fm::kCos4)                               \
   X(Cos5, fm::kCos5)                               \
-  X(Cos6, fm::kCos6)
+  X(Cos6, fm::kCos6)                               \
+  X(Ramp0, 0.0)                                    \
+  X(Ramp1, 1.0)                                    \
+  X(Ramp2, 2.0)                                    \
+  X(Ramp3, 3.0)
 
 #define SM_JIT_POOL_INDEX(name, value) kPool##name,
 enum PoolIndex : int { SM_JIT_POOL(SM_JIT_POOL_INDEX) kPoolFixed };
@@ -445,6 +449,11 @@ class Asm {
     u8(0x83);
     modrm_rr(7, r);
     u8(static_cast<std::uint8_t>(imm));
+  }
+  void cmp_rr(int a, int b) {
+    rex(1, b, 0, a);
+    u8(0x39);
+    modrm_rr(b, a);
   }
   void test_rr(int a, int b) {
     rex(1, b, 0, a);
@@ -695,6 +704,24 @@ class Asm {
   void vbroadcastsd_pool(int ymm, int pool_idx) {
     vex3(1, 1, 2, 0, ymm, 0, 0);
     u8(0x19);
+    u8(static_cast<std::uint8_t>(((ymm & 7) << 3) | 5));
+    const std::size_t dp = pos();
+    i32(0);
+    pool_fixups.push_back(Fixup{dp, pos(), pool_idx});
+  }
+  void vbroadcastsd_x(int ymm_dst, int xmm_src) {
+    vex3(1, 1, 2, 0, ymm_dst, 0, xmm_src);
+    u8(0x19);
+    modrm_rr(ymm_dst, xmm_src);
+  }
+  void vcvtsi2sd(int xmm_dst, int gpr_src) {
+    vex3(0, 3, 1, 1, xmm_dst, xmm_dst, gpr_src);
+    u8(0x2A);
+    modrm_rr(xmm_dst, gpr_src);
+  }
+  void vmovupd_pool(int ymm, int pool_idx) {
+    vex3(1, 1, 1, 0, ymm, 0, 0);
+    u8(0x10);
     u8(static_cast<std::uint8_t>(((ymm & 7) << 3) | 5));
     const std::size_t dp = pos();
     i32(0);

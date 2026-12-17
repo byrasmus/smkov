@@ -30,20 +30,7 @@ test_that("large parameter checks are local to the solve and exclude captures", 
   expect_error(block(bad, new.env(parent = emptyenv())), "parameters contain NA")
 })
 
-test_that("GPU IR registration rejects missing and collapsed node IDs", {
-  pointer <- smkov:::.sm_test_pointer(0L, smkov:::.sm_plugin_abi(), 0L, 0L, TRUE)
-  register <- function(graph, stage = NULL) {
-    smkov:::.sm_gpu_register_ir(
-      pointer,
-      graph,
-      length(graph$op),
-      character(),
-      character(),
-      integer(),
-      0L,
-      stage = stage
-    )
-  }
+test_that("IR function creation rejects missing and collapsed node IDs", {
   missing_id <- list(
     op = c("const", "neg"),
     args = list(integer(), NA_integer_),
@@ -56,17 +43,19 @@ test_that("GPU IR registration rejects missing and collapsed node IDs", {
     val = rep(0.25, 2L),
     name = rep(NA_character_, 2L)
   )
-  valid <- lapply(repeated, head, n = 1L)
-  stage <- list(
-    stage_par_start = 0L,
-    b_data_col = 0L,
-    par_head_base = 0L,
-    cuts = NA_integer_,
-    cut_varies_d = FALSE
+  expect_error(
+    smkov:::.sm_ir_function(missing_id, 2L, character(), character(), TRUE, FALSE),
+    "missing IR argument id"
   )
-  expect_error(register(missing_id), "missing IR argument id")
-  expect_error(register(repeated), "IR graph repeats node 2")
-  expect_error(register(valid, stage), "missing IR node id")
+  expect_error(
+    smkov:::.sm_ir_function(repeated, 2L, character(), character(), TRUE, FALSE),
+    "IR graph repeats node 2"
+  )
+  expect_error(
+    smkov:::.sm_ir_function(list(op = "const", args = list(integer()), val = 0.25, name = NA_character_),
+                            NA_integer_, character(), character(), TRUE, FALSE),
+    "missing IR node id"
+  )
 })
 
 test_that("a valid tagged pointer is accepted and gives the right numbers", {
@@ -307,7 +296,7 @@ test_that("the shipped example package compiles, rejects bad code and computes",
   expect_equal(a$cashflows, b$cashflows, tolerance = 1e-12)
   rep_c <- sm_report(a)
   pkg_rows <- rep_c$table[
-    grepl("disabled -> |cf_state_rate\\(\\) payment 'disabled'", rep_c$table$leaf),
+    grepl("disabled -> |Payment 'annuity' \\(disabled\\)", rep_c$table$leaf),
     ,
     drop = FALSE
   ]

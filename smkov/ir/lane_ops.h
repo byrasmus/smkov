@@ -133,56 +133,14 @@ SM_INLINE void fill(double* __restrict__ out, int n, double value) {
   map<W>(out, n, Copy(), Same<W>(value));
 }
 
-// The functions below take operands as a pointer and a step: 1 for one value
-// per element and 0 for one value.
-template <int W, class F>
-SM_INLINE void map_unary(double* __restrict__ out, int n, const F& f, const double* a, int da) {
-  if (da)
-    map<W>(out, n, f, Each<W>{a});
-  else
-    fill<W>(out, n, f(a[0]));
-}
-
-template <int W, class F>
-SM_INLINE void map_binary(double* __restrict__ out, int n, const F& f, const double* a, int da,
-                          const double* b, int db) {
-  if (da && db)
-    map<W>(out, n, f, Each<W>{a}, Each<W>{b});
-  else if (da)
-    map<W>(out, n, f, Each<W>{a}, Same<W>(b[0]));
-  else if (db)
-    map<W>(out, n, f, Same<W>(a[0]), Each<W>{b});
-  else
-    fill<W>(out, n, f(a[0], b[0]));
-}
-
-template <int W, class F, class A, class B>
-SM_INLINE void map_last(double* __restrict__ out, int n, const F& f, const A& a, const B& b,
-                        const double* c, int dc) {
-  if (dc)
-    map<W>(out, n, f, a, b, Each<W>{c});
-  else
-    map<W>(out, n, f, a, b, Same<W>(c[0]));
-}
-
-template <int W, class F>
-SM_INLINE void map_ternary(double* __restrict__ out, int n, const F& f, const double* a, int da,
-                           const double* b, int db, const double* c, int dc) {
-  if (da && db)
-    map_last<W>(out, n, f, Each<W>{a}, Each<W>{b}, c, dc);
-  else if (da)
-    map_last<W>(out, n, f, Each<W>{a}, Same<W>(b[0]), c, dc);
-  else if (db)
-    map_last<W>(out, n, f, Same<W>(a[0]), Each<W>{b}, c, dc);
-  else
-    map_last<W>(out, n, f, Same<W>(a[0]), Same<W>(b[0]), c, dc);
-}
-
 }  // namespace lanes
 }  // namespace smkov
 
 namespace smkov {
 namespace table {
+
+// Relative tolerance used when checking compiled/tabled outputs against R.
+inline constexpr double kTableProbeRelTol = 1e-12;
 
 // ---- elementary functions over an array ---------------------------------------
 

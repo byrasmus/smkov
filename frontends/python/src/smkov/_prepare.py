@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -12,17 +12,17 @@ from jact.cashflows import CashflowDeclaration, CashflowView
 from jact.probability import StateProbability
 
 from ._devices import SolveDevice
-from ._execution import prepare_program, run_program
+from ._execution import ProgressEvent, prepare_program, run_program
 from ._jact import FieldGraph, check_positive_integer
-from ._program import EventSource, Program, event_sources, lower_solve
+from ._program import EventSource, Program
 from ._program_cache import inputs_key
 from ._solve import (
     _arrays,
     _concrete_field_value,
-    _individuals,
     _is_traced,
     _portfolio_weights,
     checked_settings,
+    concrete_program,
     concrete_start,
 )
 
@@ -45,6 +45,7 @@ class PreparedProjection:
         initial: Any = None,
         initial_duration: Any = 0.0,
         portfolio_weights: Any = None,
+        progress: Callable[[ProgressEvent], Any] | bool = False,
         **inputs: Any,
     ) -> jact.ModelResult[Any]:
         """Project fresh inputs with the prepared names, shapes, types and starting states.
@@ -87,6 +88,7 @@ class PreparedProjection:
                 _arrays(start, values, self._fields, self._events),
                 portfolio_weights=_portfolio_weights(self._aggregate, portfolio_weights),
                 prepared_plan=self._plan,
+                progress=progress,
             )
 
 
@@ -106,7 +108,6 @@ def prepare(
     probability_duration_limit: float | None = None,
     derived: jact.typing.Derived | None = None,
     threads: int | None = None,
-    kernel: str = "auto",
     device: str = "auto",
     gpu_device: int | None = None,
     gpu_precision: str = "float64",
@@ -140,33 +141,24 @@ def prepare(
         cashflow_views,
         derived,
         threads,
-        kernel,
         SolveDevice.checked(device, gpu_device, gpu_precision, gpu_max_chunk, gpu_fallback),
         aggregate,
         None,
         inputs,
     )
     with jax.enable_x64(True), jax.ensure_compile_time_eval():
-        states = tuple(model.state_space.states)
-        distribution, start = concrete_start(states, initial, initial_duration)
-        distribution.validate_for_model(states)
-        values = {name: _concrete_field_value(value, name) for name, value in inputs.items()}
-        program, _ = lower_solve(
+        program, arrays, values, events = concrete_program(
             model,
-            tuple(distribution.active_initial_states(states)),
-            values,
-            _individuals(start, values, None),
-            settings.fields,
+            initial,
+            initial_duration,
+            settings,
             probability,
             cashflows,
             cashflow_views,
-            settings.grid,
-            settings.threads,
-            kernel,
-            settings.backend,
+            inputs,
+            use_cache=False,
         )
-        events = event_sources(program, cashflows)
-        plan = prepare_program(program, _arrays(start, values, settings.fields, events))
+        plan = prepare_program(program, arrays)
         return PreparedProjection(
             program,
             plan,

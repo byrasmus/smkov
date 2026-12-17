@@ -45,7 +45,7 @@ test_that("sm_table matches CPU on OpenCL GPU when FP64 GPU is available", {
   cf <- cashflows(ss, ben = cf_state_rate(disabled = 100))
   pop <- data.frame(sex = rep(c("F", "M"), 8))
 
-  old <- options(smkov.kernel = "generic", smkov.gpu_fallback = FALSE, smkov.hints = FALSE)
+  old <- options(smkov.gpu_fallback = FALSE, smkov.hints = FALSE)
   on.exit(options(old), add = TRUE)
 
   res_cpu <- solve_model(
@@ -148,7 +148,7 @@ test_that("sm_table_from_model tabulates GLM and custom predict functions accura
     )
   )
   pop <- data.frame(sex = c("F", "M", "F"), age = c(35, 45, 60))
-  old <- options(smkov.kernel = "generic", smkov.hints = FALSE)
+  old <- options(smkov.hints = FALSE)
   on.exit(options(old), add = TRUE)
   r_tbl <- solve_model(
     m_tbl,
@@ -206,7 +206,7 @@ test_that("sm_table_from_model fails closed on coarse tol, out-of-range, and bad
   tbl_strict <- sm_table_from_model(smooth_fn, t = seq(0, 5, by = 0.5))
   ss <- state_space(c("alive", "dead"), "alive -> dead")
   m <- build_model(ss, transitions = list("alive -> dead" = tbl_strict))
-  old <- options(smkov.kernel = "generic", smkov.hints = FALSE)
+  old <- options(smkov.hints = FALSE)
   on.exit(options(old), add = TRUE)
   expect_error(
     solve_model(m, "alive", horizon = 8, steps_per_unit = 4, record_interval = 4, threads = 1),

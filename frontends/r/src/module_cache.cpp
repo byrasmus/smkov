@@ -2,8 +2,6 @@
 
 #include <Rcpp.h>
 #include <smkov/ir/cpp_split.h>
-#include <smkov/module/background_compiler.h>
-#include <smkov/module/compile_ledger.h>
 #include <smkov/module/compiled_module_cache.h>
 #include <smkov/module/compiler_diagnostics.h>
 #include <smkov/module/header_dependencies.h>
@@ -78,12 +76,6 @@ Rcpp::List sm_build_module_artifact(std::string source, std::string flags, std::
                             Rcpp::Named("log") = res.log);
 }
 
-// [[Rcpp::export(.sm_retained_module_count, rng = false)]]
-int sm_retained_module_count(Rcpp::NumericVector costs) {
-  return static_cast<int>(
-      smkov::cache::retained_module_count(REAL(costs), static_cast<std::size_t>(costs.size())));
-}
-
 // [[Rcpp::export(.sm_load_runtime_symbols, rng = false)]]
 Rcpp::List sm_load_runtime_symbols(Rcpp::String path, Rcpp::CharacterVector names) {
   if (path.get_sexp() == NA_STRING || names.size() == 0)
@@ -132,14 +124,20 @@ std::string sm_header_fingerprint(std::string root, std::vector<std::string> pat
   SM_R_ERRORS(return smkov::cache::header_fingerprint(std::filesystem::u8path(root), paths);)
 }
 
-// [[Rcpp::export(.sm_cpp_identifiers, rng = false)]]
-std::vector<std::string> sm_cpp_identifiers(std::string code) {
-  return smkov::runtime::cpp_identifiers(code);
+// [[Rcpp::export(.sm_validate_cpp_names, rng = false)]]
+void sm_validate_cpp_names(std::vector<std::string> data, std::vector<std::string> params) {
+  SM_R_ERRORS(smkov::runtime::validate_cpp_names(data, params);)
+}
+
+// [[Rcpp::export(.sm_cpp_code_axes, rng = false)]]
+int sm_cpp_code_axes(std::string code, std::vector<std::string> data) {
+  return static_cast<int>(smkov::runtime::cpp_code_axes(code, data));
 }
 
 // [[Rcpp::export(.sm_cpp_split, rng = false)]]
-SEXP sm_cpp_split(std::string code, std::vector<std::string> data) {
-  const auto split = smkov::runtime::split_cpp_expression(code, data);
+SEXP sm_cpp_split(std::string code, std::vector<std::string> data,
+                  std::vector<std::string> params) {
+  const auto split = smkov::runtime::split_cpp_parts(code, data, params);
   if (!split) {
     return R_NilValue;
   }
@@ -152,7 +150,10 @@ SEXP sm_cpp_split(std::string code, std::vector<std::string> data) {
       if (part.is_value) {
         parts[static_cast<R_xlen_t>(j)] = Rcpp::List::create(Rcpp::Named("value") = part.value);
       } else {
-        parts[static_cast<R_xlen_t>(j)] = Rcpp::List::create(Rcpp::Named("text") = part.text);
+        parts[static_cast<R_xlen_t>(j)] = Rcpp::List::create(
+            Rcpp::Named("text") = part.text, Rcpp::Named("data") = part.data,
+            Rcpp::Named("params") = part.params,
+            Rcpp::Named("axes") = static_cast<int>(part.axes));
       }
     }
     out[static_cast<R_xlen_t>(i)] = parts;
@@ -171,16 +172,6 @@ smkov::runtime::NativeModuleSpec native_spec_from_list(const Rcpp::List& in) {
   spec.flags = Rcpp::as<std::string>(in["flags"]);
   spec.headers_hash = Rcpp::as<std::string>(in["headers_hash"]);
   spec.xgb_specialized = Rcpp::as<bool>(in["xgb_specialized"]);
-  spec.has_stage = Rcpp::as<bool>(in["has_stage"]);
-  spec.stage_count = Rcpp::as<int>(in["stage_count"]);
-  const Rcpp::LogicalVector sd = in["stage_duration"];
-  spec.stage_duration.reserve(static_cast<std::size_t>(sd.size()));
-  for (R_xlen_t i = 0; i < sd.size(); ++i) {
-    spec.stage_duration.push_back(sd[i] == TRUE);
-  }
-  spec.ir_node_ids = Rcpp::as<std::vector<int>>(in["ir_node_ids"]);
-  spec.ir_node_lines = Rcpp::as<std::vector<int>>(in["ir_node_lines"]);
-  spec.ir_node_ops = Rcpp::as<std::vector<std::string>>(in["ir_node_ops"]);
   return spec;
 }
 
@@ -198,12 +189,6 @@ std::string sm_emit_precompiled_native_module(std::string symbol_prefix, Rcpp::L
                                                         simd, header_mark);
 }
 
-// [[Rcpp::export(.sm_emit_fused_module, rng = false)]]
-std::string sm_emit_fused_module(std::string structure, std::string flags,
-                                 std::string headers_hash) {
-  return smkov::runtime::emit_fused_module(structure, flags, headers_hash);
-}
-
 // [[Rcpp::export(.sm_md5_lines, rng = false)]]
 std::string sm_md5_lines(std::vector<std::string> lines) {
   return smkov::runtime::md5_lines_hex(lines);
@@ -217,16 +202,6 @@ std::string sm_compiler_errors(std::vector<std::string> log) {
 // [[Rcpp::export(.sm_toolchain_missing, rng = false)]]
 bool sm_toolchain_missing(std::vector<std::string> log) {
   return smkov::runtime::is_toolchain_missing(log);
-}
-
-// [[Rcpp::export(.sm_compiler_oom, rng = false)]]
-bool sm_compiler_oom(std::vector<std::string> log) {
-  return smkov::runtime::is_compiler_oom(log);
-}
-
-// [[Rcpp::export(.sm_is_reserved_cpp_name, rng = false)]]
-bool sm_is_reserved_cpp_name(std::string name) {
-  return smkov::runtime::is_reserved_cpp_name(name);
 }
 
 // [[Rcpp::export(.sm_unknown_flag_warning, rng = false)]]
@@ -258,90 +233,6 @@ std::string sm_classify_direct_build(bool ok, std::vector<std::string> log) {
     default:
       return "fallback";
   }
-}
-
-namespace {
-
-Rcpp::List bg_result_to_list(const smkov::runtime::BgCompileResult& res) {
-  return Rcpp::List::create(Rcpp::Named("state") = smkov::runtime::bg_compile_state_name(res.state),
-                            Rcpp::Named("status") = smkov::runtime::module_status_name(res.status),
-                            Rcpp::Named("key") = res.key, Rcpp::Named("structure") = res.structure,
-                            Rcpp::Named("dll") = res.dll_path, Rcpp::Named("log") = res.log);
-}
-
-}  // namespace
-
-// [[Rcpp::export(.sm_bg_kernel_poll, rng = false)]]
-Rcpp::List sm_bg_kernel_poll(std::string key) {
-  return bg_result_to_list(smkov::runtime::global_background_compiler().poll(key));
-}
-
-// [[Rcpp::export(.sm_bg_kernel_submit, rng = false)]]
-Rcpp::List sm_bg_kernel_submit(std::string key, std::string structure, std::string source,
-                               std::string flags, std::string cache_dir, std::string module_ext,
-                               std::string version_file, int plugin_abi, double cache_limit,
-                               std::string compiler_file, std::string cxx_bin,
-                               std::vector<std::string> cxx_prefix_args,
-                               std::string path_prefix = "") {
-  smkov::runtime::BgCompileJob job;
-  job.key = std::move(key);
-  job.structure = std::move(structure);
-  job.source = std::move(source);
-  job.flags = std::move(flags);
-  job.cfg.cache_dir = std::filesystem::u8path(cache_dir);
-  job.cfg.version_file =
-      version_file.empty() ? std::filesystem::path{} : std::filesystem::u8path(version_file);
-  job.cfg.compiler_file =
-      compiler_file.empty() ? std::filesystem::path{} : std::filesystem::u8path(compiler_file);
-  job.cfg.module_ext = std::move(module_ext);
-  job.cfg.plugin_abi = plugin_abi;
-  job.cfg.cache_limit_bytes = cache_limit;
-  job.cxx_bin = std::move(cxx_bin);
-  job.cxx_prefix_args = std::move(cxx_prefix_args);
-  job.path_prefix = std::move(path_prefix);
-  return bg_result_to_list(smkov::runtime::global_background_compiler().submit(std::move(job)));
-}
-
-// [[Rcpp::export(.sm_bg_kernel_wait, rng = false)]]
-bool sm_bg_kernel_wait(std::string key = "", int timeout_ms = -1) {
-  return smkov::runtime::global_background_compiler().wait(key, timeout_ms);
-}
-
-// [[Rcpp::export(.sm_bg_kernel_list, rng = false)]]
-Rcpp::List sm_bg_kernel_list() {
-  const auto items = smkov::runtime::global_background_compiler().list();
-  Rcpp::List out(static_cast<R_xlen_t>(items.size()));
-  for (std::size_t i = 0; i < items.size(); ++i) {
-    out[static_cast<R_xlen_t>(i)] = bg_result_to_list(items[i]);
-  }
-  return out;
-}
-
-// Adds the seconds of a solve with the generic kernel to a structure and returns whether
-// the structure is now worth a compiled kernel (smkov::runtime::kCompileAfterSeconds).
-// [[Rcpp::export(.sm_kernel_solve_time, rng = false)]]
-bool sm_kernel_solve_time(std::string key, double seconds) {
-  smkov::runtime::compile_ledger().add(key, seconds);
-  return smkov::runtime::compile_ledger().due(key);
-}
-
-// [[Rcpp::export(.sm_kernel_due, rng = false)]]
-bool sm_kernel_due(std::string key) {
-  return smkov::runtime::compile_ledger().due(key);
-}
-
-// The structures that solves asked for, with the seconds of their generic solves.
-// [[Rcpp::export(.sm_kernel_seconds, rng = false)]]
-Rcpp::NumericVector sm_kernel_seconds() {
-  const auto entries = smkov::runtime::compile_ledger().entries();
-  Rcpp::NumericVector out(static_cast<R_xlen_t>(entries.size()));
-  Rcpp::CharacterVector names(static_cast<R_xlen_t>(entries.size()));
-  for (std::size_t i = 0; i < entries.size(); ++i) {
-    names[static_cast<R_xlen_t>(i)] = entries[i].first;
-    out[static_cast<R_xlen_t>(i)] = entries[i].second;
-  }
-  out.names() = names;
-  return out;
 }
 
 // [[Rcpp::export(.sm_cpp_base_flags, rng = false)]]

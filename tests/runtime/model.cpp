@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -336,7 +337,7 @@ void check_cycle_split_over_time() {
     bool split = false;
     model::Execution execution(4);
     execution.device = [&](auto& solver, const auto&, const auto& cpu) {
-      split = smkov::time_scan::markov_eligible(solver, 4, false);
+      split = smkov::time_scan::markov_eligible(solver, 4);
       cpu(4);
     };
     const auto joined = model::solve(cycle, request, cashflows, execution);
@@ -931,7 +932,220 @@ int main() {
           }
         }
       }
+      // describe() must match the exact grid, states, and output byte sizes of solve().
+      const auto desc = model::describe(id_model, id_req, id_cf, ex_b);
+      check(desc.individuals == nb, "describe individuals");
+      check(desc.states == res_b.states, "describe reachable states");
+      check(desc.times == res_b.times, "describe recording times");
+      check(desc.batches == static_cast<int>(desc.buckets.size()) && desc.batches >= 1,
+            "describe portfolio buckets");
+      check(res_b.buckets.size() == desc.buckets.size(), "solve buckets match describe count");
+      for (std::size_t bi = 0; bi < desc.buckets.size(); ++bi) {
+        check(res_b.buckets[bi].individuals == desc.buckets[bi].individuals &&
+                  res_b.buckets[bi].initial_states == desc.buckets[bi].initial_states &&
+                  res_b.buckets[bi].min_steps == desc.buckets[bi].min_steps &&
+                  res_b.buckets[bi].max_steps == desc.buckets[bi].max_steps &&
+                  res_b.buckets[bi].uniform_horizon == desc.buckets[bi].uniform_horizon,
+              "solve bucket plan matches describe");
+      }
+      check(desc.outputs.size() == res_b.outputs.size(), "describe output count");
+      for (std::size_t oi = 0; oi < desc.outputs.size(); ++oi) {
+        check(desc.outputs[oi].name == res_b.outputs[oi].name, "describe output name");
+        if (!desc.outputs[oi].is_probability) {
+          double actual_bytes = 0.0;
+          for (const auto& arr : res_b.outputs[oi].arrays)
+            actual_bytes += 8.0 * static_cast<double>(arr.values.size());
+          check(desc.outputs[oi].bytes == actual_bytes, "describe view bytes match solve");
+        }
+      }
     }
+    // Overflow-safe byte sizing above INT_MAX without allocating solver buffers.
+    model::SolveRequest huge_req;
+    huge_req.individuals = 50000;
+    huge_req.initial = {{"H"}};
+    huge_req.grid.steps = 50000;
+    huge_req.grid.steps_per_unit = 1;
+    huge_req.grid.record_every = 1;
+    huge_req.outputs = {
+        model::CashflowOutput{"stream", model::VIEW_TOTAL, {}, false, model::Function(1.0)}};
+    const auto huge_desc = model::describe(id_model, huge_req, id_cf);
+    check(huge_desc.outputs.size() == 1 &&
+              huge_desc.outputs[0].bytes == 8.0 * 50000.0 * 50000.0,
+          "describe computes >INT_MAX streamed bytes in double without overflow");
+  }
+  // End-to-end 1-thread vs multi-thread bit-identical parity across:
+  // - cold parallel IR compilation of distinct IrFunctions,
+  // - deferred small-table batching (< 16384 elements),
+  // - shared row groups + precompute_grid + ungrouped single-row preparation,
+  // - heterogeneous multi-group portfolio planning + scatter (individual & aggregated),
+  // - parallel state frame extraction.
+  {
+    const int nb = 256;
+    std::vector<double> age(nb), sex(nb), weight(nb), mH(nb), mD1(nb), mD2(nb), horiz(nb);
+    for (int i = 0; i < nb; ++i) {
+      age[i] = 30.0 + static_cast<double>(i % 25);
+      sex[i] = static_cast<double>(i % 2);
+      weight[i] = 1.0 + 0.1 * static_cast<double>(i % 5);
+      mH[i] = (i % 4 == 0 || i % 4 == 1) ? 1.0 : 0.0;
+      mD1[i] = (i % 4 == 2) ? 1.0 : 0.0;
+      mD2[i] = (i % 4 == 3) ? 1.0 : 0.0;
+      horiz[i] = (i % 3 == 0) ? 2.0 : ((i % 3 == 1) ? 3.0 : 4.0);
+    }
+
+    auto make_time_ir = [&](double base, double slope) {
+      smkov::ir::Graph g;
+      const double none = std::numeric_limits<double>::quiet_NaN();
+      const int c_base = g.add("const", {}, base);
+      const int c_slope = g.add("const", {}, slope);
+      const int c_40 = g.add("const", {}, 40.0);
+      const int a = g.add("leaf", {}, none, "age");
+      const int t = g.add("leaf", {}, none, "t");
+      const int x = g.add("-", {g.add("+", {a, t}), c_40});
+      const int out = g.add("*", {c_base, g.add("exp", {g.add("*", {c_slope, x})})});
+      return model::Function::from_ir(std::move(g), out, {"age"}, {age.data()}, nb);
+    };
+    auto make_dur_ir = [&](double base, double t_slope, double d_slope) {
+      smkov::ir::Graph g;
+      const double none = std::numeric_limits<double>::quiet_NaN();
+      const int c_base = g.add("const", {}, base);
+      const int c_ts = g.add("const", {}, t_slope);
+      const int c_ds = g.add("const", {}, d_slope);
+      const int c_40 = g.add("const", {}, 40.0);
+      const int a = g.add("leaf", {}, none, "age");
+      const int s = g.add("leaf", {}, none, "sex");
+      const int t = g.add("leaf", {}, none, "t");
+      const int d = g.add("leaf", {}, none, "d");
+      const int lin = g.add(
+          "+", {g.add("*", {c_ts, g.add("-", {g.add("+", {a, t}), c_40})}),
+                g.add("*", {c_ds, g.add("+", {d, s})})});
+      const int out = g.add("*", {c_base, g.add("exp", {lin})});
+      return model::Function::from_ir(std::move(g), out, {"age", "sex"}, {age.data(), sex.data()},
+                                      nb);
+    };
+    auto make_unique_dur_ir = [&](double base) {
+      smkov::ir::Graph g;
+      const double none = std::numeric_limits<double>::quiet_NaN();
+      const int c_base = g.add("const", {}, base);
+      const int c_one = g.add("const", {}, 1.0);
+      const int c_half = g.add("const", {}, 0.5);
+      const int a = g.add("leaf", {}, none, "age");
+      const int d = g.add("leaf", {}, none, "d");
+      const int out =
+          g.add("/", {c_base, g.add("+", {c_one, g.add("*", {c_half, g.add("+", {d, a})})})});
+      return model::Function::from_ir(std::move(g), out, {"age"}, {age.data()}, nb);
+    };
+
+    const model::Transition hd1{"H", "D1"}, hd2{"H", "D2"}, hx{"H", "X"}, d1x{"D1", "X"},
+        d1h{"D1", "H"}, d2x{"D2", "X"};
+    auto build_case = [&]() {
+      model::Model m({"H", "D1", "D2", "X"}, {hd1, hd2, hx, d1x, d1h, d2x},
+                     {{hd1, make_time_ir(0.03, 0.04)},
+                      {hd2, make_time_ir(0.02, 0.03)},
+                      {hx, make_time_ir(0.01, 0.05)},
+                      {d1x, make_dur_ir(0.08, 0.02, -0.15)},
+                      {d1h, make_dur_ir(0.06, 0.01, -0.20)},
+                      {d2x, make_unique_dur_ir(0.12)}});
+      model::Cashflows cf;
+      cf.components = {
+          {"ben_d1", model::STATE_RATE, {{std::string("D1"), make_dur_ir(100.0, 0.01, -0.05), {}, ""}}},
+          {"lump_x", model::TRANSITION_LUMP, {{hd1, make_time_ir(500.0, 0.005), {}, ""}}},
+      };
+      return std::make_pair(std::move(m), std::move(cf));
+    };
+
+    auto assert_bit_identical = [&](const model::Result& a, const model::Result& b,
+                                    const char* label) {
+      check(a.outputs.size() == b.outputs.size(), label);
+      for (std::size_t oi = 0; oi < a.outputs.size(); ++oi) {
+        const auto& aa = a.outputs[oi].arrays;
+        const auto& ba = b.outputs[oi].arrays;
+        check(aa.size() == ba.size(), label);
+        for (std::size_t ai = 0; ai < aa.size(); ++ai) {
+          check(aa[ai].values.size() == ba[ai].values.size(), label);
+          if (!aa[ai].values.empty()) {
+            const bool eq =
+                std::memcmp(aa[ai].values.data(), ba[ai].values.data(),
+                            aa[ai].values.size() * sizeof(double)) == 0;
+            check(eq, label);
+          }
+        }
+      }
+    };
+
+    model::SolveRequest mt_req;
+    mt_req.individuals = nb;
+    mt_req.initial = {{"H", mH, {0.0}}, {"D1", mD1, {0.0}}, {"D2", mD2, {0.0}}};
+    mt_req.grid.steps_per_unit = 4;
+    mt_req.grid.record_every = 4;
+    mt_req.horizons = horiz;
+    mt_req.outputs = {
+        model::ProbabilityOutput{"prob", smkov::plan::OUTPUT_FULL},
+        model::CashflowOutput{"stream", model::VIEW_TOTAL, {}, false, make_time_ir(1.0, -0.02)},
+        model::CashflowOutput{"pv", model::VIEW_TOTAL, {}, true, make_time_ir(1.0, -0.02)},
+    };
+
+    auto c1 = build_case();
+    auto c4 = build_case();
+    const auto r1 = model::solve(c1.first, mt_req, c1.second, model::Execution(1));
+    const auto r4 = model::solve(c4.first, mt_req, c4.second, model::Execution(4));
+    assert_bit_identical(r1, r4, "cold individual solve is bit-identical across 1 vs 4 threads");
+
+    // Aggregated portfolio (exercises keyed grouping + parallel sum scatter).
+    model::SolveRequest agg_req = mt_req;
+    agg_req.aggregation = model::Aggregation{weight};
+    auto a1 = build_case();
+    auto a4 = build_case();
+    const auto ra1 = model::solve(a1.first, agg_req, a1.second, model::Execution(1));
+    const auto ra4 = model::solve(a4.first, agg_req, a4.second, model::Execution(4));
+    assert_bit_identical(ra1, ra4, "cold aggregated solve is bit-identical across 1 vs 4 threads");
+
+    // State frame extraction parity across 1 vs 4 threads (individual + portfolio).
+    const auto& prob_arr = r1.at("prob").arrays.at(0);
+    smkov::prob_frame::StateSource src;
+    src.values = prob_arr.values.data();
+    src.times = r1.times.size();
+    src.individuals = static_cast<std::size_t>(nb);
+    src.states = r1.states.size();
+    src.time = r1.times.data();
+    const std::size_t frame_n = src.times * src.individuals * src.states;
+    std::vector<double> ft1(frame_n), fv1(frame_n), ft4(frame_n), fv4(frame_n);
+    std::vector<std::size_t> fi1(frame_n), fs1(frame_n), fi4(frame_n), fs4(frame_n);
+    smkov::prob_frame::fill_state_frame(
+        src, [&](std::size_t r, std::size_t i) { fi1[r] = i; },
+        [&](std::size_t r, std::size_t s) { fs1[r] = s; }, ft1.data(), fv1.data(), nullptr, 1);
+    smkov::prob_frame::fill_state_frame(
+        src, [&](std::size_t r, std::size_t i) { fi4[r] = i; },
+        [&](std::size_t r, std::size_t s) { fs4[r] = s; }, ft4.data(), fv4.data(), nullptr, 4);
+    check(ft1 == ft4 && fi1 == fi4 && fs1 == fs4 &&
+              std::memcmp(fv1.data(), fv4.data(), frame_n * sizeof(double)) == 0,
+          "fill_state_frame is bit-identical across 1 vs 4 threads");
+
+    const std::size_t port_n = src.times * src.states;
+    std::vector<double> pt1(port_n), pv1(port_n), pt4(port_n), pv4(port_n);
+    std::vector<std::size_t> ps1(port_n), ps4(port_n);
+    smkov::prob_frame::fill_portfolio_state_frame(
+        src, [&](std::size_t r, std::size_t s) { ps1[r] = s; }, pt1.data(), pv1.data(), 1);
+    smkov::prob_frame::fill_portfolio_state_frame(
+        src, [&](std::size_t r, std::size_t s) { ps4[r] = s; }, pt4.data(), pv4.data(), 4);
+    check(pt1 == pt4 && ps1 == ps4 &&
+              std::memcmp(pv1.data(), pv4.data(), port_n * sizeof(double)) == 0,
+          "fill_portfolio_state_frame is bit-identical across 1 vs 4 threads");
+
+    // Batch progress callback and ExecutionReport::batches on multi-bucket solve.
+    std::vector<model::ProgressEvent> events;
+    model::Execution prog_exec(2);
+    prog_exec.batch_size = 64;
+    prog_exec.on_progress = [&](const model::ProgressEvent& ev) { events.push_back(ev); };
+    auto cp = build_case();
+    const auto rp = model::solve(cp.first, mt_req, cp.second, prog_exec);
+    check(events.size() >= 2 && events.size() == rp.report.batches.size(),
+          "on_progress fires once per solved bucket and matches report.batches");
+    check(events.front().batch == 1 &&
+              events.back().batch == static_cast<int>(events.size()) &&
+              events.back().total_batches == static_cast<int>(events.size()) &&
+              events.back().individuals_done == nb && events.back().individuals_total == nb &&
+              events.back().eta_seconds == 0.0 && !events.back().kernel.empty(),
+          "ProgressEvent counts and timing invariants hold");
   }
   std::puts("Checked survival, named portfolio outputs and interruption.");
 }

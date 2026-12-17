@@ -448,6 +448,34 @@ int main() {
     check_true(found.worst == 0 && found.first_above == 1 && found.above == 1,
                "comparison distinguishes largest absolute error from failed tolerance");
     check_near(found.max_abs, 2.0, 0.0, "comparison absolute error");
+
+    check_true(smkov::table::checked_grid_rows({2u, 3u, 4u}) == 24u, "checked_grid_rows");
+    const auto full_s = smkov::table::sample_grid({2u, 3u}, 10u);
+    check_true(full_s.count == 6u && full_s.axis_indices.size() == 2u, "sample_grid full");
+    check_true(full_s.axis_indices[0][5] == 1u && full_s.axis_indices[1][5] == 2u,
+               "sample_grid unravel");
+    const auto sub_s = smkov::table::sample_grid({10u, 10u}, 5u);
+    check_true(sub_s.count == 5u && sub_s.axis_indices[0][0] == 0u &&
+                   sub_s.axis_indices[0][4] == 9u && sub_s.axis_indices[1][4] == 9u,
+               "sample_grid subsampled endpoints");
+    const double ks[] = {1.0, 3.0, 7.0};
+    const auto mids = smkov::table::knot_midpoints(ks, 3u);
+    check_true(mids.size() == 2u && mids[0] == 2.0 && mids[1] == 5.0, "knot_midpoints");
+    const double r1[] = {1.0, 2.0};
+    const double r2[] = {1.0, 2.5};
+    std::size_t bad = 0u;
+    check_true(smkov::table::check_deterministic(r1, r1, 2u, 0.0), "deterministic exact");
+    check_true(!smkov::table::check_deterministic(r1, r2, 2u, 1e-12, &bad) && bad == 1u,
+               "non-deterministic row detected");
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double nf1[] = {inf, -inf, nan};
+    const double nf2[] = {inf, -inf, nan};
+    const double nf3[] = {inf, inf, nan};
+    check_true(smkov::table::check_deterministic(nf1, nf2, 3u, 1e-12),
+               "deterministic matching Inf and NaN");
+    check_true(!smkov::table::check_deterministic(nf1, nf3, 3u, 1e-12, &bad) && bad == 1u,
+               "opposite-sign Inf mismatch detected");
     check_near(found.max_rel, 0.5, 0.0, "comparison relative error");
     check_near(found.max_combined, 0.5, 0.0, "comparison combined error");
     check_near(found.rmse, std::sqrt(5.0 / 3), 1e-15, "comparison root mean square error");

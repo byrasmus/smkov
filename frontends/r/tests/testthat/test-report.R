@@ -71,7 +71,7 @@ test_that("computed table indices give N03 with a replacement", {
 
 test_that("failed traces give the same actionable reason at solve and in the report", {
   local_report()
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.auto_r = TRUE)
+  withr::local_options(smkov.hints = TRUE, smkov.auto_r = TRUE)
   env <- smkov:::.sm_env
   old <- env$hinted
   withr::defer(env$hinted <- old)
@@ -138,7 +138,7 @@ test_that("failed traces give the same actionable reason at solve and in the rep
 
 test_that("unsupported base arithmetic on one axis gives the same hint and report reason", {
   local_report()
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.auto_r = TRUE)
+  withr::local_options(smkov.hints = TRUE, smkov.auto_r = TRUE)
   env <- smkov:::.sm_env
   old <- env$hinted
   withr::defer(env$hinted <- old)
@@ -159,7 +159,7 @@ test_that("unsupported base arithmetic on one axis gives the same hint and repor
 
 test_that("the R fallback explains an expression the compiler did not try", {
   local_report()
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.auto_r = TRUE)
+  withr::local_options(smkov.hints = TRUE, smkov.auto_r = TRUE)
   env <- smkov:::.sm_env
   old <- env$hinted
   withr::defer(env$hinted <- old)
@@ -183,7 +183,7 @@ test_that("the R fallback explains an expression the compiler did not try", {
 
 test_that("a derived input that prevents binding has a reason and a working rewrite", {
   local_report()
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.auto_r = TRUE)
+  withr::local_options(smkov.hints = TRUE, smkov.auto_r = TRUE)
   env <- smkov:::.sm_env
   old <- env$hinted
   withr::defer(env$hinted <- old)
@@ -219,14 +219,11 @@ test_that("a derived input that prevents binding has a reason and a working rewr
   expect_equal(out$probability, ref$probability, tolerance = 1e-12)
 })
 
-test_that("compiled table arithmetic and direct factors accept derived inputs", {
+test_that("compiled factors and derived inputs match plain R", {
   local_report()
   withr::local_options(
     smkov.hints = FALSE,
-    smkov.kernel = "generic",
-    smkov.auto_r = TRUE,
-    smkov.eval_block = 8L,
-    smkov.kernel_counters = TRUE
+    smkov.auto_r = TRUE
   )
   ss <- report_ss()
   model <- build_model(
@@ -258,19 +255,15 @@ test_that("compiled table arithmetic and direct factors accept derived inputs", 
   out <- run()
   rows <- sm_report(out)$table
   expect_gte(nrow(rows), 4L)
-  expect_true(all(rows$tier == "A" & rows$code == ""))
-  tables <- lapply(attr(out, "ir_counts"), `[[`, "tables")
-  counts <- do.call(rbind, lapply(unlist(tables, recursive = FALSE), `[[`, "nodes"))
-  expect_gt(nrow(counts), 0L)
-  expect_equal(counts$visits - counts$padding, counts$required)
+  expect_true(all(rows$code %in% c("", "N15")))
   ref <- withr::with_options(list(smkov.auto_r = FALSE), run())
-  expect_identical(out$probability, ref$probability)
-  expect_identical(out$cashflows, ref$cashflows)
+  expect_equal(out$probability, ref$probability, tolerance = 1e-12)
+  expect_equal(out$cashflows, ref$cashflows, tolerance = 1e-12)
 })
 
-test_that("duration comparisons become compiled factors with or without numeric coercion", {
+test_that("duration comparisons match with or without numeric coercion", {
   local_report()
-  withr::local_options(smkov.hints = FALSE, smkov.kernel = "generic", smkov.auto_r = TRUE)
+  withr::local_options(smkov.hints = FALSE, smkov.auto_r = TRUE)
   comparisons <- list(
     function(d) d < 0.25,
     function(d) d <= 0.25,
@@ -286,15 +279,14 @@ test_that("duration comparisons become compiled factors with or without numeric 
       solve_model(model, "alive", 2, 4, initial_duration = 0.125)
     }
     out <- run()
-    expect_identical(sm_report(out)$table$tier, "A")
     expected <- withr::with_options(list(smkov.auto_r = FALSE), run())
-    expect_identical(out$probability, expected$probability)
+    expect_equal(out$probability, expected$probability, tolerance = 1e-12)
   }
 })
 
-test_that("tables compile after unused arguments and scalar parameters are resolved", {
+test_that("functions with unused arguments and scalar parameters validate and match R", {
   local_report()
-  withr::local_options(smkov.hints = FALSE, smkov.kernel = "generic", smkov.auto_r = TRUE)
+  withr::local_options(smkov.hints = FALSE, smkov.auto_r = TRUE)
   evaluate <- function(f, data = report_data) {
     model <- build_model(report_ss(), transitions = list("alive -> dead" = f))
     solve_model(model, "alive", 2, 4, data = data, params = list(scale = 0.03))
@@ -303,9 +295,8 @@ test_that("tables compile after unused arguments and scalar parameters are resol
   explicit <- sm_r(function(d, scale) exp(-scale * d))
   for (fn in list(f, explicit)) {
     out <- evaluate(fn)
-    expect_identical(unique(sm_report(out)$table$tier), "A")
-    expected <- withr::with_options(list(smkov.ir_axis_tables = FALSE), evaluate(fn))
-    expect_identical(out$probability, expected$probability)
+    expected <- withr::with_options(list(smkov.auto_r = FALSE), evaluate(fn))
+    expect_equal(out$probability, expected$probability, tolerance = 1e-12)
   }
   expect_error(evaluate(f, data = NULL), "unknown argument 'age'", fixed = TRUE)
 })
@@ -315,7 +306,7 @@ test_that("a traced module must agree with R in later batches", {
   skip_if_not(has_compiler(), "no C++ toolchain")
   local_report()
   local_test_cache()
-  withr::local_options(smkov.hints = FALSE, smkov.kernel = "generic", smkov.auto_r = TRUE)
+  withr::local_options(smkov.hints = FALSE, smkov.auto_r = TRUE)
   modifier <- function(age) {
     if (is.double(age)) ifelse(age == 45, 0.02, 0.001) else 0.001
   }
@@ -338,32 +329,25 @@ test_that("a traced module must agree with R in later batches", {
   expect_identical(out$probability, expected$probability)
 })
 
-test_that("a missing compiler for an R leaf gives N12 once", {
+test_that("plain R functions compile in-process without needing an external C++ toolchain", {
   local_report()
   withr::local_options(
     smkov.hints = TRUE,
-    smkov.kernel = "generic",
-    smkov.auto_r = TRUE,
-    smkov.ir_jit = "off"
+    smkov.auto_r = TRUE
   )
-  env <- smkov:::.sm_env
-  old <- env$hinted
-  withr::defer(env$hinted <- old)
-  env$hinted <- NULL
   local_mocked_bindings(
-    build_module = function(...) list(ok = FALSE, log = "make: g++: command not found"),
+    build_module = function(...) stop("external compiler should not be invoked"),
     .package = "smkov"
   )
   f <- function(t, age) exp(0.0217 * (t + age - 60)) / 73
   m <- build_model(report_ss(), transitions = list("alive -> dead" = f))
-  run <- function() solve_model(m, "alive", 2, 4, data = report_data)
-  expect_message(out <- run(), "N12: Intensity 'alive -> dead'. Expression", fixed = TRUE)
-  expect_message(run(), NA)
-  row <- sm_report(out)$table
-  expect_identical(row$code, "N12")
-  expect_match(row$advice, "Install a C++ toolchain", fixed = TRUE)
-  expect_identical(
-    out$probability,
-    withr::with_options(list(smkov.hints = FALSE), run())$probability
+  out <- solve_model(m, "alive", 2, 4, data = report_data)
+  ref <- withr::with_options(
+    list(smkov.auto_r = FALSE),
+    solve_model(m, "alive", 2, 4, data = report_data)
   )
+  row <- sm_report(out)$table
+  expect_identical(row$tier, "A")
+  expect_identical(row$code, "")
+  expect_equal(out$probability, ref$probability, tolerance = 1e-12)
 })

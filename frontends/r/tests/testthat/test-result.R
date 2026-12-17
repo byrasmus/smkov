@@ -141,7 +141,6 @@ test_that("discount weights hold their numbers in their code, so they can be com
   expect_identical(sm_discount(force = 1L), sm_discount(force = 1))
   skip_on_cran()
   skip_if_not(has_compiler(), "no toolchain")
-  local_compiled()
   withr::local_options(smkov.report = TRUE)
   local_test_cache()
   ss <- state_space(c("alive", "dead"), "alive -> dead")

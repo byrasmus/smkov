@@ -337,7 +337,7 @@ typedef struct {
   int32_t require_device;      /* 1 makes a GPU execution failure an error (default 0 = fallback) */
   smkov_v1_values horizons;    /* empty uses request->horizon */
   const smkov_v1_values* weights; /* non-NULL requests aggregation, with empty for unit weights */
-  const char* kernel;             /* NULL or "auto" (default), or "generic" */
+  const char* kernel;             /* NULL or "auto" (single compiled engine) */
 } smkov_v1_execution_options;
 
 /* Options can be zero-initialized or NULL to use the automatic device and FP64. */
@@ -382,7 +382,7 @@ typedef struct {
   const char* device_name;
   const char* fallback_reason; /* empty when the selected device ran */
   int32_t chunks;
-  const char* kernel; /* "generic", "compiled", "gpu", or "mixed" */
+  const char* kernel; /* "compiled", "gpu", or "mixed" */
   int32_t row_groups; /* number of shared IR row groups formed */
 } smkov_v1_execution_report;
 

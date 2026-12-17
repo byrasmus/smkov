@@ -7,17 +7,15 @@
 
 test_that("20-state 40y x 12/yr model matches direct and table-lookup rates exactly", {
   old <- options(
-    smkov.kernel = "auto",
     smkov.device = "cpu",
     smkov.report = TRUE,
-    smkov.strict = FALSE,
+    smkov.strict = TRUE,
     smkov.allow_fallback = FALSE
   )
   on.exit(options(old), add = TRUE)
 
   sc <- make_model_20state(n_profiles = 8L, horizon = 40L, steps_per_unit = 12L)
 
-  # Instant non-blocking prepare under default kernel = "auto"
   prep_direct <- sm_prepare(
     sc$model,
     "active",
@@ -42,10 +40,6 @@ test_that("20-state 40y x 12/yr model matches direct and table-lookup rates exac
     record_interval = 1,
     threads = 1
   )
-
-  # Wait for background fused kernel compilations, then verify fused / strict
-  sm_kernels(wait = TRUE)
-  options(smkov.strict = TRUE)
 
   res_direct <- solve_model(
     prep_direct,
@@ -87,9 +81,9 @@ test_that("20-state 40y x 12/yr model matches direct and table-lookup rates exac
     1e-11
   )
 
-  # Independent reference (generic kernel, auto_r = FALSE) on a 5y horizon for fast CI
+  # Independent reference (auto_r = FALSE) on a 5y horizon for fast CI
   sc_short <- make_model_20state(n_profiles = 4L, horizon = 5L, steps_per_unit = 12L)
-  options(smkov.strict = FALSE, smkov.kernel = "generic", smkov.auto_r = FALSE)
+  options(smkov.strict = FALSE, smkov.auto_r = FALSE)
   ref <- solve_model(
     sc_short$model,
     "active",
@@ -102,7 +96,7 @@ test_that("20-state 40y x 12/yr model matches direct and table-lookup rates exac
     record_interval = 1,
     threads = 1
   )
-  options(smkov.auto_r = TRUE, smkov.kernel = "auto", smkov.strict = TRUE)
+  options(smkov.auto_r = TRUE, smkov.strict = TRUE)
   got <- solve_model(
     sc_short$model,
     "active",
@@ -124,7 +118,6 @@ test_that("20-state 40y x 12/yr model matches direct and table-lookup rates exac
 
 test_that("sm_prepare() A -> B -> A reuse matches fresh plans and checks shapes", {
   old <- options(
-    smkov.kernel = "generic",
     smkov.device = "cpu",
     smkov.allow_fallback = FALSE
   )

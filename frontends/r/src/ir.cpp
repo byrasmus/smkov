@@ -6,21 +6,16 @@
 #include <Rcpp.h>
 #include <smkov/ir/cpp_split.h>
 #include <smkov/ir/lowering.h>
-#include <smkov/jit/jit.h>
 #include <smkov/model/model.h>
 #include <smkov/model/plan.h>
 #include <smkov/module/ir_cache.h>
-#include <smkov/solve/answer.h>
 #include <smkov/solve/native_block.h>
-#include <smkov/table/tabulate.h>
 
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "../inst/include/smkov_plugin.h"
-#include "owned_external_pointer.h"
 #include "r_errors.h"
 #include "r_ir_input.h"
 
@@ -70,7 +65,7 @@ ir::Trace trace_of(const List& graph, const IntegerVector& out, SEXP ext_lengths
   return tr;
 }
 
-// The R form of ir_cpp()'s result, without its key.
+// The R form of ir::Cpp metadata, without its key.
 List cpp_list(const ir::Cpp& rc) {
   List used;
   List consts;
@@ -93,32 +88,13 @@ List cpp_list(const ir::Cpp& rc) {
     }
     consts.names() = chr(names);
   }
-  List inputs(rc.node_inputs.size());
-  for (std::size_t i = 0; i < rc.node_inputs.size(); ++i)
-    inputs[i] = chr(rc.node_inputs[i]);
-  return List::create(
-      _["code"] = rc.code, _["args"] = chr(rc.args), _["used"] = used, _["consts"] = consts,
-      _["uses_t"] = rc.uses_t, _["uses_d"] = rc.uses_d,
-      _["ir_nodes"] = List::create(_["node"] = wrap(rc.node), _["op"] = chr(rc.node_op),
-                                   _["line"] = wrap(rc.line), _["inputs"] = inputs,
-                                   _["conditional"] = rc.conditional));
+  return List::create(_["code"] = std::string(), _["args"] = chr(rc.args), _["used"] = used,
+                      _["consts"] = consts, _["uses_t"] = rc.uses_t, _["uses_d"] = rc.uses_d);
 }
 
 // list(out, rc): the node the source computes (from one) and its R form.
 List cpp_part(const ir::Cpp& rc) {
   return List::create(_["out"] = rc.out + 1, _["rc"] = cpp_list(rc));
-}
-
-SEXP table_part(const ir::TablePart& p) {
-  return p.number ? wrap(p.value) : wrap(cpp_part(*p.cpp));
-}
-
-List stage_list(const ir::Stage& s) {
-  List tables(s.tables.size());
-  for (std::size_t i = 0; i < s.tables.size(); ++i)
-    tables[i] = table_part(s.tables[i]);
-  return List::create(_["tables"] = tables, _["row"] = cpp_part(s.row), _["cuts"] = ids1(s.cuts),
-                      _["duration_cuts"] = ids1(s.duration_cuts));
 }
 
 }  // namespace
@@ -199,155 +175,27 @@ IntegerVector sm_ir_stage_roots(List graph, int out, List leaf_axes) {
   return roots;
 }
 
-// The reasons operations on fewer axes are computed at each point of the
-// function as one row (smkov::ir::recompute_reasons(), nothing staged).
-// [[Rcpp::export(.sm_ir_recompute, rng = false)]]
-int sm_ir_recompute(List graph, int out, List leaf_axes) {
-  return ir::recompute_reasons(ir_graph_from_r(graph), ir_id_from_r(out), axes_map(leaf_axes), {});
-}
-
 // [[Rcpp::export(.sm_ir_size, rng = false)]]
 int sm_ir_size(List graph, IntegerVector out) {
   return ir::size(ir_graph_from_r(graph), ir_ids_from_r(out));
 }
 
-// [[Rcpp::export(.sm_ir_cpp, rng = false)]]
-List sm_ir_cpp(List graph, int out, SEXP ext_lengths, CharacterVector formals, bool part,
-               IntegerVector cuts, IntegerVector duration_cuts) {
-  const ir::Trace tr = trace_of(graph, IntegerVector::create(out), ext_lengths);
-  ir::Cpp rc;
-  SM_R_ERRORS(rc = ir::to_cpp(tr, ir_id_from_r(out), as<std::vector<std::string>>(formals), part,
-                              ir_ids_from_r(cuts), ir_ids_from_r(duration_cuts));)
-  return cpp_list(rc);
-}
-
-// NULL when the trace is not compiled, else list(main, tables, stage) with
-// each source as list(out, rc); stage holds `extended` when there is one.
+// NULL when the trace is not compiled, else list(main, recompute, split_terms).
+// Table splitting and subexpression staging run directly in smkov::model::IrFunction.
 // [[Rcpp::export(.sm_ir_lower, rng = false)]]
 SEXP sm_ir_lower(List graph, IntegerVector out, SEXP ext_lengths, CharacterVector formals,
-                 CharacterVector columns, bool emit_code = true) {
+                 CharacterVector columns) {
   const ir::Trace tr = trace_of(graph, out, ext_lengths);
   ir::Lowered lw;
   SM_R_ERRORS(lw = ir::lower(tr, as<std::vector<std::string>>(formals),
-                             as<std::vector<std::string>>(columns), emit_code);)
+                             as<std::vector<std::string>>(columns));)
   if (!lw.ok)
     return R_NilValue;
-  List result = List::create(_["main"] = cpp_part(lw.main), _["recompute"] = lw.recompute);
-  if (lw.has_tables) {
-    List tables(lw.tables.size());
-    for (std::size_t t = 0; t < lw.tables.size(); ++t) {
-      List parts(lw.tables[t].size());
-      for (std::size_t p = 0; p < lw.tables[t].size(); ++p)
-        parts[p] = table_part(lw.tables[t][p]);
-      tables[t] = parts;
-    }
-    result["tables"] = tables;
-    if (lw.has_table_graph) {
-      const auto& tg = lw.table_graph;
-      const int n = tg.size();
-      List args_list(n);
-      for (int i = 0; i < n; ++i)
-        args_list[i] = ids1(tg.args[i]);
-      result["table_graph"] = List::create(_["op"] = chr(tg.op), _["args"] = args_list,
-                                           _["val"] = wrap(tg.val), _["name"] = chr(tg.name));
-    }
-  }
-  if (lw.stage) {
-    List stage = stage_list(*lw.stage);
-    stage["recompute"] = lw.stage_recompute;
-    if (lw.extended) {
-      List extended = stage_list(*lw.extended);
-      extended["recompute"] = lw.extended_recompute;
-      stage["extended"] = extended;
-    }
-    result["stage"] = stage;
-  }
-  return result;
+  return List::create(_["main"] = cpp_part(lw.main), _["recompute"] = lw.recompute,
+                      _["split_terms"] = lw.has_tables ? static_cast<int>(lw.tables.size()) : 0);
 }
 
-// NULL when the graph is not a pointwise table program, else list(code,
-// literals, operations, node, op, inputs, math) with rows and nodes from one.
-// [[Rcpp::export(.sm_ir_table_program, rng = false)]]
-SEXP sm_ir_table_program(List graph, int out, CharacterVector inputs) {
-  const ir::Graph g = ir_graph_from_r(graph);
-  const ir::TableProgram p =
-      ir::table_program(g, ir_id_from_r(out), as<std::vector<std::string>>(inputs));
-  if (!p.ok)
-    return R_NilValue;
-  const int n = static_cast<int>(p.op.size());
-  IntegerMatrix code(n, 3);
-  for (int i = 0; i < n; ++i) {
-    code(i, 0) = p.op[i];
-    code(i, 1) = p.op[i] == smkov::table::IR_INPUT && p.x[i] < 0 ? NA_INTEGER : p.x[i];
-    code(i, 2) = p.y[i];
-  }
-  List node_inputs(p.operation_inputs.size());
-  for (std::size_t i = 0; i < p.operation_inputs.size(); ++i)
-    node_inputs[i] = chr(p.operation_inputs[i]);
-  std::vector<std::string> ops;
-  for (int i : p.operation_node)
-    ops.push_back(g.op[i]);
-  return List::create(_["code"] = code, _["literals"] = wrap(p.literals),
-                      _["operations"] = ids1(p.operations), _["node"] = ids1(p.operation_node),
-                      _["op"] = chr(ops), _["inputs"] = node_inputs, _["math"] = p.math);
-}
-
-// [[Rcpp::export(.sm_ir_duration_arrivals, rng = false)]]
-IntegerVector sm_ir_duration_arrivals(NumericVector values, IntegerVector steps) {
-  if (values.size() != steps.size())
-    stop("internal: durations and steps differ in length");
-  return wrap(ir::duration_arrivals(std::vector<double>(values.begin(), values.end()),
-                                    std::vector<int>(steps.begin(), steps.end())));
-}
-
-// ---- in-process IR evaluator and SIMD JIT ----------------------------------
-
-// Compile an IR graph root in memory (x86-64 AVX2+FMA machine code when
-// `allow_jit` is TRUE and supported, else portable SIMD bytecode evaluator),
-// using the bounded core LRU cache when `cache_key` is non-empty.
-// Returns NULL if the graph cannot be lowered, or list(ptr, points, simd, jit,
-// interp, code_bytes, bytecode).
-// [[Rcpp::export(.sm_ir_compile, rng = false)]]
-SEXP sm_ir_compile(List graph, int out, CharacterVector data_names, CharacterVector param_names,
-                   bool allow_jit, SEXP stage = R_NilValue, std::string cache_key = "") {
-  const int root = ir_id_from_r(out);
-  std::shared_ptr<smkov::jit::CompiledIr> mod;
-  if (!cache_key.empty()) {
-    mod = smkov::runtime::global_ir_jit_cache().get(cache_key);
-  }
-  if (!mod) {
-    const ir::Graph g = ir_graph_from_r(graph);
-    const std::vector<std::string> dnames = as<std::vector<std::string>>(data_names);
-    const std::vector<std::string> pnames = as<std::vector<std::string>>(param_names);
-    smkov::jit::StageConfig st;
-    if (!Rf_isNull(stage)) {
-      st = smkov_r::ir_stage_from_r(List(stage));
-    }
-    SM_R_ERRORS(
-        mod = smkov::runtime::compile_ir_cached(g, root, dnames, pnames, allow_jit, st, cache_key);)
-  }
-  if (!mod || !mod->ok())
-    return R_NilValue;
-  if (mod->is_jit()) {
-    using Holder = std::shared_ptr<smkov::jit::CompiledIr>;
-    const auto owner = smkov_r::owned_external_pointer(std::make_unique<Holder>(mod));
-    RObject xb_tag =
-        mod->x_batch_fn() != nullptr
-            ? RObject(R_MakeExternalPtrFn(smkov::sm_dl_func(mod->x_batch_fn()), R_NilValue, owner))
-            : RObject(R_NilValue);
-    RObject row_ptr(R_MakeExternalPtrFn(smkov::sm_dl_func(mod->row_fn()), xb_tag, owner));
-    RObject pts_ptr(R_MakeExternalPtrFn(smkov::sm_dl_func(mod->points_fn()), R_NilValue, owner));
-    return List::create(_["ptr"] = row_ptr, _["points"] = pts_ptr, _["simd"] = true,
-                        _["jit"] = true, _["interp"] = false,
-                        _["code_bytes"] = static_cast<int>(mod->code_bytes()),
-                        _["bytecode"] = R_NilValue);
-  }
-  RObject row_ptr(R_MakeExternalPtrFn(smkov::sm_dl_func(mod->row_fn()), R_NilValue, R_NilValue));
-  RObject pts_ptr(R_MakeExternalPtrFn(smkov::sm_dl_func(mod->points_fn()), R_NilValue, R_NilValue));
-  return List::create(_["ptr"] = row_ptr, _["points"] = pts_ptr, _["simd"] = true, _["jit"] = false,
-                      _["interp"] = true, _["code_bytes"] = 0,
-                      _["bytecode"] = wrap(mod->bytecode()));
-}
+// ---- in-process IR JIT cache -----------------------------------------------
 
 // Clear the core in-process IR JIT LRU cache (used by tests simulating a fresh session).
 // [[Rcpp::export(.sm_ir_jit_cache_clear, rng = false)]]
@@ -365,13 +213,10 @@ std::string sm_ir_recompute_text(int bits) {
 // enum values shared with the engine.
 // [[Rcpp::export(.sm_engine_constants, rng = false)]]
 List sm_engine_constants() {
-  using smkov::answer::Arg;
-  using smkov::answer::Leaf;
   using smkov::runtime::CovariateError;
   using smkov::runtime::ParLayout;
   namespace model = smkov::model;
   namespace plan = smkov::plan;
-  namespace table = smkov::table;
   auto kinds = IntegerVector::create(
       static_cast<int>(model::STATE_RATE), static_cast<int>(model::TRANSITION_LUMP),
       static_cast<int>(model::SCHEDULED_EVENT), static_cast<int>(model::DURATION_EVENT));
@@ -384,10 +229,6 @@ List sm_engine_constants() {
       IntegerVector::create(_["na"] = static_cast<int>(CovariateError::Na),
                             _["non_finite"] = static_cast<int>(CovariateError::NonFinite),
                             _["xgb_range"] = static_cast<int>(CovariateError::XgbRange));
-  const auto ir_axes = IntegerVector::create(_["uniform"] = static_cast<int>(table::IR_UNIFORM),
-                                             _["rows"] = static_cast<int>(table::IR_ROWS),
-                                             _["cols"] = static_cast<int>(table::IR_COLS),
-                                             _["grid"] = static_cast<int>(table::IR_GRID));
   const auto view_type =
       IntegerVector::create(_["raw_all"] = static_cast<int>(model::VIEW_RAW_ALL),
                             _["raw_one"] = static_cast<int>(model::VIEW_RAW_ONE),
@@ -410,12 +251,6 @@ List sm_engine_constants() {
                             _["point"] = static_cast<int>(plan::RECORD_POINT),
                             _["tail"] = static_cast<int>(plan::RECORD_TAIL),
                             _["density"] = static_cast<int>(plan::RECORD_DENSITY));
-  const auto answer_leaf = IntegerVector::create(_["number"] = static_cast<int>(Leaf::NUMBER),
-                                                 _["table"] = static_cast<int>(Leaf::TABLE),
-                                                 _["other"] = static_cast<int>(Leaf::OTHER));
-  const auto answer_arg = IntegerVector::create(
-      _["time"] = static_cast<int>(Arg::TIME), _["duration"] = static_cast<int>(Arg::DURATION),
-      _["data"] = static_cast<int>(Arg::DATA), _["param"] = static_cast<int>(Arg::PARAM));
   return List::create(
       _["max_compiled"] = ir::kMaxCompiled, _["stage_min_cells"] = smkov::runtime::kStagedMinCells,
       _["stage_extra_min_points"] = smkov::runtime::kStagedExtraMinPoints,
@@ -423,12 +258,6 @@ List sm_engine_constants() {
       _["recompute_table"] = static_cast<int>(ir::RECOMPUTE_TABLE),
       _["probe_rel_tol"] = smkov::table::kTableProbeRelTol, _["cashflow_kind"] = kinds,
       _["par_layout"] = par_layout, _["covariate_error"] = covariate_error,
-      _["ir_table_ops"] = ir::table_ops(), _["ir_axes"] = ir_axes, _["view_type"] = view_type,
-      _["probability_output"] = probability_output, _["record_type"] = record_type,
-      _["answer_leaf"] = answer_leaf, _["answer_arg"] = answer_arg);
-}
-
-// [[Rcpp::export(.sm_ir_recompute_by_caller, rng = false)]]
-int sm_ir_recompute_by_caller(int bits) {
-  return ir::recompute_by_caller(bits);
+      _["view_type"] = view_type, _["probability_output"] = probability_output,
+      _["record_type"] = record_type);
 }

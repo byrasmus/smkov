@@ -308,9 +308,59 @@ inline std::vector<CppToken> tokenize_cpp(std::string_view code) {
   return tokens;
 }
 
-// Extract all identifier tokens appearing in `code`.
+// Strip C++ comments and string/character literals while preserving line structure,
+// so identifier scanning ignores text inside comments or quotes.
+namespace detail {
+
+inline std::string strip_cpp_comments_and_literals(std::string_view code) {
+  std::string out;
+  out.reserve(code.size());
+  const std::size_t n = code.size();
+  std::size_t i = 0;
+  while (i < n) {
+    if (code[i] == '/' && i + 1 < n && code[i + 1] == '/') {
+      i += 2;
+      while (i < n && code[i] != '\n') {
+        ++i;
+      }
+      out.push_back(' ');
+      continue;
+    }
+    if (code[i] == '/' && i + 1 < n && code[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(code[i] == '*' && code[i + 1] == '/')) {
+        ++i;
+      }
+      i = (i + 1 < n) ? (i + 2) : n;
+      out.push_back(' ');
+      continue;
+    }
+    if (code[i] == '"' || code[i] == '\'') {
+      const char quote = code[i++];
+      while (i < n && code[i] != quote) {
+        if (code[i] == '\\' && i + 1 < n) {
+          i += 2;
+        } else {
+          ++i;
+        }
+      }
+      if (i < n) {
+        ++i;
+      }
+      out.push_back(' ');
+      continue;
+    }
+    out.push_back(code[i++]);
+  }
+  return out;
+}
+
+}  // namespace detail
+
+// Extract all identifier tokens appearing in `code`, ignoring comments and literals.
 inline std::vector<std::string> cpp_identifiers(std::string_view code) {
-  const std::vector<CppToken> tokens = tokenize_cpp(code);
+  const std::string stripped = detail::strip_cpp_comments_and_literals(code);
+  const std::vector<CppToken> tokens = tokenize_cpp(stripped);
   std::vector<std::string> ids;
   for (const CppToken& tk : tokens) {
     if (tk.kind == CppToken::kIdentifier) {
@@ -624,6 +674,97 @@ inline std::optional<CppSplitResult> split_cpp_expression(
   }
   if (total_parts < 2) {
     return std::nullopt;
+  }
+  return out;
+}
+
+inline bool is_valid_cpp_identifier(std::string_view name) {
+  if (name.empty() || !detail::is_ident_start(static_cast<unsigned char>(name[0]))) {
+    return false;
+  }
+  for (std::size_t i = 1; i < name.size(); ++i) {
+    if (!detail::is_ident_char(static_cast<unsigned char>(name[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Bitmask of solver axes read by `code` (1 = time, 2 = duration, 4 = individual).
+inline unsigned cpp_code_axes(std::string_view code, const std::vector<std::string>& data) {
+  const auto ids = cpp_identifiers(code);
+  const std::unordered_set<std::string> id_set(ids.begin(), ids.end());
+  unsigned axes = 0;
+  if (id_set.count("t") != 0) {
+    axes |= 1u;
+  }
+  if (id_set.count("d") != 0) {
+    axes |= 2u;
+  }
+  for (const std::string& col : data) {
+    if (id_set.count(col) != 0) {
+      axes |= 4u;
+      break;
+    }
+  }
+  return axes;
+}
+
+struct BoundCppSplitPart {
+  bool is_value = false;
+  double value = 0.0;
+  std::string text;
+  std::vector<std::string> data;
+  std::vector<std::string> params;
+  unsigned axes = 0;
+};
+
+using BoundCppSplitTerm = std::vector<BoundCppSplitPart>;
+using BoundCppSplitResult = std::vector<BoundCppSplitTerm>;
+
+// Split `code` and attach each part's referenced `data`, `params` (matching
+// `p` or `p_`), and solver axis bitmask.
+inline std::optional<BoundCppSplitResult> split_cpp_parts(
+    std::string_view code, const std::vector<std::string>& data,
+    const std::vector<std::string>& params) {
+  const auto split = split_cpp_expression(code, data);
+  if (!split) {
+    return std::nullopt;
+  }
+  BoundCppSplitResult out;
+  out.reserve(split->size());
+  for (const auto& term : *split) {
+    BoundCppSplitTerm bound_term;
+    bound_term.reserve(term.size());
+    for (const auto& part : term) {
+      if (part.is_value) {
+        bound_term.push_back(BoundCppSplitPart{true, part.value, "", {}, {}, 0u});
+        continue;
+      }
+      const auto ids = cpp_identifiers(part.text);
+      const std::unordered_set<std::string> id_set(ids.begin(), ids.end());
+      BoundCppSplitPart bp;
+      bp.text = part.text;
+      if (id_set.count("t") != 0) {
+        bp.axes |= 1u;
+      }
+      if (id_set.count("d") != 0) {
+        bp.axes |= 2u;
+      }
+      for (const std::string& col : data) {
+        if (id_set.count(col) != 0) {
+          bp.data.push_back(col);
+          bp.axes |= 4u;
+        }
+      }
+      for (const std::string& par : params) {
+        if (id_set.count(par) != 0 || id_set.count(par + "_") != 0) {
+          bp.params.push_back(par);
+        }
+      }
+      bound_term.push_back(std::move(bp));
+    }
+    out.push_back(std::move(bound_term));
   }
   return out;
 }

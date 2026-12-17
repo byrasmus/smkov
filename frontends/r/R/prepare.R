@@ -1,21 +1,17 @@
 #' Prepare a model for fast repeated solves
 #'
-#' Runs model planning, expression binding, and (when enabled) kernel lookup or
-#' non-blocking background compilation once and returns an `sm_prepared` handle
-#' that holds only the model's structure — never numeric values from `data`,
-#' `params`, or prior solves. Passing the returned object as the first argument
-#' to [solve_model()] skips repeated R-side planning and dispatches eligible
-#' models in a single C++ call on fresh `data`, `params`, and `initial` values.
+#' Runs model planning, expression binding, and native solver compilation once
+#' and returns an `sm_prepared` handle that holds only the model's structure —
+#' never numeric values from `data`, `params`, or prior solves. Passing the
+#' returned object as the first argument to [solve_model()] skips repeated
+#' R-side planning and dispatches eligible models in a single C++ call on fresh
+#' `data`, `params`, and `initial` values.
 #'
-#' Under the default `options(smkov.kernel = "auto")`, unseen model structures
-#' compile on a background thread so `sm_prepare()` returns immediately and
-#' later solves switch automatically to the fused kernel once ready (use
-#' [sm_kernels()] with `wait = TRUE` to wait before benchmarking). On reuse,
-#' changed numeric values with matching dimensions take effect immediately, 1D
-#' runtime table parameters ([sm_lookup()], [sm_interp()], `tbl[idx]`,
-#' [findInterval()], [approx()]) adapt dynamically to new lengths, and
-#' incompatible matrix dimensions, fixed-shape parameter lengths, or specialized
-#' static parameters are rejected with an error.
+#' On reuse, changed numeric values with matching dimensions take effect
+#' immediately, 1D runtime table parameters ([sm_lookup()], [sm_interp()],
+#' `tbl[idx]`, [findInterval()], [approx()]) adapt dynamically to new lengths,
+#' and incompatible matrix dimensions, fixed-shape parameter lengths, or
+#' specialized static parameters are rejected with an error.
 #'
 #' This is designed for calibration, optimization, sensitivity analysis, and
 #' stress testing where the same model structure is solved many times on small
@@ -28,7 +24,7 @@
 #'   session. It holds native state that [saveRDS()] does not keep; save the model
 #'   and call `sm_prepare()` again after loading it.
 #' @examples
-#' old <- options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+#' old <- options(smkov.auto_r = FALSE)
 #' ss <- state_space(c("alive", "dead"), "alive -> dead")
 #' m <- build_model(ss, transitions = list(
 #'   "alive -> dead" = function(t, age, scale) scale * 0.001 * exp(0.08 * (age + t - 30))
@@ -79,8 +75,9 @@ sm_prepare <- function(
       "call solve_model() directly."
     )
   }
-  st <- solve_settings(horizon, steps_per_unit, record_interval, duration_limits)
-  plan <- prepare_plan(
+
+  # Build reusable C++ ProjectionPlan (topology + output routing; zero numeric data kept).
+  prep_cpp <- bridge_prepare_projection(
     model,
     initial,
     horizon,
@@ -91,267 +88,77 @@ sm_prepare <- function(
     probability,
     cashflows,
     views,
-    st,
+    record_interval,
     derived,
-    batch_size
+    duration_limits,
+    threads
   )
 
-  binds_initial_duration <- isTRUE(plan$binds_initial_duration)
-  data_names <- names(plan$data) %||% character(0)
-  if (binds_initial_duration) {
-    data_names <- setdiff(data_names, "initial_duration")
-  }
-  param_names <- names(plan$params) %||% character(0)
-  grid <- plan$grid
-  state_count <- plan$S
-  ir <- plan$ir
-  cf <- ir$cf
-  interval_count <- grid$N %/% grid$record_every
-  times <- (0:interval_count) * grid$record_every * grid$h
-  tnames <- as.character(times)
-  stream_rows <- if (interval_count > 0L) {
-    as.character(seq_len(interval_count) * grid$record_every * grid$h)
-  } else {
-    character(0)
-  }
-  initial_index <- match(plan$states, plan$init$states)
-
-  pr <- plan$probability
-  callback <- is.function(pr)
-  records <- if (!is.null(pr) && !callback) {
-    probability_record(pr$type, !is.null(grid$P))
-  }
-  need_density <- callback || isTRUE(records$density)
-  rec_mask <- if (is.null(records)) {
-    0L
-  } else {
-    as.integer(records$mask)
-  }
-
-  # Build answer graph and expression roots once (schema only; no data values).
-  ev <- new_evaluator(plan$data, plan$params, ir$fields, plan$n, new.env(parent = emptyenv()))
-  ev$ir <- ir
-  graph <- answer_graph(ev)
-  roots <- answer_roots(ir)
-
-  # Determine eligibility for the single-call C++ prepared fast path:
-  # whole-horizon, non-callback probability, no event inputs, and every active
-  # factor is either a scalar number or a ready engine-evaluated table program.
-  fast_cpp <- !callback && all(vapply(ir$nodes, function(nd) !identical(nd$op, "input"), TRUE))
-  if (fast_cpp) {
-    for (id in seq_along(ir$nodes)) {
-      nd <- ir$nodes[[id]]
-      if (!identical(nd$op, "factor")) {
-        next
-      }
-      leaf <- nd$leaf
-      if (!is.null(leaf$value)) {
-        if (length(leaf$value) != 1L) {
-          fast_cpp <- FALSE
-          break
-        }
-        next
-      }
-      if (!is.null(leaf$native) || !is.function(leaf$fn)) {
-        fast_cpp <- FALSE
-        break
-      }
-      lp <- leaf_shape(leaf, leaf_meta(leaf, ev), ev)
-      if (!(lp$axis && lp$plain && lp$need_t == lp$t && lp$need_d == lp$d)) {
-        fast_cpp <- FALSE
-        break
-      }
-      if (
-        is.null(leaf$axis_ir) ||
-          is.null(answer_program(leaf$axis_ir, ev)) ||
-          is.null(answer_ready(id, ev))
-      ) {
-        fast_cpp <- FALSE
-        break
-      }
-    }
-  }
-
-  reuse_opt <- reuse_enabled()
-  cpp_ptr <- if (fast_cpp) {
-    .sm_prepare_cpp(grid, engine_model(plan), graph, roots, need_density, rec_mask, reuse_opt)
-  }
-
-  # Pre-resolve compiled fused kernel once (using a 1-row structural probe).
-  # Under `options(smkov.kernel = "auto")` (the default), built-in and
-  # disk-cached kernels load immediately while unseen structures compile on a
-  # background thread so sm_prepare() returns immediately.
-  kernel_box <- new.env(parent = emptyenv())
-  kernel_box$kernel <- NULL
-  kernel_box$pending_key <- NULL
-  kernel_box$waiting <- FALSE
-  kernel_box$structure <- NULL
-  kernel_opt <- kernel_choice()
-  if (!callback && !identical(kernel_opt, "generic")) {
-    probe_plan <- plan
-    probe_plan$clock <- new_clock()
-    probe_plan$device <- device
-    probe_plan$count_kernel <- FALSE
-    probe_plan$report <- NULL
-    probe_plan$global_cache <- new.env(parent = emptyenv())
-    probe_plan$global_cache$answers <- .sm_answers(graph)
-    # Build a 1-individual solver handle solely to query/submit the structural kernel
-    probe_ptr <- tryCatch(
-      probe_solver_ptr(probe_plan, threads),
-      error = function(e) NULL
-    )
-    if (!is.null(probe_ptr)) {
-      k <- whole_kernel(probe_ptr, FALSE)
-      if (is.list(k) && (isTRUE(k$pending) || isTRUE(k$waiting))) {
-        kernel_box$pending_key <- k$key
-        kernel_box$waiting <- isTRUE(k$waiting)
-        kernel_box$structure <- .sm_structure(probe_ptr)
-      } else if (is.list(k) && is.null(k$reason)) {
-        kernel_box$kernel <- k
-      }
-    }
-  }
-
-  param_schema <- prepared_param_schema(ir, plan$params, fast_cpp)
-  ext_schema <- prepared_ext_schema(ir)
+  active_states <- prep_cpp$active$states
+  init <- prep_cpp$init
+  init_states <- init$states
+  cpp_ptr <- prep_cpp$cpp_ptr
+  ext_schema <- prepared_ext_schema(prep_cpp$leaves)
+  fast_cpp <- isTRUE(prep_cpp$fast_cpp) && !length(ext_schema)
+  param_schema <- prepared_param_schema(prep_cpp$leaves, params)
 
   # Keep only scalar default initial distribution (never retain per-individual
   # numeric vectors from the template call).
-  init_states <- plan$init$states
-  scalar_init <- if (is.null(plan$init$indices)) {
-    all(lengths(plan$init$masses) == 1L) && all(lengths(plan$init$durations) == 1L)
+  scalar_init <- if (is.null(init$indices)) {
+    all(lengths(init$masses) == 1L) && all(lengths(init$durations) == 1L)
   } else {
-    length(plan$init$indices) == 1L
+    length(init$indices) == 1L
   }
   default_init <- if (scalar_init) {
-    initial_blocks <- prepared_initial_blocks(plan$init, seq_along(init_states))
-    list(
-      states = init_states,
-      masses = initial_blocks$masses,
-      durations = initial_blocks$durations,
-      n = NA_integer_
-    )
+    masses <- if (is.null(init$indices)) {
+      lapply(init$masses, as.numeric)
+    } else {
+      lapply(seq_along(init_states), function(j) .sm_indexed_initial_mass(init$indices, j - 1L))
+    }
+    durations <- if (is.null(init$indices)) {
+      lapply(init$durations, as.numeric)
+    } else {
+      rep(list(as.numeric(init$duration)), length(init_states))
+    }
+    list(states = init_states, masses = masses, durations = durations, n = NA_integer_)
   }
-
-  cf_layout <- if (!is.null(cf)) {
-    prepared_cashflow_layout(cf$views)
-  }
-
-  # Strip all numeric data/params from stored plan (zero numeric state kept).
-  plan$data <- NULL
-  plan$params <- NULL
-  plan$init <- NULL
-  plan$n <- NULL
-  plan$global_cache <- NULL
 
   structure(
     list(
-      plan = plan,
+      plan = list(grid = prep_cpp$grid, states = active_states),
+      model = model,
+      cashflows = cashflows,
+      views = views,
+      probability = probability,
+      horizon = horizon,
+      steps_per_unit = steps_per_unit,
+      record_interval = record_interval,
+      derived = derived,
+      duration_limits = duration_limits,
       model_states = model$state_space$states,
       init_states = init_states,
       default_init = default_init,
-      initial_index = initial_index,
-      data_names = data_names,
-      param_names = param_names,
-      binds_initial_duration = binds_initial_duration,
-      states = plan$states,
-      S = state_count,
-      times = times,
-      tnames = tnames,
-      stream_rows = stream_rows,
+      data_names = prep_cpp$data_names,
+      param_names = prep_cpp$param_names,
+      S = length(active_states),
       batch_size = batch_size,
       threads = threads,
       device = device,
-      prob_type = if (!is.null(pr) && !callback) {
-        pr$type
-      } else {
-        NULL
-      },
       output_selection = if (!is.null(selection)) {
         selection[c("keys", "probability_name", "frame", "frames", "view_filters")]
       },
-      cf_layout = cf_layout,
-      graph = graph,
       cpp_ptr = cpp_ptr,
-      kernel = kernel_box$kernel,
-      kernel_box = kernel_box,
+      session_ptr = if (is.null(cpp_ptr)) .sm_test_pointer(0L, .sm_plugin_abi(), 0L, 0L, TRUE),
       param_schema = param_schema,
       ext_schema = ext_schema,
-      kernel_opt = kernel_opt,
-      reuse_opt = reuse_opt,
-      fast_math_opt = use_fast_math(),
       fast_cpp = fast_cpp
     ),
     class = "sm_prepared"
   )
 }
 
-# Borrow mass and duration columns for the prepared solver's state order.
-prepared_initial_blocks <- function(init, indices, slice = identity) {
-  masses <- vector("list", length(indices))
-  durations <- vector("list", length(indices))
-  positions <- init$indices
-  if (!is.null(positions)) {
-    positions <- slice(positions)
-    duration <- as.numeric(slice(init$duration))
-  }
-  for (state in which(!is.na(indices))) {
-    j <- indices[state]
-    if (is.null(positions)) {
-      masses[[state]] <- as.numeric(slice(init$masses[[j]]))
-      durations[[state]] <- as.numeric(slice(init$durations[[j]]))
-    } else {
-      masses[[state]] <- .sm_indexed_initial_mass(positions, j - 1L)
-      durations[[state]] <- duration
-    }
-  }
-  list(masses = masses, durations = durations)
-}
-
-# Streamed and terminal leaves have independent column indices in the engine's output.
-prepared_cashflow_layout <- function(views) {
-  layout <- vector("list", length(views))
-  names(layout) <- names(views)
-  stream_count <- 0L
-  terminal_count <- 0L
-  for (i in seq_along(views)) {
-    view <- views[[i]]
-    leaves <- seq_along(view$leaves)
-    if (view$terminal) {
-      indices <- terminal_count + leaves
-      terminal_count <- terminal_count + length(leaves)
-    } else {
-      indices <- stream_count + leaves
-      stream_count <- stream_count + length(leaves)
-    }
-    layout[[i]] <- list(
-      name = view$name,
-      leaves = view$leaves,
-      output = view$output,
-      terminal = view$terminal,
-      idx = indices
-    )
-  }
-  layout
-}
-
-# Build a 1-individual whole-horizon solver handle to resolve the structural
-# fused kernel during sm_prepare(). Returns NULL if step-major.
-probe_solver_ptr <- function(plan, threads) {
-  first <- function(v) v[1L]
-  initial <- prepared_initial_blocks(plan$init, match(plan$states, plan$init$states), first)
-  ev <- batch_evaluator(plan, 1L, plan$n == 1L, threads)
-  answered <- answer_batch(plan, ev, initial)
-  if (!length(answered$dyn$leaves)) {
-    answered_solver(plan, answered, 1L)
-  }
-}
-
 # Record parameter shape/static invariants baked into a prepared plan.
-# Only 1D vectors used exclusively through dynamic `"table"` IR nodes may change
-# length across calls to solve_model(prep, ...); matrices, fixed-indexed
-# parameters, scalar parameters, and static_params require matching shapes/values.
-prepared_param_schema <- function(ir, params, fast_cpp = FALSE) {
+prepared_param_schema <- function(leaves, params) {
   pnames <- names(params) %||% character()
   if (!length(pnames)) {
     return(list())
@@ -361,16 +168,11 @@ prepared_param_schema <- function(ir, params, fast_cpp = FALSE) {
   for (nm in pnames) {
     v <- params[[nm]]
     d <- dim(v)
-    len <- as.integer(length(v))
     has_table <- FALSE
-    has_fixed <- !is.null(d) || isTRUE(fast_cpp)
+    has_fixed <- !is.null(d)
     has_static <- FALSE
     static_val <- NULL
-    for (nd in ir$nodes) {
-      if (!identical(nd$op, "factor")) {
-        next
-      }
-      leaf <- nd$leaf
+    for (leaf in leaves) {
       meta_rc <- leaf$rc %||% if (!is.null(leaf$native) && !is.null(leaf$native$used)) leaf$native
       if (!is.null(meta_rc)) {
         if (nm %in% names(meta_rc$static_params)) {
@@ -386,16 +188,14 @@ prepared_param_schema <- function(ir, params, fast_cpp = FALSE) {
           }
         }
       } else if (!is.null(leaf$native)) {
-        if (nm %in% (leaf$native$params %||% character())) {
-          has_fixed <- TRUE
-        }
+        if (nm %in% (leaf$native$params %||% character())) has_fixed <- TRUE
       } else if (is.function(leaf$fn) && nm %in% (names(formals(leaf$fn)) %||% character())) {
         has_fixed <- TRUE
       }
     }
     out[[nm]] <- list(
       dim = if (is.null(d)) NULL else as.integer(d),
-      length = len,
+      length = as.integer(length(v)),
       dynamic_len = is.null(d) && !has_static && has_table && !has_fixed,
       static = has_static,
       static_val = static_val
@@ -405,13 +205,9 @@ prepared_param_schema <- function(ir, params, fast_cpp = FALSE) {
 }
 
 # Record shape/static invariants for environment captures (never numeric arrays).
-prepared_ext_schema <- function(ir) {
+prepared_ext_schema <- function(leaves) {
   checks <- list()
-  for (nd in ir$nodes) {
-    if (!identical(nd$op, "factor")) {
-      next
-    }
-    leaf <- nd$leaf
+  for (leaf in leaves) {
     if (!is.function(leaf$fn)) {
       next
     }
@@ -435,97 +231,14 @@ prepared_ext_schema <- function(ir) {
   checks
 }
 
-# Resolve or lazily upgrade the compiled fused kernel on an `sm_prepared` handle.
-prepared_resolve_kernel <- function(prep, wait = FALSE) {
-  box <- prep$kernel_box
-  if (is.null(box)) {
-    return(NULL)
-  }
-  if (!is.null(box$kernel)) {
-    return(box$kernel)
-  }
-  key <- box$pending_key
-  if (is.null(key)) {
-    return(NULL)
-  }
-  if (isTRUE(box$waiting)) {
-    # the prepared solves count towards the structure's compile (kernel_choice())
-    if (!isTRUE(wait) && !.sm_kernel_due(key)) {
-      return(NULL)
-    }
-    # a caller that waits for the kernel (smkov.strict) builds it now
-    started <- if (isTRUE(wait)) {
-      fused_build(box$structure, FALSE)
-    } else {
-      fused_try_async(key, box$structure)
-    }
-    box$waiting <- is.list(started) && isTRUE(started$waiting)
-    if (is.list(started) && is.null(started$reason) && !is.null(started$solve)) {
-      fused_store(key, started)
-      k <- c(started, list(group = prep$reuse_opt))
-      box$kernel <- k
-      box$pending_key <- NULL
-      return(k)
-    }
-    if (is.null(started) || (is.list(started) && !is.null(started$reason))) {
-      box$pending_key <- NULL
-      return(NULL)
-    }
-    if (box$waiting) {
-      return(NULL)
-    }
-  }
-  bg <- .sm_bg_kernel_poll(key)
-  if (isTRUE(wait) && identical(bg$state, "compiling")) {
-    .sm_bg_kernel_wait(key, -1L)
-    bg <- .sm_bg_kernel_poll(key)
-  }
-  if (identical(bg$state, "ready")) {
-    loaded <- fused_bg_result_to_kernel(bg, FALSE)
-    if (is.list(loaded) && is.null(loaded$reason)) {
-      fused_store(key, loaded)
-      k <- c(loaded, list(group = prep$reuse_opt))
-      box$kernel <- k
-      box$pending_key <- NULL
-      return(k)
-    }
-    box$pending_key <- NULL
-    return(NULL)
-  }
-  if (identical(bg$state, "failed")) {
-    box$pending_key <- NULL
-    return(NULL)
-  }
-  NULL
-}
-
 #' @export
 print.sm_prepared <- function(x, ...) {
-  k <- prepared_resolve_kernel(x, wait = FALSE)
-  k_label <- if (!is.null(k)) {
-    "compiled"
-  } else if (isTRUE(x$kernel_box$waiting)) {
-    "generic (compiles once its solves have taken 0.5 s)"
-  } else if (!is.null(x$kernel_box$pending_key)) {
-    "compiling (background)"
-  } else {
-    "generic"
-  }
   cat(
     "<sm_prepared> ",
     x$S,
     " states, ",
     x$plan$grid$N,
-    " steps",
-    " | fast C++ path: ",
-    if (x$fast_cpp) {
-      "yes"
-    } else {
-      "no"
-    },
-    " | kernel: ",
-    k_label,
-    "\n",
+    " steps\n",
     sep = ""
   )
   if (length(x$data_names)) {
@@ -534,5 +247,197 @@ print.sm_prepared <- function(x, ...) {
   if (length(x$param_names)) {
     cat("  params: ", paste(x$param_names, collapse = ", "), "\n", sep = "")
   }
+  cat("  fast C++ path: ", if (isTRUE(x$fast_cpp)) "yes" else "no", "\n", sep = "")
   invisible(x)
+}
+
+match_prepared_list <- function(x, expected, what) {
+  if (!length(expected)) {
+    if (length(x)) {
+      sm_abort(what, " has unexpected entries for this prepared model.")
+    }
+    return(list())
+  }
+  nms <- names(x)
+  if (length(x) != length(expected)) {
+    sm_abort(what, " must contain exactly: ", paste(expected, collapse = ", "), ".")
+  }
+  if (identical(nms, expected)) {
+    return(x)
+  }
+  ord <- match(expected, nms)
+  if (anyNA(ord)) {
+    sm_abort(what, " is missing: ", paste(expected[is.na(ord)], collapse = ", "), ".")
+  }
+  x[ord]
+}
+
+check_prepared_params <- function(params_list, schema) {
+  if (!length(schema)) {
+    return(invisible())
+  }
+  fmt_shape <- function(d, len) {
+    if (is.null(d)) paste0("vector of length ", len) else paste0("array [", paste(d, collapse = "x"), "]")
+  }
+  for (nm in names(schema)) {
+    sc <- schema[[nm]]
+    v <- params_list[[nm]]
+    d <- dim(v)
+    d_int <- if (is.null(d)) NULL else as.integer(d)
+    if (!identical(d_int, sc$dim)) {
+      sm_abort(
+        "Parameter '", nm, "' changed dimensions from ",
+        fmt_shape(sc$dim, sc$length), " to ", fmt_shape(d_int, length(v)),
+        "; call sm_prepare() again."
+      )
+    }
+    if (isTRUE(sc$static)) {
+      if (!(is.numeric(v) || is.logical(v)) || !identical(as.double(v), sc$static_val, num.eq = FALSE)) {
+        sm_abort(
+          "Parameter '", nm,
+          "' was specialized at prepare time and cannot change value in a prepared solve; ",
+          "call sm_prepare() again."
+        )
+      }
+    }
+    if (isTRUE(sc$dynamic_len)) {
+      if (!(is.numeric(v) || is.logical(v)) || !length(v)) {
+        sm_abort("Parameter '", nm, "' must be a non-empty numeric vector.")
+      }
+    } else if (length(v) != sc$length) {
+      sm_abort(
+        "Parameter '", nm, "' changed length from ", sc$length, " to ", length(v),
+        "; call sm_prepare() again."
+      )
+    }
+  }
+  invisible()
+}
+
+check_prepared_ext <- function(ext_schema) {
+  if (!length(ext_schema)) {
+    return(invisible())
+  }
+  for (chk in ext_schema) {
+    if (length(chk$consts) && !r_consts_fit(chk$consts, chk$env)) {
+      sm_abort(
+        "An environment variable captured by a model function changed length or shape ",
+        "after sm_prepare(); call sm_prepare() again."
+      )
+    }
+    if (length(chk$static_ext) && !r_static_fits(chk, chk$env)) {
+      sm_abort(
+        "An environment variable specialized at prepare time changed value; ",
+        "call sm_prepare() again."
+      )
+    }
+  }
+  invisible()
+}
+
+solve_prepared <- function(
+  prep,
+  initial,
+  has_initial,
+  initial_duration,
+  has_init_dur,
+  data,
+  params,
+  threads,
+  id,
+  device,
+  aggregate,
+  weights
+) {
+  clock <- new_clock()
+  live_ptr <- prep$cpp_ptr %||% prep$session_ptr
+  if (is.null(live_ptr) || !.sm_ptr_valid(live_ptr)) {
+    sm_abort(
+      "This `sm_prepared` object was saved and loaded again, so its native state is gone. ",
+      "Call sm_prepare() again in this session; save the model instead of the prepared object."
+    )
+  }
+  check_aggregate_args(aggregate, weights, id, prep$probability)
+  inputs <- normalize_solve_data(data)
+  data_list <- match_prepared_list(inputs$data, prep$data_names, "`data`")
+  params <- params %||% list()
+  check_solve_params(params)
+  params_list <- match_prepared_list(params, prep$param_names, "`params`")
+  check_prepared_params(params_list, prep$param_schema)
+  check_prepared_ext(prep$ext_schema)
+
+  init <- if (!has_initial) {
+    if (is.null(prep$default_init)) {
+      sm_abort(
+        "`initial` must be supplied because the prepared model was built ",
+        "with a per-individual initial distribution."
+      )
+    }
+    if (has_init_dur) {
+      check_nonneg(initial_duration, "`initial_duration`")
+      d <- as.numeric(initial_duration)
+      init_tmp <- prep$default_init
+      init_tmp$durations <- rep(list(d), length(init_tmp$states))
+      if (length(d) > 1L) init_tmp$n <- length(d)
+      init_tmp
+    } else {
+      prep$default_init
+    }
+  } else {
+    ci <- canonical_initial(
+      as_initial(initial, if (has_init_dur) initial_duration else 0),
+      prep$model_states
+    )
+    if (!identical(ci$states, prep$init_states)) {
+      sm_abort(
+        "`initial` must declare the same initial states as the prepared model: ",
+        paste(prep$init_states, collapse = ", "), "."
+      )
+    }
+    ci
+  }
+
+  n <- unique(c(inputs$n, init$n))
+  n <- n[!is.na(n)]
+  if (length(n) > 1L) {
+    sm_abort("Initial distribution and `data` have different numbers of individuals.")
+  }
+  n <- if (length(n)) as.integer(n) else 1L
+  check_initial_lengths(init, n)
+  threads <- if (is.null(threads)) prep$threads else as_int_param(threads, "`threads`")
+  dev <- if (is.null(device)) prep$device else check_device(device)
+
+  init_obj <- if (!is.null(init$indices)) {
+    initial_per_individual(init$indices + 1L, init$duration, init$states)
+  } else if (length(init$states) == 1L && all(init$masses[[1L]] == 1)) {
+    initial_at(init$states[[1L]], init$durations[[1L]])
+  } else {
+    comps <- Map(function(m, d) list(mass = m, duration = d), init$masses, init$durations)
+    names(comps) <- init$states
+    initial_distribution(comps, normalise = FALSE)
+  }
+  bridge_solve(
+    model = prep$model,
+    initial = init_obj,
+    horizon = prep$horizon,
+    steps_per_unit = prep$steps_per_unit,
+    data = if (length(prep$data_names)) data_list[prep$data_names] else list(),
+    params = params_list,
+    initial_duration = 0,
+    probability = prep$probability,
+    cashflows = prep$cashflows,
+    views = prep$views,
+    record_interval = prep$record_interval,
+    derived = prep$derived,
+    duration_limits = prep$duration_limits,
+    batch_size = prep$batch_size,
+    threads = threads,
+    id = id,
+    device = dev,
+    aggregate = aggregate,
+    weights = weights,
+    selection = prep$output_selection,
+    clock = clock,
+    prepared_ptr = prep$cpp_ptr
+  )
 }

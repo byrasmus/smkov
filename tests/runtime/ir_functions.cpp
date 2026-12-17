@@ -193,6 +193,85 @@ void check_staged_coordinates() {
   }
 }
 
+// Two 3-axis functions with renamed data columns (`wage` vs `salary`) that share a
+// multi-exp (b, k) subexpression must stage it automatically and reuse one SharedTable.
+void check_shared_staged_cuts_across_leaf_names() {
+  const double none = ir::missing_value();
+  auto add_frac = [&](ir::Graph& g, int d, int col) {
+    const double coef[4][2] = {{0.4, -0.5}, {0.3, -0.2}, {0.2, 0.1}, {0.1, 0.3}};
+    int acc = -1;
+    for (const auto& c : coef) {
+      const int e = g.add("exp", {g.add("*", {g.add("const", {}, c[1]), d})});
+      const int term =
+          g.add("/", {g.add("const", {}, c[0]), g.add("+", {g.add("const", {}, 1.0), g.add("*", {col, e})})});
+      acc = acc < 0 ? term : g.add("+", {acc, term});
+    }
+    return acc;
+  };
+  ir::Graph g1;
+  const int t1 = g1.add("leaf", {}, none, "t");
+  const int d1 = g1.add("leaf", {}, none, "d");
+  const int w1 = g1.add("leaf", {}, none, "wage");
+  const int out1 =
+      g1.add("pmax", {g1.add("const", {}, 0.0), g1.add("*", {g1.add("-", {w1, t1}), add_frac(g1, d1, w1)})});
+
+  ir::Graph g2;
+  const int t2 = g2.add("leaf", {}, none, "t");
+  const int d2 = g2.add("leaf", {}, none, "d");
+  const int w2 = g2.add("leaf", {}, none, "salary");
+  const int out2 = g2.add(
+      "pmax",
+      {g2.add("const", {}, 0.0),
+       g2.add("-", {g2.add("*", {g2.add("const", {}, 0.25), add_frac(g2, d2, w2)}),
+                    g2.add("*", {g2.add("const", {}, 0.05), t2})})});
+
+  const std::vector<double> wages{1.2, 2.5, 0.8};
+  auto grid = context();
+  grid.nn = grid.nk = 24;
+  grid.t.v.resize(grid.nn);
+  grid.d.present = true;
+  grid.d.dims = {"k"};
+  for (int i = 0; i < grid.nn; ++i) {
+    grid.t.v[i] = (i + 0.5) / 12.0;
+    grid.d.v.push_back((i + 0.5) / 12.0);
+  }
+  const auto f1 = Function::from_ir(std::move(g1), out1, {"wage"}, {wages.data()}, kPeople);
+  const auto f2 = Function::from_ir(std::move(g2), out2, {"salary"}, {wages.data()}, kPeople);
+  model::detail::SolveStorage storage;
+  const auto e1 = model::detail::evaluate_ir_function(*f1.ir_binding, grid, 1, storage);
+  const std::size_t after_first = storage.shared.size();
+  const auto e2 = model::detail::evaluate_ir_function(*f2.ir_binding, grid, 1, storage);
+  check(after_first == 1u && storage.shared.size() == 1u,
+        "renamed multi-exp (b, k) cuts must share one staged SharedTable");
+  check(storage.row_functions.size() == 2u && storage.row_functions[0].stage.active &&
+            storage.row_functions[1].stage.active,
+        "both multi-exp functions must stage automatically");
+  const auto& fac1 = e1.terms.at(0).at(0);
+  const auto& fac2 = e2.terms.at(0).at(0);
+  std::vector<double> r1(grid.nk), r2(grid.nk);
+  for (int p = 0; p < kPeople; ++p) {
+    for (int n = 0; n < grid.nn; ++n) {
+      fac1.fn(fac1.t.v[n], fac1.d.v, grid.nk, fac1.x + p * fac1.nx, fac1.par, r1.data());
+      fac2.fn(fac2.t.v[n], fac2.d.v, grid.nk, fac2.x + p * fac2.nx, fac2.par, r2.data());
+      const double tv = grid.t.v[n];
+      const double wv = wages[p];
+      for (int k = 0; k < grid.nk; ++k) {
+        const double dv = grid.d.v[k];
+        const double frac = 0.4 / (1.0 + wv * std::exp(-0.5 * dv)) +
+                            0.3 / (1.0 + wv * std::exp(-0.2 * dv)) +
+                            0.2 / (1.0 + wv * std::exp(0.1 * dv)) +
+                            0.1 / (1.0 + wv * std::exp(0.3 * dv));
+        const double ref1 = std::max(0.0, (wv - tv) * frac);
+        const double ref2 = std::max(0.0, 0.25 * frac - 0.05 * tv);
+        check(std::fabs(r1[k] - ref1) <= 1e-13 * std::max(1.0, std::fabs(ref1)),
+              "staged benefit matches reference");
+        check(std::fabs(r2[k] - ref2) <= 1e-13 * std::max(1.0, std::fabs(ref2)),
+              "staged reserve matches reference");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -201,6 +280,7 @@ int main() {
     check_reuse();
     check_extreme_constants();
     check_staged_coordinates();
+    check_shared_staged_cuts_across_leaf_names();
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
     return 1;

@@ -16,17 +16,15 @@ import smkov
     ids=["single-step", "partial-interval", "mixed-hazards", "reordered-duplicates"],
 )
 def test_portfolio_against_integrated_hazard(people, record_every):
-    solve = partial(smkov.solve, kernel="generic", device="cpu")
-    check_integrated_hazard(people, record_every, solve, "generic")
+    solve = partial(smkov.solve, device="cpu")
+    check_integrated_hazard(people, record_every, solve, "compiled")
 
 
 def test_opencl_portfolio_against_integrated_hazard():
     gpu = next((d for d in smkov.devices() if d.index is not None and d.supports_float64), None)
     if gpu is None:
         pytest.skip("no usable float64 OpenCL GPU")
-    solve = partial(
-        smkov.solve, kernel="generic", device="gpu:1d", gpu_fallback=False, gpu_device=gpu.index
-    )
+    solve = partial(smkov.solve, device="gpu:1d", gpu_fallback=False, gpu_device=gpu.index)
     check_integrated_hazard(19, 4, solve, "gpu", reported_device="gpu-1d")
 
 

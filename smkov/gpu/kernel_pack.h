@@ -67,10 +67,19 @@ inline std::size_t ir_par_extent(const GpuIrBinding& b) {
     return b.par_len;
   std::size_t need = 1;
   const smkov::ir::Graph& g = b.graph;
+  auto find_par = [](const std::map<std::string, int>& m, const std::string& name, bool is_ext) {
+    if (is_ext) {
+      const auto it = m.find("ext:" + name);
+      if (it != m.end())
+        return it;
+    }
+    return m.find(name);
+  };
   for (int id : smkov::ir::reachable(g, {b.out})) {
     if (g.op[id] == "table" || g.op[id] == "ext_table") {
-      auto it = b.par_off.find(g.name[id]);
-      auto pl = b.par_len_map.find(g.name[id]);
+      const bool is_ext_tab = (g.op[id] == "ext_table");
+      auto it = find_par(b.par_off, g.name[id], is_ext_tab);
+      auto pl = find_par(b.par_len_map, g.name[id], is_ext_tab);
       if (it != b.par_off.end() && pl != b.par_len_map.end()) {
         need = std::max(need, static_cast<std::size_t>(it->second + std::max(0, pl->second)));
       }
@@ -78,14 +87,15 @@ inline std::size_t ir_par_extent(const GpuIrBinding& b) {
     }
     if (g.op[id] != "leaf" && g.op[id] != "ext")
       continue;
+    const bool is_ext = (g.op[id] == "ext");
     const std::string& nm = g.name[id];
     const bool idxed = smkov::ir::has_index(nm);
     const std::string base = idxed ? smkov::ir::leaf_base(nm) : nm;
     const int elem = idxed ? (smkov::ir::leaf_index(nm) - 1) : 0;
-    auto it = b.par_off.find(base);
+    auto it = find_par(b.par_off, base, is_ext);
     if (it != b.par_off.end())
       need = std::max(need, static_cast<std::size_t>(it->second + elem + 1));
-    auto it2 = b.par_off.find(nm);
+    auto it2 = find_par(b.par_off, nm, is_ext);
     if (it2 != b.par_off.end())
       need = std::max(need, static_cast<std::size_t>(it2->second + 1));
   }
@@ -758,7 +768,7 @@ inline WorkloadShape inspect_workload(const smkov::Solver& s, const IrRegistry* 
   w.n_terminal = s.n_terminal;
   w.has_tail = s.has_tail;
   w.shared_states = s.shared_states && s.B > 1;
-  w.cpu_fft_volterra = smkov::fft_volterra::eligible(s, true);
+  w.cpu_fft_volterra = smkov::fft_volterra::eligible(s);
 
   if (!s.whole) {
     w.gpu_eligible = false;

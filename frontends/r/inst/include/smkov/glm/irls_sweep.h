@@ -582,20 +582,10 @@ SM_INLINE double sweep_deviance_range(const DesignMatrix& dm, const EtaPlan& ep,
   return total_dev;
 }
 
-#if SM_HAVE_SIMD
-SM_FLATTEN inline void compute_eta_base(const DesignMatrix& dm, const EtaPlan& ep,
-                                        const double* beta_clean, const double* offset,
-                                        std::size_t row_beg, int cnt, double* eta_out) {
-  compute_eta_planned<SM_NATIVE_WIDTH>(dm, ep, beta_clean, offset, row_beg, cnt, eta_out);
-}
-#if SM_X86_DISPATCH
-__attribute__((target("avx2,fma"), flatten)) inline void compute_eta_avx2(
-    const DesignMatrix& dm, const EtaPlan& ep, const double* beta_clean, const double* offset,
-    std::size_t row_beg, int cnt, double* eta_out) {
-  compute_eta_planned<4>(dm, ep, beta_clean, offset, row_beg, cnt, eta_out);
-}
-#endif
-#endif
+SM_GLM_DISPATCH_FN(void, compute_eta_dispatch, compute_eta_planned,
+                   (const DesignMatrix& dm, const EtaPlan& ep, const double* beta_clean,
+                    const double* offset, std::size_t row_beg, int cnt, double* eta_out),
+                   (dm, ep, beta_clean, offset, row_beg, cnt, eta_out))
 
 // Vectorised predict pass over [beg, end) for link or response scale (no se.fit).
 template <int W>
@@ -651,82 +641,25 @@ SM_INLINE void sweep_predict_range(const DesignMatrix& dm, const EtaPlan& ep,
   }
 }
 
-#if SM_HAVE_SIMD
-SM_FLATTEN inline void sweep_predict_base(const DesignMatrix& dm, const EtaPlan& ep,
-                                          const FamilySpec& spec, const double* beta_clean,
-                                          const double* offset, bool response_scale,
-                                          std::size_t beg, std::size_t end, double* fit_out) {
-  sweep_predict_range<SM_NATIVE_WIDTH>(dm, ep, spec, beta_clean, offset, response_scale, beg, end,
-                                       fit_out);
-}
-#if SM_X86_DISPATCH
-__attribute__((target("avx2,fma"), flatten)) inline void sweep_predict_avx2(
-    const DesignMatrix& dm, const EtaPlan& ep, const FamilySpec& spec, const double* beta_clean,
-    const double* offset, bool response_scale, std::size_t beg, std::size_t end, double* fit_out) {
-  sweep_predict_range<4>(dm, ep, spec, beta_clean, offset, response_scale, beg, end, fit_out);
-}
-#endif
-#else
-inline void sweep_predict_base(const DesignMatrix& dm, const EtaPlan& ep, const FamilySpec& spec,
-                               const double* beta_clean, const double* offset, bool response_scale,
-                               std::size_t beg, std::size_t end, double* fit_out) {
-  sweep_predict_range<1>(dm, ep, spec, beta_clean, offset, response_scale, beg, end, fit_out);
-}
-#endif
+SM_GLM_DISPATCH_FN(void, sweep_predict_dispatch, sweep_predict_range,
+                   (const DesignMatrix& dm, const EtaPlan& ep, const FamilySpec& spec,
+                    const double* beta_clean, const double* offset, bool response_scale,
+                    std::size_t beg, std::size_t end, double* fit_out),
+                   (dm, ep, spec, beta_clean, offset, response_scale, beg, end, fit_out))
 
-// Runtime x86-64 AVX2+FMA dispatch wrappers (same CRAN-safe contract as tabulate.h).
-#if SM_HAVE_SIMD
-SM_FLATTEN inline void sweep_irls_base(const DesignMatrix& dm, const BlockPlan& plan,
-                                       const EtaPlan* ep, const FamilySpec& spec,
-                                       const double* beta, const double* init_eta,
-                                       bool use_default_init_eta, const double* y, const double* pw,
-                                       const double* offset, std::size_t beg, std::size_t end,
-                                       ThreadWorkspace& ws) {
-  sweep_irls_range<SM_NATIVE_WIDTH>(dm, plan, ep, spec, beta, init_eta, use_default_init_eta, y, pw,
-                                    offset, beg, end, ws);
-}
+SM_GLM_DISPATCH_FN(void, sweep_irls_dispatch, sweep_irls_range,
+                   (const DesignMatrix& dm, const BlockPlan& plan, const EtaPlan* ep,
+                    const FamilySpec& spec, const double* beta, const double* init_eta,
+                    bool use_default_init_eta, const double* y, const double* pw,
+                    const double* offset, std::size_t beg, std::size_t end, ThreadWorkspace& ws),
+                   (dm, plan, ep, spec, beta, init_eta, use_default_init_eta, y, pw, offset, beg,
+                    end, ws))
 
-SM_FLATTEN inline double sweep_dev_base(const DesignMatrix& dm, const EtaPlan& ep,
-                                        const FamilySpec& spec, const double* beta, const double* y,
-                                        const double* pw, const double* offset, std::size_t beg,
-                                        std::size_t end, double* eta_buf, bool& valid) {
-  return sweep_deviance_range<SM_NATIVE_WIDTH>(dm, ep, spec, beta, y, pw, offset, beg, end, eta_buf,
-                                               valid);
-}
-
-#if SM_X86_DISPATCH
-__attribute__((target("avx2,fma"), flatten)) inline void sweep_irls_avx2(
-    const DesignMatrix& dm, const BlockPlan& plan, const EtaPlan* ep, const FamilySpec& spec,
-    const double* beta, const double* init_eta, bool use_default_init_eta, const double* y,
-    const double* pw, const double* offset, std::size_t beg, std::size_t end, ThreadWorkspace& ws) {
-  sweep_irls_range<4>(dm, plan, ep, spec, beta, init_eta, use_default_init_eta, y, pw, offset, beg,
-                      end, ws);
-}
-
-__attribute__((target("avx2,fma"), flatten)) inline double sweep_dev_avx2(
-    const DesignMatrix& dm, const EtaPlan& ep, const FamilySpec& spec, const double* beta,
-    const double* y, const double* pw, const double* offset, std::size_t beg, std::size_t end,
-    double* eta_buf, bool& valid) {
-  return sweep_deviance_range<4>(dm, ep, spec, beta, y, pw, offset, beg, end, eta_buf, valid);
-}
-#endif
-#else
-inline void sweep_irls_base(const DesignMatrix& dm, const BlockPlan& plan, const EtaPlan* ep,
-                            const FamilySpec& spec, const double* beta, const double* init_eta,
-                            bool use_default_init_eta, const double* y, const double* pw,
-                            const double* offset, std::size_t beg, std::size_t end,
-                            ThreadWorkspace& ws) {
-  sweep_irls_range<1>(dm, plan, ep, spec, beta, init_eta, use_default_init_eta, y, pw, offset, beg,
-                      end, ws);
-}
-
-inline double sweep_dev_base(const DesignMatrix& dm, const EtaPlan& ep, const FamilySpec& spec,
-                             const double* beta, const double* y, const double* pw,
-                             const double* offset, std::size_t beg, std::size_t end,
-                             double* eta_buf, bool& valid) {
-  return sweep_deviance_range<1>(dm, ep, spec, beta, y, pw, offset, beg, end, eta_buf, valid);
-}
-#endif
+SM_GLM_DISPATCH_FN(double, sweep_dev_dispatch, sweep_deviance_range,
+                   (const DesignMatrix& dm, const EtaPlan& ep, const FamilySpec& spec,
+                    const double* beta, const double* y, const double* pw, const double* offset,
+                    std::size_t beg, std::size_t end, double* eta_buf, bool& valid),
+                   (dm, ep, spec, beta, y, pw, offset, beg, end, eta_buf, valid))
 
 inline void run_irls_pass(const DesignMatrix& dm, const BlockPlan& plan, const FamilySpec& spec,
                           const double* beta, const double* init_eta, bool use_default_init_eta,
@@ -734,7 +667,6 @@ inline void run_irls_pass(const DesignMatrix& dm, const BlockPlan& plan, const F
                           std::vector<ThreadWorkspace>& workspaces, double* h_out, double* g_out,
                           double& dev_out, bool& valid_out) {
   const int p = dm.n_cols;
-  const bool avx2 = use_avx2_dispatch();
   EtaPlan ep;
   const EtaPlan* ep_ptr = nullptr;
   if (init_eta == nullptr && !use_default_init_eta) {
@@ -743,18 +675,8 @@ inline void run_irls_pass(const DesignMatrix& dm, const BlockPlan& plan, const F
   }
 
   smkov::threading::for_static(team, dm.n_rows, [&](int tid, std::size_t beg, std::size_t end) {
-    ThreadWorkspace& ws = workspaces[static_cast<std::size_t>(tid)];
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-    if (avx2) {
-      sweep_irls_avx2(dm, plan, ep_ptr, spec, beta, init_eta, use_default_init_eta, y, pw, offset,
-                      beg, end, ws);
-      return;
-    }
-#else
-    (void)avx2;
-#endif
-    sweep_irls_base(dm, plan, ep_ptr, spec, beta, init_eta, use_default_init_eta, y, pw, offset,
-                    beg, end, ws);
+    sweep_irls_dispatch(dm, plan, ep_ptr, spec, beta, init_eta, use_default_init_eta, y, pw, offset,
+                        beg, end, workspaces[static_cast<std::size_t>(tid)]);
   });
 
   const std::size_t pp = static_cast<std::size_t>(p) * static_cast<std::size_t>(p);
@@ -801,7 +723,6 @@ inline void run_irls_pass(const DesignMatrix& dm, const BlockPlan& plan, const F
 inline double run_deviance_pass(const DesignMatrix& dm, const FamilySpec& spec, const double* beta,
                                 const double* y, const double* pw, const double* offset, int team,
                                 std::vector<ThreadWorkspace>& workspaces, bool& valid_out) {
-  const bool avx2 = use_avx2_dispatch();
   const EtaPlan ep = build_eta_plan(dm, beta);
   std::vector<double> t_dev(static_cast<std::size_t>(team), 0.0);
   std::vector<int> t_val(static_cast<std::size_t>(team), 1);
@@ -809,18 +730,8 @@ inline double run_deviance_pass(const DesignMatrix& dm, const FamilySpec& spec, 
   smkov::threading::for_static(team, dm.n_rows, [&](int tid, std::size_t beg, std::size_t end) {
     ThreadWorkspace& ws = workspaces[static_cast<std::size_t>(tid)];
     bool ok = true;
-    double d = 0.0;
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-    if (avx2) {
-      d = sweep_dev_avx2(dm, ep, spec, beta, y, pw, offset, beg, end, ws.eta.data(), ok);
-    } else {
-      d = sweep_dev_base(dm, ep, spec, beta, y, pw, offset, beg, end, ws.eta.data(), ok);
-    }
-#else
-    (void)avx2;
-    d = sweep_dev_base(dm, ep, spec, beta, y, pw, offset, beg, end, ws.eta.data(), ok);
-#endif
-    t_dev[static_cast<std::size_t>(tid)] = d;
+    t_dev[static_cast<std::size_t>(tid)] =
+        sweep_dev_dispatch(dm, ep, spec, beta, y, pw, offset, beg, end, ws.eta.data(), ok);
     t_val[static_cast<std::size_t>(tid)] = ok ? 1 : 0;
   });
 
@@ -963,36 +874,13 @@ SM_INLINE void sweep_residual_grad_range(const DesignMatrix& dm, const EtaPlan* 
   }
 }
 
-#if SM_HAVE_SIMD
-SM_FLATTEN inline void sweep_residual_grad_base(const DesignMatrix& dm, const EtaPlan* ep_beta,
-                                                const EtaPlan& ep_x, const FamilySpec& spec,
-                                                const double* init_eta_override,
-                                                bool use_default_init_eta, const double* y,
-                                                const double* pw, const double* offset,
-                                                std::size_t beg, std::size_t end, double* g_local) {
-  sweep_residual_grad_range<SM_NATIVE_WIDTH>(dm, ep_beta, ep_x, spec, init_eta_override,
-                                             use_default_init_eta, y, pw, offset, beg, end,
-                                             g_local);
-}
-#if SM_X86_DISPATCH
-__attribute__((target("avx2,fma"), flatten)) inline void sweep_residual_grad_avx2(
-    const DesignMatrix& dm, const EtaPlan* ep_beta, const EtaPlan& ep_x, const FamilySpec& spec,
-    const double* init_eta_override, bool use_default_init_eta, const double* y, const double* pw,
-    const double* offset, std::size_t beg, std::size_t end, double* g_local) {
-  sweep_residual_grad_range<4>(dm, ep_beta, ep_x, spec, init_eta_override, use_default_init_eta, y,
-                               pw, offset, beg, end, g_local);
-}
-#endif
-#else
-inline void sweep_residual_grad_base(const DesignMatrix& dm, const EtaPlan* ep_beta,
-                                     const EtaPlan& ep_x, const FamilySpec& spec,
-                                     const double* init_eta_override, bool use_default_init_eta,
-                                     const double* y, const double* pw, const double* offset,
-                                     std::size_t beg, std::size_t end, double* g_local) {
-  sweep_residual_grad_range<1>(dm, ep_beta, ep_x, spec, init_eta_override, use_default_init_eta, y,
-                               pw, offset, beg, end, g_local);
-}
-#endif
+SM_GLM_DISPATCH_FN(void, sweep_residual_grad_dispatch, sweep_residual_grad_range,
+                   (const DesignMatrix& dm, const EtaPlan* ep_beta, const EtaPlan& ep_x,
+                    const FamilySpec& spec, const double* init_eta_override,
+                    bool use_default_init_eta, const double* y, const double* pw,
+                    const double* offset, std::size_t beg, std::size_t end, double* g_local),
+                   (dm, ep_beta, ep_x, spec, init_eta_override, use_default_init_eta, y, pw, offset,
+                    beg, end, g_local))
 
 // Exact O(N * nnz) IRLS normal-equation residual gradient X^T (g - W X x_try)
 // for Bjorck iterative refinement on normal equations.
@@ -1002,7 +890,6 @@ inline void run_irls_residual_grad_pass(const DesignMatrix& dm, const FamilySpec
                                         const double* y, const double* pw, const double* offset,
                                         int team, double* r_grad_out) {
   const int p = dm.n_cols;
-  const bool avx2 = use_avx2_dispatch();
   EtaPlan ep_beta;
   const EtaPlan* ep_beta_ptr = nullptr;
   if (init_eta == nullptr && !use_default_init_eta) {
@@ -1014,18 +901,8 @@ inline void run_irls_residual_grad_pass(const DesignMatrix& dm, const FamilySpec
   std::vector<std::vector<double>> thread_g(static_cast<std::size_t>(team),
                                             std::vector<double>(static_cast<std::size_t>(p), 0.0));
   smkov::threading::for_static(team, dm.n_rows, [&](int tid, std::size_t beg, std::size_t end) {
-    double* dst = thread_g[static_cast<std::size_t>(tid)].data();
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-    if (avx2) {
-      sweep_residual_grad_avx2(dm, ep_beta_ptr, ep_x, spec, init_eta, use_default_init_eta, y, pw,
-                               offset, beg, end, dst);
-      return;
-    }
-#else
-    (void)avx2;
-#endif
-    sweep_residual_grad_base(dm, ep_beta_ptr, ep_x, spec, init_eta, use_default_init_eta, y, pw,
-                             offset, beg, end, dst);
+    sweep_residual_grad_dispatch(dm, ep_beta_ptr, ep_x, spec, init_eta, use_default_init_eta, y, pw,
+                                 offset, beg, end, thread_g[static_cast<std::size_t>(tid)].data());
   });
 
   std::fill_n(r_grad_out, p, 0.0);
@@ -1374,36 +1251,14 @@ SM_INLINE void sweep_tsqr_range(const DesignMatrix& dm, const EtaPlan* ep, const
   valid_out = all_valid;
 }
 
-#if SM_HAVE_SIMD
-SM_FLATTEN inline void sweep_tsqr_base(const DesignMatrix& dm, const EtaPlan* ep,
-                                       const FamilySpec& spec, const double* beta,
-                                       const double* init_eta, bool use_default_init_eta,
-                                       const double* y, const double* pw, const double* offset,
-                                       std::size_t beg, std::size_t end, std::vector<double>& r_out,
-                                       int& n_top_out, double& dev_out, bool& valid_out) {
-  sweep_tsqr_range<SM_NATIVE_WIDTH>(dm, ep, spec, beta, init_eta, use_default_init_eta, y, pw,
-                                    offset, beg, end, r_out, n_top_out, dev_out, valid_out);
-}
-#if SM_X86_DISPATCH
-__attribute__((target("avx2,fma"), flatten)) inline void sweep_tsqr_avx2(
-    const DesignMatrix& dm, const EtaPlan* ep, const FamilySpec& spec, const double* beta,
-    const double* init_eta, bool use_default_init_eta, const double* y, const double* pw,
-    const double* offset, std::size_t beg, std::size_t end, std::vector<double>& r_out,
-    int& n_top_out, double& dev_out, bool& valid_out) {
-  sweep_tsqr_range<4>(dm, ep, spec, beta, init_eta, use_default_init_eta, y, pw, offset, beg, end,
-                      r_out, n_top_out, dev_out, valid_out);
-}
-#endif
-#else
-inline void sweep_tsqr_base(const DesignMatrix& dm, const EtaPlan* ep, const FamilySpec& spec,
-                            const double* beta, const double* init_eta, bool use_default_init_eta,
-                            const double* y, const double* pw, const double* offset,
-                            std::size_t beg, std::size_t end, std::vector<double>& r_out,
-                            int& n_top_out, double& dev_out, bool& valid_out) {
-  sweep_tsqr_range<1>(dm, ep, spec, beta, init_eta, use_default_init_eta, y, pw, offset, beg, end,
-                      r_out, n_top_out, dev_out, valid_out);
-}
-#endif
+SM_GLM_DISPATCH_FN(void, sweep_tsqr_dispatch, sweep_tsqr_range,
+                   (const DesignMatrix& dm, const EtaPlan* ep, const FamilySpec& spec,
+                    const double* beta, const double* init_eta, bool use_default_init_eta,
+                    const double* y, const double* pw, const double* offset, std::size_t beg,
+                    std::size_t end, std::vector<double>& r_out, int& n_top_out, double& dev_out,
+                    bool& valid_out),
+                   (dm, ep, spec, beta, init_eta, use_default_init_eta, y, pw, offset, beg, end,
+                    r_out, n_top_out, dev_out, valid_out))
 
 // Column-pivoted Householder QR on the reduced n_top x (p + 1) factor [R_global, rhs_global].
 // Transposes into contiguous column-major storage for SIMD dots/axpy, O(p) pointer-rotation
@@ -1663,73 +1518,19 @@ SM_INLINE void pivoted_qr_solve_from_r_impl(const std::vector<double>& r_aug, in
   }
 }
 
-#if SM_HAVE_SIMD
-SM_FLATTEN inline void pivoted_qr_solve_from_r_base(const std::vector<double>& r_aug, int n_top,
-                                                    int p, double rank_tol,
-                                                    const std::vector<int>* fixed_zero,
-                                                    PivotedCholResult& chol_out, double* sol_out,
-                                                    double* g_out, double* h_diag_out) {
-  pivoted_qr_solve_from_r_impl<SM_NATIVE_WIDTH>(r_aug, n_top, p, rank_tol, fixed_zero, chol_out,
-                                                sol_out, g_out, h_diag_out);
-}
-SM_FLATTEN inline int tsqr_merge_upper_base(double* buf, int n_top, int tt, int p, int stride,
-                                            double* tmp) {
-  return tsqr_reduce_upper_plus_upper<SM_NATIVE_WIDTH>(buf, n_top, tt, p, stride, tmp);
-}
-SM_FLATTEN inline int tsqr_merge_block_base(double* buf, int n_top, int m, int p, int stride,
-                                            double* tmp) {
-  return tsqr_reduce_upper_plus_block<SM_NATIVE_WIDTH>(buf, n_top, m, p, stride, tmp);
-}
-#if SM_X86_DISPATCH
-__attribute__((target("avx2,fma"), flatten)) inline void pivoted_qr_solve_from_r_avx2(
-    const std::vector<double>& r_aug, int n_top, int p, double rank_tol,
-    const std::vector<int>* fixed_zero, PivotedCholResult& chol_out, double* sol_out, double* g_out,
-    double* h_diag_out) {
-  pivoted_qr_solve_from_r_impl<4>(r_aug, n_top, p, rank_tol, fixed_zero, chol_out, sol_out, g_out,
-                                  h_diag_out);
-}
-__attribute__((target("avx2,fma"), flatten)) inline int tsqr_merge_upper_avx2(double* buf,
-                                                                              int n_top, int tt,
-                                                                              int p, int stride,
-                                                                              double* tmp) {
-  return tsqr_reduce_upper_plus_upper<4>(buf, n_top, tt, p, stride, tmp);
-}
-__attribute__((target("avx2,fma"), flatten)) inline int tsqr_merge_block_avx2(double* buf,
-                                                                              int n_top, int m,
-                                                                              int p, int stride,
-                                                                              double* tmp) {
-  return tsqr_reduce_upper_plus_block<4>(buf, n_top, m, p, stride, tmp);
-}
-#endif
-#else
-inline void pivoted_qr_solve_from_r_base(const std::vector<double>& r_aug, int n_top, int p,
-                                         double rank_tol, const std::vector<int>* fixed_zero,
-                                         PivotedCholResult& chol_out, double* sol_out,
-                                         double* g_out, double* h_diag_out) {
-  pivoted_qr_solve_from_r_impl<1>(r_aug, n_top, p, rank_tol, fixed_zero, chol_out, sol_out, g_out,
-                                  h_diag_out);
-}
-inline int tsqr_merge_upper_base(double* buf, int n_top, int tt, int p, int stride, double* tmp) {
-  return tsqr_reduce_upper_plus_upper<1>(buf, n_top, tt, p, stride, tmp);
-}
-inline int tsqr_merge_block_base(double* buf, int n_top, int m, int p, int stride, double* tmp) {
-  return tsqr_reduce_upper_plus_block<1>(buf, n_top, m, p, stride, tmp);
-}
-#endif
+SM_GLM_DISPATCH_FN(void, pivoted_qr_solve_from_r, pivoted_qr_solve_from_r_impl,
+                   (const std::vector<double>& r_aug, int n_top, int p, double rank_tol,
+                    const std::vector<int>* fixed_zero, PivotedCholResult& chol_out,
+                    double* sol_out, double* g_out, double* h_diag_out),
+                   (r_aug, n_top, p, rank_tol, fixed_zero, chol_out, sol_out, g_out, h_diag_out))
 
-inline void pivoted_qr_solve_from_r(std::vector<double>& r_aug, int n_top, int p, double rank_tol,
-                                    const std::vector<int>* fixed_zero, PivotedCholResult& chol_out,
-                                    double* sol_out, double* g_out, double* h_diag_out) {
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-  if (use_avx2_dispatch()) {
-    pivoted_qr_solve_from_r_avx2(r_aug, n_top, p, rank_tol, fixed_zero, chol_out, sol_out, g_out,
-                                 h_diag_out);
-    return;
-  }
-#endif
-  pivoted_qr_solve_from_r_base(r_aug, n_top, p, rank_tol, fixed_zero, chol_out, sol_out, g_out,
-                               h_diag_out);
-}
+SM_GLM_DISPATCH_FN(int, tsqr_merge_upper, tsqr_reduce_upper_plus_upper,
+                   (double* buf, int n_top, int tt, int p, int stride, double* tmp),
+                   (buf, n_top, tt, p, stride, tmp))
+
+SM_GLM_DISPATCH_FN(int, tsqr_merge_block, tsqr_reduce_upper_plus_block,
+                   (double* buf, int n_top, int m, int p, int stride, double* tmp),
+                   (buf, n_top, m, p, stride, tmp))
 
 // Parallel streaming TSQR IRLS pass directly over structured DesignMatrix `dm`.
 // Produces exact kappa(X) pivoted R factor, Newton step (or beta_1 when use_init),
@@ -1765,26 +1566,13 @@ inline void run_tsqr_irls_pass(const DesignMatrix& dm, const FamilySpec& spec, c
   std::vector<int> thread_top(static_cast<std::size_t>(team), 0);
   std::vector<double> thread_dev(static_cast<std::size_t>(team), 0.0);
   std::vector<char> thread_valid(static_cast<std::size_t>(team), 1);
-  const bool avx2 = use_avx2_dispatch();
 
   smkov::threading::for_static(team, n, [&](int tid, std::size_t beg, std::size_t end) {
     bool v_ok = true;
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-    if (avx2) {
-      sweep_tsqr_avx2(dm, ep_ptr, spec, beta, init_eta, use_default_init_eta, y, pw, offset, beg,
-                      end, thread_r[static_cast<std::size_t>(tid)],
-                      thread_top[static_cast<std::size_t>(tid)],
-                      thread_dev[static_cast<std::size_t>(tid)], v_ok);
-      thread_valid[static_cast<std::size_t>(tid)] = v_ok ? 1 : 0;
-      return;
-    }
-#else
-    (void)avx2;
-#endif
-    sweep_tsqr_base(dm, ep_ptr, spec, beta, init_eta, use_default_init_eta, y, pw, offset, beg, end,
-                    thread_r[static_cast<std::size_t>(tid)],
-                    thread_top[static_cast<std::size_t>(tid)],
-                    thread_dev[static_cast<std::size_t>(tid)], v_ok);
+    sweep_tsqr_dispatch(dm, ep_ptr, spec, beta, init_eta, use_default_init_eta, y, pw, offset, beg,
+                        end, thread_r[static_cast<std::size_t>(tid)],
+                        thread_top[static_cast<std::size_t>(tid)],
+                        thread_dev[static_cast<std::size_t>(tid)], v_ok);
     thread_valid[static_cast<std::size_t>(tid)] = v_ok ? 1 : 0;
   });
 
@@ -1809,13 +1597,7 @@ inline void run_tsqr_irls_pass(const DesignMatrix& dm, const FamilySpec& spec, c
         merge_buf.data() + static_cast<std::size_t>(g_top) * static_cast<std::size_t>(stride),
         thread_r[static_cast<std::size_t>(t)].data(),
         static_cast<std::size_t>(tt) * static_cast<std::size_t>(stride) * sizeof(double));
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-    if (avx2) {
-      g_top = tsqr_merge_upper_avx2(merge_buf.data(), g_top, tt, p, stride, tmp.data());
-      continue;
-    }
-#endif
-    g_top = tsqr_merge_upper_base(merge_buf.data(), g_top, tt, p, stride, tmp.data());
+    g_top = tsqr_merge_upper(merge_buf.data(), g_top, tt, p, stride, tmp.data());
   }
 
   // Augment with L2 Ridge rows diag(sqrt(l2_pen)) and RHS -sqrt(l2_pen) * beta.
@@ -1835,15 +1617,7 @@ inline void run_tsqr_irls_pass(const DesignMatrix& dm, const FamilySpec& spec, c
       ++n_aug;
     }
     if (n_aug > g_top) {
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-      if (avx2) {
-        g_top = tsqr_merge_block_avx2(merge_buf.data(), g_top, n_aug, p, stride, tmp.data());
-      } else {
-        g_top = tsqr_merge_block_base(merge_buf.data(), g_top, n_aug, p, stride, tmp.data());
-      }
-#else
-      g_top = tsqr_merge_block_base(merge_buf.data(), g_top, n_aug, p, stride, tmp.data());
-#endif
+      g_top = tsqr_merge_block(merge_buf.data(), g_top, n_aug, p, stride, tmp.data());
     }
   }
 

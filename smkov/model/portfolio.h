@@ -154,15 +154,31 @@ inline InitialGroups classify_initial_groups_impl(int state_count, const std::ve
 inline InitialGroups classify_initial_groups(
     int state_count, const std::vector<int>& from, const std::vector<int>& to,
     const std::vector<int>& start, const std::vector<plan::InitialMassColumn<const double>>& masses,
-    int* individual_group, std::size_t individuals) {
+    int* individual_group, std::size_t individuals, int threads = 1) {
   if (masses.size() != start.size()) {
     fail("internal: invalid dimensions for initial-state grouping");
   }
+  const int vteam = threading::memory_team(threads, individuals);
   for (std::size_t state = 0; state < masses.size(); ++state) {
     const auto& column = masses[state];
     if (column.values == nullptr || (column.length != 1 && column.length != individuals))
       fail("internal: invalid mass column for initial-state grouping");
-    if (!std::all_of(column.values, column.values + column.length, detail::valid_portfolio_mass))
+    bool ok = true;
+    if (column.length == individuals && vteam > 1) {
+      std::atomic<bool> all_ok{true};
+      threading::for_static(vteam, individuals, [&](int, std::size_t beg, std::size_t end) {
+        for (std::size_t i = beg; i < end; ++i) {
+          if (!detail::valid_portfolio_mass(column.values[i])) {
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
+          }
+        }
+      });
+      ok = all_ok.load(std::memory_order_relaxed);
+    } else {
+      ok = std::all_of(column.values, column.values + column.length, detail::valid_portfolio_mass);
+    }
+    if (!ok)
       fail(
           "Initial mass column %d must contain finite and non-negative values. "
           "Check the initial distribution.",
@@ -170,10 +186,30 @@ inline InitialGroups classify_initial_groups(
   }
   return detail::classify_initial_groups_impl(
       state_count, from, to, start, individual_group, individuals, [&](int state_groups) {
-        std::fill_n(individual_group, individuals, -1);
-        for (int group = 0; group < state_groups; ++group) {
-          detail::assign_positive_masses(masses[group], group, state_groups, individual_group,
-                                         individuals);
+        if (vteam > 1) {
+          threading::for_static(vteam, individuals, [&](int, std::size_t beg, std::size_t end) {
+            std::fill(individual_group + beg, individual_group + end, -1);
+            for (int group = 0; group < state_groups; ++group) {
+              const auto& col = masses[group];
+              if (col.length == 1) {
+                if (col.values[0] > 0.0) {
+                  for (std::size_t i = beg; i < end; ++i)
+                    individual_group[i] = individual_group[i] < 0 ? group : state_groups;
+                }
+              } else {
+                for (std::size_t i = beg; i < end; ++i) {
+                  if (col.values[i] > 0.0)
+                    individual_group[i] = individual_group[i] < 0 ? group : state_groups;
+                }
+              }
+            }
+          });
+        } else {
+          std::fill_n(individual_group, individuals, -1);
+          for (int group = 0; group < state_groups; ++group) {
+            detail::assign_positive_masses(masses[group], group, state_groups, individual_group,
+                                           individuals);
+          }
         }
         return individual_group;
       });
@@ -315,7 +351,8 @@ inline std::size_t cashflow_assembly_size(int n, int rows,
 // in-horizon values are finite.
 template <bool Sum = false>
 inline bool scatter_probability_bucket(const ProbabilityBucketView& bk, const int* recorded_rows,
-                                       int n, int t_max, int s_all, int kr_max, double* out) {
+                                       int n, int t_max, int s_all, int kr_max, double* out,
+                                       int threads = 1) {
   if (bk.count == 0)
     return true;
   const std::size_t t_u = static_cast<std::size_t>(t_max);
@@ -335,43 +372,73 @@ inline bool scatter_probability_bucket(const ProbabilityBucketView& bk, const in
   const std::size_t r_bk_u = static_cast<std::size_t>(bk.r_bk);
   const std::size_t cnt_u = static_cast<std::size_t>(bk.count);
   const std::size_t s_bk_u = static_cast<std::size_t>(bk.s_bk);
-  bool local_ok = true;
+  std::atomic<bool> ok_flag{true};
 
   if (has_data) {
-    for (int lk = 0; lk < bk.kr_bk; ++lk) {
-      const std::size_t dst_k_base = static_cast<std::size_t>(lk) * s_u * n_u * t_u;
-      const std::size_t src_k_base = static_cast<std::size_t>(lk) * s_bk_u * cnt_u * r_bk_u;
-      for (int ls = 0; ls < bk.s_bk; ++ls) {
-        const int gs = bk.state_map != nullptr ? bk.state_map[ls] : ls;
-        const std::size_t dst_s_base = dst_k_base + static_cast<std::size_t>(gs) * n_u * t_u;
-        const std::size_t src_s_base = src_k_base + static_cast<std::size_t>(ls) * cnt_u * r_bk_u;
-        for (int m = 0; m < bk.count; ++m) {
-          const int gi = bk.indices[m];
-          const int mv = recorded_rows[gi];
-          const int copy_rows = std::min(bk.r_bk, mv);
-          double* dst = out + dst_s_base + (Sum ? 0u : static_cast<std::size_t>(gi) * t_u);
-          const double* src = bk.data + src_s_base + static_cast<std::size_t>(m) * r_bk_u;
-          double sum = 0.0;
+    const std::size_t planes = static_cast<std::size_t>(bk.kr_bk) * s_bk_u;
+    const std::size_t total_ops = planes * cnt_u * r_bk_u;
+    const auto scatter_slice = [&](int lk, int ls, int m_beg, int m_end) {
+      const int gs = bk.state_map != nullptr ? bk.state_map[ls] : ls;
+      const std::size_t dst_s_base =
+          (static_cast<std::size_t>(lk) * s_u + static_cast<std::size_t>(gs)) * n_u * t_u;
+      const std::size_t src_s_base =
+          (static_cast<std::size_t>(lk) * s_bk_u + static_cast<std::size_t>(ls)) * cnt_u * r_bk_u;
+      bool slice_ok = true;
+      for (int m = m_beg; m < m_end; ++m) {
+        const int gi = bk.indices[m];
+        const int mv = recorded_rows[gi];
+        const int copy_rows = std::min(bk.r_bk, mv);
+        double* dst = out + dst_s_base + (Sum ? 0u : static_cast<std::size_t>(gi) * t_u);
+        const double* src = bk.data + src_s_base + static_cast<std::size_t>(m) * r_bk_u;
+        double sum = 0.0;
+        for (int r = 0; r < copy_rows; ++r) {
+          const double v = src[r];
+          if constexpr (Sum) {
+            dst[r] += v;
+          } else {
+            dst[r] = v;
+          }
+          sum += v;
+        }
+        if (!std::isfinite(sum)) {
           for (int r = 0; r < copy_rows; ++r) {
-            const double v = src[r];
-            if constexpr (Sum) {
-              dst[r] += v;
-            } else {
-              dst[r] = v;
-            }
-            sum += v;
-          }
-          if (!std::isfinite(sum)) {
-            for (int r = 0; r < copy_rows; ++r) {
-              if (!std::isfinite(src[r])) {
-                local_ok = false;
-                break;
-              }
+            if (!std::isfinite(src[r])) {
+              slice_ok = false;
+              break;
             }
           }
-          if (copy_rows < mv) {
-            local_ok = false;
+        }
+        if (copy_rows < mv) {
+          slice_ok = false;
+        }
+      }
+      if (!slice_ok) {
+        ok_flag.store(false, std::memory_order_relaxed);
+      }
+    };
+    const int team =
+        (threads > 1 && total_ops >= detail::kParallelOutputValues) ? std::max(1, threads) : 1;
+    if (team > 1 && planes >= static_cast<std::size_t>(Sum ? 2 : team)) {
+      threading::for_static(std::min<int>(team, static_cast<int>(planes)), planes,
+                            [&](int, std::size_t p_beg, std::size_t p_end) {
+                              for (std::size_t p = p_beg; p < p_end; ++p) {
+                                const int lk = static_cast<int>(p / s_bk_u);
+                                const int ls = static_cast<int>(p % s_bk_u);
+                                scatter_slice(lk, ls, 0, bk.count);
+                              }
+                            });
+    } else if (!Sum && team > 1 && bk.count >= 2) {
+      threading::for_static(std::min(team, bk.count), bk.count, [&](int, int m_beg, int m_end) {
+        for (int lk = 0; lk < bk.kr_bk; ++lk) {
+          for (int ls = 0; ls < bk.s_bk; ++ls) {
+            scatter_slice(lk, ls, m_beg, m_end);
           }
+        }
+      });
+    } else {
+      for (int lk = 0; lk < bk.kr_bk; ++lk) {
+        for (int ls = 0; ls < bk.s_bk; ++ls) {
+          scatter_slice(lk, ls, 0, bk.count);
         }
       }
     }
@@ -379,58 +446,112 @@ inline bool scatter_probability_bucket(const ProbabilityBucketView& bk, const in
 
   if constexpr (!Sum) {
     const int covered_k = has_data ? bk.kr_bk : 0;
+    std::vector<std::pair<int, int>> missing_planes;
     for (int lk = 0; lk < kr_max; ++lk) {
       const bool cell_uncovered = (lk >= covered_k);
-      const std::size_t dst_k_base = static_cast<std::size_t>(lk) * s_u * n_u * t_u;
       for (int gs = 0; gs < s_all; ++gs) {
         if (!cell_uncovered && state_present[static_cast<std::size_t>(gs)])
           continue;
-        const std::size_t dst_s_base = dst_k_base + static_cast<std::size_t>(gs) * n_u * t_u;
-        for (int m = 0; m < bk.count; ++m) {
-          const int gi = bk.indices[m];
-          const int mv = recorded_rows[gi];
-          double* dst = out + dst_s_base + static_cast<std::size_t>(gi) * t_u;
-          std::fill(dst, dst + mv, 0.0);
+        missing_planes.emplace_back(lk, gs);
+      }
+    }
+    if (!missing_planes.empty()) {
+      const std::size_t zero_ops = missing_planes.size() * cnt_u * t_u;
+      const int zteam =
+          (threads > 1 && zero_ops >= detail::kParallelOutputValues) ? std::max(1, threads) : 1;
+      if (zteam > 1 && missing_planes.size() >= static_cast<std::size_t>(zteam)) {
+        threading::for_static(
+            std::min<int>(zteam, static_cast<int>(missing_planes.size())), missing_planes.size(),
+            [&](int, std::size_t p_beg, std::size_t p_end) {
+              for (std::size_t p = p_beg; p < p_end; ++p) {
+                const auto [lk, gs] = missing_planes[p];
+                const std::size_t dst_s_base =
+                    (static_cast<std::size_t>(lk) * s_u + static_cast<std::size_t>(gs)) * n_u * t_u;
+                for (int m = 0; m < bk.count; ++m) {
+                  const int gi = bk.indices[m];
+                  const int mv = recorded_rows[gi];
+                  double* dst = out + dst_s_base + static_cast<std::size_t>(gi) * t_u;
+                  std::fill(dst, dst + mv, 0.0);
+                }
+              }
+            });
+      } else if (zteam > 1 && bk.count >= 2) {
+        threading::for_static(std::min(zteam, bk.count), bk.count, [&](int, int m_beg, int m_end) {
+          for (const auto& [lk, gs] : missing_planes) {
+            const std::size_t dst_s_base =
+                (static_cast<std::size_t>(lk) * s_u + static_cast<std::size_t>(gs)) * n_u * t_u;
+            for (int m = m_beg; m < m_end; ++m) {
+              const int gi = bk.indices[m];
+              const int mv = recorded_rows[gi];
+              double* dst = out + dst_s_base + static_cast<std::size_t>(gi) * t_u;
+              std::fill(dst, dst + mv, 0.0);
+            }
+          }
+        });
+      } else {
+        for (const auto& [lk, gs] : missing_planes) {
+          const std::size_t dst_s_base =
+              (static_cast<std::size_t>(lk) * s_u + static_cast<std::size_t>(gs)) * n_u * t_u;
+          for (int m = 0; m < bk.count; ++m) {
+            const int gi = bk.indices[m];
+            const int mv = recorded_rows[gi];
+            double* dst = out + dst_s_base + static_cast<std::size_t>(gi) * t_u;
+            std::fill(dst, dst + mv, 0.0);
+          }
         }
       }
     }
   }
-  return local_ok;
+  return ok_flag.load(std::memory_order_relaxed);
 }
 
 // Scatter one bucket's streamed cashflow matrix [r_bk, count] into zero-initialized
 // column-major [r_max, n]. Returns true if all copied values are finite.
 template <bool Sum = false>
-inline bool scatter_cashflow_2d_bucket(const CashflowBucketView& bk, int r_max, double* out) {
+inline bool scatter_cashflow_2d_bucket(const CashflowBucketView& bk, int r_max, double* out,
+                                       int threads = 1) {
   if (bk.count == 0 || bk.data == nullptr)
     return true;
   const std::size_t r_u = static_cast<std::size_t>(r_max);
   const std::size_t r_bk_u = static_cast<std::size_t>(bk.r_bk);
-  bool local_ok = true;
-  for (int m = 0; m < bk.count; ++m) {
-    const int gi = bk.indices[m];
-    double* dst = out + (Sum ? 0u : static_cast<std::size_t>(gi) * r_u);
-    const double* src = bk.data + static_cast<std::size_t>(m) * r_bk_u;
-    double sum = 0.0;
-    for (int r = 0; r < bk.r_bk; ++r) {
-      const double v = src[r];
-      if constexpr (Sum) {
-        dst[r] += v;
-      } else {
-        dst[r] = v;
-      }
-      sum += v;
-    }
-    if (!std::isfinite(sum)) {
+  std::atomic<bool> ok_flag{true};
+  const auto run_range = [&](int m_beg, int m_end) {
+    bool slice_ok = true;
+    for (int m = m_beg; m < m_end; ++m) {
+      const int gi = bk.indices[m];
+      double* dst = out + (Sum ? 0u : static_cast<std::size_t>(gi) * r_u);
+      const double* src = bk.data + static_cast<std::size_t>(m) * r_bk_u;
+      double sum = 0.0;
       for (int r = 0; r < bk.r_bk; ++r) {
-        if (!std::isfinite(src[r])) {
-          local_ok = false;
-          break;
+        const double v = src[r];
+        if constexpr (Sum) {
+          dst[r] += v;
+        } else {
+          dst[r] = v;
+        }
+        sum += v;
+      }
+      if (!std::isfinite(sum)) {
+        for (int r = 0; r < bk.r_bk; ++r) {
+          if (!std::isfinite(src[r])) {
+            slice_ok = false;
+            break;
+          }
         }
       }
     }
+    if (!slice_ok) {
+      ok_flag.store(false, std::memory_order_relaxed);
+    }
+  };
+  const std::size_t total_ops = static_cast<std::size_t>(bk.count) * r_bk_u;
+  if (!Sum && threads > 1 && bk.count >= 2 && total_ops >= detail::kParallelOutputValues) {
+    threading::for_static(std::min(threads, bk.count), bk.count,
+                          [&](int, int m_beg, int m_end) { run_range(m_beg, m_end); });
+  } else {
+    run_range(0, bk.count);
   }
-  return local_ok;
+  return ok_flag.load(std::memory_order_relaxed);
 }
 
 // Scatter one bucket's terminal cashflow vector [count] into zero-initialized [n].
@@ -754,7 +875,7 @@ inline void emit_sliced_buckets(std::vector<Bucket>& out, int group_id,
 
 }  // namespace detail
 
-inline PortfolioPlan plan_portfolio(const PlanInput& in) {
+inline PortfolioPlan plan_portfolio(const PlanInput& in, int threads = 1) {
   if (in.n_steps.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
     fail("The portfolio has too many individuals for one solve. Split it into smaller sets.");
   const int n = static_cast<int>(in.n_steps.size());
@@ -805,22 +926,25 @@ inline PortfolioPlan plan_portfolio(const PlanInput& in) {
   plan.naive_work =
       static_cast<double>(n) * detail::unit_step_work(max_steps, in.max_kr, in.has_duration_states);
 
-  // Cost model parameters (expressed in normalized cell-step work units).
-  // Both CPU (per-individual / sorted SIMD chunk stop_step) and GPU (per-workgroup
-  // 2D / sorted-warp 1D stop_step) early-exit at each policy's own horizon, so
-  // stepping waste inside a sorted bucket is near zero. Bucket splits are driven
-  // by tabulation/VRAM padding vs per-bucket setup + launch cost (higher on GPU).
   const double setup_cost = in.prefer_gpu ? 1.2e6 : 4.0e5;
   const double tab_pad_weight = in.prefer_gpu ? 1.5 : 1.0;
   const double mix_pad_weight = in.prefer_gpu ? 0.003 : 0.002;
 
+  std::vector<std::size_t> active_groups;
+  active_groups.reserve(groups.size());
   for (std::size_t group_pos = 0; group_pos < groups.size(); ++group_pos) {
+    if (!groups[group_pos].empty())
+      active_groups.push_back(group_pos);
+  }
+  plan.n_initial_groups = static_cast<int>(active_groups.size());
+  std::vector<std::vector<Bucket>> group_buckets(active_groups.size());
+
+  const auto plan_one_group = [&](std::size_t idx) {
+    const std::size_t group_pos = active_groups[idx];
     auto& order = groups[group_pos];
-    if (order.empty())
-      continue;
     const int group_id =
         sparse_labels.empty() ? static_cast<int>(group_pos) : sparse_labels[group_pos];
-    ++plan.n_initial_groups;
+    auto& out_buckets = group_buckets[idx];
 
     detail::sort_horizons(order, in.n_steps, max_steps);
 
@@ -832,13 +956,11 @@ inline PortfolioPlan plan_portfolio(const PlanInput& in) {
       for (int j = 0; j < u; ++j) {
         const int lo = levels[j].start_pos;
         const int hi = lo + levels[j].count;
-        detail::emit_sliced_buckets(plan.buckets, group_id, order, lo, hi, in.n_steps,
-                                    in.max_batch);
+        detail::emit_sliced_buckets(out_buckets, group_id, order, lo, hi, in.n_steps, in.max_batch);
       }
-      continue;
+      return;
     }
 
-    // Prefix sums over levels for O(1) range cost evaluation.
     std::vector<int> pref_cnt(static_cast<std::size_t>(u + 1), 0);
     std::vector<double> pref_steps(static_cast<std::size_t>(u + 1), 0.0);
     std::vector<double> pref_work(static_cast<std::size_t>(u + 1), 0.0);
@@ -848,7 +970,6 @@ inline PortfolioPlan plan_portfolio(const PlanInput& in) {
       pref_work[j + 1] = pref_work[j] + levels[j].sum_work;
     }
 
-    // Exact DP: dp[j] = minimum cost to cover levels 0 .. j - 1.
     const double inf = std::numeric_limits<double>::infinity();
     std::vector<double> dp(static_cast<std::size_t>(u + 1), inf);
     std::vector<int> prev(static_cast<std::size_t>(u + 1), 0);
@@ -876,7 +997,6 @@ inline PortfolioPlan plan_portfolio(const PlanInput& in) {
       }
     }
 
-    // Reconstruct optimal level intervals [a, b) in ascending order.
     std::vector<std::pair<int, int>> ranges;
     for (int cur = u; cur > 0; cur = prev[cur])
       ranges.emplace_back(prev[cur], cur);
@@ -885,8 +1005,22 @@ inline PortfolioPlan plan_portfolio(const PlanInput& in) {
     for (const auto& [a, b] : ranges) {
       const int pos_lo = levels[a].start_pos;
       const int pos_hi = levels[b - 1].start_pos + levels[b - 1].count;
-      detail::emit_sliced_buckets(plan.buckets, group_id, order, pos_lo, pos_hi, in.n_steps,
+      detail::emit_sliced_buckets(out_buckets, group_id, order, pos_lo, pos_hi, in.n_steps,
                                   in.max_batch);
+    }
+  };
+
+  const int gteam = (threads > 1 && active_groups.size() >= 2u && n >= 16384)
+                        ? std::min<int>(threads, static_cast<int>(active_groups.size()))
+                        : 1;
+  threading::for_static(gteam, active_groups.size(), [&](int, std::size_t beg, std::size_t end) {
+    for (std::size_t idx = beg; idx < end; ++idx) {
+      plan_one_group(idx);
+    }
+  });
+  for (auto& gb : group_buckets) {
+    for (auto& bk : gb) {
+      plan.buckets.push_back(std::move(bk));
     }
   }
 

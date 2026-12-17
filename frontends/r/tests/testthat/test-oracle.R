@@ -200,7 +200,6 @@ expect_permuted_portfolio <- function(kernel, device, backend) {
   start <- lapply(rev(initial), function(x) lapply(x, function(v) v[rows]))
   names(start) <- unname(labels[names(start)])
   cf <- cashflows(ss, benefit = cf_state_rate(claim = benefit))
-  local_kernel(kernel)
   withr::local_options(smkov.gpu_fallback = FALSE)
   result <- solve_model(
     model,
@@ -217,7 +216,7 @@ expect_permuted_portfolio <- function(kernel, device, backend) {
   )
   expect_identical(attr(result, "device"), backend)
   if (device == "cpu") {
-    expect_identical(attr(result, "kernel"), kernel)
+    expect_identical(attr(result, "kernel"), "compiled")
   }
   expect_identical(sort(result$states), sort(unname(labels[states[1:3]])))
   expect_identical(result$horizons, horizons[rows])
@@ -253,14 +252,7 @@ expect_permuted_portfolio <- function(kernel, device, backend) {
   }
 }
 
-test_that("generic portfolios preserve the oracle after reordering states and policies", {
-  expect_permuted_portfolio("generic", "cpu", "cpu")
-})
-
-test_that("fused portfolios preserve the oracle across reordered horizon batches", {
-  skip_on_cran()
-  skip_if_not(has_toolchain(), "no C++ toolchain")
-  local_test_cache()
+test_that("portfolios preserve the oracle after reordering states and policies", {
   expect_permuted_portfolio("compiled", "cpu", "cpu")
 })
 
@@ -268,6 +260,6 @@ test_that("OpenCL portfolio layouts preserve the oracle across reordered horizon
   skip_if_not(has_fp64_test_gpu(), "no usable float64 OpenCL GPU")
   layouts <- c("gpu:1d" = "gpu-1d", "gpu:2d" = "gpu-2d-coop", "gpu:cohort" = "gpu-cohort")
   for (device in names(layouts)) {
-    expect_permuted_portfolio("generic", device, layouts[[device]])
+    expect_permuted_portfolio("compiled", device, layouts[[device]])
   }
 })

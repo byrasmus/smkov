@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import threading
 import warnings
 import weakref
@@ -39,13 +40,53 @@ EVENT_TOLERANCE = {4: math.sqrt(np.finfo(np.float32).eps), 8: math.sqrt(np.finfo
 
 
 @dataclass(frozen=True)
+class ProgressEvent:
+    """Progress after one solved batch of a projection.
+
+    Passed to a ``progress`` callback in ``smkov.solve()`` or ``PreparedProjection.solve()``,
+    and recorded in ``SolveReport.batches``.
+    """
+
+    batch: int
+    total_batches: int
+    individuals_done: int
+    individuals_total: int
+    batch_seconds: float
+    elapsed_seconds: float
+    eta_seconds: float
+    kernel: str
+    device: str
+
+    def __str__(self) -> str:
+        return (
+            f"batch {self.batch}/{self.total_batches}: "
+            f"{self.individuals_done}/{self.individuals_total} individuals, "
+            f"{self.batch_seconds:.3f}s (elapsed {self.elapsed_seconds:.3f}s, "
+            f"eta {self.eta_seconds:.3f}s) [{self.kernel}/{self.device}]"
+        )
+
+
+def normalize_progress(
+    progress: Callable[[ProgressEvent], Any] | bool | None,
+) -> Callable[[ProgressEvent], Any] | None:
+    """Validate and normalise ``progress=`` to a callback or ``None``."""
+    if progress is None or progress is False:
+        return None
+    if progress is True:
+        return lambda event: print(event, file=sys.stderr, flush=True)
+    if callable(progress):
+        return progress
+    raise TypeError(f"progress must be a boolean or a callable, got {type(progress).__name__}.")
+
+
+@dataclass(frozen=True)
 class SolveReport:
     """How a native solve ran, from ``smkov.report()``.
 
     Attributes
     ----------
     kernel
-        ``"compiled"`` for the kernel compiled for the model, or ``"generic"``.
+        ``"compiled"`` on CPU or ``"gpu"`` on OpenCL.
     device
         ``"cpu"``, or the OpenCL layout that ran: ``"gpu-1d"``, ``"gpu-2d-coop"`` or
         ``"gpu-cohort"``.
@@ -62,6 +103,8 @@ class SolveReport:
         which the solver evaluated together; 0 when there were none.
     prepared_plan
         Whether at least one solve bucket used the plan made by ``smkov.prepare()``.
+    batches
+        One ``ProgressEvent`` per solved batch in execution order.
     functions
         How each intensity, payment and weight that is not a number was evaluated, in the
         order of the transitions, the cashflows and the views.
@@ -75,6 +118,7 @@ class SolveReport:
     chunks: int
     row_groups: int
     prepared_plan: bool = False
+    batches: tuple[ProgressEvent, ...] = field(default=(), compare=False)
     _program: Program | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     @cached_property
@@ -178,9 +222,9 @@ def report(result: jact.ModelResult[Any] | None = None) -> SolveReport | None:
     >>> import jact, smkov
     >>> space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
     >>> model = space.build(transitions={("alive", "dead"): lambda t, d, **_: 0.02})
-    >>> result = smkov.solve(model, "alive", 10, 12, kernel="generic", device="cpu")
+    >>> result = smkov.solve(model, "alive", 10, 12, device="cpu")
     >>> smkov.report(result).kernel
-    'generic'
+    'compiled'
     """
     if result is None:
         with _lock:
@@ -197,11 +241,14 @@ def run_program(
     portfolio_weights: Any = None,
     row_major: bool = False,
     prepared_plan: Any = None,
+    progress: Callable[[ProgressEvent], Any] | bool | None = None,
 ) -> jact.ModelResult[Any]:
     """Solve with numbers. The result holds float64 NumPy arrays.
 
     They are the engine's own arrays in Fortran order, or copies in C order if `row_major`.
     """
+    progress_cb = normalize_progress(progress)
+    native_progress = None if progress_cb is None else (lambda *ev: progress_cb(ProgressEvent(*ev)))
     if portfolio_weights is None:
         masses, totals = _unit_masses(program, arrays.masses)
     else:
@@ -212,29 +259,28 @@ def run_program(
     arguments = (
         *_projection_arguments(program, arrays, masses, durations),
         program.threads,
-        program.kernel != "generic",
         program.device,
         _kernels.program_directory(os.environ.get("SMKOV_CACHE_DIR")),
         row_major,
         horizons,
         portfolio_weights,
         prepared_plan,
+        native_progress,
     )
-    states, outputs, missing, gpu_failure, raw_report = _core.solve(*arguments)
+    states, outputs, gpu_failure, raw_report = _core.solve(*arguments)
     if gpu_failure is not None:
         warnings.warn(
             f"The GPU did not finish a solve, so it ran on the CPU. {gpu_failure}",
             RuntimeWarning,
             stacklevel=2,
         )
-    for structure, seconds in missing:
-        _kernels.note_solve(structure, seconds)
     collected = _collect(program, states, outputs, totals, "C" if row_major else "F")
     grid = program.grid
     shared = np.array([grid.steps / grid.steps_per_unit])
+    batch_events = tuple(ProgressEvent(*row) for row in raw_report[8])
     _remember(
         collected,
-        SolveReport(*raw_report, _program=program),
+        SolveReport(*raw_report[:8], batches=batch_events, _program=program),
         ResultGrid(
             grid.recorded_times,
             shared if horizons is None else horizons,
@@ -252,6 +298,31 @@ def prepare_program(program: Program, arrays: SolveArrays) -> Any:
     masses, _ = _unit_masses(program, arrays.masses)
     durations = [_snap_duration(program, duration) for duration in arrays.durations]
     return _core.prepare_projection(*_projection_arguments(program, arrays, masses, durations))
+
+
+def describe_program(
+    program: Program,
+    arrays: SolveArrays,
+    *,
+    horizons: np.ndarray | None = None,
+    portfolio_weights: Any = None,
+) -> tuple[int, tuple[str, ...], int, int, int, np.ndarray, tuple[Any, ...]]:
+    """Plan a solve in the native engine without running it."""
+    if portfolio_weights is None:
+        masses, _ = _unit_masses(program, arrays.masses)
+    else:
+        masses = [np.ascontiguousarray(mass, dtype=np.float64) for mass in arrays.masses]
+        portfolio_weights = np.ascontiguousarray(portfolio_weights, dtype=np.float64)
+    durations = [_snap_duration(program, duration) for duration in arrays.durations]
+    individuals, states, steps, intervals, cells, raw_times, outputs = _core.describe(
+        *_projection_arguments(program, arrays, masses, durations),
+        horizons,
+        portfolio_weights,
+    )
+    times = np.array(raw_times, dtype=np.float64, copy=True)
+    if steps % program.grid.record_every != 0 and times.size:
+        times[-1] = steps / program.grid.steps_per_unit
+    return individuals, states, steps, intervals, cells, times, outputs
 
 
 def _projection_arguments(

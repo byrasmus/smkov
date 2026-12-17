@@ -246,7 +246,7 @@ a PyTorch network for R, C++ and C.
 ## Shared calculations
 
 Rates and payments that compute the same expression of time, duration and person evaluate it
-once per person and step, in the compiled and in the generic kernel. You do not have to do
+once per person and step. You do not have to do
 anything for that. To share an expensive feature explicitly, declare it as a derived field
 on `space.build(derived=...)`, `space.cashflows(derived=...)` or `smkov.solve(derived=...)`.
 A field's argument names declare what it depends on.

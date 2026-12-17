@@ -175,19 +175,26 @@ inline bool is_toolchain_missing(const std::vector<std::string>& log) {
   return false;
 }
 
+namespace detail {
+template <std::size_t N>
+inline bool log_matches_any(const std::vector<std::string>& log,
+                            const std::string_view (&patterns)[N]) {
+  for (const auto& line : log) {
+    const std::string lower = to_lower_ascii(line);
+    for (std::string_view pat : patterns) {
+      if (lower.find(pat) != std::string::npos)
+        return true;
+    }
+  }
+  return false;
+}
+}  // namespace detail
+
 // Whether a compiler log indicates out-of-memory termination.
 inline bool is_compiler_oom(const std::vector<std::string>& log) {
   static constexpr std::string_view kPatterns[] = {"out of memory", "virtual memory exhausted",
                                                    "cannot allocate memory", "bad_alloc"};
-  for (const auto& line : log) {
-    const std::string lower = detail::to_lower_ascii(line);
-    for (std::string_view pat : kPatterns) {
-      if (lower.find(pat) != std::string::npos) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return detail::log_matches_any(log, kPatterns);
 }
 
 // Preprocessor macro enabling explicit OpenMP SIMD loops in generated kernels.
@@ -204,15 +211,7 @@ inline constexpr const char* kBaseFlags[] = {"-ftree-vectorize", "-fopenmp-simd"
 inline bool is_unknown_flag_warning(const std::vector<std::string>& log) {
   static constexpr std::string_view kPatterns[] = {
       "unknown argument", "unrecognized command-line option", "unsupported option"};
-  for (const auto& line : log) {
-    const std::string lower = detail::to_lower_ascii(line);
-    for (std::string_view pat : kPatterns) {
-      if (lower.find(pat) != std::string::npos) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return detail::log_matches_any(log, kPatterns);
 }
 
 namespace detail {
@@ -307,24 +306,14 @@ inline std::vector<std::string> header_scope_roots(std::string_view scope,
     }
     roots.emplace_back("smkov/cpu/plugin.h");
   };
-  if (scope == "native") {
+  if (scope == "native" || scope == "compiled") {
     add_plugin();
     roots.emplace_back("smkov/ir/r_ops.h");
     roots.emplace_back("smkov/xgboost/forest.h");
-    return roots;
-  }
-  if (scope == "fused") {
-    return {"smkov/cpu/fused.h"};
-  }
-  if (scope == "compiled") {
-    add_plugin();
-    roots.emplace_back("smkov/ir/r_ops.h");
-    roots.emplace_back("smkov/xgboost/forest.h");
-    roots.emplace_back("smkov/cpu/fused.h");
     return roots;
   }
   if (scope == "solver") {
-    return {"smkov/cpu/solver.h", "smkov/cpu/fused.h"};
+    return {"smkov/cpu/solver.h"};
   }
   return {};
 }

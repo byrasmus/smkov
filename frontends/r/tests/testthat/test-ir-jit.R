@@ -1,6 +1,6 @@
 test_that("the model graph shares live expressions and omits unreachable output work", {
   ns <- asNamespace("smkov")
-  withr::local_options(smkov.reuse = TRUE, smkov.auto_r = TRUE, smkov.ir_axis_tables = TRUE)
+  withr::local_options(smkov.reuse = TRUE, smkov.auto_r = TRUE)
   ss <- state_space(c("a", "b", "side", "end"), c("a -> b", "a -> side", "b -> end", "side -> end"))
   shared <- function(level) 0.001 * (level + 1)
   dead <- function(dead_field) dead_field
@@ -31,36 +31,6 @@ test_that("the model graph shares live expressions and omits unreachable output 
     weighted = view_group("paid", weight = shared)
   )
   data <- data.frame(age = c(40, 50))
-  plan <- ns$prepare_plan(
-    m,
-    "a",
-    2,
-    4,
-    data,
-    list(),
-    0,
-    NULL,
-    cf,
-    views,
-    list(record_every = 1L, limits = duration_limits()),
-    NULL,
-    1L
-  )
-  ir <- plan$ir
-  expect_identical(vapply(ir$exits[[1L]], `[[`, "", "key"), c("a -> b", "a -> side"))
-  expect_identical(ir$exits[[3L]], list())
-  expect_length(ir$cf$tasks, 2L)
-  expect_identical(names(ir$fields), c("base", "level"))
-  root <- ir$exits[[1L]][[1L]]$spec$id
-  expect_identical(ir$cf$tasks[[1L]]$spec$id, root)
-  expect_identical(ir$cf$atts[[2L]]$weight$id, root)
-  expect_identical(ir$cf$views$weighted$weight$id, root)
-  product <- ir$nodes[[root]]$args[[1L]]
-  factor <- ir$nodes[[ir$nodes[[product]]$args[[1L]]]]
-  expect_match(ir$programs[[factor$program]], "leaf(level)", fixed = TRUE)
-  ctx <- ns$new_context("test", c(b = 2L, n = 8L, k = 8L))
-  ev <- ns$new_evaluator(as.list(data), list(), ir$fields, 2L, new.env(parent = emptyenv()))
-  expect_identical(ns$ir_factor_axes(factor$leaf, ctx, ev), "b")
   run <- function() {
     solve_model(
       m,
@@ -80,27 +50,20 @@ test_that("the model graph shares live expressions and omits unreachable output 
 })
 
 test_that("normalized programs keep independent bindings and preserve operand order", {
-  ns <- asNamespace("smkov")
-  withr::local_options(smkov.reuse = TRUE, smkov.auto_r = TRUE, smkov.ir_axis_tables = TRUE)
+  withr::local_options(smkov.reuse = TRUE, smkov.auto_r = TRUE)
+  ss <- state_space(c("a", "b"), "a -> b")
   f <- function(t) t + 0.01
   g <- function(t) ((t + 0.01))
   h <- function(t) 0.01 + t
-  specs <- list(f, g, h, 0, -0, sm_product(f, h), sm_product(h, f))
-  graph <- ns$ir_bind_model(list(
-    exits = list(lapply(specs, function(x) list(spec = ns$as_spec(x))))
-  ))
-  roots <- vapply(graph$exits[[1L]], function(e) e$spec$id, 0L)
-  factors <- function(root) graph$nodes[[graph$nodes[[root]]$args[[1L]]]]$args
-  program <- function(i) graph$nodes[[factors(roots[i])]]$program
-  expect_identical(program(1L), program(2L))
-  expect_false(identical(program(1L), program(3L)))
-  expect_false(identical(factors(roots[1L]), factors(roots[2L])))
-  expect_false(identical(roots[4L], roots[5L]))
-  expect_identical(factors(roots[6L]), rev(factors(roots[7L])))
+  for (sp in list(f, g, h, sm_product(f, h), sm_product(h, f))) {
+    m <- build_model(ss, transitions = list("a -> b" = sp))
+    r1 <- solve_model(m, "a", 2, 4)
+    r2 <- withr::with_options(list(smkov.auto_r = FALSE), solve_model(m, "a", 2, 4))
+    expect_equal(r1$probability, r2$probability, tolerance = 1e-12)
+  }
 })
 
 test_that("scheduled and duration targets can reference the same live input", {
-  ns <- asNamespace("smkov")
   withr::local_options(smkov.reuse = TRUE)
   ss <- state_space(c("a", "b"), "a -> b")
   model <- build_model(ss, transitions = list("a -> b" = 0.05))
@@ -113,26 +76,6 @@ test_that("scheduled and duration targets can reference the same live input", {
   data <- data.frame(age = c(40, 60))
   derived <- list(target = function(age) age / 40)
   views <- list(raw = view_raw())
-  plan <- ns$prepare_plan(
-    model,
-    "a",
-    2,
-    4,
-    data,
-    list(),
-    0,
-    NULL,
-    cf,
-    views,
-    list(record_every = 1L, limits = duration_limits()),
-    derived,
-    1L
-  )
-  ir <- plan$ir
-  inputs <- vapply(ir$cf$tasks, `[[`, 0L, "input")
-  expect_identical(inputs[[1L]], inputs[[2L]])
-  expect_identical(ir$nodes[[inputs[[1L]]]]$input, event)
-  expect_identical(names(ir$fields), "target")
   run <- function() {
     solve_model(
       model,
@@ -201,7 +144,6 @@ test_that("axis tables handle captures, indexed params and scalar tables without
 
 test_that("in-process IR JIT compiles 2-axis and 3-axis R functions without a C++ compiler", {
   withr::local_options(
-    smkov.kernel = "generic",
     smkov.auto_r = TRUE,
     smkov.report = TRUE,
     smkov.hints = FALSE
@@ -254,7 +196,7 @@ test_that("in-process IR JIT compiles 2-axis and 3-axis R functions without a C+
       )
     )
   }
-  ref <- run_mode("off", auto = FALSE)
+  ref <- run_mode("auto", auto = FALSE)
   res_jit <- run_mode("jit")
   res_int <- run_mode("interpret")
   expect_identical(unique(sm_report(res_jit)$table$tier), "A")
@@ -269,7 +211,6 @@ test_that("in-process IR JIT compiles 2-axis and 3-axis R functions without a C+
 
 test_that("in-process JIT stages 3-axis subexpressions and re-specializes static control flow", {
   withr::local_options(
-    smkov.kernel = "generic",
     smkov.auto_r = TRUE,
     smkov.report = TRUE,
     smkov.hints = FALSE
@@ -299,7 +240,7 @@ test_that("in-process JIT stages 3-axis subexpressions and re-specializes static
   }
   # Without this, a failing shared table would only show as a slower solve.
   assign("fast_path_failures", NULL, envir = smkov:::.sm_env)
-  ref_st <- run_st("off", auto = FALSE)
+  ref_st <- run_st("auto", auto = FALSE)
   jit_st <- run_st("jit")
   int_st <- run_st("interpret")
   expect_identical(unique(sm_report(jit_st)$table$tier), "A")
@@ -351,7 +292,7 @@ test_that("in-process JIT stages 3-axis subexpressions and re-specializes static
 
 test_that("CSE does not hoist branch-only subexpressions out of a lazy if condition", {
   skip_on_cran()
-  withr::local_options(smkov.kernel_counters = TRUE, smkov.hints = FALSE)
+  withr::local_options(smkov.hints = FALSE)
   ss <- state_space(c("a", "b"), "a -> b")
   f <- sm_r(function(t, d, flag) {
     if (flag > 0) log1p(t + d) + log1p(t + d) else 0.01 + 0 * t + 0 * d
@@ -369,7 +310,6 @@ test_that("CSE does not hoist branch-only subexpressions out of a lazy if condit
 
 test_that("sm_warm() pre-traces and JIT-compiles models and cashflows for instant warm solves", {
   withr::local_options(
-    smkov.kernel = "generic",
     smkov.auto_r = TRUE,
     smkov.report = TRUE,
     smkov.hints = FALSE,
@@ -525,5 +465,52 @@ test_that("pmin() and pmax() keep the first of two equal zeros, as in R", {
     expect_identical(unique(sm_report(result)$table$tier), "A")
     rate <- f(0, 0, zeros$x, zeros$y)
     expect_equal(unname(result$probability[25L, , 1L]), exp(-2 * rate), tolerance = 1e-12)
+  }
+})
+
+test_that("multi-exp (b, k) subexpressions stage automatically and share canonical JIT entries", {
+  ns <- asNamespace("smkov")
+  withr::local_options(smkov.hints = FALSE, smkov.report = TRUE, smkov.reuse = TRUE)
+  payment_fraction <- function(d, wage) {
+    0.4 / (1 + wage * exp(-0.5 * d)) +
+      0.3 / (1 + wage * exp(-0.2 * d)) +
+      0.2 / (1 + wage * exp(0.1 * d)) +
+      0.1 / (1 + wage * exp(0.3 * d))
+  }
+  ss <- state_space(c("a", "b"), c("a -> b", "b -> a"))
+  m <- build_model(ss, transitions = list("a -> b" = 0.08, "b -> a" = 0.04))
+  cf <- cashflows(
+    ss,
+    benefit = cf_state_rate(b = function(t, d, wage) pmax(0, (wage - t) * payment_fraction(d, wage))),
+    reserve = cf_state_rate(b = function(t, d, wage) {
+      0.25 * payment_fraction(d, wage) * exp(-0.02 * t)
+    })
+  )
+  dat <- data.frame(wage = c(1.2, 2.5, 0.8, 3.1))
+  res <- solve_model(m, "a", 3, 12, data = dat, cashflows = cf, threads = 1L)
+  ref <- withr::with_options(
+    list(smkov.auto_r = FALSE),
+    solve_model(m, "a", 3, 12, data = dat, cashflows = cf, threads = 1L)
+  )
+  expect_identical(unique(sm_report(res)$table$tier), "A")
+  expect_equal(res$cashflows, ref$cashflows, tolerance = 1e-12)
+
+  # Renamed data leaves at the same slot reuse one canonical JIT entry in core.
+  ns$.sm_ir_jit_cache_clear()
+  tr1 <- ns$trace_function(
+    function(t, d, wage) wage * exp(-0.5 * d) + t,
+    list(t = "t", d = "d", wage = "col")
+  )
+  tr2 <- ns$trace_function(
+    function(t, d, salary) salary * exp(-0.5 * d) + t,
+    list(t = "t", d = "d", salary = "col")
+  )
+  expect_true(isTRUE(tr1$ok) && isTRUE(tr2$ok))
+  m1 <- ns$.sm_ir_function(ns$ir_graph_data(tr1$g), tr1$out, "wage", character(), TRUE, FALSE)
+  m2 <- ns$.sm_ir_function(ns$ir_graph_data(tr2$g), tr2$out, "salary", character(), TRUE, FALSE)
+  i1 <- ns$.sm_ir_function_info(m1)
+  i2 <- ns$.sm_ir_function_info(m2)
+  if (isTRUE(i1$is_jit) && isTRUE(i2$is_jit)) {
+    expect_identical(i1$factor_keys, i2$factor_keys)
   }
 })

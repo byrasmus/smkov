@@ -13,7 +13,7 @@ knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
 # nothing and writes no cache; the numbers are the same.
 compile <- identical(Sys.getenv("SMKOV_VIGNETTE_COMPILE"), "true")
 if (!compile) {
-  options(smkov.kernel = "generic", smkov.auto_r = FALSE, smkov.hints = FALSE)
+  options(smkov.auto_r = FALSE, smkov.hints = FALSE)
 }
 options(smkov.threads = 2)
 ```
@@ -144,14 +144,12 @@ large share points at a function that could lose an argument, be split with
 
 See `vignette("long-horizons", package = "smkov")`.
 
-## 6. A kernel compiled for your model
+## 6. Compiled solver kernel
 
-Common model structures use built-in fused kernels. With a C++ toolchain,
-eligible custom structures can compile and cache a specialized solver for
-their states, transitions, cashflows, and views. Values, data, horizon, and
-portfolio size can change while the structure stays the same. Time the
-first solve separately when kernel preparation matters. The generic solver
-is available with `options(smkov.kernel = "generic")`.
+Every solve runs through the compiled native solver kernel (built in-process
+by the native JIT compiler, or using the specialized OpenCL kernel on GPU).
+The kernel is independent of data values, horizon, and portfolio size, so the
+same model structure reuses its compiled kernel across calls.
 
 ## 7. Devices: CPU and optional GPU
 

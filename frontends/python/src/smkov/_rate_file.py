@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
 from pathlib import Path
@@ -199,15 +198,15 @@ def read_rate(
     ValueError
         For a damaged, incompatible or too large file, or ``features`` with a rate file.
     """
-    with Path(file).open("rb") as stream:
-        prefix = stream.read(64)
-        stream.seek(0)
-        if prefix.lstrip().startswith(b"{"):
+    target = Path(file)
+    if not target.is_file():
+        target.open("rb").close()
+    if _core.is_json_file(str(target)):
+        with target.open("rb") as stream:
             return _read_xgboost_stream(stream, features, f"XGBoost model '{file}'")
-        if features is not None:
-            raise ValueError("Use features= when reading an XGBoost model.")
-        limit, _ = _core.rate_limits()
-        nodes, output = _core.decode_rate(stream.read(limit + 1))
+    if features is not None:
+        raise ValueError("Use features= when reading an XGBoost model.")
+    nodes, output = _core.read_rate_file(str(target))
     return FittedRate(nodes, output)
 
 
@@ -314,15 +313,5 @@ def _freeze_rate(interpreter: Interpreter, output: int) -> tuple[Graph, int]:
 
 def _write_rate(bytes_out: bytes, file: str | Path) -> Path:
     target = Path(file)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=target.parent, prefix=".smkov-rate-", delete=False
-        ) as out:
-            temporary = Path(out.name)
-            out.write(bytes_out)
-        temporary.replace(target)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    _core.write_rate_file(str(target), bytes_out)
     return target

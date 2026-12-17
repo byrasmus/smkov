@@ -1,7 +1,7 @@
 #ifndef SMKOV_IR_DURATION_PREFIX_H
 #define SMKOV_IR_DURATION_PREFIX_H
 
-#include <smkov/ir/emit_opencl.h>
+#include <smkov/ir/opt.h>
 
 #include <algorithm>
 #include <cmath>
@@ -22,7 +22,7 @@ struct DurationData {
 // Bound the magnitude of scalar thresholds. Round outwards at every operation
 // so the bound also covers a multiply and add evaluated together. Unknown
 // expressions, nonfinite operands and overflow leave the whole grid active.
-inline double threshold_bound(const gpu::GpuIrBinding& ir, int id, const double* par,
+inline double threshold_bound(const IrBinding& ir, int id, const double* par,
                               std::size_t length, const std::vector<double>& bounds,
                               const DurationData& data) {
   const double unknown = std::numeric_limits<double>::infinity();
@@ -84,7 +84,7 @@ inline double threshold_bound(const gpu::GpuIrBinding& ir, int id, const double*
 // Number of cells needed to represent a row exactly by repeating its last
 // value. At d above a guard's bound only the selected branch matters. For
 // arbitrary operations require every operand to be constant on the suffix.
-inline int duration_prefix(const gpu::GpuIrBinding& ir, const double* par, std::size_t length,
+inline int duration_prefix(const IrBinding& ir, const double* par, std::size_t length,
                            const double* d, int n, const DurationData& data = {}) {
   const auto& g = ir.graph;
   if (!d || n < 2 || ir.out < 0 || ir.out >= g.size() ||

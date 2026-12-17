@@ -302,7 +302,7 @@ def test_simd_and_scalar_code_give_the_same_numbers(same_result):
     )
 
 
-def test_compiled_kernel_and_threads_give_the_same_numbers(compiled, monkeypatch, same_result):
+def test_compiled_kernel_and_threads_give_the_same_numbers(compiled, same_result):
     mortality, annuity = compiled
     options = {
         "record_every": 3,
@@ -311,13 +311,10 @@ def test_compiled_kernel_and_threads_give_the_same_numbers(compiled, monkeypatch
         "waiting": 0.5,
         "cashflows": cashflows(annuity),
     }
-    generic = smkov.solve(model(mortality), "healthy", 4, 6, kernel="generic", threads=1, **options)
-    monkeypatch.setattr(_kernels, "COMPILE_AFTER", 0.0)
-    smkov.solve(model(mortality), "healthy", 4, 6, **options)
-    smkov.kernels(wait=True, timeout=300)
+    single = smkov.solve(model(mortality), "healthy", 4, 6, threads=1, **options)
     fast = smkov.solve(model(mortality), "healthy", 4, 6, threads=4, **options)
     assert smkov.report(fast).kernel == "compiled"
-    same_result(fast, generic)
+    same_result(fast, single)
 
 
 @pytest.mark.parametrize("aggregate", [False, True])

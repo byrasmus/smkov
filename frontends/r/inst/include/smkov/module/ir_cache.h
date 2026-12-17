@@ -76,25 +76,38 @@ inline IrMultiJitCache& global_ir_multi_jit_cache() {
 
 inline std::string ir_compile_cache_key(const ir::Graph& graph, const std::vector<int>& outs,
                                         const std::vector<std::string>& data_names,
-                                        const std::vector<std::string>& param_names,
-                                        bool allow_jit) {
-  std::string key = ir::key_text(graph, outs);
-  for (const auto* names : {&data_names, &param_names}) {
-    key += "|";
-    // A column name may hold any character, so each name carries its length.
-    for (const auto& name : *names) {
-      key += std::to_string(name.size()) + ":" + name;
+                                        const std::vector<std::string>& param_names, bool allow_jit,
+                                        const ir::StageConfig& stage = ir::StageConfig{},
+                                        int grid_tiles = 0) {
+  std::string key = ir::canonical_key_text(graph, outs, data_names, param_names);
+  key += allow_jit ? "|1" : "|0";
+  if (stage.active) {
+    // Map raw cut node ids to canonical 1-based part_order positions so
+    // equivalent graphs built by different frontends share the same cache entry.
+    const std::vector<int> order = ir::part_order(graph, outs);
+    std::vector<int> pos(static_cast<std::size_t>(graph.size()), 0);
+    for (std::size_t j = 0; j < order.size(); ++j)
+      pos[order[j]] = static_cast<int>(j) + 1;
+    key += "|stage:" + std::to_string(stage.stage_par_start) + ":" +
+           std::to_string(stage.b_data_col) + ":" + std::to_string(grid_tiles);
+    for (std::size_t i = 0; i < stage.cuts.size(); ++i) {
+      const int cid = stage.cuts[i];
+      const int cpos = (cid >= 0 && cid < graph.size()) ? pos[cid] : -1;
+      key += (i == 0 ? ":" : ",");
+      key += std::to_string(cpos);
+      key += (i < stage.cut_varies_d.size() && stage.cut_varies_d[i]) ? "d" : "s";
     }
   }
-  key += allow_jit ? "|1" : "|0";
   return key;
 }
 
 inline std::string ir_compile_cache_key(const ir::Graph& graph, int out,
                                         const std::vector<std::string>& data_names,
-                                        const std::vector<std::string>& param_names,
-                                        bool allow_jit) {
-  return ir_compile_cache_key(graph, std::vector<int>{out}, data_names, param_names, allow_jit);
+                                        const std::vector<std::string>& param_names, bool allow_jit,
+                                        const ir::StageConfig& stage = ir::StageConfig{},
+                                        int grid_tiles = 0) {
+  return ir_compile_cache_key(graph, std::vector<int>{out}, data_names, param_names, allow_jit,
+                              stage, grid_tiles);
 }
 
 // Look up `cache_key` in the process-wide LRU cache (when non-empty), or

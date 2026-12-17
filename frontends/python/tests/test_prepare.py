@@ -20,7 +20,6 @@ def test_prepared_projection_reuses_the_plan_with_fresh_rates_and_payments(same_
         cashflows=cashflows,
         cashflow_views={"total": cf.Total(terminal=True)},
         device="cpu",
-        kernel="generic",
         threads=1,
     )
     rates = np.array([0.05, 0.1, 0.2])
@@ -72,7 +71,6 @@ def test_prepared_projection_replans_when_payment_dates_stop_sharing(same_result
         cashflows=cashflows,
         cashflow_views={"stream": cf.Total()},
         device="cpu",
-        kernel="generic",
         threads=1,
     )
     prepared = smkov.prepare(model, "alive", first=0.5, second=0.5, **settings)
@@ -89,7 +87,7 @@ def test_prepared_projection_replans_when_payment_dates_stop_sharing(same_result
 def test_prepared_aggregate_accepts_fresh_initial_durations_and_weights(same_result):
     space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
     model = space.build(transitions={("alive", "dead"): lambda t, d, **_: 0.02 + 0.05 * d})
-    settings = dict(horizon=1, steps_per_unit=4, aggregate=True, kernel="generic", device="cpu")
+    settings = dict(horizon=1, steps_per_unit=4, aggregate=True, device="cpu")
     initial = np.array([0, 0, 0])
     prepared = smkov.prepare(model, initial, **settings)
     with pytest.raises(ValueError, match="Pass initial="):

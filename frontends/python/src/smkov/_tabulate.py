@@ -88,6 +88,10 @@ class RateTable:
         between knots. Both use the value at an exact knot. Each of ``method``,
         ``extrapolate`` and ``continuity`` can be a string for all numeric axes or a
         mapping from numeric axis names to options, with defaults on unspecified axes.
+    missing
+        Optional finite numeric fallback returned when a factor level or code is not
+        present in the table. When ``None`` (default), unknown factor levels raise in
+        ``encode()`` / ``predict()`` and invalid codes evaluate to NaN.
 
     Attributes
     ----------
@@ -115,6 +119,7 @@ class RateTable:
     extrapolate: Extrapolate | Mapping[str, Extrapolate] = "error"
     check: TableCheck | None = field(default=None, compare=False)
     continuity: Continuity | Mapping[str, Continuity] = field(default="right", kw_only=True)
+    missing: float | None = field(default=None, kw_only=True)
     _axes: tuple[_Axis, ...] = field(init=False, repr=False, compare=False)
     _options: tuple[tuple[str, str, str], ...] = field(init=False, repr=False)
     _constants: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
@@ -144,6 +149,15 @@ class RateTable:
             )
         if not np.isfinite(values).all():
             raise ValueError("values must be finite.")
+        if self.missing is not None:
+            if isinstance(self.missing, bool) or not isinstance(
+                self.missing, (int, float, np.number)
+            ):
+                raise ValueError("missing must be a finite number or None.")
+            missing_val = float(self.missing)
+            if not math.isfinite(missing_val):
+                raise ValueError("missing must be a finite number or None.")
+            object.__setattr__(self, "missing", missing_val)
         values.setflags(write=False)
         object.__setattr__(self, "grid", {axis.name: axis.points for axis in axes})
         object.__setattr__(self, "values", values)
@@ -162,7 +176,7 @@ class RateTable:
         """
         for axis in self._axes:
             if axis.name == name and axis.factor:
-                return axis.codes(values)
+                return axis.codes(values, allow_unknown=self.missing is not None)
         raise ValueError(f"'{name}' is not a factor of this table.")
 
     def predict(self, points: pl.DataFrame) -> np.ndarray:
@@ -189,7 +203,7 @@ class RateTable:
         for axis in self._axes:
             column = points[axis.name]
             if axis.factor:
-                columns[axis.name] = axis.codes(column)
+                columns[axis.name] = axis.codes(column, allow_unknown=self.missing is not None)
             else:
                 values = (
                     column.cast(pl.Float64, strict=False) if column.dtype.is_numeric() else None
@@ -282,7 +296,8 @@ class RateTable:
                 raise ValueError(f"columns() must return a value for {missing}.")
             index: Any = 0
             weights: list[tuple[Any, int]] = []  # weight of the upper knot, and its stride
-            valid: Any = True
+            valid_factor: Any = True
+            valid_numeric: Any = True
             zero: Any = False
             for axis, stride, (method, extrapolate, continuity) in zip(
                 axes, strides, options, strict=True
@@ -290,12 +305,14 @@ class RateTable:
                 value = arrays.asarray(given[axis.name])
                 if axis.factor:
                     code = arrays.floor(value)
-                    valid = valid & (code == value) & (code >= 0) & (code < len(axis.points))
+                    valid_factor = (
+                        valid_factor & (code == value) & (code >= 0) & (code < len(axis.points))
+                    )
                     index = index + arrays.clip(code, 0, len(axis.points) - 1).astype(int) * stride
                     continue
                 knots = arrays.asarray(axis.points)
                 if extrapolate == "error":
-                    valid = valid & (value >= knots[0]) & (value <= knots[-1])
+                    valid_numeric = valid_numeric & (value >= knots[0]) & (value <= knots[-1])
                 elif extrapolate == "zero":
                     zero = zero | (value < knots[0]) | (value > knots[-1])
                 if method == "step":
@@ -323,7 +340,11 @@ class RateTable:
                 result = result + weight * flat[offset]
             if zero is not False:
                 result = arrays.where(zero, 0.0, result)
-            return arrays.where(valid, result, arrays.nan)
+            if self.missing is not None:
+                if valid_numeric is not True:
+                    result = arrays.where(valid_numeric, result, arrays.nan)
+                return arrays.where(valid_factor, result, self.missing)
+            return arrays.where(valid_factor & valid_numeric, result, arrays.nan)
 
         return lookup
 
@@ -334,9 +355,11 @@ class _Axis:
     points: np.ndarray
     factor: bool
 
-    def codes(self, values: Any) -> np.ndarray:
+    def codes(self, values: Any, *, allow_unknown: bool = False) -> np.ndarray:
         values = np.asarray(values, dtype=object).ravel()
         position = {level: code for code, level in enumerate(self.points.tolist())}
+        if allow_unknown:
+            return np.array([position.get(value, -1) for value in values.tolist()], dtype=np.int32)
         unknown = [value for value in values.tolist() if value not in position]
         if unknown:
             raise ValueError(
@@ -393,6 +416,7 @@ def tabulate(
     method: Method | Mapping[str, Method] = "linear",
     extrapolate: Extrapolate | Mapping[str, Extrapolate] = "error",
     continuity: Continuity | Mapping[str, Continuity] = "right",
+    missing: float | None = None,
     nonnegative: bool = False,
     check: bool | int = True,
     tolerance: float | None = None,
@@ -413,7 +437,7 @@ def tabulate(
         this order, unless the model has ``feature_names_in_``, which sets the order.
     constants
         Columns with one value for every row, such as an exposure of 1.
-    method, extrapolate, continuity
+    method, extrapolate, continuity, missing
         As in ``RateTable``.
     nonnegative
         Replace negative predictions by 0, as for an intensity.
@@ -467,7 +491,9 @@ def tabulate(
     frame = _grid_frame(axes, [axis.points[row] for axis, row in zip(axes, rows, strict=True)])
     values = predict(frame, constants)
     again = predict(frame.head(_REPEATED_ROWS), constants)
-    if not np.array_equal(again, values[: again.size]):
+    if not _core.check_deterministic(
+        np.ascontiguousarray(values[: again.size]), np.ascontiguousarray(again), 0.0
+    ):
         raise ValueError(
             "The model gave other predictions for the same rows. smkov.tabulate() needs a "
             "deterministic model; fix its random state."
@@ -480,6 +506,7 @@ def tabulate(
         method=method,
         extrapolate=extrapolate,
         continuity=continuity,
+        missing=missing,
     )
     object.__setattr__(table, "_constants", constants)
     object.__setattr__(table, "_nonnegative", nonnegative)
@@ -553,9 +580,7 @@ def _predictor(model: Any) -> Callable[[pl.DataFrame, Mapping[str, Any]], np.nda
 
 def _midpoints(axes: tuple[_Axis, ...], limit: int) -> tuple[pl.DataFrame, dict[str, np.ndarray]]:
     sizes = tuple(len(axis.points) if axis.factor else len(axis.points) - 1 for axis in axes)
-    total = math.prod(sizes)
-    chosen = np.unique(np.linspace(0, total - 1, min(limit, total)).round().astype(np.int64))
-    cells = np.unravel_index(chosen, sizes)
+    cells = tuple(np.asarray(col, dtype=np.int64) for col in _core.sample_table_grid(sizes, limit))
     decoded = []
     encoded = {}
     for axis, cell in zip(axes, cells, strict=True):

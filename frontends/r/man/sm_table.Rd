@@ -87,14 +87,12 @@ rates <- data.frame(
 mu <- sm_table(rates, value = "rate", t = "t", by = "sex", method = "linear")
 predict(mu, data.frame(sex = c("F", "M"), t = c(1, 3.5)))
 
-old <- options(smkov.kernel = "generic")
 ss <- state_space(c("alive", "dead"), "alive -> dead")
 m <- build_model(ss, transitions = list("alive -> dead" = mu))
 res <- solve_model(m, "alive", horizon = 4, steps_per_unit = 12,
                    data = data.frame(sex = c("F", "M")),
                    record_interval = 2, threads = 1)
 res$probability[, , "alive"]
-options(old)
 }
 \seealso{
 \code{\link[=predict.sm_table]{predict.sm_table()}}, \code{\link[=sm_lookup]{sm_lookup()}}, \code{\link[=sm_interp]{sm_interp()}}, \code{\link[=sm_product]{sm_product()}}

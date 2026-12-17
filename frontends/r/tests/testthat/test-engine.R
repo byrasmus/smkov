@@ -175,58 +175,6 @@ test_that("whole-horizon and step-wise kernels agree", {
   }
 })
 
-test_that("the kernel interface describes structure only and refuses an invalid kernel", {
-  # The structure the host hands to a kernel (smkov/kernel.h)
-  # is the key of a kernel generated for the model: it must not change with
-  # run-time data, and must change with the model.
-  ss <- ss_id()
-  sep <- build_model(
-    ss,
-    transitions = list(
-      "healthy -> disabled" = f_onset,
-      "healthy -> dead" = f_mort_h,
-      "disabled -> healthy" = f_recov,
-      "disabled -> dead" = sm_product(
-        function(t, age) 0.002 * exp(0.08 * (age + t - 20)),
-        function(d) 1 + exp(-d)
-      )
-    )
-  )
-  seen <- character()
-  local_mocked_bindings(
-    whole_kernel = function(ptr, counters = FALSE) {
-      seen <<- c(seen, smkov:::.sm_structure(ptr))
-      NULL
-    },
-    .package = "smkov"
-  )
-  run <- function(model = sep, data = portfolio, horizon = 3, ...) {
-    solve_model(
-      model,
-      "healthy",
-      horizon,
-      12,
-      data = data,
-      record_interval = 1 / 3,
-      cashflows = basic_cf(ss),
-      ...
-    )
-  }
-  run()
-  run(data = transform(portfolio, age = age + 3, salary = 2 * salary), horizon = 5)
-  run(duration_limits = duration_limits(probability = 1))
-  expect_length(seen, 3L)
-  expect_identical(seen[2], seen[1])
-  expect_false(identical(seen[3], seen[1])) # a tail cell is structure
-  expect_match(seen[1], "^0,1,", fixed = FALSE)
-
-  local_mocked_bindings(
-    whole_kernel = function(ptr, counters = FALSE) list(solve = NULL, work = NULL, check = NULL),
-    .package = "smkov"
-  )
-  expect_error(run(), "internal: kernel entry point `solve` is not valid", fixed = TRUE)
-})
-
 test_that("results do not depend on threads, batch size or evaluation block size", {
   ss <- ss_id()
   big <- data.frame(age = seq(25, 64, length.out = 37), salary = seq(3e5, 7e5, length.out = 37))
@@ -251,10 +199,6 @@ test_that("results do not depend on threads, batch size or evaluation block size
   ref <- run(threads = 1)
   same(run(threads = 2), ref)
   same(run(threads = 2, batch_size = 5), ref)
-  withr::local_options(smkov.eval_block = 50L)
-  same(run(threads = 2), ref)
-  withr::local_options(smkov.eval_block = 1L)
-  same(run(threads = 1), ref)
 })
 
 test_that("large outputs bound across batches equal one batch, element for element", {
@@ -316,7 +260,6 @@ test_that("block-wise evaluation handles grouped outputs, derived fields and dur
     ))
   }
   ref <- run()
-  withr::local_options(smkov.eval_block = 64L)
   out <- run()
   expect_tree_equal(out$probability, ref$probability, tol = 1e-15)
   expect_tree_equal(out$cashflows, ref$cashflows, tol = 1e-15)
@@ -334,8 +277,6 @@ test_that("functions that are not elementwise are reported, not mis-evaluated", 
       "disabled -> dead" = f_mort_d
     )
   )
-  expect_error(solve_model(m, "healthy", 2, 4, data = portfolio), "returned 3 values")
-  withr::local_options(smkov.eval_block = 2L)
   expect_error(solve_model(m, "healthy", 2, 4, data = portfolio), "returned 3 values")
   m2 <- build_model(
     ss,
@@ -394,8 +335,7 @@ test_that("overlapping table columns equal group views on every kernel", {
     insured = view_group(insured),
     everything = view_group(everything, weight = discount, cumulate = TRUE)
   )
-  solve <- function(kernel, ...) {
-    local_kernel(kernel)
+  solve <- function(...) {
     withr::local_options(smkov.hints = FALSE)
     solve_model(
       model_id(ss),
@@ -409,15 +349,13 @@ test_that("overlapping table columns equal group views on every kernel", {
       ...
     )$cashflows
   }
-  generic <- solve("generic")
-  expect_tree_equal(generic$streamed$insured, generic$insured, tol = 1e-13)
-  expect_tree_equal(generic$valued$everything, generic$everything, tol = 1e-13)
+  base <- solve()
+  expect_tree_equal(base$streamed$insured, base$insured, tol = 1e-13)
+  expect_tree_equal(base$valued$everything, base$everything, tol = 1e-13)
   occupancy <- function(state) {
     vapply(state, function(s) rowSums(s$density), numeric(nrow(state[[1]]$density)))
   }
-  expect_tree_equal(solve("generic", probability = occupancy), generic, tol = 1e-13)
-  skip_if_not(has_toolchain(), "no C++ toolchain")
-  expect_tree_equal(solve("compiled"), generic, tol = 1e-12)
+  expect_tree_equal(solve(probability = occupancy), base, tol = 1e-13)
 })
 
 test_that("cohort and time-scan SIMD paths propagate NaN exit hazards and abort", {
@@ -439,7 +377,7 @@ test_that("cohort and time-scan SIMD paths propagate NaN exit hazards and abort"
     )
   )
   dat <- data.frame(id = seq_len(8L))
-  withr::local_options(smkov.hints = FALSE, smkov.kernel = "generic")
+  withr::local_options(smkov.hints = FALSE)
   expect_error(
     solve_model(m_coh, "healthy", 8, 8, data = dat, threads = 1L),
     "The solve produced non-finite values in",

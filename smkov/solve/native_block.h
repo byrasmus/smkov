@@ -5,9 +5,11 @@
 #define SMKOV_RUNTIME_NATIVE_BLOCK_H
 
 #include <smkov/base/error.h>
+#include <smkov/base/parallel.h>
 #include <smkov/cpu/plugin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -39,35 +41,53 @@ enum class CovariateError { Ok = 0, Na = 1, NonFinite = 2, XgbRange = 3 };
 // layout `out_x[b * nx + j] = cols[j][b]` while validating finiteness (or
 // XGBoost single-precision range with NA allowed).
 inline CovariateError pack_covariates(const double* const* cols, int nx, int individuals,
-                                      bool xgboost_mode, double* out_x) {
+                                      bool xgboost_mode, double* out_x, int threads = 1) {
   if (nx < 0 || individuals < 0) {
     fail("internal: negative covariate packing dimensions");
   }
   if (nx == 0 || individuals == 0) {
     return CovariateError::Ok;
   }
-  bool saw_inf = false;
   const std::size_t nx_u = static_cast<std::size_t>(nx);
-  for (int b = 0; b < individuals; ++b) {
-    double* row = out_x + static_cast<std::size_t>(b) * nx_u;
-    for (int j = 0; j < nx; ++j) {
-      const double v = cols[j][b];
-      row[j] = v;
-      if (xgboost_mode) {
-        if (!std::isnan(v) && (!std::isfinite(v) || std::fabs(v) >= kXgbFloatLimit)) {
-          return CovariateError::XgbRange;
+  const std::size_t total = static_cast<std::size_t>(individuals) * nx_u;
+  const int team = threading::memory_team(threads, total);
+  if (xgboost_mode) {
+    std::atomic<bool> bad_range{false};
+    threading::for_static(team, individuals, [&](int, int b_beg, int b_end) {
+      for (int b = b_beg; b < b_end; ++b) {
+        double* row = out_x + static_cast<std::size_t>(b) * nx_u;
+        for (int j = 0; j < nx; ++j) {
+          const double v = cols[j][b];
+          row[j] = v;
+          if (!std::isnan(v) && (!std::isfinite(v) || std::fabs(v) >= kXgbFloatLimit)) {
+            bad_range.store(true, std::memory_order_relaxed);
+          }
         }
-      } else {
+      }
+    });
+    return bad_range.load(std::memory_order_relaxed) ? CovariateError::XgbRange
+                                                     : CovariateError::Ok;
+  }
+  std::atomic<bool> saw_na{false};
+  std::atomic<bool> saw_inf{false};
+  threading::for_static(team, individuals, [&](int, int b_beg, int b_end) {
+    for (int b = b_beg; b < b_end; ++b) {
+      double* row = out_x + static_cast<std::size_t>(b) * nx_u;
+      for (int j = 0; j < nx; ++j) {
+        const double v = cols[j][b];
+        row[j] = v;
         if (std::isnan(v)) {
-          return CovariateError::Na;
-        }
-        if (!std::isfinite(v)) {
-          saw_inf = true;
+          saw_na.store(true, std::memory_order_relaxed);
+        } else if (!std::isfinite(v)) {
+          saw_inf.store(true, std::memory_order_relaxed);
         }
       }
     }
+  });
+  if (saw_na.load(std::memory_order_relaxed)) {
+    return CovariateError::Na;
   }
-  return saw_inf ? CovariateError::NonFinite : CovariateError::Ok;
+  return saw_inf.load(std::memory_order_relaxed) ? CovariateError::NonFinite : CovariateError::Ok;
 }
 
 // Binary parameter-block layouts read by smkov's native / JIT evaluators:

@@ -104,7 +104,6 @@ class Program:
     input_names: tuple[str, ...]
     captured: int  # values of an outer trace, the last solve inputs
     threads: int
-    kernel: str
     device: SolveDevice
 
 
@@ -282,7 +281,6 @@ def lower_solve(
     cashflow_views: Mapping[str, cf.CashflowView] | None,
     grid: Grid,
     threads: int,
-    kernel: str,
     device: SolveDevice,
 ) -> tuple[Program, tuple[Any, ...]]:
     """Lower every function of a solve, or raise UnsupportedFunctionError.
@@ -326,7 +324,6 @@ def lower_solve(
         input_names=tuple(_input_name(path) for path, _ in paths),
         captured=0,
         threads=threads,
-        kernel=kernel,
         device=device,
     )
     if cashflows is not None:

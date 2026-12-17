@@ -246,39 +246,50 @@ PyObject* native_points(PyObject*, PyObject* args) noexcept {
   });
 }
 
-PyObject* reserved_cpp_name(PyObject*, PyObject* args) noexcept {
+PyObject* validate_cpp_names(PyObject*, PyObject* args) noexcept {
   return translate_errors([args] {
     const TupleView parts(args);
-    return Ref(PyBool_FromLong(runtime::is_reserved_cpp_name(to_string(parts[0])) ? 1 : 0));
+    runtime::validate_cpp_names(to_strings(parts[0]), to_strings(parts[1]));
+    return Ref(Py_NewRef(Py_None));
   });
 }
 
-// (code, data names) -> the terms of the sum of products that code is, each a tuple of
-// parts (code or a number), or None when the code stays whole.
+PyObject* cpp_code_axes(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    const unsigned axes = runtime::cpp_code_axes(to_string(parts[0]), to_strings(parts[1]));
+    return Ref(PyLong_FromUnsignedLong(axes));
+  });
+}
+
+// (code, data names, param names) -> terms of bound parts:
+// float, or (code, used_data, used_params, axes), or None when whole.
 PyObject* cpp_split(PyObject*, PyObject* args) noexcept {
   return translate_errors([args] {
     const TupleView parts(args);
-    const auto split = runtime::split_cpp_expression(to_string(parts[0]), to_strings(parts[1]));
+    const auto split = runtime::split_cpp_parts(to_string(parts[0]), to_strings(parts[1]),
+                                                to_strings(parts[2]));
     if (!split) {
       return Ref(Py_NewRef(Py_None));
     }
     return make_tuple(split->size(), [&](std::size_t i) {
       const auto& term = (*split)[i];
       return make_tuple(term.size(), [&](std::size_t j) {
-        return term[j].is_value ? Ref(PyFloat_FromDouble(term[j].value))
-                                : smkov_python::to_python(term[j].text);
+        const auto& part = term[j];
+        if (part.is_value) {
+          return Ref(PyFloat_FromDouble(part.value));
+        }
+        Ref code_obj = smkov_python::to_python(part.text);
+        Ref data_obj = make_tuple(part.data.size(), [&](std::size_t k) {
+          return smkov_python::to_python(part.data[k]);
+        });
+        Ref param_obj = make_tuple(part.params.size(), [&](std::size_t k) {
+          return smkov_python::to_python(part.params[k]);
+        });
+        return Ref(Py_BuildValue("(OOOk)", code_obj.get(), data_obj.get(), param_obj.get(),
+                                 static_cast<unsigned long>(part.axes)));
       });
     });
-  });
-}
-
-// (code) -> the identifiers in code, in order.
-PyObject* cpp_identifiers(PyObject*, PyObject* args) noexcept {
-  return translate_errors([args] {
-    const TupleView parts(args);
-    const auto names = runtime::cpp_identifiers(to_string(parts[0]));
-    return make_tuple(names.size(),
-                      [&](std::size_t i) { return smkov_python::to_python(names[i]); });
   });
 }
 
@@ -347,5 +358,24 @@ smkov::model::Function read_native(PyObject* object, int individuals) {
 }
 
 }  // namespace
+
+// (probe) -> flags. probe(flags) tells whether the compiler accepts a tuple of flags.
+PyObject* kernel_flags(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView arguments(args);
+    PyObject* probe = arguments[0];
+#ifdef _WIN32
+    constexpr bool kWindows = true;
+#else
+    constexpr bool kWindows = false;
+#endif
+    return smkov_python::to_python(
+        runtime::resolve_compile_flags(true, kWindows, [probe](const auto& flags) {
+          const Ref values = make_tuple(
+              flags.size(), [&](std::size_t i) { return smkov_python::to_python(flags[i]); });
+          return to_bool(Ref(PyObject_CallFunctionObjArgs(probe, values.get(), nullptr)).get());
+        }));
+  });
+}
 
 }  // namespace smkov_python

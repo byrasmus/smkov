@@ -315,6 +315,92 @@ inline void emit_inline_table4(Asm& a, const IrProgram& prog, const Inst& in, in
   a.vblendvpd(kTmp2, kTmp0, kTmp2, kTmp1);      // frac != 0 ? interp : t0
 }
 
+// Gather 4 doubles from `[base_gpr + clamp(idx[0..3], 0, nk - 1) * 8]` into kTmp2,
+// where `nk` is the double at `[len_base_gpr + len_disp]` and `idx` is at
+// `[idx_base_gpr + idx_disp]`. NaN index or nk < 1 yields NaN.
+// Uses kTmp0..2, kRax, kArg0, kArg2; preserves base_gpr, len_base_gpr, idx_base_gpr.
+inline void emit_inline_stage_load4(Asm& a, int base_gpr, int len_base_gpr, std::int32_t len_disp,
+                                    int idx_base_gpr, std::int32_t idx_disp) {
+  a.vmovupd_ym(kTmp0, idx_base_gpr, idx_disp);
+  // Contiguous fast path: if idx == [i0, i0+1, i0+2, i0+3] with 0 <= i0 and i0 + 4 <= nk,
+  // replace the 20-cycle vgatherdpd with a single contiguous vmovupd (bit-identical).
+  a.vcvttsd2si(kRax, kTmp0);
+  a.test_rr(kRax, kRax);
+  const std::size_t j_slow_neg = a.jcc_rel32(0x88);  // JS slow (i0 < 0 or NaN/Inf)
+  a.vmovsd_xm(kTmp1, len_base_gpr, len_disp);
+  a.vcvttsd2si(kArg2, kTmp1);
+  a.lea(kArg0, kRax, 4);
+  a.cmp_rr(kArg0, kArg2);
+  const std::size_t j_slow_oob = a.jcc_rel32(0x8F);  // JG slow (i0 + 4 > nk or nk NaN)
+  a.vcvtsi2sd(kTmp1, kRax);
+  a.vbroadcastsd_x(kTmp1, kTmp1);
+  a.vmovupd_pool(kTmp2, kPoolRamp0);
+  a.vaddpd(kTmp1, kTmp1, kTmp2);
+  a.vcmppd(kTmp1, kTmp0, kTmp1, kCmpEqual);
+  a.vmovmskpd(kArg0, kTmp1);
+  a.cmp_ri8(kArg0, 0x0F);
+  const std::size_t j_slow_seq = a.jnz_rel32();
+  a.lea_sib8(kArg0, base_gpr, kRax);
+  a.vmovupd_ym(kTmp2, kArg0, 0);
+  const std::size_t j_fast_done = a.jmp_rel32();
+
+  const std::size_t slow = a.pos();
+  a.patch_rel32(j_slow_neg, slow);
+  a.patch_rel32(j_slow_oob, slow);
+  a.patch_rel32(j_slow_seq, slow);
+  a.vbroadcastsd_m(kTmp2, len_base_gpr, len_disp);
+  a.vbroadcastsd_pool(kTmp1, kPoolOne);
+  a.vsubpd(kTmp2, kTmp2, kTmp1);                     // nk - 1.0
+  a.vbroadcastsd_pool(kTmp1, kPoolZero);
+  a.vcmppd(kTmp1, kTmp2, kTmp1, kCmpGreaterEqual);   // nk >= 1
+  a.vmovapd_my(kRsp, kArg0Off, kTmp2);               // save nk - 1.0
+  a.vcmppd(kTmp2, kTmp0, kTmp0, kCmpOrdered);        // ordered(idx)
+  a.vandpd(kTmp1, kTmp1, kTmp2);                     // valid = (nk >= 1) & ordered(idx)
+  a.vbroadcastsd_pool(kTmp2, kPoolZero);
+  a.vmaxpd(kTmp0, kTmp0, kTmp2);                     // max(idx, 0.0)
+  a.vmovapd_ym(kTmp2, kRsp, kArg0Off);               // reload nk - 1.0
+  a.vminpd(kTmp0, kTmp0, kTmp2);                     // min(max(idx, 0.0), nk - 1.0)
+  a.vbroadcastsd_pool(kTmp2, kPoolZero);
+  a.vmaxpd(kTmp0, kTmp0, kTmp2);                     // >= 0.0 even when nk == 0
+  a.vcvttpd2dq(kTmp0, kTmp0);
+  a.vbroadcastsd_pool(kTmp2, kPoolNaN);
+  a.vgatherdpd(kTmp2, base_gpr, kTmp0, kTmp1);
+  a.patch_rel32(j_fast_done, a.pos());
+}
+
+// Inline row-mode OP_STAGE_ROW: resolves row offset `t_scalar * tab[1] + x[b] * tab[2]`
+// against `[0, tab[0] - nk]` and gathers 4 doubles into kTmp2 without a C-ABI call.
+inline void emit_inline_stage_row4(Asm& a, const Inst& in, int pack) {
+  emit_par_base(a, in.a, kR10);                      // tab
+  emit_par_base(a, in.c, kR11);                      // dur_tab
+  a.vmovsd_xm(kTmp0, kRsp, kTArgOff);                // t_scalar
+  a.vmovsd_xm(kTmp1, kR10, 8);                       // tab[1] (sn)
+  a.vmulsd(kTmp0, kTmp0, kTmp1);
+  a.mov_rm(kRax, kRsp, kXArgOff);                    // x
+  a.vmovsd_xm(kTmp1, kRax, in.b * 8);                // x[b]
+  a.vmovsd_xm(kTmp2, kR10, 16);                      // tab[2] (sb)
+  a.vmulsd(kTmp1, kTmp1, kTmp2);
+  a.vaddsd(kTmp0, kTmp0, kTmp1);                     // off
+  a.vmovsd_xm(kTmp1, kR10, 0);                       // tab[0]
+  a.vmovsd_xm(kTmp2, kR11, 0);                       // nk
+  a.vsubsd(kTmp1, kTmp1, kTmp2);                     // tab[0] - nk
+  a.vcmpsd(kTmp1, kTmp0, kTmp1, kCmpLessEqual);      // off <= tab[0] - nk
+  a.vmovsd_pool(kTmp2, kPoolZero);
+  a.vcmpsd(kTmp2, kTmp0, kTmp2, kCmpGreaterEqual);   // off >= 0.0
+  a.vandpd_x(kTmp1, kTmp1, kTmp2);
+  a.vmovmskpd(kRax, kTmp1);
+  a.and_ri8(kRax, 1);
+  const std::size_t j_oob = a.jz_rel32();
+  a.vcvttsd2si(kRax, kTmp0);
+  a.lea(kArg1, kR10, 24);                            // tab + 3
+  a.lea_sib8(kArg1, kArg1, kRax);                    // tab + 3 + (ptrdiff_t)off
+  emit_inline_stage_load4(a, kArg1, kR11, 0, kR12, pack * 32);
+  const std::size_t j_done = a.jmp_rel32();
+  a.patch_rel32(j_oob, a.pos());
+  a.vbroadcastsd_pool(kTmp2, kPoolNaN);
+  a.patch_rel32(j_done, a.pos());
+}
+
 // Store the coordinates of pack `pack` of the current iteration that a 4-wide
 // stage instruction reads: durations or times at kArg0Off. OP_STAGE_ROW also
 // takes the times at kArg1Off in points mode, and one time otherwise, followed
@@ -1441,7 +1527,23 @@ inline bool emit_dual_loop(Asm& a, const IrProgram& prog, bool multi_output, std
         break;
       }
       case OP_STAGE_TIME:
+        if (!prog.points_mode)
+          return false;
+        emit_par_base(a, in.a, kR11);
+        a.lea(kArg1, kR11, 8);
+        for (int half = 0; half < 2; ++half) {
+          emit_inline_stage_load4(a, kArg1, kR11, 0, kR14, half * 32);
+          a.vmovapd_my(kRsp, dual_off(in.dst, half), kTmp2);
+        }
+        break;
       case OP_STAGE_DUR:
+        emit_par_base(a, in.a, kR11);
+        a.lea(kArg1, kR11, 8);
+        for (int half = 0; half < 2; ++half) {
+          emit_inline_stage_load4(a, kArg1, kR11, 0, kR12, half * 32);
+          a.vmovapd_my(kRsp, dual_off(in.dst, half), kTmp2);
+        }
+        break;
       case OP_STAGE_SCALAR:
         for (int half = 0; half < 2; ++half) {
           if (!emit_stage_inputs(a, prog, in, half))
@@ -1451,10 +1553,15 @@ inline bool emit_dual_loop(Asm& a, const IrProgram& prog, bool multi_output, std
         break;
       case OP_STAGE_ROW:
         for (int half = 0; half < 2; ++half) {
-          emit_stage_inputs(a, prog, in, half);
-          emit_stage_call(a, prog, in, kResOff);
-          a.vmovapd_ym(kTmp0, kRsp, kResOff);
-          a.vmovapd_my(kRsp, dual_off(in.dst, half), kTmp0);
+          if (!prog.points_mode) {
+            emit_inline_stage_row4(a, in, half);
+            a.vmovapd_my(kRsp, dual_off(in.dst, half), kTmp2);
+          } else {
+            emit_stage_inputs(a, prog, in, half);
+            emit_stage_call(a, prog, in, kResOff);
+            a.vmovapd_ym(kTmp0, kRsp, kResOff);
+            a.vmovapd_my(kRsp, dual_off(in.dst, half), kTmp0);
+          }
         }
         break;
       default:
@@ -2394,9 +2501,34 @@ inline bool emit_function(Asm& a, const IrProgram& prog, bool multi_output = fal
         break;
       }
       case OP_STAGE_TIME:
+        if (!prog.points_mode)
+          return false;
+        emit_par_base(a, in.a, kR11);
+        a.lea(kArg1, kR11, 8);
+        emit_inline_stage_load4(a, kArg1, kR11, 0, kR14, 0);
+        commit_dst(in.dst, kTmp2);
+        break;
       case OP_STAGE_DUR:
-      case OP_STAGE_SCALAR:
+        emit_par_base(a, in.a, kR11);
+        a.lea(kArg1, kR11, 8);
+        emit_inline_stage_load4(a, kArg1, kR11, 0, kR12, 0);
+        commit_dst(in.dst, kTmp2);
+        break;
       case OP_STAGE_ROW:
+        if (!prog.points_mode) {
+          emit_inline_stage_row4(a, in, 0);
+          commit_dst(in.dst, kTmp2);
+          break;
+        }
+        if (!emit_stage_inputs(a, prog, in, 0))
+          return false;
+        save_live(live_after[i]);
+        emit_stage_call(a, prog, in, kResOff);
+        restore_live(live_after[i]);
+        a.vmovapd_ym(dr, kRsp, kResOff);
+        commit_dst(in.dst, dr);
+        break;
+      case OP_STAGE_SCALAR:
         if (!emit_stage_inputs(a, prog, in, 0))
           return false;
         save_live(live_after[i]);

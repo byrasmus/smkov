@@ -117,7 +117,6 @@ def test_cpu_lookup_with_shared_attained_age_matches_jact():
             12,
             engine="smkov",
             device="cpu",
-            kernel="generic",
             threads=threads,
             **options,
         ).probability
@@ -184,7 +183,6 @@ def test_gpu_solves_each_person_to_their_own_horizon(gpu, same_result, aggregate
         cashflow_views=VIEWS,
         probability=prob.Full(),
         probability_duration_limit=0.5,
-        kernel="generic",
         threads=1,
         aggregate=aggregate,
         portfolio_weights=[2, 1, 3] if aggregate else None,
@@ -214,8 +212,6 @@ def test_a_large_solve_chooses_a_device(same_result):
 def test_the_device_is_checked():
     with pytest.raises(ValueError, match="device must be"):
         solve("tpu", make_model())
-    with pytest.raises(ValueError, match="kernel must be 'auto' or 'generic'"):
-        solve("gpu", make_model(), kernel="compiled")
 
 
 @pytest.mark.parametrize(
@@ -253,8 +249,8 @@ def test_opencl_layouts_use_the_selected_device_and_chunk_limit(gpu, same_result
     )
     age = AGE[:5]
     same_result(
-        solve(layout, model, age, gpu_device=device.index, gpu_max_chunk=2, kernel="generic"),
-        solve("cpu", model, age, kernel="generic"),
+        solve(layout, model, age, gpu_device=device.index, gpu_max_chunk=2),
+        solve("cpu", model, age),
     )
 
 

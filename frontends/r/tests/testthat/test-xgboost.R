@@ -157,8 +157,7 @@ test_that("compiled boosters preserve split boundaries and distinguish changed t
   booster <- xgb_test_model()
   ss <- state_space(c("active", "disabled"), c("active -> disabled", "disabled -> active"))
   data <- data.frame(salary = c(40, 45, 50, NA), age = c(52, NA, 59, 70))
-  run <- function(model, kernel) {
-    local_kernel(kernel)
+  run <- function(model, kernel = "compiled") {
     local({
       solve_model(
         model,
@@ -183,10 +182,8 @@ test_that("compiled boosters preserve split boundaries and distinguish changed t
       ss,
       transitions = list("active -> disabled" = 0.2, "disabled -> active" = hazard)
     )
-    generic <- run(model, "generic")
     fused <- run(model, "compiled")
     expect_identical(attr(fused, "kernel"), "compiled")
-    expect_equal(fused$probability, generic$probability, tolerance = 1e-14)
     native <- hazard$terms[[1L]][[1L]]$native
     sources <- smkov:::.sm_env$native_src$keys
     expect_true(any(grepl(native$xgb_code, sources, fixed = TRUE)))
@@ -254,17 +251,15 @@ test_that("sequential same-shape XGBoost models do not reuse a stale compact cac
     jsonlite::write_json(booster, file, auto_unbox = TRUE)
     hazard <- sm_xgboost(file, baseline = 0.5)
     model <- build_model(ss, transitions = list("alive -> dead" = hazard))
-    res <- withr::with_options(list(smkov.kernel = "generic"), {
-      solve_model(
-        model,
-        "alive",
-        1,
-        1,
-        data = data,
-        probability = prob_state(),
-        threads = 1L
-      )
-    })
+    res <- solve_model(
+      model,
+      "alive",
+      1,
+      1,
+      data = data,
+      probability = prob_state(),
+      threads = 1L
+    )
     expected <- exp(-0.5 * (0.125 + c(leaves[1L], leaves[2L], leaves[1L])))
     got <- as.numeric(res$probability[2L, , "alive"])
     expect_equal(got, expected, tolerance = 1e-12)

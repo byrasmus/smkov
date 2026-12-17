@@ -1,5 +1,5 @@
 test_that("sm_prepare() fast C++ path matches solve_model() on fresh data, params, and sizes", {
-  old <- options(smkov.kernel = "generic", smkov.device = "cpu")
+  old <- options(smkov.device = "cpu")
   on.exit(options(old), add = TRUE)
 
   ss <- state_space(
@@ -125,7 +125,7 @@ test_that("sm_prepare() fast C++ path matches solve_model() on fresh data, param
 })
 
 test_that("sm_prepare() never caches environment captures and validates inputs", {
-  old <- options(smkov.kernel = "generic", smkov.auto_r = FALSE, smkov.device = "cpu")
+  old <- options(smkov.auto_r = FALSE, smkov.device = "cpu")
   on.exit(options(old), add = TRUE)
 
   ss <- state_space(c("alive", "dead"), "alive -> dead")
@@ -164,9 +164,7 @@ test_that("sm_prepare() never caches environment captures and validates inputs",
   expect_stored(r2_ref, "prepare", "captured")
 })
 
-test_that("sm_prepare() resolves the fused kernel for a scheduled payment", {
-  skip_if_not(has_toolchain(), "no C++ toolchain")
-  local_fused()
+test_that("sm_prepare() prepares and solves a scheduled payment", {
   ss <- state_space(c("alive", "dead"), "alive -> dead")
   m <- build_model(
     ss,
@@ -187,23 +185,7 @@ test_that("sm_prepare() resolves the fused kernel for a scheduled payment", {
     cashflows = cf,
     views = list(pv = view_pv(0.02))
   )
-  # The one-individual probe must bind the scheduled task's `when` input.
-  if (is.null(prep$kernel)) {
-    reasons <- vapply(
-      sm_env()$fused$values,
-      function(kernel) {
-        if (is.list(kernel) && !is.null(kernel$reason)) {
-          kernel$reason$advice
-        } else {
-          ""
-        }
-      },
-      ""
-    )
-    fail(paste(
-      c("The scheduled probe did not resolve a kernel.", reasons[nzchar(reasons)]),
-      collapse = "\n"
-    ))
-  }
-  expect_false(is.null(prep$kernel))
+  res <- solve_model(prep, data = df)
+  expect_identical(attr(res, "kernel"), "compiled")
+  expect_true(all(is.finite(res$cashflows$pv)))
 })

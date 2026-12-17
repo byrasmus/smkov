@@ -327,40 +327,37 @@ SM_INLINE bool valid_eta(const FamilySpec& spec, double eta) {
   }
 }
 
+SM_INLINE FamilyKind effective_family(const FamilySpec& spec) noexcept {
+  if (spec.family != FamilyKind::kQuasi)
+    return spec.family;
+  static constexpr FamilyKind kQuasiMap[] = {
+      FamilyKind::kGaussian, FamilyKind::kBinomial, FamilyKind::kPoisson, FamilyKind::kGamma,
+      FamilyKind::kInverseGaussian};
+  return (spec.quasi_var_kind >= 0 && spec.quasi_var_kind < 5) ? kQuasiMap[spec.quasi_var_kind]
+                                                               : FamilyKind::kTweedie;
+}
+
 SM_INLINE bool valid_mu(const FamilySpec& spec, double mu) {
-  if (!std::isfinite(mu)) {
+  if (!std::isfinite(mu))
     return false;
-  }
-  switch (spec.family) {
+  switch (effective_family(spec)) {
     case FamilyKind::kGaussian:
       return true;
     case FamilyKind::kBinomial:
     case FamilyKind::kQuasiBinomial:
       return mu > 0.0 && mu < 1.0;
-    case FamilyKind::kPoisson:
-    case FamilyKind::kQuasiPoisson:
-    case FamilyKind::kGamma:
-    case FamilyKind::kInverseGaussian:
-    case FamilyKind::kNegBinomial:
-      return mu > 0.0;
     case FamilyKind::kTweedie:
-      return spec.var_power == 0.0 ? true : (mu > 0.0);
-    case FamilyKind::kQuasi:
-      if (spec.quasi_var_kind == 0) {
-        return true;
-      }
-      if (spec.quasi_var_kind == 1) {
-        return mu > 0.0 && mu < 1.0;
-      }
+      return spec.family == FamilyKind::kQuasi ? (mu > 0.0)
+                                               : (spec.var_power == 0.0 ? true : (mu > 0.0));
+    default:
       return mu > 0.0;
   }
-  return true;
 }
 
 // ---- variance and unit deviance ---------------------------------------------
 
 SM_INLINE double variance(const FamilySpec& spec, double mu) {
-  switch (spec.family) {
+  switch (effective_family(spec)) {
     case FamilyKind::kGaussian:
       return 1.0;
     case FamilyKind::kBinomial:
@@ -374,55 +371,21 @@ SM_INLINE double variance(const FamilySpec& spec, double mu) {
     case FamilyKind::kInverseGaussian:
       return std::max(mu * mu * mu, kMinVar);
     case FamilyKind::kTweedie:
-      if (spec.var_power == 0.0) {
-        return 1.0;
-      }
-      if (spec.var_power == 1.0) {
-        return std::max(mu, kMinVar);
-      }
-      if (spec.var_power == 2.0) {
-        return std::max(mu * mu, kMinVar);
+      if (spec.family != FamilyKind::kQuasi) {
+        if (spec.var_power == 0.0)
+          return 1.0;
+        if (spec.var_power == 1.0)
+          return std::max(mu, kMinVar);
+        if (spec.var_power == 2.0)
+          return std::max(mu * mu, kMinVar);
       }
       return std::max(std::pow(mu, spec.var_power), kMinVar);
     case FamilyKind::kNegBinomial:
       return std::max(mu + (mu * mu) / spec.theta, kMinVar);
     case FamilyKind::kQuasi:
-      switch (spec.quasi_var_kind) {
-        case 0:
-          return 1.0;
-        case 1:
-          return std::max(mu * (1.0 - mu), kMinVar);
-        case 2:
-          return std::max(mu, kMinVar);
-        case 3:
-          return std::max(mu * mu, kMinVar);
-        case 4:
-          return std::max(mu * mu * mu, kMinVar);
-        default:
-          return std::max(std::pow(mu, spec.var_power), kMinVar);
-      }
+      break;
   }
   return 1.0;
-}
-
-SM_INLINE FamilyKind effective_family(const FamilySpec& spec) noexcept {
-  if (spec.family != FamilyKind::kQuasi) {
-    return spec.family;
-  }
-  switch (spec.quasi_var_kind) {
-    case 0:
-      return FamilyKind::kGaussian;
-    case 1:
-      return FamilyKind::kBinomial;
-    case 2:
-      return FamilyKind::kPoisson;
-    case 3:
-      return FamilyKind::kGamma;
-    case 4:
-      return FamilyKind::kInverseGaussian;
-    default:
-      return FamilyKind::kTweedie;
-  }
 }
 
 SM_INLINE double unit_deviance(const FamilySpec& spec, double y, double mu) {
@@ -1136,29 +1099,10 @@ inline std::string normalized_name(std::string_view raw) {
 
 // The name of a link, for bindings that write its inverse in their own language.
 inline const char* link_kind_name(LinkKind link) {
-  switch (link) {
-    case LinkKind::kIdentity:
-      return "identity";
-    case LinkKind::kLog:
-      return "log";
-    case LinkKind::kLogit:
-      return "logit";
-    case LinkKind::kProbit:
-      return "probit";
-    case LinkKind::kCauchit:
-      return "cauchit";
-    case LinkKind::kCloglog:
-      return "cloglog";
-    case LinkKind::kInverse:
-      return "inverse";
-    case LinkKind::kSqrt:
-      return "sqrt";
-    case LinkKind::kInvMuSq:
-      return "1/mu^2";
-    case LinkKind::kPower:
-      return "power";
-  }
-  return "";
+  static constexpr const char* kNames[] = {"identity", "log",     "logit",  "probit", "cauchit",
+                                           "cloglog",  "inverse", "sqrt",   "1/mu^2", "power"};
+  const int idx = static_cast<int>(link);
+  return (idx >= 0 && idx < 10) ? kNames[idx] : "";
 }
 
 // Parse a canonical GLM link name ("identity", "log", "logit", "probit",
@@ -1166,50 +1110,24 @@ inline const char* link_kind_name(LinkKind link) {
 // or "mu^<finite-power>") into `out_link` and `out_power`.
 inline void parse_link_name(std::string_view raw, LinkKind& out_link, double& out_power) {
   const std::string lname = normalized_name(raw);
-  if (lname == "identity") {
-    out_link = LinkKind::kIdentity;
-    out_power = 1.0;
-    return;
-  }
-  if (lname == "log") {
-    out_link = LinkKind::kLog;
-    out_power = 0.0;
-    return;
-  }
-  if (lname == "logit") {
-    out_link = LinkKind::kLogit;
-    out_power = 1.0;
-    return;
-  }
-  if (lname == "probit") {
-    out_link = LinkKind::kProbit;
-    out_power = 1.0;
-    return;
-  }
-  if (lname == "cauchit") {
-    out_link = LinkKind::kCauchit;
-    out_power = 1.0;
-    return;
-  }
-  if (lname == "cloglog") {
-    out_link = LinkKind::kCloglog;
-    out_power = 1.0;
-    return;
-  }
-  if (lname == "inverse" || lname == "mu^-1") {
-    out_link = LinkKind::kInverse;
-    out_power = -1.0;
-    return;
-  }
-  if (lname == "sqrt" || lname == "mu^0.5") {
-    out_link = LinkKind::kSqrt;
-    out_power = 0.5;
-    return;
-  }
-  if (lname == "1/mu^2" || lname == "mu^-2") {
-    out_link = LinkKind::kInvMuSq;
-    out_power = -2.0;
-    return;
+  struct Entry {
+    std::string_view name;
+    LinkKind kind;
+    double power;
+  };
+  static constexpr Entry kLinks[] = {
+      {"identity", LinkKind::kIdentity, 1.0}, {"log", LinkKind::kLog, 0.0},
+      {"logit", LinkKind::kLogit, 1.0},       {"probit", LinkKind::kProbit, 1.0},
+      {"cauchit", LinkKind::kCauchit, 1.0},   {"cloglog", LinkKind::kCloglog, 1.0},
+      {"inverse", LinkKind::kInverse, -1.0},  {"mu^-1", LinkKind::kInverse, -1.0},
+      {"sqrt", LinkKind::kSqrt, 0.5},         {"mu^0.5", LinkKind::kSqrt, 0.5},
+      {"1/mu^2", LinkKind::kInvMuSq, -2.0},   {"mu^-2", LinkKind::kInvMuSq, -2.0}};
+  for (const Entry& e : kLinks) {
+    if (lname == e.name) {
+      out_link = e.kind;
+      out_power = e.power;
+      return;
+    }
   }
   if (lname.size() > 3u && lname.compare(0, 3, "mu^") == 0) {
     char* end = nullptr;

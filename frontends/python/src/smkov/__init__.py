@@ -5,11 +5,11 @@ from importlib.metadata import PackageNotFoundError, version
 from ._agents import agent_skill, setup_skill
 from ._check import OutputSize, SolveCheck, check
 from ._devices import Device, available_threads, devices
-from ._execution import FunctionReport, SolveReport, report
+from ._execution import FunctionReport, ProgressEvent, SolveReport, report
 from ._frame import to_frame
 from ._glm import GLMFit, glm
 from ._interpreter import UnsupportedFunctionError
-from ._kernels import KernelError, KernelStatus, kernels
+from ._kernels import KernelError
 from ._native import NativeFunction, cpp, include_directory, native
 from ._predict import Predictor
 from ._prepare import PreparedProjection, prepare
@@ -36,11 +36,11 @@ __all__ = [
     "FunctionReport",
     "GLMFit",
     "KernelError",
-    "KernelStatus",
     "NativeFunction",
     "OutputSize",
     "Predictor",
     "PreparedProjection",
+    "ProgressEvent",
     "RateTable",
     "SolveCheck",
     "SolveReport",
@@ -58,7 +58,6 @@ __all__ = [
     "export_torch_rate",
     "glm",
     "include_directory",
-    "kernels",
     "native",
     "prepare",
     "read_rate",

@@ -62,12 +62,37 @@ void check_network_connections() {
   throw std::runtime_error("accepted a forward network connection");
 }
 
+void check_file_io() {
+  check(ir::is_json_prefix(" \t\r\n{\"learner\":{}}"), "is_json_prefix missed JSON");
+  check(!ir::is_json_prefix("smkov-rate 1\n1\nconst 1\n"), "is_json_prefix matched smrate");
+  check(!ir::is_json_prefix("   \n\t "), "is_json_prefix matched whitespace");
+
+  const auto tmp =
+      std::filesystem::temp_directory_path() / "smkov_test_rate_file_io.smrate";
+  std::error_code ec;
+  std::filesystem::remove(tmp, ec);
+  const std::string payload1 = "smkov-rate 1\n1\nconst 1.5\n";
+  const std::string payload2 = "smkov-rate 1\n1\nconst 2.5\n";
+  ir::write_rate_file(tmp, payload1);
+  check(!ir::is_json_file(tmp), "smrate misdetected as json");
+  const auto r1 = ir::read_rate_file(tmp);
+  check(r1.g.val[r1.out.front()] == 1.5, "read_rate_file payload1 mismatch");
+  // Atomic overwrite of existing file.
+  ir::write_rate_file(tmp, payload2);
+  const auto r2 = ir::read_rate_file(tmp);
+  check(r2.g.val[r2.out.front()] == 2.5, "read_rate_file overwrite mismatch");
+  ir::write_rate_file(tmp, "  \n{\"xgboost\": 1}");
+  check(ir::is_json_file(tmp), "json file not detected");
+  std::filesystem::remove(tmp, ec);
+}
+
 }  // namespace
 
 int main() {
   try {
     check_round_trip();
     check_network_connections();
+    check_file_io();
     expect_rejected("smkov-rate 2\n1\nconst 1\n");
     expect_rejected("smkov-rate 1\n4294967296\n");
     expect_rejected("smkov-rate 1\n2\nconst 1\n");

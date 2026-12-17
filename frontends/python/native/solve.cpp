@@ -1,7 +1,6 @@
 // Translates the tuples of the Python layer to smkov::model::solve().
 
 #include <smkov/base/row_major.h>
-#include <smkov/cpu/builtin_kernels.h>
 #include <smkov/ir/rate_file.h>
 #include <smkov/ir/rate_network.h>
 #include <smkov/solve/gpu.h>
@@ -9,10 +8,7 @@
 
 #include <optional>
 
-#include "kernels.h"
 #include "python_support.h"
-
-SMKOV_DEFINE_BUILTIN_KERNELS()
 
 namespace smkov_python {
 namespace {
@@ -96,9 +92,26 @@ model::Function read_callback(const TupleView& parts) {
       static_cast<unsigned>(axes));
 }
 
+using ParamKey = std::pair<const double*, std::size_t>;
+struct BindingCache {
+  std::map<ParamKey, model::Function::SharedParam> params;
+  model::CovariatePackCache covariates;
+};
+
+model::Function::SharedParam cached_param(const ArrayView<double>& view, BindingCache& cache) {
+  const ParamKey key{view.data(), view.size()};
+  auto it = cache.params.find(key);
+  if (it != cache.params.end()) {
+    return it->second;
+  }
+  auto sp = std::make_shared<const std::vector<double>>(view.copy());
+  cache.params.emplace(key, sp);
+  return sp;
+}
+
 // A number, (function handle, data columns, parameter vectors) in the order of its names,
 // a forest, or a callback.
-model::Function read_function(PyObject* object, int individuals) {
+model::Function read_function(PyObject* object, int individuals, BindingCache& cache) {
   if (!PyTuple_Check(object)) {
     return model::Function(to_double(object));
   }
@@ -131,11 +144,14 @@ model::Function read_function(PyObject* object, int individuals) {
     columns.push_back(arrays.back().data());
   }
   const TupleView parameters(parts[2]);
-  std::vector<std::vector<double>> values;
+  std::vector<model::Function::SharedParam> values;
+  values.reserve(parameters.size());
   for (std::size_t i = 0; i < parameters.size(); ++i) {
-    values.push_back(ArrayView<double>(parameters[i]).copy());
+    values.push_back(cached_param(ArrayView<double>(parameters[i]), cache));
   }
-  return model::Function::bind(*handle, columns, individuals, std::move(values), true);
+  auto x_packed = cache.covariates.get_or_pack(columns, individuals);
+  return model::Function::bind_shared(*handle, std::move(x_packed), individuals, std::move(values),
+                                      true);
 }
 
 std::vector<std::string> read_names(PyObject* object) {
@@ -148,7 +164,7 @@ std::vector<std::string> read_names(PyObject* object) {
 }
 
 // (states, ((from, to, intensity), ...))
-model::Model read_model(PyObject* object, int individuals) {
+model::Model read_model(PyObject* object, int individuals, BindingCache& cache) {
   const TupleView parts(object);
   const TupleView transitions(parts[1]);
   std::vector<model::Transition> edges;
@@ -157,7 +173,7 @@ model::Model read_model(PyObject* object, int individuals) {
     const TupleView transition(transitions[i]);
     const model::Transition edge{to_string(transition[0]), to_string(transition[1])};
     edges.push_back(edge);
-    intensities.emplace(edge, read_function(transition[2], individuals));
+    intensities.emplace(edge, read_function(transition[2], individuals, cache));
   }
   return model::Model(read_names(parts[0]), std::move(edges), std::move(intensities));
 }
@@ -197,7 +213,7 @@ std::vector<model::InitialState> read_initial(PyObject* object) {
 }
 
 // (state, target or None, amount, event values or None, core or None, weight)
-model::CashflowPayment read_payment(PyObject* object, int individuals) {
+model::CashflowPayment read_payment(PyObject* object, int individuals, BindingCache& cache) {
   const TupleView parts(object);
   model::CashflowPayment payment;
   if (is_none(parts[1])) {
@@ -205,19 +221,19 @@ model::CashflowPayment read_payment(PyObject* object, int individuals) {
   } else {
     payment.where = model::Transition{to_string(parts[0]), to_string(parts[1])};
   }
-  payment.amount = read_function(parts[2], individuals);
+  payment.amount = read_function(parts[2], individuals, cache);
   if (!is_none(parts[3])) {
     payment.event = ArrayView<double>(parts[3]).copy();
   }
   if (!is_none(parts[4])) {
     payment.shared_core = to_string(parts[4]);
   }
-  payment.weight = read_function(parts[5], individuals);
+  payment.weight = read_function(parts[5], individuals, cache);
   return payment;
 }
 
 // (((name, kind, payments), ...), ((name, core), ...))
-model::Cashflows read_cashflows(PyObject* object, int individuals) {
+model::Cashflows read_cashflows(PyObject* object, int individuals, BindingCache& cache) {
   const TupleView parts(object);
   const TupleView components(parts[0]);
   const TupleView cores(parts[1]);
@@ -231,19 +247,19 @@ model::Cashflows read_cashflows(PyObject* object, int individuals) {
     }
     model::CashflowComponent entry{to_string(component[0]), static_cast<model::Kind>(kind), {}};
     for (std::size_t j = 0; j < payments.size(); ++j) {
-      entry.payments.push_back(read_payment(payments[j], individuals));
+      entry.payments.push_back(read_payment(payments[j], individuals, cache));
     }
     out.components.push_back(std::move(entry));
   }
   for (std::size_t i = 0; i < cores.size(); ++i) {
     const TupleView core(cores[i]);
-    out.cores.emplace(to_string(core[0]), read_function(core[1], individuals));
+    out.cores.emplace(to_string(core[0]), read_function(core[1], individuals, cache));
   }
   return out;
 }
 
 // (probability type or None, ((name, view type, members, terminal, weight), ...))
-std::vector<model::Output> read_outputs(PyObject* object, int individuals) {
+std::vector<model::Output> read_outputs(PyObject* object, int individuals, BindingCache& cache) {
   const TupleView parts(object);
   const TupleView views(parts[1]);
   std::vector<model::Output> out;
@@ -266,7 +282,7 @@ std::vector<model::Output> read_outputs(PyObject* object, int individuals) {
     output.type = static_cast<model::ViewType>(type);
     output.members = read_names(view[2]);
     output.terminal = to_bool(view[3]);
-    output.weight = read_function(view[4], individuals);
+    output.weight = read_function(view[4], individuals, cache);
     out.push_back(std::move(output));
   }
   return out;
@@ -331,12 +347,11 @@ Ref array_to_python(PreparedArray& array) {
   return out;
 }
 
-// (states, ((array name, dimensions, values), ...) for each output, missing kernels,
+// (states, ((array name, dimensions, values), ...) for each output,
 // why a GPU that started the solve did not finish it, execution report tuple)
-Ref result_to_python(PreparedResult result, Ref missing_kernels, Ref gpu_failure) {
-  Ref out(PyTuple_New(5));
-  set_item(out.get(), 2, std::move(missing_kernels));
-  set_item(out.get(), 3, std::move(gpu_failure));
+Ref result_to_python(PreparedResult result, Ref gpu_failure) {
+  Ref out(PyTuple_New(4));
+  set_item(out.get(), 2, std::move(gpu_failure));
   set_item(out.get(), 0, make_tuple(result.states.size(), [&](std::size_t state) {
              return to_python(result.states[state]);
            }));
@@ -346,11 +361,17 @@ Ref result_to_python(PreparedResult result, Ref missing_kernels, Ref gpu_failure
                                [&](std::size_t i) { return array_to_python(arrays[i]); });
            }));
   const auto& rep = result.report;
-  Ref exec_report(Py_BuildValue("(sssssiiO)", rep.kernel.c_str(), rep.device.c_str(),
+  Ref batches = make_tuple(rep.batches.size(), [&](std::size_t i) {
+    const auto& ev = rep.batches[i];
+    return Ref(Py_BuildValue("(iiiidddss)", ev.batch, ev.total_batches, ev.individuals_done,
+                             ev.individuals_total, ev.batch_seconds, ev.elapsed_seconds,
+                             ev.eta_seconds, ev.kernel.c_str(), ev.device.c_str()));
+  });
+  Ref exec_report(Py_BuildValue("(sssssiiOO)", rep.kernel.c_str(), rep.device.c_str(),
                                 rep.device_name.c_str(), rep.precision.c_str(),
                                 rep.fallback_reason.c_str(), rep.chunks, rep.row_groups,
-                                rep.prepared_plan ? Py_True : Py_False));
-  set_item(out.get(), 4, std::move(exec_report));
+                                rep.prepared_plan ? Py_True : Py_False, batches.get()));
+  set_item(out.get(), 3, std::move(exec_report));
   return out;
 }
 
@@ -382,24 +403,50 @@ struct ProjectionInputs {
   model::Cashflows cashflows;
 };
 
-ProjectionInputs read_projection(const TupleView& parts) {
+ProjectionInputs read_projection(const TupleView& parts, std::size_t horizons_index = 10,
+                                 std::size_t aggregation_index = 11) {
   const int individuals = to_int(parts[3]);
+  BindingCache cache;
   model::SolveRequest request;
   request.individuals = individuals;
   request.grid = read_grid(parts[1]);
   request.initial = read_initial(parts[2]);
-  request.outputs = read_outputs(parts[5], individuals);
-  if (parts.size() > 11 && !is_none(parts[11])) {
-    request.horizons = ArrayView<double>(parts[11]).copy();
+  request.outputs = read_outputs(parts[5], individuals, cache);
+  if (parts.size() > horizons_index && !is_none(parts[horizons_index])) {
+    request.horizons = ArrayView<double>(parts[horizons_index]).copy();
   }
-  if (parts.size() > 12 && !is_none(parts[12])) {
-    request.aggregation = model::Aggregation{ArrayView<double>(parts[12]).copy()};
+  if (parts.size() > aggregation_index && !is_none(parts[aggregation_index])) {
+    request.aggregation = model::Aggregation{ArrayView<double>(parts[aggregation_index]).copy()};
   }
-  return {read_model(parts[0], individuals), std::move(request),
-          read_cashflows(parts[4], individuals)};
+  return {read_model(parts[0], individuals, cache), std::move(request),
+          read_cashflows(parts[4], individuals, cache)};
 }
 
 }  // namespace
+
+PyObject* describe(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
+    const auto projection = read_projection(parts, 6, 7);
+    const model::SolveDescription desc =
+        model::describe(projection.model, projection.request, projection.cashflows);
+    Ref states = make_tuple(desc.states.size(), [&](std::size_t i) {
+      return to_python(desc.states[i]);
+    });
+    Ref times = to_python(desc.times);
+    Ref outputs = make_tuple(desc.outputs.size(), [&](std::size_t i) {
+      const auto& o = desc.outputs[i];
+      Ref leaves = make_tuple(o.leaves.size(), [&](std::size_t j) {
+        return to_python(o.leaves[j]);
+      });
+      return Ref(Py_BuildValue("(sOiOOd)", o.name.c_str(), o.is_probability ? Py_True : Py_False,
+                               o.probability_type, o.terminal ? Py_True : Py_False, leaves.get(),
+                               o.bytes));
+    });
+    return Ref(Py_BuildValue("(iOiiiOO)", desc.individuals, states.get(), desc.steps,
+                             desc.intervals, desc.duration_cells, times.get(), outputs.get()));
+  });
+}
 
 PyObject* prepare_projection(PyObject*, PyObject* args) noexcept {
   return translate_errors([args] {
@@ -419,54 +466,25 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
     const TupleView parts(args);
     const auto projection = read_projection(parts);
     const model::ProjectionPlan* plan = nullptr;
-    if (parts.size() > 13 && !is_none(parts[13])) {
+    if (parts.size() > 12 && !is_none(parts[12])) {
       plan =
-          static_cast<model::ProjectionPlan*>(PyCapsule_GetPointer(parts[13], kProjectionCapsule));
+          static_cast<model::ProjectionPlan*>(PyCapsule_GetPointer(parts[12], kProjectionCapsule));
       if (plan == nullptr)
         throw PythonError{};
     }
 
-    model::Execution execution(to_int(parts[6]));
-    // The structures that have no compiled kernel, and the seconds that each took. A portfolio
-    // is solved in buckets, and each bucket has its own structure.
-    std::vector<std::pair<std::string, double>> missing;
-    double bucket_start = 0;
-    bool timed = false;
-    const auto end_bucket = [&] {
-      const double now = smkov::detail::wall_time();
-      if (timed) {
-        missing.back().second = now - bucket_start;
+    PyObject* progress_cb = nullptr;
+    if (parts.size() > 13 && !is_none(parts[13])) {
+      if (!PyCallable_Check(parts[13])) {
+        smkov::fail("progress must be a boolean or a callable.");
       }
-      bucket_start = now;
-      timed = false;
-    };
-    std::shared_ptr<const smkov::runtime::LoadedFusedKernel> compiled;
-    smkov::KernelEntry entry;
-    const bool allow_compiled = to_bool(parts[7]);
-    execution.kernel_mode = allow_compiled ? model::KernelMode::Auto : model::KernelMode::Generic;
-    if (allow_compiled) {
-      execution.kernel_provider = [&](const char* structure) -> const smkov::KernelEntry* {
-        end_bucket();
-        if (const auto* builtin = smkov::runtime::builtin_kernel_provider(structure)) {
-          return builtin;
-        }
-        compiled = find_compiled_kernel(structure);
-        if (compiled == nullptr) {
-          missing.emplace_back(structure, 0.0);
-          timed = true;
-          return nullptr;
-        }
-        entry = {compiled->solve, compiled->work, compiled->check, nullptr, compiled->lanes, true};
-        return &entry;
-      };
+      progress_cb = parts[13];
     }
 
-    const smkov::gpu::SolveOptions device = read_device(parts[8]);
-    const std::string program_directory = to_string(parts[9]);
-    if (!program_directory.empty()) {
-      smkov::threading::set_thread_calibration_file(program_directory + "/threads.tsv");
-    }
-    const bool row_major = to_bool(parts[10]);
+    model::Execution execution(to_int(parts[6]));
+    const smkov::gpu::SolveOptions device = read_device(parts[7]);
+    const std::string program_directory = to_string(parts[8]);
+    const bool row_major = to_bool(parts[9]);
     smkov::gpu::SolveReport report;
     Ref failure(Py_NewRef(Py_None));
     std::optional<std::string> gpu_failure;
@@ -474,6 +492,18 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
     try {
       AllowThreads unlocked;
       execution.interrupt = [&unlocked] { unlocked.check_signals(); };
+      if (progress_cb != nullptr) {
+        execution.on_progress = [&unlocked, progress_cb](const model::ProgressEvent& ev) {
+          unlocked.with_gil([&] {
+            Ref call_args(Py_BuildValue("(iiiidddss)", ev.batch, ev.total_batches,
+                                        ev.individuals_done, ev.individuals_total, ev.batch_seconds,
+                                        ev.elapsed_seconds, ev.eta_seconds, ev.kernel.c_str(),
+                                        ev.device.c_str()));
+            Ref ret(PyObject_CallObject(progress_cb, call_args.get()));
+            (void)ret;
+          });
+        };
+      }
       if (device.preference != smkov::gpu::DevicePreference::Cpu) {
         smkov::gpu::use_device(execution, device, report, program_directory);
         execution.device = [&, on_device = execution.device](auto& solver, const auto& rows,
@@ -494,18 +524,10 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
       restore_callback_error();
       throw;
     }
-    end_bucket();
-    Ref missing_kernels = make_tuple(missing.size(), [&](std::size_t bucket) {
-      return make_tuple(2, [&](std::size_t i) {
-        return i == 0 ? to_python(missing[bucket].first)
-                      : Ref(PyFloat_FromDouble(missing[bucket].second));
-      });
-    });
     if (gpu_failure) {
       failure = to_python(*gpu_failure);
     }
-    return result_to_python(std::move(prepared_result), std::move(missing_kernels),
-                            std::move(failure));
+    return result_to_python(std::move(prepared_result), std::move(failure));
   });
 }
 
@@ -574,13 +596,29 @@ PyObject* encode_rate_network(PyObject*, PyObject* args) noexcept {
   });
 }
 
-PyObject* decode_rate(PyObject*, PyObject* arg) noexcept {
+PyObject* is_json_file(PyObject*, PyObject* arg) noexcept {
   return translate_errors([arg] {
+    const bool json = smkov::ir::is_json_file(std::filesystem::u8path(to_string(arg)));
+    return Ref(PyBool_FromLong(json ? 1 : 0));
+  });
+}
+
+PyObject* write_rate_file(PyObject*, PyObject* args) noexcept {
+  return translate_errors([args] {
+    const TupleView parts(args);
     char* bytes = nullptr;
     Py_ssize_t size = 0;
-    if (PyBytes_AsStringAndSize(arg, &bytes, &size) != 0)
+    if (PyBytes_AsStringAndSize(parts[1], &bytes, &size) != 0)
       throw PythonError{};
-    const auto rate = smkov::ir::decode_rate({bytes, static_cast<std::size_t>(size)});
+    smkov::ir::write_rate_file(std::filesystem::u8path(to_string(parts[0])),
+                               {bytes, static_cast<std::size_t>(size)});
+    return Ref(Py_NewRef(Py_None));
+  });
+}
+
+PyObject* read_rate_file(PyObject*, PyObject* arg) noexcept {
+  return translate_errors([arg] {
+    const auto rate = smkov::ir::read_rate_file(std::filesystem::u8path(to_string(arg)));
     const auto& graph = rate.g;
     Ref nodes(PyTuple_New(graph.size()));
     for (int id = 0; id < graph.size(); ++id) {
@@ -621,13 +659,7 @@ PyObject* is_machine_code(PyObject*, PyObject* args) noexcept {
     if (handle == nullptr) {
       throw PythonError{};
     }
-    bool compiled = true;
-    for (const auto& term : (*handle)->terms()) {
-      for (const auto& factor : term) {
-        compiled = compiled && (factor.module == nullptr || factor.module->is_jit());
-      }
-    }
-    return Ref(PyBool_FromLong(compiled ? 1 : 0));
+    return Ref(PyBool_FromLong((*handle)->is_jit() ? 1 : 0));
   });
 }
 

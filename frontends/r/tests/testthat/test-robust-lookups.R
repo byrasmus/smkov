@@ -6,7 +6,6 @@
 
 test_that("findInterval, approx, approxfun and table lookups handle boundaries and edge cases", {
   old <- options(
-    smkov.kernel = "generic",
     smkov.device = "cpu",
     smkov.allow_fallback = FALSE,
     smkov.auto_r = TRUE,
@@ -97,7 +96,6 @@ test_that("findInterval, approx, approxfun and table lookups handle boundaries a
 
 test_that("Default mode rejects unintended slow R fallbacks with rewrite advice and opt-out", {
   old <- options(
-    smkov.kernel = "generic",
     smkov.device = "cpu",
     smkov.auto_r = TRUE,
     smkov.allow_fallback = FALSE,
@@ -160,7 +158,6 @@ test_that("20-state model with runtime tables and approxfun matches between CPU 
     skip("No OpenCL FP64 GPU device available")
   }
   old <- options(
-    smkov.kernel = "generic",
     smkov.gpu_fallback = FALSE,
     smkov.allow_fallback = FALSE
   )
@@ -203,7 +200,6 @@ test_that("20-state model with runtime tables and approxfun matches between CPU 
 
 test_that("IR table splitting handles exp overflow, hoisted ifelse tables and uniform approx", {
   old <- options(
-    smkov.kernel = "generic",
     smkov.device = "cpu",
     smkov.allow_fallback = FALSE,
     smkov.auto_r = TRUE,
@@ -278,7 +274,6 @@ test_that("20-state model with B >= 32 runs the tiled GPU SoA kernel in every pr
     skip("No OpenCL FP64 GPU device available")
   }
   old <- options(
-    smkov.kernel = "generic",
     smkov.gpu_fallback = FALSE,
     smkov.allow_fallback = FALSE,
     smkov.gpu_precision = "float64"

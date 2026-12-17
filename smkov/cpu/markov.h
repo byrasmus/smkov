@@ -553,19 +553,12 @@ __attribute__((target("avx512f,avx512dq,avx512vl,fma"))) inline void solve_pack_
 }  // namespace detail
 
 template <class SolverT>
-inline bool eligible(const SolverT& s, bool has_compiled_kernel) {
+inline bool eligible(const SolverT& s) {
 #if !SM_HAVE_SIMD
   (void)s;
-  (void)has_compiled_kernel;
   return false;
 #else
-  if (!detail::is_pure_table_markov(s))
-    return false;
-  // Use data-driven SoA SIMD whenever running toolchain-free (no compiled
-  // kernel) or when S > 16 (where fused kernels drop out of SIMD row lanes).
-  if (!has_compiled_kernel)
-    return true;
-  return s.S > 16 && !s.shared_states;
+  return detail::is_pure_table_markov(s);
 #endif
 }
 
@@ -601,15 +594,8 @@ inline void solve_parallel(SolverT& s, int threads, Interrupt&& interrupt) {
 namespace smkov {
 namespace time_scan {
 
-// The scan multiplies whole matrices, so it does several times the work of a compiled kernel. On
-// twelve threads it took as long as the kernel on one, for 2 to 4 states and 2,000 to 30,000 steps.
-constexpr int kMinThreadsWithKernel = 16;
-constexpr int kMinStepsWithKernel = 16384;
-
 template <class SolverT>
-inline bool markov_eligible(const SolverT& s, int threads, bool has_kernel) {
-  if (has_kernel && (threads < kMinThreadsWithKernel || s.N < kMinStepsWithKernel))
-    return false;
+inline bool markov_eligible(const SolverT& s, int threads) {
   if (!s.whole || threads < 3 || s.S < 2 || s.S > 8 || s.N < 1024)
     return false;
   if (s.B >= threads)
@@ -758,7 +744,7 @@ SM_INLINE void markov_block_map(const SolverT& s, int b, int n_beg, int n_end,
         for (int c = 0; c < S; ++c)
           M_next[i][c] = 0.0;
       } else {
-        const double surv = sd.exits.empty() ? 1.0 : std::max(0.0, 1.0 + em[i]);
+        const double surv = sd.exits.empty() ? 1.0 : survive_em(1.0, em[i]);
         v_next[i] = surv * v[i];
         for (int c = 0; c < S; ++c)
           M_next[i][c] = surv * M[i][c];

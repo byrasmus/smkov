@@ -206,7 +206,7 @@ test_that("glm_to_r() matches predict() and integrates with solve_model() via IR
     )
   )
 
-  old <- options(smkov.kernel = "generic")
+  old <- options()
   on.exit(options(old), add = TRUE)
   res_ir <- solve_model(
     m_ir,

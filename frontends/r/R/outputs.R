@@ -39,49 +39,25 @@
 cashflows <- function(ss, ..., derived = NULL, cores = NULL) {
   check_ss(ss)
   comps <- list(...)
-  if (!length(comps)) {
-    sm_abort("cashflows() needs at least one component.")
-  }
-  if (is.null(names(comps)) || any(!nzchar(names(comps)))) {
-    sm_abort("Every component must be named.")
-  }
-  duplicate <- anyDuplicated(names(comps))
-  if (duplicate) {
-    sm_abort("Duplicate component name '", names(comps)[duplicate], "'.")
-  }
+  if (!length(comps)) sm_abort("cashflows() needs at least one component.")
+  if (is.null(names(comps)) || any(!nzchar(names(comps)))) sm_abort("Every component must be named.")
+  dup <- anyDuplicated(names(comps))
+  if (dup) sm_abort("Duplicate component name '", names(comps)[dup], "'.")
   cores <- cores %||% list()
-  if (length(cores) && (is.null(names(cores)) || any(!nzchar(names(cores))))) {
-    sm_abort("`cores` must be a named list of payment functions.")
-  }
-  duplicate <- anyDuplicated(names(cores))
-  if (duplicate) {
-    sm_abort("Duplicate payment core '", names(cores)[duplicate], "'. Use unique core names.")
-  }
-  core_specs <- lapply(names(cores), function(nm) {
-    as_spec(cores[[nm]], paste0("Payment core '", nm, "'"))
-  })
-  names(core_specs) <- names(cores)
+  if (length(cores) && (is.null(names(cores)) || any(!nzchar(names(cores))))) sm_abort("`cores` must be a named list of payment functions.")
+  dup <- anyDuplicated(names(cores))
+  if (dup) sm_abort("Duplicate payment core '", names(cores)[dup], "'. Use unique core names.")
+  core_specs <- stats::setNames(lapply(names(cores), function(nm) as_spec(cores[[nm]], paste0("Payment core '", nm, "'"))), names(cores))
   for (nm in names(comps)) {
     comp <- comps[[nm]]
     if (!inherits(comp, "sm_cf_component")) {
-      sm_abort(
-        "Component '",
-        nm,
-        "' must be created with cf_state_rate(), cf_transition_lump(), ",
-        "cf_scheduled_event() or cf_duration_event()."
-      )
+      sm_abort("Component '", nm, "' must be created with cf_state_rate(), cf_transition_lump(), cf_scheduled_event() or cf_duration_event().")
     }
     keys <- names(comp$payments)
     if (comp$kind == "transition_lump") {
-      for (k in keys) {
-        if (!k %in% ss$keys) {
-          sm_abort("Component '", nm, "': '", k, "' is not a declared transition.")
-        }
-      }
+      for (k in keys) if (!k %in% ss$keys) sm_abort("Component '", nm, "': '", k, "' is not a declared transition.")
     } else {
-      for (k in keys) {
-        check_state(ss, k)
-      }
+      for (k in keys) check_state(ss, k)
     }
     if (comp$kind == "duration_event" && !setequal(keys, names(comp$at))) {
       sm_abort("Component '", nm, "': `at` and payments must name the same states.")
@@ -93,75 +69,33 @@ cashflows <- function(ss, ..., derived = NULL, cores = NULL) {
       }
     }
   }
-  structure(
-    list(
-      state_space = ss,
-      components = comps,
-      derived = check_derived(derived, "cashflows"),
-      cores = core_specs
-    ),
-    class = "sm_cashflows"
-  )
+  structure(list(state_space = ss, components = comps, derived = check_derived(derived, "cashflows"), cores = core_specs), class = "sm_cashflows")
 }
 
 #' @export
 print.sm_cashflows <- function(x, ...) {
   cat("<sm_cashflows> ", length(x$components), " component(s)\n", sep = "")
   for (nm in names(x$components)) {
-    cat(
-      "  ",
-      nm,
-      ": ",
-      x$components[[nm]]$kind,
-      " [",
-      paste(names(x$components[[nm]]$payments), collapse = ", "),
-      "]\n",
-      sep = ""
-    )
+    cat("  ", nm, ": ", x$components[[nm]]$kind, " [", paste(names(x$components[[nm]]$payments), collapse = ", "), "]\n", sep = "")
   }
   invisible(x)
 }
 
 normalise_payments <- function(payments, what, keys_are_transitions = FALSE) {
-  if (!length(payments)) {
-    sm_abort(what, " needs at least one payment.")
-  }
+  if (!length(payments)) sm_abort(what, " needs at least one payment.")
   if (is.null(names(payments)) || any(!nzchar(names(payments)))) {
-    sm_abort(
-      what,
-      ": payments must be named by ",
-      if (keys_are_transitions) {
-        "transition"
-      } else {
-        "state"
-      },
-      "."
-    )
+    sm_abort(what, ": payments must be named by ", if (keys_are_transitions) "transition" else "state", ".")
   }
   nms <- names(payments)
   if (keys_are_transitions) {
-    nms <- vapply(
-      nms,
-      function(x) {
-        p <- split_arrow(x)
-        transition_key(p[1L], p[2L])
-      },
-      ""
-    )
+    nms <- vapply(nms, function(x) { p <- split_arrow(x); transition_key(p[1L], p[2L]) }, "")
   }
-  duplicate <- anyDuplicated(nms)
-  if (duplicate) {
-    sm_abort(what, ": duplicate payment key '", nms[duplicate], "'.")
-  }
-  out <- lapply(seq_along(payments), function(i) {
+  dup <- anyDuplicated(nms)
+  if (dup) sm_abort(what, ": duplicate payment key '", nms[dup], "'.")
+  stats::setNames(lapply(seq_along(payments), function(i) {
     p <- payments[[i]]
-    if (inherits(p, "sm_scaled")) {
-      return(p)
-    }
-    as_spec(p, paste0(what, " payment '", nms[i], "'"))
-  })
-  names(out) <- nms
-  out
+    if (inherits(p, "sm_scaled")) p else as_spec(p, paste0(what, " payment '", nms[i], "'"))
+  }), nms)
 }
 
 #' Cashflow components
@@ -196,77 +130,37 @@ NULL
 #' @rdname cashflow_components
 #' @export
 cf_state_rate <- function(...) {
-  structure(
-    list(kind = "state_rate", payments = normalise_payments(list(...), "cf_state_rate()")),
-    class = "sm_cf_component"
-  )
+  structure(list(kind = "state_rate", payments = normalise_payments(list(...), "cf_state_rate()")), class = "sm_cf_component")
 }
 
 #' @rdname cashflow_components
 #' @export
 cf_transition_lump <- function(...) {
-  structure(
-    list(
-      kind = "transition_lump",
-      payments = normalise_payments(list(...), "cf_transition_lump()", TRUE)
-    ),
-    class = "sm_cf_component"
-  )
+  structure(list(kind = "transition_lump", payments = normalise_payments(list(...), "cf_transition_lump()", TRUE)), class = "sm_cf_component")
 }
 
 #' @rdname cashflow_components
 #' @export
 cf_scheduled_event <- function(when, ...) {
-  if (is.function(when)) {
-    check_user_function(when, "`when`")
-  } else if (!is_scalar_number(when)) {
-    sm_abort("`when` must be a function or a single number.")
-  }
-  structure(
-    list(
-      kind = "scheduled_event",
-      when = when,
-      when_id = new_identity(),
-      payments = normalise_payments(list(...), "cf_scheduled_event()")
-    ),
-    class = "sm_cf_component"
-  )
+  if (is.function(when)) check_user_function(when, "`when`") else if (!is_scalar_number(when)) sm_abort("`when` must be a function or a single number.")
+  structure(list(kind = "scheduled_event", when = when, when_id = new_identity(),
+                 payments = normalise_payments(list(...), "cf_scheduled_event()")), class = "sm_cf_component")
 }
 
 #' @rdname cashflow_components
 #' @export
 cf_duration_event <- function(at, ...) {
-  if (!is.list(at) || is.null(names(at))) {
-    sm_abort("`at` must be a named list of target durations.")
-  }
-  if (anyDuplicated(names(at)) > 0L) {
-    sm_abort(
-      "`at` gives '",
-      names(at)[anyDuplicated(names(at))],
-      "' more than one target duration."
-    )
-  }
-  at_ids <- list()
-  for (nm in names(at)) {
+  if (!is.list(at) || is.null(names(at))) sm_abort("`at` must be a named list of target durations.")
+  dup <- anyDuplicated(names(at))
+  if (dup > 0L) sm_abort("`at` gives '", names(at)[dup], "' more than one target duration.")
+  at_ids <- stats::setNames(lapply(names(at), function(nm) {
     a <- at[[nm]]
-    if (is.function(a)) {
-      check_user_function(a, "A duration target")
-      at_ids[[nm]] <- paste0("f", new_identity())
-    } else if (is_scalar_number(a)) {
-      at_ids[[nm]] <- sprintf("v%.17g", a)
-    } else {
-      sm_abort("Duration target for '", nm, "' must be a number or a function.")
-    }
-  }
-  structure(
-    list(
-      kind = "duration_event",
-      at = at,
-      at_ids = at_ids,
-      payments = normalise_payments(list(...), "cf_duration_event()")
-    ),
-    class = "sm_cf_component"
-  )
+    if (is.function(a)) { check_user_function(a, "A duration target"); paste0("f", new_identity()) }
+    else if (is_scalar_number(a)) sprintf("v%.17g", a)
+    else sm_abort("Duration target for '", nm, "' must be a number or a function.")
+  }), names(at))
+  structure(list(kind = "duration_event", at = at, at_ids = at_ids,
+                 payments = normalise_payments(list(...), "cf_duration_event()")), class = "sm_cf_component")
 }
 
 #' Reference a shared payment core
@@ -285,11 +179,7 @@ cf_duration_event <- function(at, ...) {
 #' @export
 cf_scaled <- function(core, weight = 1) {
   check_name(core, "`core`")
-  if (is.function(weight)) {
-    check_user_function(weight, "`weight`")
-  } else if (!is_scalar_number(weight)) {
-    sm_abort("`weight` must be a function or a single number.")
-  }
+  if (is.function(weight)) check_user_function(weight, "`weight`") else if (!is_scalar_number(weight)) sm_abort("`weight` must be a function or a single number.")
   structure(list(core = core, weight = weight), class = "sm_scaled")
 }
 
@@ -334,66 +224,29 @@ cf_scaled <- function(core, weight = 1) {
 #' view_total(weight = curve, cumulate = TRUE)
 #' @export
 sm_discount <- function(rate = NULL, force = NULL, maturity = NULL) {
-  if (is.null(rate) == is.null(force)) {
-    sm_abort("sm_discount() needs exactly one of `rate` and `force`.")
-  }
+  if (is.null(rate) == is.null(force)) sm_abort("sm_discount() needs exactly one of `rate` and `force`.")
   if (!is.null(force)) {
-    if (!is_scalar_number(force)) {
-      sm_abort("`force` must be a single finite number.")
-    }
-    if (!is.null(maturity)) {
-      sm_abort("`maturity` belongs to a curve of `rate`s, not to `force`.")
-    }
+    if (!is_scalar_number(force)) sm_abort("`force` must be a single finite number.")
+    if (!is.null(maturity)) sm_abort("`maturity` belongs to a curve of `rate`s, not to `force`.")
     return(discount_function(force))
   }
-  if (!is.numeric(rate) || !length(rate) || !all(is.finite(rate))) {
-    sm_abort("`rate` must be finite numbers.")
-  }
-  if (any(rate <= -1)) {
-    sm_abort("`rate` must be greater than -1.")
-  }
+  if (!is.numeric(rate) || !length(rate) || !all(is.finite(rate))) sm_abort("`rate` must be finite numbers.")
+  if (any(rate <= -1)) sm_abort("`rate` must be greater than -1.")
   maturity <- maturity %||% seq_along(rate)
-  if (!is.numeric(maturity) || length(maturity) != length(rate) || !all(is.finite(maturity))) {
-    sm_abort("`maturity` must be finite numbers, one per rate.")
-  }
-  if (maturity[1L] <= 0 || (length(maturity) > 1L && any(diff(maturity) <= 0))) {
-    sm_abort("`maturity` must be positive and increasing.")
-  }
-  # one rate is a flat curve
-  if (length(rate) == 1L) {
-    return(discount_function(log1p(as.numeric(rate))))
-  }
+  if (!is.numeric(maturity) || length(maturity) != length(rate) || !all(is.finite(maturity))) sm_abort("`maturity` must be finite numbers, one per rate.")
+  if (maturity[1L] <= 0 || (length(maturity) > 1L && any(diff(maturity) <= 0))) sm_abort("`maturity` must be positive and increasing.")
+  if (length(rate) == 1L) return(discount_function(log1p(as.numeric(rate))))
   curve_function(as.numeric(maturity), as.numeric(rate))
 }
 
-# The returned functions have their numbers written into their code and base
-# R as their environment. Read from an environment, the numbers could change
-# after the solver has planned the function, so a function that reads them
-# is evaluated in R; with the numbers in the code, the solver plans and
-# compiles it like any function of literals (tier A in sm_report()). Two
-# discount functions with the same numbers are also the same code, and every
-# call they make is base R's.
-discount_function <- function(force) {
-  # a double literal: the solver's table programs take no integer arithmetic
-  as_time_function(call("exp", call("*", -as.numeric(force), quote(t))))
-}
+discount_function <- function(force) as_time_function(call("exp", call("*", -as.numeric(force), quote(t))))
 
-# The linear interpolation of the rates, flat outside the maturities, as
-# r_1 + sum_k slope_k * (pmin(pmax(t, m_k), m_{k+1}) - m_k): arithmetic the
-# solver compiles, where approx() would be evaluated in R. A flat segment
-# adds nothing and is left out.
 curve_function <- function(maturity, rate) {
   r <- rate[1L]
   for (k in seq_len(length(rate) - 1L)) {
     slope <- (rate[k + 1L] - rate[k]) / (maturity[k + 1L] - maturity[k])
-    if (slope == 0) {
-      next
-    }
-    piece <- call(
-      "-",
-      call("pmin", call("pmax", quote(t), maturity[k]), maturity[k + 1L]),
-      maturity[k]
-    )
+    if (slope == 0) next
+    piece <- call("-", call("pmin", call("pmax", quote(t), maturity[k]), maturity[k + 1L]), maturity[k])
     r <- call("+", r, call("*", slope, piece))
   }
   as_time_function(call("exp", call("*", call("-", quote(t)), call("log1p", r))))
@@ -401,9 +254,7 @@ curve_function <- function(maturity, rate) {
 
 as_time_function <- function(body) {
   f <- function(t) NULL
-  body(f) <- body
-  environment(f) <- baseenv()
-  f
+  body(f) <- body; environment(f) <- baseenv(); f
 }
 
 #' Probability outputs
@@ -483,7 +334,6 @@ as_time_function <- function(body) {
 #' @examples
 #' prob_state()
 #'
-#' old <- options(smkov.kernel = "generic")  # no compiling (see ?solve_model)
 #' ss <- state_space(c("alive", "dead"), "alive -> dead")
 #' m <- build_model(ss, transitions = list("alive -> dead" = 0.1))
 #' res <- solve_model(m, "alive", horizon = 2, steps_per_unit = 2, record_interval = 1,
@@ -495,64 +345,40 @@ as_time_function <- function(body) {
 #'   threads = 1,
 #'   outputs = list(full = prob_full(as_df = TRUE, time = 2, duration = c(0, 1), state = "dead")))
 #' res$outputs$full
-#' options(old)
 #' @name probability_outputs
 NULL
 
 new_prob <- function(type, as_df = FALSE, time = NULL, duration = NULL, state = NULL, id = NULL) {
   check_flag(as_df, "`as_df`")
-  check_selection(time, "`time`", as_df)
-  check_selection(duration, "`duration`", as_df)
-  check_state_selection(state, as_df)
-  check_id_selection(id, as_df)
-  structure(
-    list(type = type, as_df = as_df, time = time, duration = duration, state = state, id = id),
-    class = "sm_prob"
-  )
-}
-
-probability_record <- function(type, limit) {
-  .sm_record_mask(engine_const("probability_output")[as.character(type)], limit)
+  check_selection(time, "`time`", as_df); check_selection(duration, "`duration`", as_df)
+  check_state_selection(state, as_df); check_id_selection(id, as_df)
+  structure(list(type = type, as_df = as_df, time = time, duration = duration, state = state, id = id), class = "sm_prob")
 }
 
 #' @rdname probability_outputs
 #' @export
-prob_state <- function(as_df = FALSE, time = NULL, state = NULL, id = NULL) {
-  new_prob("state", as_df, time = time, state = state, id = id)
-}
+prob_state <- function(as_df = FALSE, time = NULL, state = NULL, id = NULL) new_prob("state", as_df, time = time, state = state, id = id)
 
 #' @rdname probability_outputs
 #' @export
-prob_density_marginal <- function(as_df = FALSE, time = NULL, state = NULL, id = NULL) {
-  new_prob("density_marginal", as_df, time = time, state = state, id = id)
-}
+prob_density_marginal <- function(as_df = FALSE, time = NULL, state = NULL, id = NULL) new_prob("density_marginal", as_df, time = time, state = state, id = id)
 
 #' @rdname probability_outputs
 #' @export
-prob_density <- function(as_df = FALSE, time = NULL, duration = NULL, state = NULL, id = NULL) {
-  new_prob("density", as_df, time = time, duration = duration, state = state, id = id)
-}
+prob_density <- function(as_df = FALSE, time = NULL, duration = NULL, state = NULL, id = NULL) new_prob("density", as_df, time = time, duration = duration, state = state, id = id)
 
 #' @rdname probability_outputs
 #' @export
-prob_point_mass <- function(as_df = FALSE, time = NULL, duration = NULL, state = NULL, id = NULL) {
-  new_prob("point_mass", as_df, time = time, duration = duration, state = state, id = id)
-}
+prob_point_mass <- function(as_df = FALSE, time = NULL, duration = NULL, state = NULL, id = NULL) new_prob("point_mass", as_df, time = time, duration = duration, state = state, id = id)
 
 #' @rdname probability_outputs
 #' @export
-prob_components <- function(as_df = FALSE, time = NULL, state = NULL, id = NULL) {
-  new_prob("components", as_df, time = time, state = state, id = id)
-}
+prob_components <- function(as_df = FALSE, time = NULL, state = NULL, id = NULL) new_prob("components", as_df, time = time, state = state, id = id)
 
 #' @rdname probability_outputs
 #' @export
-prob_tail <- function(as_df = FALSE, time = NULL, duration = NULL, state = NULL, id = NULL) {
-  new_prob("tail", as_df, time = time, duration = duration, state = state, id = id)
-}
+prob_tail <- function(as_df = FALSE, time = NULL, duration = NULL, state = NULL, id = NULL) new_prob("tail", as_df, time = time, duration = duration, state = state, id = id)
 
 #' @rdname probability_outputs
 #' @export
-prob_full <- function(as_df = FALSE, time = NULL, duration = NULL, state = NULL, id = NULL) {
-  new_prob("full", as_df, time = time, duration = duration, state = state, id = id)
-}
+prob_full <- function(as_df = FALSE, time = NULL, duration = NULL, state = NULL, id = NULL) new_prob("full", as_df, time = time, duration = duration, state = state, id = id)

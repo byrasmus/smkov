@@ -92,7 +92,7 @@ def test_interpolation_options_can_differ_by_axis_and_run_in_native_projections(
 
     rate = table.intensity(lambda t, d: {"time": t, "duration": d})
     model = SPACE.build(transitions={("alive", "dead"): rate})
-    result = smkov.solve(model, "alive", 3, 2, device="cpu", kernel="generic", threads=1)
+    result = smkov.solve(model, "alive", 3, 2, device="cpu", threads=1)
     assert smkov.report(result).device == "cpu"
     # Each step uses the hazard at its midpoint, with elapsed time equal to duration.
     rates = np.array([0.0425, 0.0475, 0.0825, 0.0875, 0, 0])
@@ -119,12 +119,12 @@ def test_the_table_runs_natively_and_gives_the_numbers_of_the_same_jax_function(
             )
         }
     )
-    options = {"engine": "smkov", "kernel": "generic", "threads": 1}
+    options = {"engine": "smkov", "threads": 1}
     age = np.array([30.0, 52.0, 71.0])
     result = smkov.solve(
         SPACE.build(transitions={("alive", "dead"): rate}), "alive", 20, 12, age=age, **options
     )
-    assert smkov.report(result).kernel == "generic"
+    assert smkov.report(result).kernel == "compiled"
     reference = smkov.solve(by_hand, "alive", 20, 12, age=age, **options)
     np.testing.assert_allclose(result.probability, reference.probability, rtol=1e-14, atol=0)
 
@@ -275,3 +275,50 @@ def test_values_must_match_the_grid_and_be_finite():
         smkov.RateTable({"x": [1.0, 2.0]}, np.array([1.0, np.inf]))
     with pytest.raises(ValueError, match="male"):
         smkov.RateTable({"s": ["female"]}, np.zeros(1)).encode("s", ["male"])
+
+
+def test_rate_table_missing_group_fallback():
+    pl = pytest.importorskip("polars")
+    table = smkov.RateTable(
+        {"age": [20.0, 60.0], "sex": ["female", "male"]},
+        np.array([[0.01, 0.02], [0.05, 0.06]]),
+        extrapolate="error",
+        missing=0.03,
+    )
+    codes = table.encode("sex", ["female", "unknown", "male"])
+    np.testing.assert_array_equal(codes, np.array([0, -1, 1], dtype=np.int32))
+
+    # Unknown factor returns `missing` even if numeric axis is outside knots;
+    # known factor outside knots still fails under extrapolate="error".
+    preds = table.predict(
+        pl.DataFrame({"age": [40.0, 200.0, 60.0], "sex": ["female", "unknown", "male"]})
+    )
+    np.testing.assert_allclose(preds, [0.03, 0.03, 0.06], rtol=1e-12)
+    with pytest.raises(ValueError, match="non-finite prediction"):
+        table.predict(pl.DataFrame({"age": [200.0], "sex": ["female"]}))
+
+    # Runs identically in native smkov.solve() and JACT reference.
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    rate = table.intensity(lambda t, d, *, age, sex: {"age": age[:, None] + t, "sex": sex[:, None]})
+    model = space.build(transitions={("alive", "dead"): rate})
+    age = np.array([20.0, 40.0, 20.0])
+    sex = table.encode("sex", ["female", "unknown", "male"])
+    got = smkov.solve(model, "alive", 2, 4, age=age, sex=sex, threads=1)
+    ref = jact.solve(model, "alive", 2, 4, age=age, sex=sex)
+    np.testing.assert_allclose(got.probability, ref.probability, rtol=1e-12, atol=1e-12)
+
+    # tabulate(..., missing=...) forwards the fallback and rejects non-finite/bool values.
+    tab = smkov.tabulate(
+        lambda f: np.where(f["sex"] == "male", 0.04, 0.02) + 0.001 * f["age"],
+        {"age": [20.0, 40.0], "sex": ["female", "male"]},
+        missing=0.0,
+    )
+    assert tab.missing == 0.0
+    np.testing.assert_allclose(
+        tab.predict(pl.DataFrame({"age": [30.0, 30.0], "sex": ["female", "other"]})),
+        [0.05, 0.0],
+        rtol=1e-12,
+    )
+    for bad in (True, float("nan"), float("inf"), "0"):
+        with pytest.raises(ValueError, match="missing must be a finite number or None"):
+            smkov.RateTable({"s": ["a"]}, np.zeros(1), missing=bad)  # type: ignore[arg-type]

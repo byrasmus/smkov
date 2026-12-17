@@ -37,7 +37,6 @@ SKILL = Path("agents/smkov-python/SKILL.md")
 SOURCES = (
     "module.cpp",
     "solve.cpp",
-    "kernels.cpp",
     "native_functions.cpp",
     "glm.cpp",
     "xgboost.cpp",
@@ -99,7 +98,6 @@ def _kernel_headers() -> dict[str, Path]:
     found: dict[str, Path] = {}
     roots = _include_directories()
     pending = [
-        "smkov/cpu/fused.h",
         "smkov/cpu/plugin.h",
         "smkov/ir/r_ops.h",
         "smkov/xgboost/forest.h",

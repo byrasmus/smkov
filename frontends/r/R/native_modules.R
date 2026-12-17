@@ -1,8 +1,21 @@
-# Directory for compiled modules (sm_cpp() functions and kernels compiled for
-# a model, R/kernel_cache.R). Modules are keyed by a hash of their generated
-# source, so later sessions load them without recompiling. Under R CMD check
-# the default is a directory in the session's temporary folder, so examples
-# and tests leave nothing in the user's cache.
+# Build the C++ spec passed to smkov/module/module_source.h.
+native_module_spec <- function(native, headers = NULL) {
+  hdr_scope <- if (length(native$includes) && any(grepl("smkov", native$includes, fixed = TRUE))) "all" else "native"
+  list(
+    code = as.character(native$code %||% "")[1L],
+    data_names = as.character(native$cpp_data %||% native$data %||% character()),
+    param_names = as.character(native$cpp_params %||% native$params %||% character()),
+    includes = as.character(native$includes %||% character()),
+    flags = as.character(native$flags %||% "")[1L],
+    headers_hash = as.character(headers %||% headers_hash(hdr_scope))[1L],
+    xgb_specialized = isTRUE(native$xgb_specialized)
+  )
+}
+
+native_source <- function(native, simd) .sm_emit_native_module(native_module_spec(native), isTRUE(simd))
+
+# Directory for compiled modules (sm_cpp() functions). Modules are keyed by a hash
+# of their generated source so later sessions load them without recompiling.
 cpp_cache_dir <- function() {
   default <- if (nzchar(Sys.getenv("_R_CHECK_PACKAGE_NAME_"))) {
     file.path(tempdir(), "smkov-cache")
@@ -34,7 +47,7 @@ header_deps <- function(inc, roots) {
 # compiled against changed headers it includes is never loaded from the cache,
 # while edits to unrelated headers leave cached modules valid. Computed once
 # per scope and session.
-headers_hash <- function(scope = c("all", "native", "fused", "compiled", "solver")) {
+headers_hash <- function(scope = c("all", "native", "compiled", "solver")) {
   scope <- match.arg(scope)
   if (
     is.character(.sm_env$headers_hash) &&
@@ -255,44 +268,47 @@ cpp_toolchain_missing <- function(log) {
   .sm_toolchain_missing(as.character(log))
 }
 
-# The compiler ran out of memory (GCC: "out of memory allocating", "virtual
-# memory exhausted"; Clang/LLVM: "out of memory"; a C++ allocation failure in
-# the compiler: "bad_alloc"). Only very large generated kernels get there.
-compiler_out_of_memory <- function(log) {
-  .sm_compiler_oom(as.character(log))
-}
-
-# A function traced from R keeps its C++ text unbuilt while the in-process JIT
-# serves it; anything that compiles or records the module needs the text.
-native_with_code <- function(native) {
-  if (!nzchar(native$code %||% "") && !is.null(native$ir_lazy_cpp)) {
-    lc <- native$ir_lazy_cpp
-    native$code <- .sm_ir_cpp(
-      lc$graph,
-      lc$out,
-      lc$ext_lengths,
-      lc$formals,
-      lc$part,
-      lc$cuts,
-      lc$duration_cuts
-    )$code
-  }
-  native
-}
-
 # Compile (or load from the cache, or take from a package built with
 # sm_precompile()) and return list(ptr, simd, points). A solve inside
 # sm_precompile() records the module it gets.
 native_module <- function(native, simd = NA, verbose = FALSE) {
-  native <- native_with_code(native)
   if (is.null(native$flags)) {
     native$flags <- cpp_compile_flags()
   }
   mod <- native_module_load(native, simd, verbose)
-  if (is.null(native$ir_nodes)) {
-    precompile_note_native(native, mod$simd)
-  }
+  precompile_note_native(native, mod$simd)
   mod
+}
+
+runtime_symbols <- function(dll, entries) {
+  symbols <- .sm_load_runtime_symbols(dll, entries)
+  names(symbols) <- names(entries)
+  bytes <- file.size(dll)
+  attr(symbols, "compiled_bytes") <- if (is.na(bytes)) {
+    Inf
+  } else {
+    bytes
+  }
+  symbols
+}
+
+remember_compiled_module <- function(cache, key, value, limit = 128L) {
+  if (is.null(cache)) {
+    cache <- list(keys = character(), values = list())
+  }
+  i <- match(key, cache$keys)
+  if (!is.na(i)) {
+    cache$values[i] <- list(value)
+    return(cache)
+  }
+  cache$keys <- c(cache$keys, key)
+  cache$values[length(cache$keys)] <- list(value)
+  if (length(cache$keys) > limit) {
+    drop <- length(cache$keys) - limit
+    cache$keys <- cache$keys[-seq_len(drop)]
+    cache$values <- cache$values[-seq_len(drop)]
+  }
+  cache
 }
 
 native_module_load <- function(native, simd, verbose) {
@@ -318,9 +334,7 @@ native_module_load <- function(native, simd, verbose) {
       mod
     }
     # the same code compiled when a loaded package was installed
-    pre <- if (is.null(native$ir_nodes)) {
-      precompiled_find("native", precompile_body(source))
-    }
+    pre <- precompiled_find("native", precompile_body(source))
     if (!is.null(pre)) {
       return(remember(list(
         ok = TRUE,
@@ -335,9 +349,6 @@ native_module_load <- function(native, simd, verbose) {
       return(res)
     }
     entries <- c(ptr = "sm_user_row", points = "sm_user_points")
-    if (!is.null(native$ir_nodes)) {
-      entries <- c(entries, control = "sm_user_ir_control")
-    }
     symbols <- tryCatch(runtime_symbols(res$dll, entries), error = identity)
     if (inherits(symbols, "error") && isTRUE(res$from_cache)) {
       try(unlink(res$dll), silent = TRUE)
@@ -351,13 +362,6 @@ native_module_load <- function(native, simd, verbose) {
       sm_abort("Loading the compiled sm_cpp() module failed: ", conditionMessage(symbols))
     }
     out <- list(ok = TRUE, ptr = symbols$ptr, simd = use_simd, points = symbols$points)
-    if (!is.null(native$ir_nodes)) {
-      out$ir_counter <- list(
-        key = basename(res$dll),
-        nodes = native$ir_nodes,
-        ptr = symbols$control
-      )
-    }
     attr(out, "compiled_bytes") <- attr(symbols, "compiled_bytes", exact = TRUE)
     remember(out)
   }
@@ -408,14 +412,12 @@ native_pointer <- function(native) {
     return(.sm_xgboost_pointers())
   }
   if (!is.null(native$ptr) && .sm_ptr_valid(native$ptr) && precompiled_alive(native$pkg)) {
-    if (is.null(native$ir_nodes)) {
-      precompile_note_native(native, native$simd)
-    }
+    precompile_note_native(native, native$simd)
     pts <- native$points
     if (is.null(pts) || !.sm_ptr_valid(pts)) {
       pts <- NULL
     }
-    return(list(ptr = native$ptr, points = pts, ir_counter = native$ir_counter))
+    return(list(ptr = native$ptr, points = pts))
   }
   if (isTRUE(native$module)) {
     # e.g. a model saved in one session and loaded in another: load the module again
@@ -427,7 +429,7 @@ native_pointer <- function(native) {
         FALSE
       }
     )
-    return(list(ptr = mod$ptr, points = mod$points, ir_counter = mod$ir_counter))
+    return(list(ptr = mod$ptr, points = mod$points))
   }
   sm_abort(
     "The sm_native() pointer is no longer valid (e.g. after saving and reloading); ",

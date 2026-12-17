@@ -60,122 +60,93 @@ sm_check <- function(
   resolve_threads(threads) # checked like solve_model() does; not needed to plan
   device <- check_device(device)
   check_id(id)
-  if (is.factor(initial)) {
-    initial <- as.character(initial)
-  }
-  delayedAssign(
-    "portfolio_inputs",
-    portfolio_normalize_inputs(model, initial, initial_duration, data, horizon)
+  info <- bridge_describe(
+    model = model,
+    initial = initial,
+    horizon = horizon,
+    steps_per_unit = steps_per_unit,
+    data = data,
+    params = params,
+    initial_duration = initial_duration,
+    probability = probability,
+    cashflows = cashflows,
+    views = views,
+    record_interval = record_interval,
+    derived = derived,
+    duration_limits = duration_limits,
+    batch_size = batch_size,
+    device = device,
+    id = id
   )
-  if (should_use_portfolio_planner(initial, horizon, probability, portfolio_inputs)) {
-    return(check_portfolio(
-      model = model,
-      initial = initial,
-      horizon = horizon,
-      steps_per_unit = steps_per_unit,
-      norm = portfolio_inputs,
-      params = params,
-      initial_duration = initial_duration,
-      probability = probability,
-      cashflows = cashflows,
-      views = views,
-      record_interval = record_interval,
-      derived = derived,
-      duration_limits = duration_limits,
-      batch_size = batch_size,
-      id = id,
-      device = device,
-      selection = selection
-    ))
-  }
-  st <- solve_settings(horizon, steps_per_unit, record_interval, duration_limits)
-  plan <- prepare_plan(
-    model,
-    initial,
-    horizon,
-    steps_per_unit,
-    data,
-    params,
-    initial_duration,
-    probability,
-    cashflows,
-    views,
-    st,
-    derived,
-    batch_size,
-    materialize_grid = FALSE
+  desc <- info$desc
+  out <- list(
+    individuals = desc$individuals,
+    states = desc$states,
+    steps = desc$steps,
+    times = desc$times,
+    batches = desc$batches,
+    duration_limits = structure(info$limits, class = "sm_duration_limits"),
+    outputs = checked_outputs(desc, info$probability, info$is_custom_prob, selection)
   )
-  check_plan_functions(plan)
-  if (!is.null(id) && length(id) != plan$n) {
-    sm_abort("`id` must have one value per individual.")
+  if (!is.null(desc$portfolio_plan)) {
+    out$portfolio_plan <- desc$portfolio_plan
   }
-  grid <- plan$grid
-  intervals <- grid$N %/% grid$record_every
-  structure(
-    list(
-      individuals = plan$n,
-      states = plan$states,
-      steps = grid$N,
-      times = (0:intervals) * grid$record_every * grid$h,
-      batches = ceiling(plan$n / batch_size),
-      duration_limits = structure(st$limits, class = "sm_duration_limits"),
-      outputs = checked_outputs(plan, selection, intervals)
-    ),
-    class = "sm_check"
-  )
+  structure(out, class = "sm_check")
 }
 
-checked_outputs <- function(
-  plan,
-  selection,
-  intervals,
-  state_count = plan$S,
-  point_count = sum(plan$has_point)
-) {
-  individuals <- plan$n
-  rows <- lapply(unname(plan$ir$cf$views), function(view) {
-    sources <- length(view$leaves)
+checked_outputs <- function(desc, probability, is_custom_prob, selection) {
+  individuals <- desc$individuals
+  intervals <- desc$intervals
+  rows <- list()
+  if (is_custom_prob) {
     name <- if (is.null(selection)) {
-      paste0("view ", view$name)
-    } else {
-      view$name
-    }
-    bytes <- 8 * sources * individuals
-    if (isTRUE(view$terminal)) {
-      shape <- sprintf("cumulated: %d x %d individuals", sources, individuals)
-      list(name, shape, bytes)
-    } else {
-      shape <- sprintf(
-        "streamed: %d x %d intervals x %d individuals",
-        sources,
-        intervals,
-        individuals
-      )
-      list(name, shape, bytes * intervals)
-    }
-  })
-  probability <- plan$probability
-  if (!is.null(probability)) {
-    type <- if (is.function(probability)) {
-      "custom"
-    } else {
-      probability$type
-    }
-    name <- if (is.null(selection)) {
-      paste0("probability (", type, ")")
+      "probability (custom)"
     } else {
       selection$probability_name
     }
-    row <- checked_probability_row(
-      type,
-      name,
-      plan$grid,
-      intervals,
-      individuals,
-      state_count,
-      point_count
-    )
-    rows <- c(list(row), rows)
+    rows[[length(rows) + 1L]] <- list(name, "list", NA_real_)
+  }
+  for (o in desc$outputs) {
+    if (isTRUE(o$is_probability)) {
+      type <- probability$type
+      name <- if (is.null(selection)) {
+        paste0("probability (", type, ")")
+      } else {
+        selection$probability_name
+      }
+      shape <- "list"
+      if (type %in% c("state", "density_marginal", "density")) {
+        shape <- sprintf(
+          "%.0f times x %d individuals x %d states",
+          length(desc$times),
+          individuals,
+          length(desc$states)
+        )
+        if (identical(type, "density")) {
+          shape <- paste0(shape, " x ", desc$duration_cells, " duration cells")
+        }
+      }
+      rows[[length(rows) + 1L]] <- list(name, shape, o$bytes)
+    } else {
+      vname <- sub("^view:", "", o$name)
+      name <- if (is.null(selection)) {
+        paste0("view ", vname)
+      } else {
+        vname
+      }
+      sources <- length(o$leaves)
+      shape <- if (isTRUE(o$terminal)) {
+        sprintf("cumulated: %d x %d individuals", sources, individuals)
+      } else {
+        sprintf(
+          "streamed: %d x %d intervals x %d individuals",
+          sources,
+          intervals,
+          individuals
+        )
+      }
+      rows[[length(rows) + 1L]] <- list(name, shape, o$bytes)
+    }
   }
   outputs <- data.frame(
     output = vapply(rows, `[[`, "", 1L),
@@ -188,31 +159,6 @@ checked_outputs <- function(
     rownames(outputs) <- NULL
   }
   outputs
-}
-
-checked_probability_row <- function(type, name, grid, intervals, individuals, states, points) {
-  if (identical(type, "custom")) {
-    return(list(name, "list", NA_real_))
-  }
-  times <- as.double(intervals) + 1
-  # The records the solver keeps for this output, counted by the engine.
-  mask <- probability_record(type, !is.null(grid$P))$mask
-  cells <- .sm_record_values(
-    mask,
-    times,
-    as.double(individuals),
-    as.integer(states),
-    as.integer(points),
-    as.integer(grid$Kr)
-  )
-  shape <- "list"
-  if (type %in% c("state", "density_marginal", "density")) {
-    shape <- sprintf("%.0f times x %d individuals x %d states", times, individuals, states)
-    if (identical(type, "density")) {
-      shape <- paste0(shape, " x ", grid$Kr, " duration cells")
-    }
-  }
-  list(name, shape, 8 * cells)
 }
 
 #' @export
@@ -273,36 +219,6 @@ print.sm_check <- function(x, ...) {
     )
   }
   invisible(x)
-}
-
-check_plan_functions <- function(plan) {
-  known <- c("t", "d", names(plan$data), names(plan$params), names(plan$ir$fields))
-  check_fn <- function(fn, label) {
-    if (!is.function(fn)) {
-      return(invisible())
-    }
-    a <- fn_args(fn)
-    for (nm in a$unused) {
-      if (!(nm %in% known)) {
-        unknown_function_argument(label, nm)
-      }
-    }
-    for (nm in a$names) {
-      if (!(nm %in% known) && arg_required(a, nm)) {
-        unknown_function_argument(label, nm)
-      }
-    }
-  }
-  for (node in plan$ir$nodes) {
-    if (identical(node$op, "input")) {
-      check_fn(node$input, "Event input")
-    } else if (identical(node$op, "factor") && !is.null(node$leaf$fn)) {
-      check_fn(node$leaf$fn, node$leaf$label %||% "Model function")
-    }
-  }
-  for (nm in names(plan$ir$fields)) {
-    check_fn(plan$ir$fields[[nm]], paste0("Derived field '", nm, "'"))
-  }
 }
 
 format_bytes <- function(b) {

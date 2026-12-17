@@ -1,21 +1,7 @@
-// smkov kernel interface and the elementary steps of the scheme.
+// Elementary steps of the midpoint quadrature scheme and row-group C layout.
 //
-// Two things live here, because every solver kernel needs both and must agree
-// on them to the last bit:
-//
-//   1. smkov::scheme: the survival and transfer factors of the midpoint
-//      scheme. The package's generic kernel and
-//      every kernel generated for one model compute them with these
-//      functions, so all kernels give the same numbers (to 1e-12 relative;
-//      in practice to the last bits, which fused multiply-add can move).
-//   2. The kernel interface: the one function a kernel exports, and the
-//      plain C layout of everything it reads and writes (sm_kernel_io).
-//
-// A kernel solves individuals over the whole horizon on plain arrays. It
-// never calls R, never allocates, has no global state, starts no threads and
-// lets no exception escape: threads, interrupts, error reporting and every
-// check of the inputs belong to the host, which validates
-// all arrays before the first kernel call. The header includes no R headers.
+// Every solver path (CPU, cohort, Markov, Volterra) computes survival and
+// transfer factors with smkov::scheme so all paths agree to last-digit rounding.
 
 #ifndef SMKOV_KERNEL_H
 #define SMKOV_KERNEL_H
@@ -25,15 +11,10 @@
 #include <cstddef>
 #include <cstring>
 
-// ---- the kernel interface (plain C layout) ----------------------------------
-
-// Version of the layout below; part of the cache key of every generated kernel.
-#define SM_KERNEL_ABI 7
-
 extern "C" {
 
-// A compiled leaf (sm_cpp(), sm_native()): values at clock time t for n
-// durations d[0..n), covariates x and parameters par, written to out[0..n).
+// A compiled leaf (sm_cpp(), sm_native(), or IR JIT): values at clock time t
+// for n durations d[0..n), covariates x and parameters par, written to out[0..n).
 typedef void (*sm_kernel_row_fn)(double t, const double* d, int n, const double* x,
                                  const double* par, double* out);
 // Several rows of one compiled module: row o goes to out[o * out_stride + k].
@@ -48,28 +29,8 @@ typedef struct {
   long sk;
 } sm_kernel_coord;
 
-// One factor of a product: a table (fn == null) or a compiled leaf.
-typedef struct {
-  const double* p;  // table: value(b, n, k) = p[b * sb + n * sn + k * sk]; sk is 0 or 1
-  long sb;
-  long sn;
-  long sk;
-  sm_kernel_row_fn fn;  // compiled leaf, or null
-  // its time and duration coordinates
-  sm_kernel_coord t;
-  sm_kernel_coord d;
-  const double* x;  // covariates, nx per individual, individual-major
-  long nx;
-  const double* par;  // parameter block
-  int d_distinct;     // leading regular cells with distinct durations (duration limits)
-  // A compiled leaf that a row group evaluates with others: the group's index in
-  // sm_kernel_io::groups and this leaf's output in it, or group -1.
-  int group;
-  int output;
-} sm_kernel_factor;
-
 // Compiled leaves on one grid that one module evaluates in one call: output o
-// of the call goes to out[o * out_stride + k]. Run-time data, like the factors.
+// of the call goes to out[o * out_stride + k].
 typedef struct {
   sm_kernel_multi_row_fn fn;
   sm_kernel_coord t;
@@ -78,154 +39,15 @@ typedef struct {
   long nx;
   const double* par;  // parameter block
   int outputs;
-  int d_distinct;  // as for a factor
+  int d_distinct;  // leading regular cells with distinct durations (duration limits)
 } sm_kernel_group;
 
-// Everything a kernel reads and writes for one batch of B individuals.
-//
-// factors[] holds the factors of the expressions in plan order: for each
-// state its exits (grid, then point expression), then each task (grid, point,
-// inflow, chain, value), then each attachment's weight, then each view's
-// mid-step and left weights; within an expression, terms in order and the
-// factors of a term in order. A table factor that reads the same values with
-// the same strides as an earlier factor of an expression of the same kind is
-// not repeated: the structure names it by the earlier one's index. A
-// generated kernel knows the structure and indexes this array directly; the
-// generic kernel reads its own parsed copy.
-//
-// Outputs (T = R + 1 recording times, r = 0 is the start):
-//   rec[type][r + T * (b + B * s)]                 types 0-3, see rec_mask
-//   rec[4][r + T * (b + B * s) + T * B * S * k]     regular density cells
-//   stream[(b * R + r - 1) * n_stream + j]          streamed view leaves
-//   terminal[b * n_terminal + j]                     terminal view leaves
-typedef struct {
-  int abi;  // SM_KERNEL_ABI
-  int B;
-  int S;
-  int N;
-  int Kr;
-  int Wt;
-  int has_tail;
-  double h;
-  int record_every;
-  int R;
-  int rec_mask;
-  int n_stream;
-  int n_terminal;
-  int n_factors;
-  const sm_kernel_factor* factors;
-  int n_tasks;
-  const int* const* ev_idx;    // per task: event step per individual (-1 none), or null
-  const int* const* dur_cell;  // per task: density cell per individual (-1 none), or null
-  const int* const* dur_trig;  // per task: point-mass trigger step (-1 none), or null
-  // What does not read along individuals (stride 0, no covariates), so that a
-  // kernel solving a group can compute it once. Run-time data, like the
-  // strides it is read from: per task 1 if no factor of its expressions does,
-  // and 1 if no attachment or view weight does.
-  const unsigned char* task_b_free;
-  int weights_b_free;
-  const double* init;  // initial point masses, B x S, individual-major
-  // Compiled rows shared within a step: the structure numbers the row slots
-  // (nat<index, slot, ...>), and slot_cache[slot] is the cache slot it uses in
-  // this batch. Rows whose grids are equal only by value (two equal duration
-  // limits) map to one cache slot, so they are evaluated once.
-  const int* slot_cache;
-  double* rec[5];
-  double* stream;
-  double* terminal;
-  // The model's structure as the host parsed it: everything that decides the
-  // shape of a kernel and nothing that is run-time data. It is the key of a
-  // generated kernel. Solver::build_io() supplies this key to the kernel.
-  const char* structure;
-  void* model;  // the generic kernel's parsed model; unused by generated kernels
-  // Optional per-individual step count (length B, 1 <= stop_step[b] <= N), or null for uniform N.
-  const int* stop_step;
-  // Optional flat array of per-source scalar coefficients for weighted views (null when all 1.0).
-  const double* view_coeff;
-  // The row groups that factors name in sm_kernel_factor::group.
-  int n_groups;
-  const sm_kernel_group* groups;
-} sm_kernel_io;
-
-// Solve the `count` individuals members[0..count) over the whole horizon.
-// The host passes several when they share everything that drives the states:
-// every exit hazard of every state, on the grid and along the point masses, is the same for all of them, and so are their
-// initial point masses. A kernel may then solve the states once and evaluate
-// only the cashflows per member. A kernel whose sm_kernel_lanes_fn returns
-// L > 1 also takes up to L individuals who share nothing and must then
-// solve each as if it were alone. `work` is the calling thread's workspace of
-// sm_kernel_work_fn(io) bytes, 64-byte aligned, and `slot` the calling
-// thread's index. Writes only the members' places in the outputs, which the
-// host has set to zero before the first call. Returns 0, or 1 if a compiled
-// leaf threw (the outputs are then undefined).
-typedef int (*sm_kernel_solve_fn)(const sm_kernel_io* io, const int* members, int count, int slot,
-                                  void* work);
-// Bytes of workspace per thread.
-typedef std::size_t (*sm_kernel_work_fn)(const sm_kernel_io* io);
-// How many individuals who share nothing the kernel solves together (one per
-// SIMD lane); 1 if it solves them one at a time. Optional: a kernel without it
-// gets one such individual per call.
-typedef int (*sm_kernel_lanes_fn)(void);
-// 0 if io has the structure the kernel was made for (ABI, states, factors and
-// their kinds and axes, tasks, outputs); the host calls it once before
-// solving and refuses the kernel otherwise.
-typedef int (*sm_kernel_check_fn)(const sm_kernel_io* io);
-
 }  // extern "C"
-
-namespace smkov {
-
-// ---- the layout of a generated kernel ------------------------------------------
-
-// A kernel generated for a model (smkov/fused.h) unfolds its states, tasks,
-// attachments and views. Up to kFusedInlineStates states it inlines all of
-// them into one function per pass; above, the code of each state, task,
-// attachment and view is compiled as a function of its own. The optimizer's
-// cost grows faster than linearly in the size of one function (measured at
-// R's optimization level: 36 states with payments 59 s, 72 states 184 s and
-// 2.8 GB; as separate functions 20 s and 47 s), while separate functions
-// cost one call each per step (measured: about 10 % of the warm solve at 16
-// and 24 states, for a compile 2.2-2.6 times faster). Run time comes first,
-// so only models whose compile runs into minutes and gigabytes switch. The
-// host reads the same rule to report what was chosen.
-constexpr int kFusedInlineStates = 32;
-constexpr bool fused_outlined(int states) {
-  return states > kFusedInlineStates;
-}
-
-}  // namespace smkov
 
 // ---- the scheme's elementary steps ------------------------------------------
 
 namespace smkov {
 namespace scheme {
-
-// Diagnostic workspace footer, with one value per state in each block.
-// The two native-factor blocks follow these state counters.
-enum KernelStateCounter {
-  kPointUpdates,
-  kDensityCells,
-  kDensityOutputCells,
-  kDensityFluxReads,
-  kDensityPaymentReads,
-  kDensityAdvanceReads,
-  kDensityWrites,
-  kDensityRepeatReads,
-  kDensityRepeatWrites,
-  kDensityFirstReadStep,
-  kDensityFirstReadCell,
-  kDensityFirstWriteStep,
-  kDensityFirstWriteCell,
-  kStateCounterCount
-};
-
-// One-based diagnostic coordinates. A zero step denotes no repeat yet.
-SM_INLINE void first_density_repeat(double& step, double& cell, double n, double k) {
-  if (n != 0 && (step == 0 || n < step || (n == step && k < cell))) {
-    step = n;
-    cell = k;
-  }
-}
 
 // The same native input, including the sign of zero.
 SM_INLINE bool same_duration(double a, double b) {

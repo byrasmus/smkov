@@ -13,7 +13,6 @@ SPACE = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
 OPTIONS = {
     "horizon": 1,
     "steps_per_unit": 4,
-    "kernel": "generic",
     "threads": 1,
     "gpu_fallback": False,
 }

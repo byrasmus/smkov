@@ -55,7 +55,7 @@ static int check_prepared_projection(void) {
   request.initial_count = 1;
   smkov_v1_execution_options options = {0};
   options.device = "cpu";
-  options.kernel = "generic";
+  options.kernel = "auto";
   smkov_v1_model* model = NULL;
   smkov_v1_projection_plan* plan = NULL;
   char message[128] = "";

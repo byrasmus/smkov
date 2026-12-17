@@ -342,22 +342,22 @@ test_that("state and id filters match subset() across all prob_*(as_df = TRUE) o
   expect_identical(agg_sel, frame_rows(agg_all, agg_all$time == 3 & agg_all$state == "ill"))
 })
 
-test_that("how a table is returned does not plan the solve anew", {
+test_that("how a table is returned gives consistent probabilities without re-compiling IR", {
   withr::local_options(smkov.device = "cpu")
-  old <- .sm_env$plans
-  withr::defer(.sm_env$plans <- old)
-  .sm_env$plans <- list()
   ss <- state_space(c("alive", "dead"), "alive -> dead")
-  model <- build_model(ss, transitions = list("alive -> dead" = 0.4))
+  model <- build_model(ss, transitions = list("alive -> dead" = function(t) 0.4 + 0 * t))
   run <- function(output) {
     solve_model(model, "alive", 3, 4, record_interval = 1, threads = 1, outputs = list(p = output))
   }
-  run(prob_full())
-  planned <- length(.sm_env$plans)
-  expect_gt(planned, 0L)
-  run(prob_full(as_df = TRUE, time = 1))
-  run(prob_full(as_df = TRUE, time = 2, duration = 0.5))
-  expect_length(.sm_env$plans, planned)
+  r0 <- run(prob_full())
+  cached <- length(ls(smkov:::.sm_env$ir_fn_cache))
+  expect_gt(cached, 0L)
+  r1 <- run(prob_full(as_df = TRUE, time = 1))
+  r2 <- run(prob_full(as_df = TRUE, time = 2, duration = 0.5))
+  expect_identical(length(ls(smkov:::.sm_env$ir_fn_cache)), cached)
+  expect_true(is.data.frame(r1$outputs$p))
+  expect_true(is.data.frame(r2$outputs$p))
+  expect_equal(r1$probability$point_mass$alive, r0$probability$point_mass$alive)
 })
 
 test_that("as_df tables of aggregated and prepared solves", {

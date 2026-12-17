@@ -84,26 +84,16 @@ glm_prepare_matrix_design <- function(x, y, weights, offset, etastart, mustart, 
   if (n_obs < 1L || n_cols < 1L) {
     sm_abort("`x` must have at least 1 row and 1 column.")
   }
-  response_rows <- if (is.matrix(y)) {
-    nrow(y)
-  } else {
-    length(y)
-  }
+  response_rows <- if (is.matrix(y)) nrow(y) else length(y)
   if (response_rows != n_obs) {
     sm_abort("`y` must have one observation per row of `x` (", n_obs, " rows).")
   }
   # Check weights before the binomial response normalisation can recycle them.
-  if (!is.null(weights) && length(weights) != n_obs) {
-    sm_abort("`weights` must have one value per row of `x` (", n_obs, " rows).")
-  }
-  if (!is.null(offset) && length(offset) != n_obs) {
-    sm_abort("`offset` must have one value per row of `x` (", n_obs, " rows).")
-  }
-  if (!is.null(etastart) && length(etastart) != n_obs) {
-    sm_abort("`etastart` must have one value per row of `x` (", n_obs, " rows).")
-  }
-  if (!is.null(mustart) && length(mustart) != n_obs) {
-    sm_abort("`mustart` must have one value per row of `x` (", n_obs, " rows).")
+  for (nm in c("weights", "offset", "etastart", "mustart")) {
+    v <- get(nm, inherits = FALSE)
+    if (!is.null(v) && length(v) != n_obs) {
+      sm_abort("`", nm, "` must have one value per row of `x` (", n_obs, " rows).")
+    }
   }
   if (storage.mode(x) != "double") {
     storage.mode(x) <- "double"
@@ -350,61 +340,26 @@ glm_resolve_keep_fitted <- function(keep_fitted, n_obs) {
 
 glm_prepare_response <- function(y_raw, weights, family_id) {
   is_binom <- family_id %in% glm_fit_constants()$binomial_families
+  w_num <- glm_numeric_or_null(weights)
   if (is.matrix(y_raw)) {
     if (!is_binom || ncol(y_raw) != 2L) {
-      sm_abort(
-        "Matrix response is only supported as a 2-column cbind(success, failure) for binomial."
-      )
+      sm_abort("Matrix response is only supported as a 2-column cbind(success, failure) for binomial.")
     }
     succ <- as.numeric(y_raw[, 1L])
     fail <- as.numeric(y_raw[, 2L])
-    if (any(succ < 0 | fail < 0)) {
-      sm_abort("Binomial 2-column response counts must be non-negative.")
-    }
+    if (any(succ < 0 | fail < 0)) sm_abort("Binomial 2-column response counts must be non-negative.")
     nt <- succ + fail
-    y_prop <- ifelse(nt > 0, succ / nt, 0.0)
-    w_out <- if (is.null(weights)) {
-      nt
-    } else {
-      (as.numeric(weights) * nt)
-    }
-    return(list(y = y_prop, weights = w_out))
+    return(list(y = ifelse(nt > 0, succ / nt, 0.0), weights = if (is.null(w_num)) nt else w_num * nt))
   }
   if (is.factor(y_raw)) {
-    if (!is_binom) {
-      sm_abort("Factor response is only supported for binomial families.")
-    }
-    y_num <- as.numeric(y_raw != levels(y_raw)[1L])
-    return(list(
-      y = y_num,
-      weights = if (is.null(weights)) {
-        NULL
-      } else {
-        as.numeric(weights)
-      }
-    ))
+    if (!is_binom) sm_abort("Factor response is only supported for binomial families.")
+    return(list(y = as.numeric(y_raw != levels(y_raw)[1L]), weights = w_num))
   }
-  if (is.logical(y_raw)) {
-    return(list(
-      y = as.numeric(y_raw),
-      weights = if (is.null(weights)) {
-        NULL
-      } else {
-        as.numeric(weights)
-      }
-    ))
-  }
+  if (is.logical(y_raw)) return(list(y = as.numeric(y_raw), weights = w_num))
   if (!is.numeric(y_raw)) {
     sm_abort("Response `y` must be numeric, logical, factor (binomial), or 2-column matrix.")
   }
-  list(
-    y = as.numeric(y_raw),
-    weights = if (is.null(weights)) {
-      NULL
-    } else {
-      as.numeric(weights)
-    }
-  )
+  list(y = as.numeric(y_raw), weights = w_num)
 }
 
 # Build a compact P x P stats-compatible "qr" object so stats::predict.glm(),

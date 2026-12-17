@@ -177,8 +177,6 @@ struct Model {
 struct Options {
   int n_dyn = 0;
   int n_cache = 0;
-  int n_slots = 0;
-  std::vector<int> slot_cache;
   bool need_density = false;
   bool whole = false;
   bool track_active = true;
@@ -398,8 +396,6 @@ class Batch {
     m.h = grid_.h;
     m.n_dyn = o.n_dyn;
     m.n_cache = o.n_cache;
-    m.n_slots = o.n_slots;
-    m.slot_cache = o.slot_cache;
     m.need_density = o.need_density;
     for (const State& st : model_.states) {
       StateSpec ss;

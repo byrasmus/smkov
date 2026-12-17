@@ -11,6 +11,7 @@ namespace smkov::model::detail {
 struct AggregateKeys {
   std::vector<aggregate::NumericKey> columns;
   std::set<const Function*> seen;
+  std::set<const std::vector<double>*> seen_covariates;
   bool uses_individual_index = false;
 
   void add(const Function& function, std::size_t individuals) {
@@ -23,8 +24,13 @@ struct AggregateKeys {
       }
     } else if (function.ir_binding) {
       const auto& binding = *function.ir_binding;
-      add_rows(binding.x_packed.data(), binding.x_packed.size(),
-               binding.function->data_names().size(), individuals);
+      const std::size_t width = binding.function->data_names().size();
+      if (width > 0) {
+        if (binding.x_packed && !seen_covariates.insert(binding.x_packed.get()).second)
+          return;
+        add_rows(binding.x_packed ? binding.x_packed->data() : nullptr,
+                 binding.x_packed ? binding.x_packed->size() : 0u, width, individuals);
+      }
     } else if (function.native_binding) {
       const auto& binding = *function.native_binding;
       add_rows(binding.x, binding.x_len, static_cast<std::size_t>(binding.nx), individuals);
@@ -78,14 +84,35 @@ inline aggregate::GroupPlan group_portfolio(const Problem& problem, const Planne
       weights.size() != static_cast<std::size_t>(people.count)) {
     fail("`weights` must have one value or one per individual.");
   }
-  auto keys = aggregate_keys(problem, planned);
+  std::vector<aggregate::NumericKey> numeric_keys;
+  std::vector<const int*> int_keys;
   std::vector<int> row_index;
-  const int* integer_key = steps.empty() ? nullptr : steps.data();
-  if (keys.uses_individual_index) {
-    row_index.resize(static_cast<std::size_t>(people.count));
-    std::iota(row_index.begin(), row_index.end(), 0);
-    integer_key = row_index.data();
-    keys.columns.clear();
+  if (problem.request.aggregation->explicit_keys) {
+    for (const auto& col : problem.request.aggregation->double_keys) {
+      if (col.size() != static_cast<std::size_t>(people.count))
+        fail("Explicit aggregation key column length mismatch.");
+      numeric_keys.push_back({col.data(), 1});
+    }
+    for (const auto& col : problem.request.aggregation->int_keys) {
+      if (col.size() != static_cast<std::size_t>(people.count))
+        fail("Explicit aggregation key column length mismatch.");
+      int_keys.push_back(col.data());
+    }
+    if (!steps.empty()) {
+      int_keys.push_back(steps.data());
+    }
+  } else {
+    auto keys = aggregate_keys(problem, planned);
+    if (keys.uses_individual_index) {
+      row_index.resize(static_cast<std::size_t>(people.count));
+      std::iota(row_index.begin(), row_index.end(), 0);
+      int_keys.push_back(row_index.data());
+    } else {
+      numeric_keys = std::move(keys.columns);
+      if (!steps.empty()) {
+        int_keys.push_back(steps.data());
+      }
+    }
   }
   std::vector<const double*> masses, durations;
   std::vector<int> mass_lengths, duration_lengths;
@@ -96,10 +123,12 @@ inline aggregate::GroupPlan group_portfolio(const Problem& problem, const Planne
     duration_lengths.push_back(static_cast<int>(start.duration.size()));
   }
   return aggregate::group_keyed_individuals(
-      people.count, keys.columns.data(), static_cast<int>(keys.columns.size()), &integer_key,
-      integer_key == nullptr ? 0 : 1, weights.empty() ? nullptr : weights.data(),
+      people.count, numeric_keys.empty() ? nullptr : numeric_keys.data(),
+      static_cast<int>(numeric_keys.size()), int_keys.empty() ? nullptr : int_keys.data(),
+      static_cast<int>(int_keys.size()), weights.empty() ? nullptr : weights.data(),
       static_cast<int>(weights.size()), masses.data(), mass_lengths.data(), durations.data(),
-      duration_lengths.data(), static_cast<int>(people.initial.size()));
+      duration_lengths.data(), static_cast<int>(people.initial.size()), nullptr,
+      problem.execution.threads);
 }
 
 inline Result solve_aggregate(const Problem& problem, const Planned& planned, People people,

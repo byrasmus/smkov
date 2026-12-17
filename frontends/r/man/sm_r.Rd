@@ -86,13 +86,11 @@ the solve with an error, as for \code{\link[=sm_cpp]{sm_cpp()}}.
 
 \section{Compilation}{
 
-By default, \code{sm_r()} compiles in-process from the expression IR (cached in
-memory for the session) and needs no external C++ toolchain. When
-\code{options(smkov.ir_jit = "off")} or \code{\link[=sm_precompile]{sm_precompile()}} is used, the engine
-emits C++ from the IR on demand and compiles a disk-cached module with the
-C++ toolchain (Rtools on Windows). An \code{sm_r()} function can be used wherever
-an intensity or a payment can, also inside \code{\link[=sm_product]{sm_product()}} and \code{\link[=sm_sum]{sm_sum()}},
-but not inside \code{\link[=sm_loglinear]{sm_loglinear()}} (write \code{exp()} in the function).
+\code{sm_r()} compiles in-process from the expression IR (cached in memory for
+the session) and needs no external C++ toolchain. An \code{sm_r()} function can
+be used wherever an intensity or a payment can, also inside \code{\link[=sm_product]{sm_product()}}
+and \code{\link[=sm_sum]{sm_sum()}}, but not inside \code{\link[=sm_loglinear]{sm_loglinear()}}
+(write \code{exp()} in the function).
 }
 
 \section{Plain R functions}{

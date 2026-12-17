@@ -88,8 +88,6 @@ class Solver {
   std::vector<const double*> dyn;
   int dyn_cols = 1;  // cells per individual in the per-step buffers
   int n_cache = 0;
-  int n_row_slots = 0;              // compiled-row slots in the structure
-  std::vector<int> row_slot_cache;  // slot -> cache slot (sm_kernel_io::slot_cache)
   std::vector<sm_kernel_group> groups;
   std::vector<std::size_t> group_offset;  // first cell of each group in Scratch::gcache
   std::size_t group_cells = 0;
@@ -126,17 +124,6 @@ class Solver {
     if (n_cache < 0)
       fail("internal: invalid cache size");
     g.n_cache = n_cache;
-    n_row_slots = spec.n_slots;
-    if (n_row_slots < 0)
-      fail("internal: invalid number of slots");
-    g.n_slots = n_row_slots;
-    if (n_row_slots > 0)
-      row_slot_cache = spec.slot_cache;
-    if (static_cast<int>(row_slot_cache.size()) != n_row_slots)
-      fail("internal: slot map has the wrong length");
-    for (int v : row_slot_cache)
-      if (v < 0 || v >= n_cache)
-        fail("internal: slot map out of range");
     for (const RowGroupSpec& group : spec.groups) {
       g.group_outputs.push_back(group.outputs);
       groups.push_back(make_group(group, g));
@@ -355,10 +342,9 @@ class Solver {
     stream.assign(whole ? 0 : static_cast<size_t>(B) * n_stream, 0.0);
     terminal.assign(static_cast<size_t>(B) * n_terminal, 0.0);
     if (whole)
-      build_io();
+      prepare_shared_flags();
   }
 
-  // The solver points into its own arrays (io); it is neither copied nor moved.
   Solver(const Solver&) = delete;
   Solver& operator=(const Solver&) = delete;
 
@@ -466,46 +452,44 @@ class Solver {
   // cells and the tail are evaluated in one call (one SIMD row), cells that
   // share a duration are evaluated once, and rows used by several intensities
   // or payments on the same grid are evaluated once per individual and step.
-  SM_INLINE void native_row(const Factor& f, long b, long n, int A, double* buf,
-                            Scratch& sc) const {
+  // Evaluate a compiled row factor into `buf` (uncached) or directly into its
+  // per-thread cache slot (cached), returning a pointer to the row values.
+  SM_INLINE const double* native_row_ptr(const Factor& f, long b, long n, int A, double* buf,
+                                         Scratch& sc) const {
     const int tl = Wt - 1;
     double* slot = f.cache >= 0 ? &sc.ncache[static_cast<size_t>(f.cache) * Wt] : nullptr;
     if (slot != nullptr && sc.ncache_b[f.cache] == b && sc.ncache_n[f.cache] == n &&
         sc.ncache_A[f.cache] >= A) {
-      std::memcpy(buf, slot, sizeof(double) * A);
-      if (has_tail)
-        buf[tl] = slot[tl];
-      return;
+      return slot;
     }
+    double* target = slot != nullptr ? slot : buf;
     const double* x = f.x + b * f.nx;
     if (f.d.sk == 1 && f.t.sk == 0) {
       const double* dp = f.d.p + b * f.d.sb + n * f.d.sn;
       const double tv = f.t.at(b, n, 0);
       const int Ae = std::min(A, f.d_distinct);
-      smkov::scheme::native_duration_row(f.fn, tv, dp, x, f.par, A, Ae, has_tail ? tl : -1, buf,
+      smkov::scheme::native_duration_row(f.fn, tv, dp, x, f.par, A, Ae, has_tail ? tl : -1, target,
                                          sc.dbuf.data(), sc.vbuf.data());
     } else {
       if (f.d.sk == 0 && f.t.sk == 0) {
         const double v = native_at(f, b, n, 0);
         for (int k = 0; k < A; ++k)
-          buf[k] = v;
+          target[k] = v;
         if (has_tail)
-          buf[tl] = v;
+          target[tl] = v;
       } else {
         for (int k = 0; k < A; ++k)
-          buf[k] = native_at(f, b, n, k);
+          target[k] = native_at(f, b, n, k);
         if (has_tail)
-          buf[tl] = native_at(f, b, n, tl);
+          target[tl] = native_at(f, b, n, tl);
       }
     }
     if (slot != nullptr) {
-      std::memcpy(slot, buf, sizeof(double) * A);
-      if (has_tail)
-        slot[tl] = buf[tl];
       sc.ncache_b[f.cache] = static_cast<int>(b);
       sc.ncache_n[f.cache] = static_cast<int>(n);
       sc.ncache_A[f.cache] = A;
     }
+    return target;
   }
 
   // Fill out[k] = scale * e(b, n, k) for the active regular cells k < A and
@@ -554,8 +538,7 @@ class Solver {
             row = grouped_factor(f, b, n, A, sc);
           } else {
             double* buf = (!started && c == 1.0) ? dst : nbuf;
-            native_row(f, b, n, A, buf, sc);
-            row = buf;
+            row = native_row_ptr(f, b, n, A, buf, sc);
           }
           if (has_tail)
             tailv *= row[tl];
@@ -684,23 +667,98 @@ class Solver {
   }
 
   // ---- one midpoint step for individual b -----------------------------------
-  // A payment consisting of a single group output already has a contiguous
-  // buffer. Read it directly in the reduction instead of staging it in tmp2.
+  static SM_INLINE double dot2_range(const double* a, const double* b, int lo, int hi) {
+    double acc = 0.0;
+    int k = lo;
+#if SM_HAVE_SIMD
+    typedef smkov::simd::pack<4> P;
+    P sum(0.0);
+    for (; k + 4 <= hi; k += 4)
+      sum = sum + P::load(a + k) * P::load(b + k);
+    alignas(32) double lanes[4];
+    sum.store(lanes);
+    acc = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+#endif
+    for (; k < hi; ++k)
+      acc += a[k] * b[k];
+    return acc;
+  }
+
+  static SM_INLINE double dot2_scaled_range(const double* a, double scale, const double* b, int lo,
+                                            int hi) {
+    double acc = 0.0;
+    int k = lo;
+#if SM_HAVE_SIMD
+    typedef smkov::simd::pack<4> P;
+    const P sc(scale);
+    P sum(0.0);
+    for (; k + 4 <= hi; k += 4)
+      sum = sum + (P::load(a + k) * sc) * P::load(b + k);
+    alignas(32) double lanes[4];
+    sum.store(lanes);
+    acc = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+#endif
+    for (; k < hi; ++k)
+      acc += (a[k] * scale) * b[k];
+    return acc;
+  }
+
+  static SM_INLINE double dot3_range(const double* a, const double* b, const double* c, int lo,
+                                     int hi) {
+    double acc = 0.0;
+    int k = lo;
+#if SM_HAVE_SIMD
+    typedef smkov::simd::pack<4> P;
+    P sum(0.0);
+    for (; k + 4 <= hi; k += 4)
+      sum = sum + (P::load(a + k) * P::load(b + k)) * P::load(c + k);
+    alignas(32) double lanes[4];
+    sum.store(lanes);
+    acc = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+#endif
+    for (; k < hi; ++k)
+      acc += (a[k] * b[k]) * c[k];
+    return acc;
+  }
+
+  static SM_INLINE double dot4_range(const double* a, const double* b, const double* c,
+                                     const double* d, int lo, int hi) {
+    double acc = 0.0;
+    int k = lo;
+#if SM_HAVE_SIMD
+    typedef smkov::simd::pack<4> P;
+    P sum(0.0);
+    for (; k + 4 <= hi; k += 4)
+      sum = sum + ((P::load(a + k) * P::load(b + k)) * P::load(c + k)) * P::load(d + k);
+    alignas(32) double lanes[4];
+    sum.store(lanes);
+    acc = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+#endif
+    for (; k < hi; ++k)
+      acc += a[k] * b[k] * c[k] * d[k];
+    return acc;
+  }
+
+  // A payment consisting of a single group output or contiguous table already
+  // has a contiguous buffer. Read it directly instead of staging in tmp2.
   SM_INLINE const double* payment_row(const Expr& e, long b, long n, int A, Scratch& sc) const {
     if (!has_tail && e.terms.size() == 1 && e.terms[0].size() == 1) {
       const auto& f = e.terms[0][0];
       if (f.group >= 0)
         return grouped_factor(f, b, n, A, sc);
+      if (!f.fn && f.dyn < 0 && f.sk == 1)
+        return f.p + b * f.sb + n * f.sn;
+      if (f.fn && f.group < 0) {
+        return native_row_ptr(f, b, n, A, sc.tmp2.data(), sc);
+      }
     }
     fill_row(e, b, n, A, sc.tmp2.data(), sc);
     return sc.tmp2.data();
   }
 
-  SM_INLINE void step(int b, int slot, int n, Scratch& sc) {
+  SM_INLINE void step_hazards_and_transfers(int b, int slot, int n, Scratch& sc) {
     double* D = &dens[static_cast<size_t>(slot) * dens_stride];
     double* PV = &pval[static_cast<size_t>(slot) * state_stride];
-    double* PI = &pinit[static_cast<size_t>(slot) * state_stride];
-    double* LS = &logS[static_cast<size_t>(slot) * state_stride];
     int* AL = &act_lo[static_cast<size_t>(slot) * state_stride];
     int* AH = &act_hi[static_cast<size_t>(slot) * state_stride];
     char* AT = &act_tail[static_cast<size_t>(slot) * state_stride];
@@ -735,21 +793,13 @@ class Solver {
       const int A = sd.scalar ? 1 : (hi > 0 ? hi : 1);
       double* tot = &sc.total[static_cast<size_t>(s) * Wt];
       if (sd.kconst) {
-        // Duration-free hazards: one value per exit, broadcast over active cells.
+        // Duration-free hazards: keep scalar values in slot 0 without broadcasting arrays.
         double total = 0.0;
         for (int e : sd.exits) {
           double v = h * eval(exits[e].grid, b, n, 0, false);
           v = v < 0 ? 0.0 : v;
           total += v;
-          double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
-          dh[0] = v;
-          if (has_dens) {
-            SM_SIMD
-            for (int k = lo; k < hi; ++k)
-              dh[k] = v;
-            if (tail_nz)
-              dh[tl] = v;
-          }
+          sc.dh[static_cast<size_t>(e) * Wt] = v;
           if (sd.has_point) {
             double pv = h * eval_point(exits[e].point, b, n);
             sc.ph[e] = pv < 0 ? 0.0 : pv;
@@ -759,24 +809,9 @@ class Solver {
         double em0;
         double tf0;
         survival_one(total, em0, tf0);
-        double* tf = &sc.tf[static_cast<size_t>(s) * Wt];
-        double* em = &sc.em[static_cast<size_t>(s) * Wt];
         tot[0] = total;
-        em[0] = em0;
-        tf[0] = tf0;
-        if (has_dens) {
-          SM_SIMD
-          for (int k = lo; k < hi; ++k) {
-            tot[k] = total;
-            em[k] = em0;
-            tf[k] = tf0;
-          }
-          if (tail_nz) {
-            tot[tl] = total;
-            em[tl] = em0;
-            tf[tl] = tf0;
-          }
-        }
+        sc.em[static_cast<size_t>(s) * Wt] = em0;
+        sc.tf[static_cast<size_t>(s) * Wt] = tf0;
         sc.ptf[s] = transfer_factor(sc.ptotal[s]);
         continue;
       }
@@ -948,10 +983,7 @@ class Solver {
       } else {
         for (int e : sd.exits) {
           const double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
-          double acc = 0.0;
-          SM_SIMD_SUM(acc)
-          for (int k = lo; k < hi; ++k)
-            acc += Ds[k] * (dh[k] * tf[k]);
+          double acc = dot3_range(Ds, dh, tf, lo, hi);
           if (tail_nz)
             acc += Ds[tl] * (dh[tl] * tf[tl]);
           sc.exit_sum[e] = acc;
@@ -997,166 +1029,176 @@ class Solver {
           sc.chained[e] = 0.0;
       }
     }
+  }
 
-    // 3. cashflows (pre-step occupancy)
-    if (!tasks.empty()) {
-      for (size_t i = 0; i < tasks.size(); ++i) {
-        const Task& t = tasks[i];
-        double c = 0.0;
-        const int s = t.state;
-        const int A_all = std::min(n + 1, Kr);
-        const int lo = st[s].scalar ? 0 : (track_active ? AL[s] : 0);
-        const int hi = st[s].scalar ? 1 : (track_active ? AH[s] : A_all);
-        const bool tail_nz = !st[s].scalar && has_tail && (!track_active || AT[s] != 0);
-        const bool has_dens = !track_active || st[s].scalar || (hi > lo) || tail_nz;
-        const int A = st[s].scalar ? 1 : (hi > 0 ? hi : 1);
-        const double* Ds = D + static_cast<size_t>(s) * Wt;
-        if (st[s].empty) {
-          // point mass only
-          if (st[s].has_point) {
-            if (t.kind == STATE_RATE) {
-              double pmid = PI[s] * smkov::math::exp(LS[s] - 0.5 * sc.ptotal[s]);
-              c = h * pmid * eval_point(t.point, b, n);
-            } else if (t.kind == TRANSITION_LUMP) {
-              c = PV[s] * sc.ph[t.exit] * sc.ptf[s] * eval_point(t.point, b, n);
-            } else if (t.kind == SCHEDULED) {
-              if (t.ev_idx[b] == n)
-                c = PV[s] * eval_point(t.point, b, n);
-            } else if (t.dur_trig[b] == n) {
-              c = PV[s] * eval_point(t.value, b, n);
-            }
-          }
-        } else if (t.kind == STATE_RATE) {
-          double acc = 0.0;
-          if (has_dens) {
-            double* mf = &sc.mf[static_cast<size_t>(s) * Wt];
-            if (!st[s].exits.empty() && !sc.mf_done[s]) {
-              const double* tot = &sc.total[static_cast<size_t>(s) * Wt];
-              const double* em = &sc.em[static_cast<size_t>(s) * Wt];
-              if (st[s].kconst) {
-                const double m0 = half_survival(tot[0], em[0]);
-                for (int k = lo; k < hi; ++k)
-                  mf[k] = m0;
-                if (tail_nz)
-                  mf[tl] = m0;
-              } else if (st[s].tconst && !st[s].scalar) {
-                const int mcur = sc.tconst_mf_hi[s];
-                if (hi > mcur) {
-                  half_survival_terms(tot + mcur, em + mcur, mf + mcur, hi - mcur);
-                  sc.tconst_mf_hi[s] = hi;
-                }
-                if (tail_nz && !sc.tconst_mf_tail[s]) {
-                  mf[tl] = half_survival(tot[tl], em[tl]);
-                  sc.tconst_mf_tail[s] = 1;
-                }
-              } else {
-                if (hi > lo)
-                  half_survival_terms(tot + lo, em + lo, mf + lo, hi - lo);
-                if (tail_nz)
-                  mf[tl] = half_survival(tot[tl], em[tl]);
-              }
-              sc.mf_done[s] = 1;
-            }
-            if (t.grid_kconst) {
-              if (!sc.mid_done[s]) {
-                double m = 0.0;
-                if (st[s].exits.empty()) {
-                  SM_SIMD_SUM(m)
-                  for (int k = lo; k < hi; ++k)
-                    m += Ds[k];
-                  if (tail_nz)
-                    m += Ds[tl];
-                } else {
-                  SM_SIMD_SUM(m)
-                  for (int k = lo; k < hi; ++k)
-                    m += Ds[k] * mf[k];
-                  if (tail_nz)
-                    m += Ds[tl] * mf[tl];
-                }
-                sc.mid_sum[s] = m;
-                sc.mid_done[s] = 1;
-              }
-              acc = sc.mid_sum[s] * eval(t.grid, b, n, 0, false);
-            } else {
-              const double* pay = payment_row(t.grid, b, n, A, sc);
-              if (st[s].exits.empty()) {
-                SM_SIMD_SUM(acc)
-                for (int k = lo; k < hi; ++k)
-                  acc += Ds[k] * pay[k];
-                if (tail_nz)
-                  acc += Ds[tl] * pay[tl];
-              } else {
-                SM_SIMD_SUM(acc)
-                for (int k = lo; k < hi; ++k)
-                  acc += (Ds[k] * mf[k]) * pay[k];
-                if (tail_nz)
-                  acc += (Ds[tl] * mf[tl]) * pay[tl];
-              }
-            }
-          }
-          c = h * acc;
-          if (st[s].has_point) {
-            double pmid = PI[s] * smkov::math::exp(LS[s] - 0.5 * sc.ptotal[s]);
-            c += h * pmid * eval_point(t.point, b, n);
-          }
-          if (st[s].incoming)
-            c += 0.5 * h * sc.surv_in[s] * eval_point(t.inflow, b, n);
+  SM_INLINE double eval_task(size_t i, int b, int slot, int n, Scratch& sc) const {
+    const double* D = &dens[static_cast<size_t>(slot) * dens_stride];
+    const double* PV = &pval[static_cast<size_t>(slot) * state_stride];
+    const double* PI = &pinit[static_cast<size_t>(slot) * state_stride];
+    const double* LS = &logS[static_cast<size_t>(slot) * state_stride];
+    const int* AL = &act_lo[static_cast<size_t>(slot) * state_stride];
+    const int* AH = &act_hi[static_cast<size_t>(slot) * state_stride];
+    const char* AT = &act_tail[static_cast<size_t>(slot) * state_stride];
+    const int tl = Wt - 1;
+    const Task& t = tasks[i];
+    double c = 0.0;
+    const int s = t.state;
+    const int A_all = std::min(n + 1, Kr);
+    const int lo = st[s].scalar ? 0 : (track_active ? AL[s] : 0);
+    const int hi = st[s].scalar ? 1 : (track_active ? AH[s] : A_all);
+    const bool tail_nz = !st[s].scalar && has_tail && (!track_active || AT[s] != 0);
+    const bool has_dens = !track_active || st[s].scalar || (hi > lo) || tail_nz;
+    const int A = st[s].scalar ? 1 : (hi > 0 ? hi : 1);
+    const double* Ds = D + static_cast<size_t>(s) * Wt;
+    if (st[s].empty) {
+      if (st[s].has_point) {
+        if (t.kind == STATE_RATE) {
+          double pmid = PI[s] * smkov::math::exp(LS[s] - 0.5 * sc.ptotal[s]);
+          c = h * pmid * eval_point(t.point, b, n);
         } else if (t.kind == TRANSITION_LUMP) {
-          const int e = t.exit;
-          if (has_dens) {
-            if (t.grid_kconst) {
-              c = sc.exit_sum[e] * eval(t.grid, b, n, 0, false);
-            } else {
-              const double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
-              const double* tf = &sc.tf[static_cast<size_t>(s) * Wt];
-              const double* pay = payment_row(t.grid, b, n, A, sc);
-              double acc = 0.0;
-              SM_SIMD_SUM(acc)
-              for (int k = lo; k < hi; ++k)
-                acc += Ds[k] * dh[k] * tf[k] * pay[k];
-              if (tail_nz)
-                acc += Ds[tl] * dh[tl] * tf[tl] * pay[tl];
-              c = acc;
-            }
-          }
-          if (st[s].has_point)
-            c += PV[s] * sc.ph[e] * sc.ptf[s] * eval_point(t.point, b, n);
-          if (st[s].incoming)
-            c += sc.chained[e] * eval_point(t.chain, b, n);
+          c = PV[s] * sc.ph[t.exit] * sc.ptf[s] * eval_point(t.point, b, n);
         } else if (t.kind == SCHEDULED) {
-          if (t.ev_idx[b] == n) {
-            if (has_dens) {
-              const double* pay = payment_row(t.grid, b, n, A, sc);
-              double acc = 0.0;
-              SM_SIMD_SUM(acc)
-              for (int k = lo; k < hi; ++k)
-                acc += Ds[k] * pay[k];
-              if (tail_nz)
-                acc += Ds[tl] * pay[tl];
-              c = acc;
+          if (t.ev_idx[b] == n)
+            c = PV[s] * eval_point(t.point, b, n);
+        } else if (t.dur_trig[b] == n) {
+          c = PV[s] * eval_point(t.value, b, n);
+        }
+      }
+      return c;
+    }
+    if (t.kind == STATE_RATE) {
+      double acc = 0.0;
+      if (has_dens) {
+        double* mf = &sc.mf[static_cast<size_t>(s) * Wt];
+        const bool kconst = st[s].kconst;
+        if (!st[s].exits.empty() && !sc.mf_done[s]) {
+          const double* tot = &sc.total[static_cast<size_t>(s) * Wt];
+          const double* em = &sc.em[static_cast<size_t>(s) * Wt];
+          if (kconst) {
+            mf[0] = half_survival(tot[0], em[0]);
+          } else if (st[s].tconst && !st[s].scalar) {
+            const int mcur = sc.tconst_mf_hi[s];
+            if (hi > mcur) {
+              half_survival_terms(tot + mcur, em + mcur, mf + mcur, hi - mcur);
+              sc.tconst_mf_hi[s] = hi;
             }
-            if (st[s].has_point)
-              c += PV[s] * eval_point(t.point, b, n);
+            if (tail_nz && !sc.tconst_mf_tail[s]) {
+              mf[tl] = half_survival(tot[tl], em[tl]);
+              sc.tconst_mf_tail[s] = 1;
+            }
+          } else {
+            if (hi > lo)
+              half_survival_terms(tot + lo, em + lo, mf + lo, hi - lo);
+            if (tail_nz)
+              mf[tl] = half_survival(tot[tl], em[tl]);
           }
-        } else {  // DURATION
-          int cell = t.dur_cell[b];
-          bool dens_on = has_dens && cell >= lo && cell < hi;
-          bool point_on = st[s].has_point && t.dur_trig[b] == n;
-          if (dens_on || point_on) {
-            double pay = eval_point(t.value, b, n);
-            if (dens_on)
-              c = Ds[cell] * pay;
-            if (point_on)
-              c += PV[s] * pay;
+          sc.mf_done[s] = 1;
+        }
+        if (t.grid_kconst) {
+          if (!sc.mid_done[s]) {
+            double m = 0.0;
+            if (st[s].exits.empty() || kconst) {
+              SM_SIMD_SUM(m)
+              for (int k = lo; k < hi; ++k)
+                m += Ds[k];
+              if (tail_nz)
+                m += Ds[tl];
+              if (kconst)
+                m *= mf[0];
+            } else {
+              m = dot2_range(Ds, mf, lo, hi);
+              if (tail_nz)
+                m += Ds[tl] * mf[tl];
+            }
+            sc.mid_sum[s] = m;
+            sc.mid_done[s] = 1;
+          }
+          acc = sc.mid_sum[s] * eval(t.grid, b, n, 0, false);
+        } else {
+          const double* pay = payment_row(t.grid, b, n, A, sc);
+          if (st[s].exits.empty() || kconst) {
+            acc = dot2_range(Ds, pay, lo, hi);
+            if (tail_nz)
+              acc += Ds[tl] * pay[tl];
+            if (kconst)
+              acc *= mf[0];
+          } else {
+            acc = dot3_range(Ds, mf, pay, lo, hi);
+            if (tail_nz)
+              acc += (Ds[tl] * mf[tl]) * pay[tl];
           }
         }
-        sc.task_c[i] = c;
       }
-      smkov::detail::fold_views(
-          *this, [&](int task) { return sc.task_c[task]; },
-          [&](const Expr& weight) { return eval_point(weight, b, n); }, sc.att_c.data(),
-          sc.acc_stream, sc.acc_term);
+      c = h * acc;
+      if (st[s].has_point) {
+        double pmid = PI[s] * smkov::math::exp(LS[s] - 0.5 * sc.ptotal[s]);
+        c += h * pmid * eval_point(t.point, b, n);
+      }
+      if (st[s].incoming)
+        c += 0.5 * h * sc.surv_in[s] * eval_point(t.inflow, b, n);
+    } else if (t.kind == TRANSITION_LUMP) {
+      const int e = t.exit;
+      if (has_dens) {
+        if (t.grid_kconst) {
+          c = sc.exit_sum[e] * eval(t.grid, b, n, 0, false);
+        } else {
+          const double* dh = &sc.dh[static_cast<size_t>(e) * Wt];
+          const double* tf = &sc.tf[static_cast<size_t>(s) * Wt];
+          const double* pay = payment_row(t.grid, b, n, A, sc);
+          if (st[s].kconst) {
+            const double scale = dh[0] * tf[0];
+            double acc = dot2_scaled_range(Ds, scale, pay, lo, hi);
+            if (tail_nz)
+              acc += (Ds[tl] * scale) * pay[tl];
+            c = acc;
+          } else {
+            double acc = dot4_range(Ds, dh, tf, pay, lo, hi);
+            if (tail_nz)
+              acc += Ds[tl] * dh[tl] * tf[tl] * pay[tl];
+            c = acc;
+          }
+        }
+      }
+      if (st[s].has_point)
+        c += PV[s] * sc.ph[e] * sc.ptf[s] * eval_point(t.point, b, n);
+      if (st[s].incoming)
+        c += sc.chained[e] * eval_point(t.chain, b, n);
+    } else if (t.kind == SCHEDULED) {
+      if (t.ev_idx[b] == n) {
+        if (has_dens) {
+          const double* pay = payment_row(t.grid, b, n, A, sc);
+          double acc = dot2_range(Ds, pay, lo, hi);
+          if (tail_nz)
+            acc += Ds[tl] * pay[tl];
+          c = acc;
+        }
+        if (st[s].has_point)
+          c += PV[s] * eval_point(t.point, b, n);
+      }
+    } else {  // DURATION
+      int cell = t.dur_cell[b];
+      bool dens_on = has_dens && cell >= lo && cell < hi;
+      bool point_on = st[s].has_point && t.dur_trig[b] == n;
+      if (dens_on || point_on) {
+        double pay = eval_point(t.value, b, n);
+        if (dens_on)
+          c = Ds[cell] * pay;
+        if (point_on)
+          c += PV[s] * pay;
+      }
     }
+    return c;
+  }
+
+  SM_INLINE void step_advance(int slot, Scratch& sc) {
+    double* D = &dens[static_cast<size_t>(slot) * dens_stride];
+    double* PV = &pval[static_cast<size_t>(slot) * state_stride];
+    double* PI = &pinit[static_cast<size_t>(slot) * state_stride];
+    double* LS = &logS[static_cast<size_t>(slot) * state_stride];
+    int* AL = &act_lo[static_cast<size_t>(slot) * state_stride];
+    int* AH = &act_hi[static_cast<size_t>(slot) * state_stride];
+    char* AT = &act_tail[static_cast<size_t>(slot) * state_stride];
+    const int tl = Wt - 1;
 
     // 4. advance point masses
     for (int s = 0; s < S; ++s) {
@@ -1167,12 +1209,31 @@ class Solver {
     }
 
     // 5. advance densities: survive, shift one cell, inject inflow
-    auto survive_shift_range = [](double* Ds, const double* em, int lo, int hi)
+    auto survive_shift_range = [](double* Ds, const double* em, int lo, int hi, bool kconst)
 #if SM_HAVE_SIMD
         __attribute__((always_inline))
 #endif
     {
       int k = hi;
+      if (kconst) {
+        const double em0 = em[0];
+#if SM_HAVE_SIMD
+        typedef smkov::simd::pack<4> P;
+        const P zero(0.0);
+        const P emv(em0);
+        for (; k - lo >= 4; k -= 4) {
+          const int j = k - 4;
+          const P d = P::load(Ds + j);
+          const P s = d + d * emv;
+          smkov::simd::select(s < zero, zero, s).store(Ds + j + 1);
+        }
+#endif
+        for (; k > lo; --k) {
+          const int j = k - 1;
+          Ds[j + 1] = survive_em(Ds[j], em0);
+        }
+        return;
+      }
 #if SM_HAVE_SIMD
       typedef smkov::simd::pack<4> P;
       const P zero(0.0);
@@ -1191,11 +1252,11 @@ class Solver {
     for (int s = 0; s < S; ++s) {
       double* Ds = D + static_cast<size_t>(s) * Wt;
       const bool none = st[s].exits.empty();
+      const bool kconst = st[s].kconst;
       const double* em = &sc.em[static_cast<size_t>(s) * Wt];
       if (st[s].empty)
         continue;
       if (st[s].scalar) {
-        // total mass only: survive, then add both halves of the inflow
         Ds[0] = (none ? Ds[0] : survive_em(Ds[0], em[0])) + sc.next0[s] + sc.next1[s];
         continue;
       }
@@ -1216,21 +1277,26 @@ class Solver {
       int nhi = 0;
       bool ntail = false;
       if (has_dens) {
-        const double tail_sur = tail_nz ? (none ? Ds[tl] : survive_em(Ds[tl], em[tl])) : 0.0;
+        const double tail_sur =
+            tail_nz ? (none ? Ds[tl] : survive_em(Ds[tl], em[kconst ? 0 : tl])) : 0.0;
         if (hi >= Wt - 1) {
           const double s_last =
               has_tail
                   ? tail_sur
-                  : (hi == Wt ? (none ? Ds[Wt - 1] : survive_em(Ds[Wt - 1], em[Wt - 1])) : 0.0);
+                  : (hi == Wt ? (none ? Ds[Wt - 1]
+                                      : survive_em(Ds[Wt - 1], em[kconst ? 0 : Wt - 1]))
+                              : 0.0);
           const double s_prev =
-              (lo <= Wt - 2) ? (none ? Ds[Wt - 2] : survive_em(Ds[Wt - 2], em[Wt - 2])) : 0.0;
+              (lo <= Wt - 2)
+                  ? (none ? Ds[Wt - 2] : survive_em(Ds[Wt - 2], em[kconst ? 0 : Wt - 2]))
+                  : 0.0;
           const double last = s_last + s_prev;
           const int m_end = Wt - 2;
           if (m_end > lo) {
             if (none)
               std::memmove(Ds + lo + 1, Ds + lo, sizeof(double) * (m_end - lo));
             else
-              survive_shift_range(Ds, em, lo, m_end);
+              survive_shift_range(Ds, em, lo, m_end, kconst);
             Ds[lo] = 0.0;
           } else if (lo < hi) {
             Ds[lo] = 0.0;
@@ -1253,7 +1319,7 @@ class Solver {
             if (none)
               std::memmove(Ds + lo + 1, Ds + lo, sizeof(double) * (hi - lo));
             else
-              survive_shift_range(Ds, em, lo, hi);
+              survive_shift_range(Ds, em, lo, hi, kconst);
             Ds[lo] = 0.0;
             nlo = lo + 1;
             nhi = hi + 1;
@@ -1294,6 +1360,19 @@ class Solver {
       AH[s] = nhi;
       AT[s] = ntail ? 1 : 0;
     }
+  }
+
+  SM_INLINE void step(int b, int slot, int n, Scratch& sc) {
+    step_hazards_and_transfers(b, slot, n, sc);
+    if (!tasks.empty()) {
+      for (size_t i = 0; i < tasks.size(); ++i)
+        sc.task_c[i] = eval_task(i, b, slot, n, sc);
+      smkov::detail::fold_views(
+          *this, [&](int task) { return sc.task_c[task]; },
+          [&](const Expr& weight) { return eval_point(weight, b, n); }, sc.att_c.data(),
+          sc.acc_stream, sc.acc_term);
+    }
+    step_advance(slot, sc);
   }
 
   // One Scratch per thread, kept between calls.
@@ -1384,9 +1463,13 @@ class Solver {
     }
   }
 
-  // Solve individual b over the whole horizon in state slot `slot`.
-  SM_INLINE void solve_one(int b, int slot) {
-    Scratch& sc = scratch[slot];
+  // Convenience entry point for fallback callers (e.g., volterra.h).
+  void solve_one(int b, int slot) {
+    solve_one_impl(b, slot);
+  }
+
+  // Reset state buffers for individual `b` into thread-local slot `slot`.
+  SM_INLINE void init_slot_state(int b, int slot, Scratch& sc) {
     double* D = &dens[static_cast<size_t>(slot) * dens_stride];
     double* PV = &pval[static_cast<size_t>(slot) * state_stride];
     double* PI = &pinit[static_cast<size_t>(slot) * state_stride];
@@ -1398,11 +1481,10 @@ class Solver {
     // (Markov/absorbing) states store their total mass in cell 0 only.
     for (int s = 0; s < S; ++s) {
       if (!st[s].empty) {
-        if (st[s].scalar) {
+        if (st[s].scalar)
           D[static_cast<size_t>(s) * Wt] = 0.0;
-        } else {
+        else
           std::fill_n(D + static_cast<size_t>(s) * Wt, Wt, 0.0);
-        }
       }
       PI[s] = PV[s] = init0[static_cast<size_t>(b) * S + s];
       LS[s] = 0.0;
@@ -1410,35 +1492,47 @@ class Solver {
       AH[s] = 0;
       AT[s] = 0;
     }
-    // cashflows are accumulated in thread-local buffers and written out at
-    // the recording times
     reset_tconst(sc);
+  }
+
+  SM_INLINE void flush_stream_row(int b, int r_idx, double* buf) {
+    double* dst = stream_rec.data() + (static_cast<size_t>(b) * R + r_idx) * n_stream;
+    for (int j = 0; j < n_stream; ++j) {
+      dst[j] = buf[j];
+      buf[j] = 0.0;
+    }
+  }
+
+  // Solve individual b over the whole horizon in state slot `slot`.
+  void solve_one_impl(int b, int slot) {
+    Scratch& sc = scratch[slot];
+    init_slot_state(b, slot, sc);
     sc.acc_stream = sc.stream_buf.data();
     sc.acc_term = sc.term_buf.data();
     std::fill(sc.stream_buf.begin(), sc.stream_buf.end(), 0.0);
     std::fill(sc.term_buf.begin(), sc.term_buf.end(), 0.0);
     record(b, slot, 0);
     const int n_stop = has_stop_step ? stop_step[b] : N;
+    const size_t n_tasks = tasks.size();
     for (int n = 0; n < n_stop; ++n) {
-      step(b, slot, n, sc);
+      step_hazards_and_transfers(b, slot, n, sc);
+      if (n_tasks > 0) {
+        for (size_t i = 0; i < n_tasks; ++i)
+          sc.task_c[i] = eval_task(i, b, slot, n, sc);
+        smkov::detail::fold_views(
+            *this, [&](int task) { return sc.task_c[task]; },
+            [&](const Expr& weight) { return eval_point(weight, b, n); }, sc.att_c.data(),
+            sc.acc_stream, sc.acc_term);
+      }
+      step_advance(slot, sc);
       if ((n + 1) % rec_every == 0) {
         const int r = (n + 1) / rec_every;
         record(b, slot, r);
-        double* dst = stream_rec.data() + (static_cast<size_t>(b) * R + (r - 1)) * n_stream;
-        for (int j = 0; j < n_stream; ++j) {
-          dst[j] = sc.stream_buf[j];
-          sc.stream_buf[j] = 0.0;
-        }
+        flush_stream_row(b, r - 1, sc.stream_buf.data());
       }
     }
-    if (n_stream > 0 && (n_stop % rec_every) != 0) {
-      const int r_last = n_stop / rec_every;
-      double* dst = stream_rec.data() + (static_cast<size_t>(b) * R + r_last) * n_stream;
-      for (int j = 0; j < n_stream; ++j) {
-        dst[j] = sc.stream_buf[j];
-        sc.stream_buf[j] = 0.0;
-      }
-    }
+    if (n_stream > 0 && (n_stop % rec_every) != 0)
+      flush_stream_row(b, n_stop / rec_every, sc.stream_buf.data());
     const int r_full = n_stop / rec_every;
     if (rec_mask != 0 && r_full < R) {
       const double qnan = std::numeric_limits<double>::quiet_NaN();
@@ -1467,224 +1561,134 @@ class Solver {
       te[j] = sc.term_buf[j];
   }
 
-  // ---- the kernel interface (smkov/kernel.h) -------------
-  // The whole-horizon solve calls a kernel through this interface: the
-  // generic kernel below, or a kernel generated for the model's structure.
-  sm_kernel_io io{};
-  std::vector<sm_kernel_factor> plan_factors;
-  std::vector<const int*> task_ev;
-  std::vector<const int*> task_cell;
-  std::vector<const int*> task_trig;
-  std::vector<unsigned char> task_b_free;  // sm_kernel_io::task_b_free
-  // Kernel workspace, one per thread. Each is allocated and zeroed by the
-  // thread that uses it: the first touch of fresh memory is what costs (about
-  // 0.1 ms per 200 KB on the development machine), and done on the calling
-  // thread for every thread it was most of a small call.
-  std::vector<dvec> work;
-  std::vector<double> kernel_counts;
-
-  std::string structure;
-
-  static std::string num(long v) {
-    return std::to_string(v);
+  // Copy recorded probabilities of members[0] to members[1..count-1].
+  void copy_prob_outputs(const int* members, int count) const {
+    if (rec_mask == 0 || count <= 1)
+      return;
+    const size_t times = static_cast<size_t>(R) + 1;
+    const size_t state_stride = times * static_cast<size_t>(B);
+    for (int type = 0; type < 5; ++type) {
+      if ((rec_mask & (1 << type)) == 0)
+        continue;
+      const size_t slices =
+          static_cast<size_t>(S) * static_cast<size_t>(type == 4 ? Kr : 1);
+      for (size_t slice = 0; slice < slices; ++slice) {
+        double* base = rec_ptr[type] + slice * state_stride;
+        const double* first = base + times * static_cast<size_t>(members[0]);
+        for (int m = 1; m < count; ++m)
+          std::memcpy(base + times * static_cast<size_t>(members[m]), first,
+                      times * sizeof(double));
+      }
+    }
   }
 
-  // Table factors already in plan_factors, by role (the kind of expression,
-  // add_factors()), array and strides.
-  std::map<std::array<std::uintptr_t, 5>, long> table_index;
-
-  // Append the factors of `e` to plan_factors and return the expression's
-  // structure: expr<term<F, ...>, ...> with F = tab<index, sk> for a table and
-  // nat<index, cache, varies over duration, one call per row> for a compiled
-  // factor. A table factor of an expression of the same role (an exit's
-  // grid, a task's value at the point mass, ...) that reads the same array
-  // with the same strides as an earlier one gets the earlier one's index:
-  // expressions built from the same tables (an intensity used on two
-  // transitions, one amount paid as a rate and as a lump) then have the same
-  // structure, and the kernel computes what they share once. The values read
-  // are the same either way. Tables are shared only within a role: in one
-  // role every expression reads the same coordinates, so which tables are
-  // shared follows from the model; across roles it would depend on run-time
-  // data (equal duration limits make the hazard and payment grids coincide).
-  std::string add_factors(const Expr& e, int role) {
-    std::string out = "expr<";
-    for (size_t t = 0; t < e.terms.size(); ++t) {
-      out += (t ? ",term<" : "term<");
-      for (size_t j = 0; j < e.terms[t].size(); ++j) {
-        const Factor& f = e.terms[t][j];
-        if (j)
-          out += ",";
-        if (f.fn) {
-          const long index = static_cast<long>(plan_factors.size());
-          const bool kvar = f.d.sk != 0 || f.t.sk != 0;
-          const bool row = f.d.sk == 1 && f.d.sb == 0 && f.d.sn == 0 && f.t.sk == 0;
-          out += "nat<" + num(index) + "," + num(f.slot) + "," + num(kvar) + "," + num(row) + ">";
-          push_factor(f);
-        } else {
-          const std::array<std::uintptr_t, 5> key = {
-              static_cast<std::uintptr_t>(role), reinterpret_cast<std::uintptr_t>(f.p),
-              static_cast<std::uintptr_t>(f.sb), static_cast<std::uintptr_t>(f.sn),
-              static_cast<std::uintptr_t>(f.sk)};
-          // (a factor without values, filled per step, is never shared)
-          auto hit = f.p != nullptr && f.dyn < 0 ? table_index.find(key) : table_index.end();
-          long index = 0;
-          if (hit != table_index.end()) {
-            index = hit->second;
-          } else {
-            index = static_cast<long>(plan_factors.size());
-            if (f.p != nullptr && f.dyn < 0)
-              table_index.emplace(key, index);
-            push_factor(f);
+  // Solve a group of individuals who share all state transitions and initial
+  // masses: advance densities once per step and evaluate only member-varying
+  // cashflows and views per member.
+  void solve_group_shared_impl(const int* members, int count, int slot) {
+    if (count <= 0)
+      return;
+    if (count == 1) {
+      solve_one_impl(members[0], slot);
+      return;
+    }
+    const int b0 = members[0];
+    Scratch& sc = scratch[slot];
+    init_slot_state(b0, slot, sc);
+    const size_t n_tasks = tasks.size();
+    std::vector<char> task_shared(n_tasks, 0);
+    for (size_t i = 0; i < n_tasks; ++i) {
+      if (i < task_b_free.size() && task_b_free[i]) {
+        bool same = true;
+        const Task& t = tasks[i];
+        for (const std::vector<int>* vec : {&t.ev_idx, &t.dur_cell, &t.dur_trig}) {
+          if (vec->empty())
+            continue;
+          const int v0 = (*vec)[b0];
+          for (int m = 1; m < count; ++m) {
+            if ((*vec)[members[m]] != v0) {
+              same = false;
+              break;
+            }
           }
-          out += "tab<" + num(index) + "," + num(f.sk) + ">";
+          if (!same)
+            break;
+        }
+        task_shared[i] = same ? 1 : 0;
+      }
+    }
+    std::vector<double> g_stream(static_cast<size_t>(count) * n_stream, 0.0);
+    std::vector<double> g_term(static_cast<size_t>(count) * n_terminal, 0.0);
+    record(b0, slot, 0);
+    for (int n = 0; n < N; ++n) {
+      step_hazards_and_transfers(b0, slot, n, sc);
+      if (n_tasks > 0) {
+        for (size_t i = 0; i < n_tasks; ++i) {
+          if (task_shared[i])
+            sc.task_c[i] = eval_task(i, b0, slot, n, sc);
+        }
+        for (int m = 0; m < count; ++m) {
+          const int bm = members[m];
+          for (size_t i = 0; i < n_tasks; ++i) {
+            if (!task_shared[i])
+              sc.task_c[i] = eval_task(i, bm, slot, n, sc);
+          }
+          double* st_m = n_stream > 0 ? g_stream.data() + static_cast<size_t>(m) * n_stream
+                                      : nullptr;
+          double* te_m = n_terminal > 0 ? g_term.data() + static_cast<size_t>(m) * n_terminal
+                                        : nullptr;
+          smkov::detail::fold_views(
+              *this, [&](int task) { return sc.task_c[task]; },
+              [&](const Expr& weight) { return eval_point(weight, bm, n); }, sc.att_c.data(), st_m,
+              te_m);
         }
       }
-      out += ">";
+      step_advance(slot, sc);
+      if ((n + 1) % rec_every == 0) {
+        const int r = (n + 1) / rec_every;
+        record(b0, slot, r);
+        if (n_stream > 0) {
+          for (int m = 0; m < count; ++m)
+            flush_stream_row(members[m], r - 1, g_stream.data() + static_cast<size_t>(m) * n_stream);
+        }
+      }
     }
-    return out + ">";
+    copy_prob_outputs(members, count);
+    if (n_terminal > 0) {
+      for (int m = 0; m < count; ++m) {
+        double* te = terminal.data() + static_cast<size_t>(members[m]) * n_terminal;
+        const double* src = g_term.data() + static_cast<size_t>(m) * n_terminal;
+        for (int j = 0; j < n_terminal; ++j)
+          te[j] = src[j];
+      }
+    }
   }
 
-  void push_factor(const Factor& f) {
-    sm_kernel_factor k{};
-    k.p = f.p;
-    k.sb = f.sb;
-    k.sn = f.sn;
-    k.sk = f.sk;
-    k.fn = f.fn;
-    k.t = {f.t.p, f.t.sb, f.t.sn, f.t.sk};
-    k.d = {f.d.p, f.d.sb, f.d.sn, f.d.sk};
-    k.x = f.x;
-    k.nx = f.nx;
-    k.par = f.par;
-    k.d_distinct = f.d_distinct;
-    k.group = f.group;
-    k.output = f.output;
-    plan_factors.push_back(k);
-  }
+  // ---- whole-horizon shared-state metadata ---------------------------------
+  std::vector<unsigned char> task_b_free;
+  bool weights_b_free = false;
+  bool shared_states = false;
+  std::vector<int> members;
 
-  // Fill `io` with every factor in plan order, the output arrays and the
-  // structure, a canonical text a generated kernel is built from and checked
-  // against (sm_kernel_io::structure):
-  //   has_tail, rec_mask, n_stream, n_terminal, n_slots,
-  //   list<state<s, has_point, incoming, scalar, list<exit_<e, target, grid, point>...>>...>,
-  //   list<task<kind, state, exit, grid, point, inflow, chain, value>...>,
-  //   list<att<task, event, weight>...>,
-  //   list<view<terminal, offset, w_mid, w_left, src<attachment...>...>...>
-  // Called once after parsing, in whole-horizon mode; no array is resized after it.
-  void build_io() {
-    table_index.clear();
-    std::string st_text = "list<";
-    for (int s = 0; s < S; ++s) {
-      st_text += (s ? ",state<" : "state<") + num(s) + "," + num(st[s].has_point) + "," +
-                 num(st[s].incoming) + "," + num(st[s].scalar) + ",list<";
-      for (size_t j = 0; j < st[s].exits.size(); ++j) {
-        const int e = st[s].exits[j];
-        st_text += (j ? ",exit_<" : "exit_<") + num(e) + "," + num(exits[e].target) + ",";
-        st_text += add_factors(exits[e].grid, 0) + ",";
-        st_text += add_factors(exits[e].point, 1) + ">";
-      }
-      st_text += ">>";
-    }
-    st_text += ">";
-    std::string task_text = "list<";
-    for (size_t i = 0; i < tasks.size(); ++i) {
-      const Task& t = tasks[i];
-      task_text += (i ? ",task<" : "task<") + num(t.kind) + "," + num(t.state) + "," + num(t.exit);
-      int role = 2;  // grid, point, inflow, chain, value: roles 2 to 6
-      for (const Expr* e : {&t.grid, &t.point, &t.inflow, &t.chain, &t.value})
-        task_text += "," + add_factors(*e, role++);
-      task_text += ">";
-      task_ev.push_back(t.ev_idx.empty() ? nullptr : t.ev_idx.data());
-      task_cell.push_back(t.dur_cell.empty() ? nullptr : t.dur_cell.data());
-      task_trig.push_back(t.dur_trig.empty() ? nullptr : t.dur_trig.data());
-    }
-    task_text += ">";
-    std::string att_text = "list<";
-    for (size_t i = 0; i < atts.size(); ++i) {
-      att_text += (i ? ",att<" : "att<") + num(atts[i].task) + "," + num(atts[i].event) + "," +
-                  add_factors(atts[i].weight, 7) + ">";
-    }
-    att_text += ">";
-    std::string view_text = "list<";
-    for (size_t i = 0; i < views.size(); ++i) {
-      const ViewDef& v = views[i];
-      if (v.has_coeffs) {
-        view_text += (i ? ",wview<" : "wview<") + num(v.terminal) + "," + num(v.offset) + "," +
-                     num(v.coeff_offset) + ",";
-      } else {
-        view_text += (i ? ",view<" : "view<") + num(v.terminal) + "," + num(v.offset) + ",";
-      }
-      view_text += add_factors(v.w_mid, 8) + ",";
-      view_text += add_factors(v.w_left, 9);
-      for (const auto& ids : v.sources) {
-        view_text += ",src<";
-        for (size_t j = 0; j < ids.size(); ++j)
-          view_text += (j ? "," : "") + num(ids[j]);
-        view_text += ">";
-      }
-      view_text += ">";
-    }
-    view_text += ">";
-    structure = num(has_tail) + "," + num(rec_mask) + "," + num(n_stream) + "," + num(n_terminal) +
-                "," + num(n_row_slots) + "," + st_text + "," + task_text + "," + att_text + "," +
-                view_text;
-    io.abi = SM_KERNEL_ABI;
-    io.B = B;
-    io.S = S;
-    io.N = N;
-    io.Kr = Kr;
-    io.Wt = Wt;
-    io.has_tail = has_tail ? 1 : 0;
-    io.h = h;
-    io.record_every = rec_every;
-    io.R = R;
-    io.rec_mask = rec_mask;
-    io.n_stream = n_stream;
-    io.n_terminal = n_terminal;
-    io.n_factors = static_cast<int>(plan_factors.size());
-    io.factors = plan_factors.data();
-    io.n_tasks = static_cast<int>(tasks.size());
-    io.ev_idx = task_ev.data();
-    io.dur_cell = task_cell.data();
-    io.dur_trig = task_trig.data();
+  void prepare_shared_flags() {
     task_b_free.clear();
+    task_b_free.reserve(tasks.size());
     for (const Task& t : tasks) {
       task_b_free.push_back(expr_shared(t.grid) && expr_shared(t.point) && expr_shared(t.inflow) &&
                             expr_shared(t.chain) && expr_shared(t.value));
     }
-    bool weights_free = true;
+    weights_b_free = true;
     for (const Att& a : atts)
-      weights_free = weights_free && expr_shared(a.weight);
+      weights_b_free = weights_b_free && expr_shared(a.weight);
     for (const ViewDef& v : views)
-      weights_free = weights_free && expr_shared(v.w_mid) && expr_shared(v.w_left);
-    io.task_b_free = task_b_free.data();
-    io.weights_b_free = weights_free ? 1 : 0;
-    io.init = init0.data();
-    for (int type = 0; type < 5; ++type)
-      io.rec[type] = rec_ptr[type];
-    io.stream = stream_rec.data();
-    io.terminal = terminal.data();
-    io.slot_cache = row_slot_cache.data();
-    io.structure = structure.c_str();
-    io.model = this;
-    io.stop_step = has_stop_step ? stop_step.data() : nullptr;
-    io.view_coeff = view_coeffs.empty() ? nullptr : view_coeffs.data();
-    io.n_groups = static_cast<int>(groups.size());
-    io.groups = groups.empty() ? nullptr : groups.data();
+      weights_b_free = weights_b_free && expr_shared(v.w_mid) && expr_shared(v.w_left);
     find_shared_states();
     if (has_stop_step || (N % rec_every) != 0)
       shared_states = false;
   }
 
   // Individual-major: solve individuals [b_from, b_to) over the whole horizon.
-  bool run_whole(int b_from, int b_to, int threads, sm_kernel_solve_fn kernel, size_t work_bytes,
-                 bool group, int lanes, bool generic);
-
-  // True when every individual of the batch shares everything that drives the
-  // states: no exit factor varies over individuals (grid or point expression)
-  // and all initial point masses are equal.
-  bool shared_states = false;
-  std::vector<int> members;  // 0..B-1, the member lists handed to the kernel
+  bool run_whole(int b_from, int b_to, int threads, bool group);
 
   static bool factor_shared(const Factor& f) {
     if (f.fn)
@@ -1714,55 +1718,57 @@ class Solver {
 namespace smkov {
 namespace engine {
 
-// The per-individual solve is compiled for the baseline instruction set and,
-// on x86-64, a second time for AVX2 + FMA; the faster one the CPU supports is
-// picked at run time. Results can differ in the last bits between the two
-// (fused multiply-add rounds once instead of twice).
-SM_FLATTEN inline void solve_one_base(Solver& s, int b, int slot) {
-  s.solve_one(b, slot);
-}
-#if SM_X86_DISPATCH
-__attribute__((target("avx2,fma"), flatten)) inline void solve_one_avx2(Solver& s, int b,
-                                                                        int slot) {
-  s.solve_one(b, slot);
-}
-#endif
+// The unified CPU kernel is compiled for the baseline instruction set and, on
+// x86-64, a second time with AVX2 + FMA and full inlining (flatten) of the hot
+// step primitives (`step_hazards_and_transfers`, `eval_task`, `step_advance`,
+// survival and dot loops).
+using UnifiedSolveFn = int (*)(Solver&, const int*, int, int);
 
-// The generic kernel behind the kernel interface: it interprets the model
-// parsed into io->model and needs no workspace of its own (its scratch lives
-// in the Solver, one slot per thread). It solves the members one by one.
-template <void (*solve)(Solver&, int, int)>
-inline int generic_kernel(const sm_kernel_io* io, const int* members, int count, int slot, void*) {
+SM_INLINE int unified_kernel_body(Solver& s, const int* members, int count, int slot) {
   try {
-    for (int i = 0; i < count; ++i)
-      solve(*static_cast<Solver*>(io->model), members[i], slot);
+    if (count > 1) {
+      s.solve_group_shared_impl(members, count, slot);
+    } else if (count == 1) {
+      s.solve_one_impl(members[0], slot);
+    }
   } catch (...) {
     return 1;
   }
   return 0;
 }
 
-inline sm_kernel_solve_fn generic_kernel_fn() {
+SM_FLATTEN inline int unified_kernel_base(Solver& s, const int* members, int count, int slot) {
+  return unified_kernel_body(s, members, count, slot);
+}
+#if SM_X86_DISPATCH
+__attribute__((target("avx2,fma"), flatten)) inline int unified_kernel_avx2(
+    Solver& s, const int* members, int count, int slot) {
+  return unified_kernel_body(s, members, count, slot);
+}
+#endif
+
+inline UnifiedSolveFn unified_kernel_fn() {
 #if SM_X86_DISPATCH
   if (smkov::detail::cpu_has_avx2_fma())
-    return &generic_kernel<&solve_one_avx2>;
+    return &unified_kernel_avx2;
 #endif
-  return &generic_kernel<&solve_one_base>;
+  return &unified_kernel_base;
 }
 
 // The caller has already established that the states are shared.
-inline bool group_shares_outputs(const sm_kernel_io& io, const int* members, int count) {
-  if (io.weights_b_free == 0)
+inline bool group_shares_outputs(const Solver& s, const int* members, int count) {
+  if (!s.weights_b_free)
     return false;
-  for (int task = 0; task < io.n_tasks; ++task) {
-    if (io.task_b_free[task] == 0)
+  for (size_t task = 0; task < s.tasks.size(); ++task) {
+    if (s.task_b_free[task] == 0)
       return false;
-    for (const int* values : {io.ev_idx[task], io.dur_cell[task], io.dur_trig[task]}) {
-      if (values == nullptr)
+    const Task& t = s.tasks[task];
+    for (const std::vector<int>* values : {&t.ev_idx, &t.dur_cell, &t.dur_trig}) {
+      if (values->empty())
         continue;
-      const int first = values[members[0]];
+      const int first = (*values)[members[0]];
       for (int member = 1; member < count; ++member) {
-        if (values[members[member]] != first)
+        if ((*values)[members[member]] != first)
           return false;
       }
     }
@@ -1770,7 +1776,8 @@ inline bool group_shares_outputs(const sm_kernel_io& io, const int* members, int
   return true;
 }
 
-inline void copy_group_outputs(const sm_kernel_io& io, const int* members, int count) {
+inline void copy_group_outputs(Solver& s, const int* members, int count) {
+  s.copy_prob_outputs(members, count);
   const auto copy_columns = [&](double* values, std::size_t rows) {
     const double* first = values + rows * static_cast<std::size_t>(members[0]);
     for (int member = 1; member < count; ++member) {
@@ -1778,120 +1785,64 @@ inline void copy_group_outputs(const sm_kernel_io& io, const int* members, int c
                   rows * sizeof(double));
     }
   };
-  const auto times = static_cast<std::size_t>(io.R) + 1;
-  const auto state_stride = times * static_cast<std::size_t>(io.B);
-  for (int type = 0; type < 5; ++type) {
-    if ((io.rec_mask & (1 << type)) == 0)
-      continue;
-    const std::size_t slices =
-        static_cast<std::size_t>(io.S) * static_cast<std::size_t>(type == 4 ? io.Kr : 1);
-    for (std::size_t slice = 0; slice < slices; ++slice)
-      copy_columns(io.rec[type] + slice * state_stride, times);
-  }
-  if (io.n_stream > 0)
-    copy_columns(io.stream, static_cast<std::size_t>(io.R) * io.n_stream);
-  if (io.n_terminal > 0)
-    copy_columns(io.terminal, static_cast<std::size_t>(io.n_terminal));
+  if (s.n_stream > 0)
+    copy_columns(s.stream_rec.data(), static_cast<std::size_t>(s.R) * s.n_stream);
+  if (s.n_terminal > 0)
+    copy_columns(s.terminal.data(), static_cast<std::size_t>(s.n_terminal));
 }
 
-inline bool Solver::run_whole(int b_from, int b_to, int threads, sm_kernel_solve_fn kernel,
-                              size_t work_bytes, bool group, int lanes, bool generic) {
+inline bool Solver::run_whole(int b_from, int b_to, int threads, bool group) {
   if (threads < 1)
     threads = 1;
   if (threads > n_slots)
     threads = n_slots;
-  // The generic kernel's state per thread; a compiled kernel has its own
-  // workspace and never touches it.
-  if (generic)
-    ensure_generic(threads);
-  // whole cache lines, so threads never share one
-  const size_t doubles = (work_bytes + 63) / 64 * 8;
-  if (static_cast<int>(work.size()) < threads)
-    work.resize(threads);
+  ensure_generic(threads);
   if (static_cast<int>(members.size()) != B) {
     members.resize(B);
     for (int b = 0; b < B; ++b)
       members[b] = b;
   }
-  int failed = 0;
-  // Individuals who share everything that drives the states are solved as
-  // groups: one contiguous group per thread, so each
-  // thread solves the states once and the cashflows per member. Otherwise
-  // each call gets `lanes` individuals (one, or as many as a kernel solves in
-  // SIMD lanes); small chunks keep all threads busy to the end of the block.
+  const UnifiedSolveFn kernel = unified_kernel_fn();
   const int n = b_to - b_from;
-  if (lanes < 1)
-    lanes = 1;
-  const int groups = group ? std::min(threads, n) : (n + lanes - 1) / lanes;
-  // Preserve the kernel arithmetic for a single member and broadcast its outputs
-  // when a group would run more than one identical SIMD pack.
-  const bool copy_shared = group && lanes > 1 && n > static_cast<long long>(groups) * lanes &&
-                           group_shares_outputs(io, members.data() + b_from, n);
-  const auto solve_group = [&](int first, int last, int slot, double* workspace) {
+  const int groups = group ? std::min(threads, n) : n;
+  const bool copy_shared = group && n > 1 && group_shares_outputs(*this, members.data() + b_from, n);
+  const auto solve_group = [&](int first, int last, int slot) {
     const int count = last - first;
     const int* group_members = members.data() + first;
-    const bool copy = copy_shared && count > lanes;
-    if (kernel(&io, group_members, copy ? 1 : count, slot, workspace) != 0)
+    const bool copy = copy_shared && count > 1;
+    if (kernel(*this, group_members, copy ? 1 : count, slot) != 0)
       return false;
     if (copy)
-      copy_group_outputs(io, group_members, count);
+      copy_group_outputs(*this, group_members, count);
     return true;
   };
-  // no more threads than groups: a thread without work still costs a wake-up
   const int team = std::max(1, std::min(threads, groups));
   if (team <= 1) {
-    dvec& mine = work[0];
-    if (mine.size() != doubles)
-      mine.assign(doubles, 0.0);
-    double* w = mine.data();
     for (int g = 0; g < groups; ++g) {
       const int first = b_from + static_cast<int>(static_cast<long long>(n) * g / groups);
       const int last = b_from + static_cast<int>(static_cast<long long>(n) * (g + 1) / groups);
-      if (last > first && !solve_group(first, last, 0, w)) {
-        failed = 1;
-        break;
-      }
+      if (last > first && !solve_group(first, last, 0))
+        return false;
     }
-    return failed == 0;
+    return true;
   }
   const int chunk = group ? 1 : std::max(1, std::min(16, groups / (team * 4)));
   std::atomic<int> failed_atomic{0};
   smkov::threading::for_dynamic(team, groups, chunk, [&](int slot, int g) {
     const int first = b_from + static_cast<int>(static_cast<long long>(n) * g / groups);
     const int last = b_from + static_cast<int>(static_cast<long long>(n) * (g + 1) / groups);
-    dvec& mine = work[slot];  // only this thread touches its own workspace
-    if (mine.size() != doubles)
-      mine.assign(doubles, 0.0);
-    double* w = mine.data();
-    if (last > first && !solve_group(first, last, slot, w)) {
+    if (last > first && !solve_group(first, last, slot))
       failed_atomic.store(1, std::memory_order_relaxed);
-    }
   });
   return failed_atomic.load(std::memory_order_relaxed) == 0;
 }
 
-// Wall time in seconds. steady_clock rather than omp_get_wtime(), which ticks in
-// whole milliseconds on Windows: too coarse to compare thread counts on calls
-// of a few milliseconds.
 }  // namespace engine
 }  // namespace smkov
 
 namespace smkov {
 
 using engine::Solver;
-
-// The entry points of a kernel generated for one model structure
-// (smkov/fused.h). `counter_offset` and `lanes` are optional; `group` lets
-// the host hand individuals who share everything that drives the states to
-// the kernel as groups.
-struct KernelEntry {
-  sm_kernel_solve_fn solve = nullptr;
-  sm_kernel_work_fn work = nullptr;
-  sm_kernel_check_fn check = nullptr;
-  sm_kernel_work_fn counter_offset = nullptr;
-  sm_kernel_lanes_fn lanes = nullptr;
-  bool group = false;
-};
 
 // Step-major mode: advance every individual over steps [n_from, n_to). With
 // per-step buffers (n_dyn of them, each at least B * (active cells + tail)
@@ -1930,99 +1881,47 @@ void run_steps(Solver& s, int n_from, int n_to, const double* const* dyn,
   }
 }
 
-// Whole-horizon mode: solve every individual of the batch over all steps,
-// with the generic kernel (kernel == nullptr) or a kernel generated for this
-// model's structure. Individuals are processed in blocks so long solves stay
-// interruptible: `interrupt()` runs on the calling thread after each block,
-// whose size adapts so that a block takes roughly a fifth of a second.
-// Returns the wall time of the solve in seconds (a binding can use it to
-// choose the thread count).
+// Whole-horizon mode: solve every individual of the batch over all steps with
+// the unified compiled CPU engine. Individuals are processed in blocks so long
+// solves stay interruptible: `interrupt()` runs on the calling thread after
+// each block, whose size adapts so that a block takes roughly a fifth of a second.
 template <class Interrupt>
-double solve_whole(Solver& s, int threads, const KernelEntry* kernel, Interrupt&& interrupt) {
-  using namespace smkov::scheme;
+double solve_whole(Solver& s, int threads, Interrupt&& interrupt, bool allow_group = true) {
   if (!s.whole)
     fail("internal: solver is not in whole-horizon mode");
   if (threads < 1)
     threads = 1;
-  sm_kernel_solve_fn solve = engine::generic_kernel_fn();
-  size_t work_bytes = 0;
-  size_t counter_offset = 0;
-  size_t counter_size = 0;
-  bool group = false;  // solve individuals who share the states as groups
-  int lanes = 1;       // individuals who share nothing per kernel call
-  if (kernel != nullptr) {
-    if (kernel->solve == nullptr)
-      fail("internal: kernel entry point `%s` is not valid", "solve");
-    if (kernel->work == nullptr)
-      fail("internal: kernel entry point `%s` is not valid", "work");
-    if (kernel->check == nullptr)
-      fail("internal: kernel entry point `%s` is not valid", "check");
-    solve = kernel->solve;
-    if (kernel->check(&s.io) != 0)
-      fail("internal: the kernel was generated for another model structure");
-    work_bytes = kernel->work(&s.io);
-    if (work_bytes > (static_cast<size_t>(1) << 30))
-      fail("internal: kernel workspace too large");
-    if (kernel->counter_offset != nullptr) {
-      counter_offset = kernel->counter_offset(&s.io);
-      counter_size =
-          kStateCounterCount * static_cast<size_t>(s.S) + 2 * static_cast<size_t>(s.io.n_factors);
-      const size_t capacity = work_bytes / sizeof(double);
-      if (counter_offset > capacity || counter_size > capacity - counter_offset) {
-        fail("internal: kernel counters exceed the workspace");
-      }
-    }
-    group = kernel->group && s.shared_states;
-    // a kernel that solves individuals who share nothing in SIMD lanes
-    if (kernel->lanes != nullptr)
-      lanes = std::max(1, std::min(64, kernel->lanes()));
-    if (s.has_stop_step || (s.N % s.rec_every) != 0) {
-      group = false;
-    }
-  }
-  s.kernel_counts.assign(counter_size, 0.0);
-  if (counter_size != 0) {
-    for (auto& slot : s.work) {
-      if (slot.size() >= counter_offset + counter_size) {
-        std::fill_n(slot.data() + counter_offset, counter_size, 0.0);
-      }
-    }
-  }
   const bool regular_grid = !s.has_stop_step && (s.N % s.rec_every) == 0;
+  const bool group = allow_group && s.shared_states && regular_grid && s.B > 1;
   // Parallel-in-time SIMD prefix scan for pure point-mass / competing-risk
   // models when individuals alone do not saturate the available threads.
-  if (regular_grid && counter_size == 0 && smkov::time_scan::eligible(s, threads)) {
+  if (regular_grid && smkov::time_scan::eligible(s, threads)) {
     const double t0 = smkov::detail::wall_time();
     smkov::time_scan::solve_point_parallel(s, threads, interrupt);
     return smkov::detail::wall_time() - t0;
   }
   // General Markov parallel-in-time associative SxS block-matrix prefix scan
   // for cyclic / multi-stage Markov models with small B < threads and long N.
-  if (regular_grid && counter_size == 0 &&
-      smkov::time_scan::markov_eligible(s, threads, kernel != nullptr)) {
+  if (regular_grid && smkov::time_scan::markov_eligible(s, threads)) {
     const double t0 = smkov::detail::wall_time();
     smkov::time_scan::solve_markov_parallel(s, threads, interrupt);
     return smkov::detail::wall_time() - t0;
   }
   // Exact O(N log^2 N) divide-and-conquer FFT Volterra solver for
   // time-homogeneous semi-Markov models (cyclic or acyclic).
-  if (regular_grid && counter_size == 0 && smkov::fft_volterra::eligible(s, kernel != nullptr)) {
+  if (regular_grid && smkov::fft_volterra::eligible(s)) {
     const double t0 = smkov::detail::wall_time();
     smkov::fft_volterra::solve_parallel(s, threads, interrupt);
     return smkov::detail::wall_time() - t0;
   }
-  // Data-driven SoA SIMD Markov solver for arbitrary state count S (covers
-  // toolchain-free Markov models and large state spaces S > 16 where compiled
-  // fused kernels drop out of SIMD row lanes).
-  if (regular_grid && counter_size == 0 && smkov::markov_soa::eligible(s, kernel != nullptr)) {
+  // Data-driven SoA SIMD Markov solver for arbitrary state count S.
+  if (regular_grid && smkov::markov_soa::eligible(s)) {
     const double t0 = smkov::detail::wall_time();
     smkov::markov_soa::solve_parallel(s, threads, interrupt);
     return smkov::detail::wall_time() - t0;
   }
-  // Register-resident SIMD characteristic sweep for acyclic duration-density
-  // models (eliminates density array traffic for both generic and compiled
-  // ungrouped solves; grouped shared-state solves stay in the fused kernel).
-  if (regular_grid && !group && counter_size == 0) {
+  // Register-resident SIMD characteristic sweep for acyclic duration-density models.
+  if (regular_grid && !group) {
     const auto ctopo = smkov::cohort_cpu::detect(s);
     if (ctopo.eligible) {
       const double t0 = smkov::detail::wall_time();
@@ -2030,61 +1929,26 @@ double solve_whole(Solver& s, int threads, const KernelEntry* kernel, Interrupt&
       return smkov::detail::wall_time() - t0;
     }
   }
-  // The first block is one kernel call per thread (one individual, or one set
-  // of lanes); its time gives the block size for about a fifth of a second
-  // between interrupt checks. A small call is one block: individuals x steps
-  // x (duration cells + 1) of at most 2e7 is a few tens of milliseconds even
-  // for an expensive model, and a second parallel region cost more than the
-  // solve of a call that small (measured: 1.17x in the kernel of
-  // single_life_annuity with 12 threads). Not for groups, whose first block
-  // is measured for the thread count and which lost 4 % with it.
-  const long long unit = static_cast<long long>(threads) * lanes;
+  const long long unit = static_cast<long long>(threads);
   long long block = unit;
-  // (a kernel with lanes has no density rows: its states are point masses)
-  const double cells = lanes > 1 ? 0.0 : static_cast<double>(s.io.Kr);
+  const double cells = static_cast<double>(s.Kr);
   if (!group && static_cast<double>(s.B) * s.N * (cells + 1.0) <= 2e7)
     block = s.B;
   const double start = smkov::detail::wall_time();
   for (int b = 0; b < s.B;) {
     const int end = static_cast<int>(std::min<long long>(s.B, static_cast<long long>(b) + block));
     const double t0 = smkov::detail::wall_time();
-    if (!s.run_whole(b, end, threads, solve, work_bytes, group, lanes, kernel == nullptr)) {
+    if (!s.run_whole(b, end, threads, group)) {
       fail("A compiled intensity or payment function threw a C++ exception.");
     }
     const double dt = smkov::detail::wall_time() - t0;
     const double per = dt / (end - b);
     b = end;
     double want = per > 0 ? 0.2 / per : 1e9;
-    // Grow gradually: the first individuals need not be typical. Not for
-    // groups: every block solves the states once more per thread, and the
-    // time per member of the first block (the states and one member's
-    // cashflows) is an upper bound for a member of a larger group.
     if (!group && want > 4.0 * block)
       want = 4.0 * block + 64.0 * unit;
     block = static_cast<long long>(std::max<double>(unit, std::min(want, 1e9)));
     interrupt();
-  }
-  if (counter_size != 0) {
-    for (const auto& slot : s.work) {
-      if (slot.size() < counter_offset + counter_size)
-        continue;
-      const double* values = slot.data() + counter_offset;
-      const size_t states = static_cast<size_t>(s.S);
-      for (size_t i = 0; i < kDensityFirstReadStep * states; ++i)
-        s.kernel_counts[i] += values[i];
-      for (size_t i = kStateCounterCount * states; i < counter_size; ++i)
-        s.kernel_counts[i] += values[i];
-      for (size_t state = 0; state < states; ++state) {
-        const auto merge_position = [&](KernelStateCounter step, KernelStateCounter cell) {
-          const size_t at_step = step * states + state;
-          const size_t at_cell = cell * states + state;
-          first_density_repeat(s.kernel_counts[at_step], s.kernel_counts[at_cell], values[at_step],
-                               values[at_cell]);
-        };
-        merge_position(kDensityFirstReadStep, kDensityFirstReadCell);
-        merge_position(kDensityFirstWriteStep, kDensityFirstWriteCell);
-      }
-    }
   }
   return smkov::detail::wall_time() - start;
 }
@@ -2103,38 +1967,18 @@ inline const std::vector<double>& recorded(const Solver& s, int type) {
   return s.rec[type];
 }
 
-// Streamed cashflows of leaf j of a whole-horizon solve: an R x B matrix
-// (recording interval x individual) written to out.
-inline void stream_leaf(const Solver& s, int j, double* out) {
-  if (!s.whole)
-    fail("internal: solver is not in whole-horizon mode");
-  const int R = s.R;
-  const int B = s.B;
-  const int J = s.n_stream;
-  if (j < 0 || j >= J)
-    fail("internal: stream leaf out of range");
-  if (J == 1) {
-    std::memcpy(out, s.stream_rec.data(), static_cast<std::size_t>(B) * R * sizeof(double));
-    return;
-  }
-  for (int b = 0; b < B; ++b)
-    for (int r = 0; r < R; ++r)
-      out[r + static_cast<std::size_t>(R) * b] =
-          s.stream_rec[(static_cast<size_t>(b) * R + r) * J + j];
-}
-
 // All streamed cashflow leaves in one sequential pass over s.stream_rec:
 // outs[j] receives leaf j as an R x B column-major matrix.
 // Individuals are split across `threads` workers when the leaves are large, so
 // the page faults of freshly allocated output matrices are taken in parallel.
 inline void stream_all(const Solver& s, double* const* outs, int threads = 1) {
-  if (!s.whole)
-    fail("internal: solver is not in whole-horizon mode");
   const int R = s.R;
   const int B = s.B;
   const int J = s.n_stream;
   if (J == 0 || B == 0 || R == 0)
     return;
+  if (s.stream_rec.size() < static_cast<std::size_t>(B) * R * J)
+    fail("internal: streamed cashflows were not recorded");
   const std::size_t col_len = static_cast<std::size_t>(R);
   const int team = threading::memory_team(threads, col_len * B * J);
   threading::for_static(team, B, [&](int, int b_begin, int b_end) {
@@ -2153,24 +1997,6 @@ inline void stream_all(const Solver& s, double* const* outs, int threads = 1) {
       }
     }
   });
-}
-
-// All terminal cashflow leaves in one sequential pass over s.terminal:
-// outs[j] receives leaf j as a length-B vector.
-inline void terminal_all(const Solver& s, double* const* outs) {
-  const int B = s.B;
-  const int J = s.n_terminal;
-  if (J == 0 || B == 0)
-    return;
-  if (J == 1) {
-    std::memcpy(outs[0], s.terminal.data(), static_cast<std::size_t>(B) * sizeof(double));
-    return;
-  }
-  for (int b = 0; b < B; ++b) {
-    const double* row = s.terminal.data() + static_cast<std::size_t>(b) * J;
-    for (int j = 0; j < J; ++j)
-      outs[j][b] = row[j];
-  }
 }
 
 namespace detail {
@@ -2261,12 +2087,13 @@ inline void probability(const Solver& s, int type, double* out) {
 // whole-horizon mode) and terminal (B x n_terminal). reset_stream restarts
 // the streamed sums for the next recording interval.
 inline void cashflows(Solver& s, double* stream, double* terminal, bool reset_stream) {
-  const int n_st = s.whole ? 0 : s.n_stream;
+  const int n_st = (s.whole || stream == nullptr) ? 0 : s.n_stream;
+  const int n_term = (terminal == nullptr) ? 0 : s.n_terminal;
   for (int b = 0; b < s.B; ++b) {
     for (int j = 0; j < n_st; ++j)
       stream[b + static_cast<std::size_t>(s.B) * j] =
           s.stream[static_cast<size_t>(b) * s.n_stream + j];
-    for (int j = 0; j < s.n_terminal; ++j)
+    for (int j = 0; j < n_term; ++j)
       terminal[b + static_cast<std::size_t>(s.B) * j] =
           s.terminal[static_cast<size_t>(b) * s.n_terminal + j];
   }

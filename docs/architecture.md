@@ -47,13 +47,13 @@ flowchart LR
   Fit --> Rate["Fitted rate or portable model file"]
   Supplied["Supplied rates, functions, or tables"] --> Model["Model & Cashflow Plan (model.h, plan.h)"]
   Rate --> Model
-  Model --> IR["IR Axis Split & Tabulation (ir.h, tabulate.h)"]
-  IR --> Batch["Batch & ModelSpec (batch.h, answer.h)"]
+  Model --> IR["IR Axis Split & JIT (ir/graph.h, jit/jit.h)"]
+  IR --> Batch["Batch & Solve Orchestration (solve/batch.h, solve/solve.h)"]
   Batch --> Dispatch{"Solver & Device Selection"}
-  Dispatch --> Generic["Generic / Fused CPU (solver.h, fused.h)"]
-  Dispatch --> Special["Exact Fast Paths (fft_volterra.h, time_scan.h, cohort_cpu.h)"]
-  Dispatch --> GPU["Optional OpenCL GPU (gpu/runner.h, gpu/kernel_gen.h)"]
-  Generic --> Result["Output arrays"]
+  Dispatch --> Compiled["Unified Compiled CPU (solver.h)"]
+  Dispatch --> Special["Exact Fast Paths (volterra.h, time_scan.h, cohort.h)"]
+  Dispatch --> GPU["Optional OpenCL GPU (gpu/runner.h, gpu/kernel_source.h)"]
+  Compiled --> Result["Output arrays"]
   Special --> Result
   GPU --> Result
   Result --> Report["R data frames, Python arrays, and native buffers"]
@@ -98,13 +98,13 @@ helpers remain inside `namespace smkov::detail`.
 - `smkov/model/plan.h`, `grid.h`: Time/duration grid construction, event placement, reachability
   reduction, exit/attachment pruning, view grouping, and initial mass normalisation shared across execution backends.
   Validates dimensions and computes compact factor strides from ordered solver axes.
-- `smkov/solve/batch.h`, `answer.h`: Evaluation contexts, request generation, and assembly
+- `smkov/solve/batch.h`: Evaluation contexts, request generation, and assembly
   of `ModelSpec` from host-provided or engine-computed factors.
-- `smkov/solve/solve.h`, `types.h`, `engine.h`, `native.h`, `portfolio.h`, `ir_function.h`, `gpu.h`, `xgboost.h`: High-level C++ entry point `smkov::model::solve()` taking named
+- `smkov/solve/solve.h`, `types.h`, `engine.h`, `native.h`, `native_block.h`, `portfolio.h`, `aggregate.h`, `ir_function.h`, `row_groups.h`, `split_check.h`, `gpu.h`, `xgboost.h`: High-level C++ entry points `smkov::model::solve()`, `prepare_projection()`, `solve_prepared()`, and `describe()` taking named
   transitions, initial conditions, cashflows, and output requests, with direct
   support for constants, `smkov::ir::Graph` expressions (axis splitting +
-  in-process JIT/bytecode), compile-time `SM_POINT_FUNCTION` / `sm_row_fn`
-  evaluators, scalar callbacks, optional fused-kernel providers, XGBoost bindings (`solve/xgboost.h`), and OpenCL GPU dispatch (`solve/gpu.h`).
+  in-process JIT/bytecode + shared row groups), compile-time `SM_POINT_FUNCTION` / `sm_row_fn`
+  evaluators, block/scalar callbacks, XGBoost bindings (`solve/xgboost.h`), and OpenCL GPU dispatch (`solve/gpu.h`).
 - `smkov/model/view_frame.h`, `prob_frame.h`: Long cashflow and probability tables with native C++ filtering.
 - `smkov/model/portfolio.h`: Dynamic-programming portfolio planner, descending-horizon bucketing,
   column-major bucket assembly, post-horizon masking, and per-individual `stop_step` execution.
@@ -112,18 +112,18 @@ helpers remain inside `namespace smkov::detail`.
   weighted/NA-ignoring individual-axis reductions, and batch concatenation.
 
 ### Intermediate representation, JIT, tables, GLM, and XGBoost (`smkov/ir/`, `jit/`, `table/`, `glm/`, `xgboost/`)
-- `smkov/ir/` (`graph.h`, `axes.h`, `opt.h`, `lowering.h`, `table.h`, `lane_ops.h`, `emit_cpp.h`, `emit_opencl.h`, `cpp_split.h`, `r_ops.h`, `rate_file.h`, `rate_network.h`): Axis-aware IR graph, optimization passes preserving operand order and signed zeros, axis splitting, C++ and OpenCL C emitters, and portable `.smrate` serialization.
+- `smkov/ir/` (`graph.h`, `axes.h`, `opt.h`, `lowering.h`, `row_graph.h`, `duration_prefix.h`, `lane_ops.h`, `emit_opencl.h`, `cpp_split.h`, `r_ops.h`, `rate_file.h`, `rate_network.h`): Axis-aware IR graph, optimization passes preserving operand order and signed zeros, axis splitting, OpenCL C emitter, and portable `.smrate` serialization.
 - `smkov/jit/` (`jit.h`, `program.h`, `eval.h`, `x86_64_asm.h`, `x86_64.h`): In-process IR lowering, portable SIMD bytecode evaluator, and W^X x86-64 AVX2+FMA machine-code emitter.
-- `smkov/table/` (`table.h`, `tabulate.h`, `opencl.h`): Packed grouped 1D/2D lookup/interpolation tables, IR tabulation, and inline OpenCL GPU table lowering.
-- `smkov/xgboost/` (`forest.h`, `json.h`, `codegen.h`, `opencl.h`, `leaf_cache.h`): Bounded XGBoost JSON decoding, compact forest packing, CPU/OpenCL evaluators, C++ specialization, and leaf-table caching.
-- `smkov/glm/` (`glm.h`, `family.h`, `prep.h`, `design.h`, `factor_gram.h`, `linalg.h`, `irls_sweep.h`, `irls.h`, `predict.h`, `opencl_source.h`, `opencl.h`): Structured GLM design blocks (including streaming `BlockKind::kInteraction`), L1-blocked SIMD + OpenMP IRLS with power-of-2 column scaling and LINPACK QR pivoting, streaming prediction, and OpenCL FP64 execution.
+- `smkov/table/` (`table.h`, `validation.h`, `opencl.h`): Packed grouped 1D/2D lookup/interpolation tables, validation/comparison, and inline OpenCL GPU table lowering.
+- `smkov/xgboost/` (`forest.h`, `json.h`, `codegen.h`, `opencl.h`): Bounded XGBoost JSON decoding, compact forest packing, CPU/OpenCL evaluators, and C++ specialization.
+- `smkov/glm/` (`glm.h`, `family.h`, `prep.h`, `design.h`, `dense.h`, `factor_gram.h`, `linalg.h`, `irls_sweep.h`, `irls.h`, `predict.h`, `rate.h`, `opencl_source.h`, `opencl.h`): Structured GLM design blocks (including streaming `BlockKind::kInteraction`), L1-blocked SIMD + OpenMP IRLS with power-of-2 column scaling and LINPACK QR pivoting, streaming prediction, portable rate export, and OpenCL FP64 execution.
 
 ### Module compilation and caching (`smkov/module/`)
-- `smkov/module/` (`module_runtime.h`, `compiled_module_cache.h`, `module_artifacts.h`, `module_source.h`, `background_compiler.h`, `compiler_diagnostics.h`, `header_dependencies.h`, `ir_cache.h`, `shared_library.h`, `calibration.h`, `thread_calibration.h`): Language-agnostic module build/cache/prune orchestration, non-blocking background kernel compilation, bounded session and disk LRU caches, dynamic library loading, transitive header fingerprinting, and host thread/device calibration.
+- `smkov/module/` (`module_runtime.h`, `compiled_module_cache.h`, `module_artifacts.h`, `module_source.h`, `compiler_diagnostics.h`, `header_dependencies.h`, `ir_cache.h`, `shared_library.h`, `calibration.h`): Language-agnostic user C++ module build/cache/prune orchestration, bounded session and disk LRU caches, dynamic library loading, transitive header fingerprinting, and host hardware calibration.
 
 ### CPU solvers and base primitives (`smkov/base/`, `smkov/cpu/`)
 - `smkov/base/` (`error.h`, `simd.h`, `fastmath.h`, `parallel.h`, `row_major.h`, `md5.h`): Strict IEEE-754 SIMD packs with runtime x86-64 ISA dispatch and `-DSMKOV_NO_DISPATCH` fallback, OpenMP/`std::thread` parallelism, and MD5 hashing.
-- `smkov/cpu/` (`kernel.h`, `plugin.h`, `aggregate.h`, `solver_common.h`, `solver_model.h`, `solver.h`, `fused.h`, `builtin_kernels.h`, `markov.h`, `time_scan.h`, `volterra.h`, `cohort.h`): Generic, compiled fused, built-in fused, sparse Markov, parallel-in-time scan, FFT Volterra, and 4-cohort CPU solvers.
+- `smkov/cpu/` (`kernel.h`, `plugin.h`, `aggregate.h`, `solver_common.h`, `solver_model.h`, `solver.h`, `markov.h`, `time_scan.h`, `volterra.h`, `cohort.h`): Unified compiled SIMD CPU solver, sparse Markov, parallel-in-time scan, FFT Volterra, and cohort CPU solvers.
 
 ### Optional OpenCL GPU backend (`smkov/gpu/`)
 - `opencl_loader.h`, `device.h`, `planner.h`, `binary_cache.h`, `kernel_types.h`, `kernel_pack.h`, `kernel_source.h`, `runner_state.h`, `runner.h`, `gpu.h`: Runtime dynamic OpenCL 1.2+ loader (`cl_khr_fp64`), adaptive 1D/2D/cohort layout planner, bounded `.clbin` binary cache, OpenCL kernel generator, pinned-host double-buffered runner, and transparent CPU fallback.
@@ -144,17 +144,17 @@ exports only `<smkov/c_api.h>`.
 
 ## 5. R package adapter (`frontends/r/`)
 
-- **`frontends/r/R/`:** Flat directory (CRAN rule) grouped by filename prefix (all files `<= 600` lines):
-  - Core API: `topology.R`, `build_model.R`, `outputs.R`, `views.R`, `view_formula.R`, `view_table.R`, `output_hint.R`, `solve.R`, `prepare.R`, `check.R`, `result_methods.R`, `plot.R`, `device.R`, `report.R`, `report_diagnostics.R`, `agents.R`.
-  - Solve pipeline: `solve_plan.R`, `solve_plan_cache.R`, `batch_solver.R`, `solve_batch.R`, `solve_result.R`, `solve_aggregate.R`, `prepare_run.R`, `portfolio.R`, `portfolio_inputs.R`, `portfolio_results.R`.
-  - Symbolic tracing & IR: `trace.R`, `trace_symbolic.R`, `trace_mask*.R`, `ir.R`, `ir_axis.R`, `ir_lower.R`, `rcompile*.R`.
-  - Compiled functions & packaging: `native.R`, `native_*.R`, `cpp_split.R`, `kernel_cache.R`, `precompile.R`, `precompile_registry.R`.
-  - Tabulation & predictors: `evaluate*.R`, `table.R`, `table_layout.R`, `table_model.R`, `table_model_grid.R`, `batch_predict.R`, `batch_predict_eval.R`, `fitted_intensities.R`, `xgboost.R`.
-  - Structured GLM: `glm.R` (formula fitting), `glm_fit.R` (matrix fitting and shared fit inputs), `glm_formula_rows.R` (shared row selection for formula variables and supplemental inputs), `glm_methods.R`, `glm_convert.R` (conversion of `stats::glm()` fits), `glm_family.R`, `glm_design.R`, `glm_design_blocks.R`, `glm_design_predict.R`, `glm_predict.R`, `glm_to_r.R`, `glm_to_r_emit.R`.
-- **`frontends/r/src/`:** Thin Rcpp/C-API adapters that include public `smkov/` headers:
-  - Solvers & planning: `kernel.cpp`, `plan.cpp`, `structure.cpp`, `builtin_kernels.cpp`, `blocks.cpp`.
-  - IR, math & predictors: `ir.cpp`, `fastmath.cpp`, `table.cpp`, `xgboost.cpp`, `glm.cpp`.
-  - Runtime & plugins: `plugin.cpp`, `module_cache.cpp`, `thread_calibration.cpp`, `report.cpp`.
+- **`frontends/r/R/`:** Flat directory (CRAN rule) grouped by filename prefix:
+  - Core API: `topology.R`, `build_model.R`, `initial.R`, `specs.R`, `outputs.R`, `views.R`, `prob_frame.R`, `solve.R`, `prepare.R`, `check.R`, `result_methods.R`, `plot.R`, `device.R`, `report.R`, `agents.R`, `utils.R`.
+  - Solve bridge & planning: `solve_bridge.R`, `solve_plan.R`.
+  - Symbolic tracing & IR: `trace.R`, `trace_symbolic.R`, `trace_masks.R`, `trace_mask_distributions.R`, `trace_tables.R`, `ir_lower.R`, `rcompile.R`, `rcompile_auto.R`, `rcompile_split.R`, `rcompile_translate.R`, `fastmath.R`.
+  - Compiled user functions & packaging: `native.R`, `native_modules.R`, `native_toolchain.R`, `cpp_split.R`, `precompile.R`.
+  - Callbacks, tables & predictors: `evaluate.R`, `table.R`, `table_model.R`, `batch_predict.R`, `fitted_intensities.R`, `xgboost.R`, `rate_file.R`, `rate_nnet.R`.
+  - Structured GLM: `glm.R`, `glm_fit.R`, `glm_design.R`, `glm_family.R`, `glm_fast_eval.R`, `glm_methods.R`, `glm_convert.R`, `glm_predict.R`, `glm_to_r.R`.
+- **`frontends/r/src/`:** Thin Rcpp adapters that include public `smkov/` headers:
+  - Solve, planning & frames: `solve.cpp`, `plan.cpp`, `structure.cpp`, `prob_frame.cpp`, `view_frame.cpp`.
+  - IR, math, tables & predictors: `ir.cpp`, `fastmath.cpp`, `table.cpp`, `xgboost.cpp`, `rate_file.cpp`, `glm.cpp`.
+  - Runtime & plugins: `plugin.cpp`, `module_cache.cpp`, `report.cpp`.
 - **`frontends/r/inst/include/`:** `smkov/` (byte-identical copy of `smkov/`) and
   `smkov_plugin.h` (R external-pointer wrapper for `LinkingTo: smkov`
   packages).
@@ -176,7 +176,7 @@ exports only `<smkov/c_api.h>`.
     recent solves. A function is recognised by its code and the immutable values it reads, else
     by its identity. `_execution.py` runs a program with numbers and shapes the result as the
     modelling library does. One module holds all imports of that library's internal functions.
-  - `_kernels.py` compiles fused kernels in a background thread and keeps them on disk.
+  - `_kernels.py` resolves the on-disk program cache directory for OpenCL binaries and compiled `smkov.cpp()` modules.
   - `_glm.py`, `_design.py` and `_terms.py` fit and evaluate GLMs. `_rate_file.py` provides
     fitted model exchange. `_xgboost.py` binds saved tree models to the native evaluator.
     Its JAX callable also runs in JACT. `_predict.py` binds any fitted model's `predict()`
@@ -202,12 +202,12 @@ exports only `<smkov/c_api.h>`.
    first-class backends sharing the same model, IR, and strict IEEE-754 float64
    contract (with zero build-time GPU SDK and transparent CPU fallback).
 5. **Versioned internal interfaces:**
-   - **Kernel ABI (version 5, `smkov/cpu/kernel.h`):** C function
-     pointer contract shared by generic, runtime-fused, and precompiled kernels
+   - **Row-function ABI (`smkov/cpu/kernel.h`, `smkov/cpu/plugin.h`):** C function
+     pointer contract shared by in-process JIT, bytecode, and user-compiled plugins
      (including optional per-individual `stop_step` for heterogeneous horizon
      buckets).
    - **IR contract (version 2, `smkov/ir/graph.h`):** Axis-aware
-     expression graph lowered to SIMD `IrTable`, compiled C++, and OpenCL C.
+     expression graph lowered to in-process JIT machine code, portable SIMD bytecode, and OpenCL C.
    - **Device interface (version 1, `smkov/gpu/`):** Hardware
      discovery, adaptive CPU/GPU layout planner, VRAM chunking, and fallback.
    - **C ABI (version 1, `frontends/c/smkov/c_api.h`):** Stable shared-library
@@ -216,9 +216,8 @@ exports only `<smkov/c_api.h>`.
    current factors and assembles the model specification. Bindings own host
    objects and keep borrowed buffers and the expression graph alive for the
    duration of the solve.
-7. **Execution reports:** `sm_check()` estimates numeric output storage with
-   double-precision sizes using `plan::describe_grid()`. Preflight derives the
-   grid sizes without allocating the solver's time and duration arrays. The
+7. **Execution reports:** `sm_check()` and `smkov.check()` call `smkov::model::describe()`, which estimates numeric output storage with
+   double-precision sizes using `plan::describe_grid()` without allocating the solver's time and duration arrays. The
    runtime classifies the overall execution path and
    identifies its first diagnosed limitation. Bindings provide observations
    from their runtime and render the result with language-specific advice.
@@ -256,21 +255,21 @@ frontend's entry points and remaining gaps.
 | GPU layout, device index, precision, chunk size and CPU fallback settings | `device =`, `smkov.gpu_*` options | `device=`, `gpu_*` arguments | `gpu::SolveOptions` | `smkov_v1_execution_options` |
 | List of devices | `sm_devices()` | `smkov.devices()` | `threading::num_procs()`, `gpu::available_devices()` | `smkov_v1_list_devices()` |
 | CPU threads a solve uses by default | `sm_threads_available()` | `smkov.available_threads()` | `threading::max_threads()` | `smkov_v1_available_threads()` |
-| Kernels compiled for a model | automatic | automatic | with a kernel provider | built-in kernels only |
-| Kernel modes `auto` (default) and `generic`, reported as `"generic"` or `"compiled"` | `options(smkov.kernel = )`; `sm_kernels(wait = TRUE)`; `sm_report()$kernel` | `kernel=`; `smkov.kernels(wait=True)`; `smkov.report()` | `model::KernelMode`; `model::ExecutionReport::kernel` | `smkov_v1_execution_options.kernel`; `smkov_v1_get_execution()` |
+| Unified compiled solver (in-process JIT, reported as `"compiled"` or `"gpu"`) | `sm_report()$kernel` | `smkov.report()` | `model::ExecutionReport::kernel` | `smkov_v1_get_execution()` |
 | Runtime-bound O(1) IR tables & `findInterval` | `sm_lookup()`, `sm_interp()`, `tbl[idx]`, `tbl[i, j]`, `findInterval()`, `approx()`, `approxfun()` | `smkov.Table` inputs become runtime `"table"` nodes that a solve binds afresh; `jnp.searchsorted()` on one becomes `sm_find_interval`. Indexing, `jnp.take()` and `jnp.interp()` read them. A table that the function closes over is a constant of the program | `smkov::ir::Graph` (`"table"`, `"sm_find_interval"`) | `smkov_v1_bind_ir()` |
 | Reject unintended slow host fallbacks by default | default (`options(smkov.allow_fallback = FALSE)`), opt-out `TRUE` | `engine="smkov"` (default), optional `"auto"` warns | native only | native only |
 | One horizon per person | `solve_model(horizon = )` | `solve(horizon=...)` | `SolveRequest::horizons` | `smkov_v1_solve_portfolio()` |
 | Weighted totals and exact aggregation before solving | `solve_model(aggregate = , weights = )` | `solve(aggregate=True, portfolio_weights=...)` | `SolveRequest::aggregation` | `smkov_v1_solve_aggregate()` |
 | Prepare a projection and reuse its plan | `sm_prepare()`, `solve_model(prepared, ...)` | `prepare()` and `PreparedProjection.solve()` reuse the lowered program and native routing for a shared integer horizon with concrete inputs. Use `solve()` for per-individual horizons and JAX transformations. | `model::prepare_projection()` and `model::solve_prepared()` reuse native routing. | `smkov_v1_prepare_projection()` and `smkov_v1_solve_prepared()` reuse native routing. `smkov_v1_used_projection_plan()` reports reuse. |
-| Preflight output sizes and execution diagnostics | `sm_check()` | `smkov.check()` | `plan::describe_grid()` (grid sizes) | missing |
+| Preflight output sizes and execution diagnostics | `sm_check()` | `smkov.check()` | `model::describe()` | missing |
 | Results as tables with keys | `as.data.frame()`, `summary()`, `view_table()`, `prob_full(as_df = TRUE)` and the other probability output constructors | `smkov.to_frame()` returns Polars tables of state and duration probabilities, marginal components, or cashflows, with selections and portfolio totals. | `smkov/model/prob_frame.h`, `smkov/model/view_frame.h` | Missing a table ABI. |
 | Report on how a solve ran | `sm_report()` | `smkov.report()` (kernel, device, precision, fallback, row groups) and `.functions`, one `FunctionReport` per function with its evaluation and axes. Python raises for a function it cannot translate, so R's tiers for functions evaluated in R, and their evaluation counts, timings and rewrite advice, do not occur | `gpu::SolveReport` only | `smkov_v1_get_execution()` device report |
+| Progress after each batch of a long solve | `options(smkov.report = TRUE)` sends `"sm_progress"` messages; `sm_report()$batches` | `solve(..., progress=True)` / `progress=callback` sends `ProgressEvent`; `smkov.report().batches` | `Execution::on_progress`; `ExecutionReport::batches` | missing |
 | Custom probability functions | `solve_model(probability = )` | `solve(probability=)` | missing | missing |
 | Derivatives | missing | `jax.grad` | missing | missing |
 | Rates built from separable parts | `sm_sum()`, `sm_product()`, `sm_loglinear()`, `sm_exp()`, `sm_discount()` | plain JAX expressions; the lowering finds the axes of each factor | `smkov::ir::Graph` | `smkov_v1_bind_ir()` |
 | Translate a plain function before the first solve | `sm_r()`, `sm_warm()` | `smkov.check()` lowers the model and populates the same program cache as `solve()` for matching input shapes and settings. | `smkov::ir::Graph` | `smkov_v1_bind_ir()` |
-| Interpolation tables of rates | `sm_table()`, `tbl[idx]`, `approx()` | `smkov.RateTable` supports per-axis linear and step interpolation, continuity and extrapolation. A numeric fallback for a missing group is pending. | `interp_table::` and IR `"table"` nodes | `smkov_v1_bind_ir()` |
+| Interpolation tables of rates | `sm_table()`, `tbl[idx]`, `approx()` | `smkov.RateTable` supports per-axis linear and step interpolation, continuity, extrapolation, and `missing=` fallback for unseen factor levels. | `interp_table::` and IR `"table"` nodes | `smkov_v1_bind_ir()` |
 | Tabulate any fitted model on a grid and check interpolation on selected points | `sm_table_from_model()`, `predict()`, `sm_table_check()` | `smkov.tabulate()`, `RateTable.predict()`, `RateTable.compare()` | Packed interpolation tables and `table::compare()`. An estimator-to-grid convenience API is pending. | `smkov_v1_compare_table()` checks evaluated rates. A public table construction and evaluation API is pending. |
 | Exact evaluation of any model's `predict()` | `sm_predict()` evaluates it on every active point before a native solve | `smkov.Predictor(model).intensity(features)` calls `predict()` natively on every active point, in blocks of up to 65,536 points | `Function::from_block()` | `smkov_v1_function.evaluate`, one point per call |
 | Import an externally fitted rate | `as_sm_glm()` converts R GLMs in memory. `sm_read_rate()` loads portable files. | `read_rate()` loads portable files. `Predictor` calls a fitted estimator. In-memory GLM conversion with native prediction and fit diagnostics is pending. | Portable rate decoder | Portable rate decoder |
@@ -283,16 +282,16 @@ Portfolio aggregation uses the native equivalence classes in every frontend. The
 native runtime also sums each finished batch directly into the result. A callback that can
 read the original person index keeps its original rows. Python's program cache stores
 translations. `prepare()` also keeps the native routing plan for repeated projections.
-With `kernel="auto"`, R and Python use a built-in or cached kernel as soon as it is available.
-They start background compilation after 0.5 seconds of solves for a new structure. Python
-returns JACT result arrays, and the C ABI exposes arrays with axis names.
+All four frontends run the same unified compiled CPU solver with in-process JIT (or OpenCL GPU)
+without spawning an external C++ compiler. Python returns JACT result arrays, and the C ABI
+exposes arrays with axis names.
 Keyed views still need typed table interfaces in the C++ and C bindings. Derivatives use the JACT
 derivative rule for a shared integer horizon. Individual horizons have static output shapes
 under `jax.jit` and currently have no derivative rule.
 
 The package trees include different amounts of source. R ships a byte-identical engine
-header mirror for standalone CRAN builds. Counting handwritten implementation lines
-in the R and Python bindings gives roughly 28,600 and 7,700 respectively. This count excludes
+header mirror for standalone CRAN builds. Counting handwritten implementation lines (including inline documentation)
+in the R and Python bindings gives roughly 18,800 and 9,400 respectively. This count excludes
 the engine mirror, generated bindings, documentation and tests. JACT defines the state spaces,
 cash flows, views and initial distributions that R defines itself, and JAX traces Python
 functions to expressions. R parses and traces its own closures and evaluates the functions
@@ -316,14 +315,13 @@ threshold as the R formula interface.
 | `smkov.gpu_fallback` | `TRUE` | Fall back transparently to CPU with one warning on GPU failure (`FALSE` raises an error). |
 | `smkov.gpu_max_chunk` | `0L` | Non-negative whole-number upper bound on GPU batch chunk size (`0` = automatic VRAM-safe chunking). |
 | `smkov.gpu_precision` | `"float64"` | OpenCL floating-point mode: `"float64"` (strict IEEE-754 double), `"mixed"` (FP32 IR/hazard evaluation with FP64 state/PV accumulation), or `"float32"` (full single precision; runs on consumer GPUs and devices without `cl_khr_fp64`). |
-| `smkov.kernel` | `"auto"` | `"auto"` (default) loads built-in or cached kernels immediately and compiles unseen structures in a background thread without blocking `sm_prepare()` or the first solve (`sm_kernels(wait = TRUE)` waits); `"generic"` never compiles. |
 | `smkov.auto_r` | `TRUE` | Automatically split and compile eligible plain R functions via IR / `sm_r()`. |
 | `smkov.allow_fallback` | `FALSE` | `FALSE` (default) rejects unintended slow multi-axis or per-step R fallbacks with the failing expression, diagnostic code, rewrite advice, and opt-out; `TRUE` allows R fallback with hints/report. Explicit `intensity_from_model()`, `sm_predict()`, custom `probability = fn`, and `options(smkov.auto_r = FALSE)` remain allowed. |
-| `smkov.ir_jit` | `"auto"` | In-process IR execution: `"auto"` / `"jit"` emits AVX2+FMA machine code on x86-64 with portable SIMD bytecode fallback; `"interpret"` forces portable SIMD bytecode (no W^X pages); `"off"` uses `R CMD SHLIB`. |
-| `smkov.cpp_cache` | user cache dir | Directory for cached compiled kernels and `sm_cpp()` modules. |
+| `smkov.ir_jit` | `"auto"` | In-process IR execution: `"auto"` / `"jit"` / `TRUE` emits AVX2+FMA machine code on x86-64 with portable SIMD bytecode fallback; `"interpret"` / `FALSE` forces portable SIMD bytecode (no W^X pages). |
+| `smkov.cpp_cache` | user cache dir | Directory for cached `sm_cpp()` modules. |
 | `smkov.cpp_cache_limit` | `1e9` | Positive, finite compile-cache size in bytes (LRU eviction after writes). |
 | `smkov.cpp_native_isa` | `TRUE` | `FALSE` builds runtime modules with baseline flags only (no host-specific ISA). |
-| `smkov.hints` | `TRUE` | `FALSE` silences one-time session hints about slow paths or kernel compilation. |
+| `smkov.hints` | `TRUE` | `FALSE` silences one-time session hints about slow paths or R fallbacks. |
 | `smkov.timing` | `FALSE` | `TRUE` attaches phase timings (`attr(res, "timing")`). |
 | `smkov.reuse` | `TRUE` | `FALSE` disables intra-call evaluation reuse (for diagnostic checks). |
 | `smkov.eval_block` | package default | Vector block size per R callback when tabulating plain R functions. |
@@ -338,18 +336,18 @@ implementation changes to their source files and relevant checks. See the
 | Task | Key files and tests |
 |---|---|
 | Change an exported function's documented usage | Update the Roxygen source in `frontends/r/R/` and regenerate `frontends/r/man/`. Use `frontends/r/_pkgdown.yml` for reference navigation and the relevant article in `frontends/r/vignettes/` for a worked workflow. |
-| Add a cashflow primitive | `frontends/r/R/outputs.R`, `views.R`, `smkov/model/plan.h`, `model.h`, `smkov/cpu/solver.h`, `fused.h`, `smkov/gpu/kernel_source.h`, `frontends/r/src/kernel.cpp`; tests in `test-edge-cashflows.R`, `test-engine.R`, `test-gpu.R`. |
-| Add a probability output | `frontends/r/R/outputs.R`, `smkov/model/plan.h`, `smkov/cpu/solver.h`, `fused.h`, `smkov/gpu/kernel_source.h`; tests in `test-result.R`, `test-engine.R`. |
+| Add a cashflow primitive | `frontends/r/R/outputs.R`, `views.R`, `solve_bridge.R`, `smkov/model/plan.h`, `model.h`, `smkov/cpu/solver.h`, `smkov/gpu/kernel_source.h`, `frontends/r/src/solve.cpp`; tests in `test-edge-cashflows.R`, `test-engine.R`, `test-gpu.R`. |
+| Add a probability output | `frontends/r/R/outputs.R`, `solve_bridge.R`, `smkov/model/plan.h`, `smkov/cpu/solver.h`, `smkov/gpu/kernel_source.h`; tests in `test-result.R`, `test-engine.R`. |
 | Change grid or event snapping | `smkov/model/plan.h`, `grid.h` (+ `frontends/r/tools/sync-core.R`), `frontends/r/src/plan.cpp`; verify `tests/integration/planning.cpp`, `test-oracle.R`, `test-golden.R`. |
-| Change IR passes or lowering | `smkov/ir/` (`graph.h`, `axes.h`, `opt.h`, `lowering.h`, `emit_opencl.h`) or R tracing in `frontends/r/R/`; verify `tests/compiler/ir.cpp`, `tests/compiler/random_programs.cpp`, `test-trace.R`, `test-ir.R`, `test-gpu.R`. |
-| Optimize a solver hot loop | Evaluate CPU (`smkov/cpu/solver.h`, `fused.h`, fast paths) and GPU (`smkov/gpu/kernel_source.h`, `planner.h`, `runner.h`); verify `tests/runtime/random_portfolios.cpp`, `test-fused.R`, `test-engine.R`, `test-gpu.R`, `test-golden.R`. |
-| Change heterogeneous portfolios | `smkov/model/portfolio.h` for grouping borrowed mass columns or initial indices by reachability and bucketing horizons, `frontends/r/R/portfolio_inputs.R` for horizon normalization, `frontends/r/R/portfolio.R` for solve execution, and `frontends/r/R/portfolio_results.R` for R output assembly. Verify `test-portfolio.R` and `test-gpu.R`. |
-| Validate solve inputs in R | `frontends/r/R/solve_plan.R` checks data columns and input names for ordinary, heterogeneous, and prepared solves. Validate columns before slicing policy rows. Verify `test-validation.R`. |
-| Validate custom probability results | `frontends/r/R/solve_result.R` checks the shape and names of an R callback's output before stacking recordings and concatenating batches. Verify `test-analytic.R`. |
-| Change SIMD packs or their storage | `smkov/base/simd.h`; verify `tests/core/simd.cpp`, `tests/compiler/random_programs.cpp`, `test-fused-simd.R`, `test-engine.R`. |
-| Change table or batched predictor support | `smkov/table/table.h` and `smkov/table/opencl.h` for interpolation, `frontends/r/R/table*.R` for R table inputs and model conversion, `frontends/r/R/batch_predict*.R` for batched R callbacks; verify `tests/core/table.cpp`, `test-table.R`, `test-predict.R`, `test-gpu.R`. |
+| Change IR passes or lowering | `smkov/ir/` (`graph.h`, `axes.h`, `opt.h`, `lowering.h`, `row_graph.h`, `emit_opencl.h`) or R tracing in `frontends/r/R/`; verify `tests/compiler/ir.cpp`, `tests/compiler/random_programs.cpp`, `test-trace.R`, `test-ir.R`, `test-gpu.R`. |
+| Optimize a solver hot loop | Evaluate CPU (`smkov/cpu/solver.h`, fast paths) and GPU (`smkov/gpu/kernel_source.h`, `planner.h`, `runner.h`); verify `tests/runtime/random_portfolios.cpp`, `test-fused.R`, `test-engine.R`, `test-gpu.R`, `test-golden.R`. |
+| Change heterogeneous portfolios | `smkov/model/portfolio.h` and `smkov/solve/portfolio.h` for grouping borrowed mass columns by reachability, bucketing horizons, and scattering results, with `frontends/r/R/solve_bridge.R` and `frontends/r/src/solve.cpp` for R output assembly. Verify `test-portfolio.R` and `test-gpu.R`. |
+| Validate solve inputs in R | `frontends/r/R/solve_bridge.R` and `frontends/r/R/solve_plan.R` check data columns and input names for ordinary, heterogeneous, and prepared solves. Verify `test-validation.R`. |
+| Validate custom probability results | `frontends/r/R/solve_plan.R` (`stack_time()`, `bind_individuals()`) and `frontends/r/R/solve_bridge.R` check the shape and names of an R callback's output. Verify `test-analytic.R`. |
+| Change SIMD packs or their storage | `smkov/base/simd.h`; verify `tests/core/simd.cpp`, `tests/compiler/random_programs.cpp`, `test-engine.R`. |
+| Change table or batched predictor support | `smkov/table/table.h` and `smkov/table/opencl.h` for interpolation, `frontends/r/R/table*.R` for R table inputs and model conversion, `frontends/r/R/batch_predict.R` and `smkov/solve/engine.h` for batched callbacks; verify `tests/core/table.cpp`, `test-table.R`, `test-predict.R`, `test-gpu.R`. |
 | Change structured GLM engine or R export | `smkov/glm/` (`glm.h`, `design.h`, `irls.h`, `predict.h`, `opencl.h`), `frontends/r/src/glm.cpp`, `frontends/r/R/glm*.R`; verify `tests/core/glm.cpp` and the `test-glm*.R` files. |
-| Change runtime cache, calibration, or reporting | `smkov/module/*.h`, `smkov/solve/*.h`, `frontends/r/src/{module_cache,thread_calibration,report}.cpp`, `frontends/r/R/{native_modules,kernel_cache,report*}.R`; verify `tests/integration/planning.cpp`, `test-engine-cache.R`, `test-report-execution.R`. |
+| Change runtime cache, calibration, or reporting | `smkov/module/*.h`, `smkov/solve/*.h`, `frontends/r/src/{module_cache,report}.cpp`, `frontends/r/R/{native_modules,report}.R`; verify `tests/integration/planning.cpp`, `test-engine-cache.R`, `test-report-execution.R`. |
 | Change runtime compilation / flags | `frontends/r/src/fastmath.cpp`, `frontends/r/R/native*.R`, `frontends/r/R/precompile*.R`, `frontends/r/src/Makevars*`; verify `test-fastmath.R`, `test-compile-cpp.R`, `test-precompile.R`, and `-DSMKOV_NO_DISPATCH`. |
 | Translate another JAX operation | `frontends/python/src/smkov/_interpreter.py`; add it to `FUNCTIONS` in `frontends/python/tests/test_functions.py`. |
 | Support another version of the Python modelling library | The pin in `frontends/python/pyproject.toml` and the module in `frontends/python/src/smkov/` that imports its internals; verify `frontends/python/tests/test_solve.py`. |

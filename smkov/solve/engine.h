@@ -3,7 +3,6 @@
 #ifndef SMKOV_DETAIL_MODEL_SOLVE_ENGINE_H
 #define SMKOV_DETAIL_MODEL_SOLVE_ENGINE_H
 
-#include <smkov/module/thread_calibration.h>
 #include <smkov/solve/native.h>
 #include <smkov/solve/row_groups.h>
 #include <smkov/solve/types.h>
@@ -39,9 +38,9 @@ struct Solution {
 };
 
 // The IR graph behind each compiled row, by its function and parameter pointers.
-inline void register_rows(const std::vector<RowFunction>& rows, gpu::IrRegistry& functions) {
+inline void register_rows(const std::vector<RowFunction>& rows, ir::IrRegistry& functions) {
   for (const RowFunction& row : rows) {
-    gpu::GpuIrBinding binding;
+    ir::IrBinding binding;
     binding.graph = *row.graph;
     binding.out = row.out;
     for (std::size_t i = 0; i < row.data_names.size(); ++i) {
@@ -67,7 +66,9 @@ inline Solution run(const Description& d, const Planned& p, const plan::Grid& gr
                     const std::vector<InitialState>& initial, const Answer& answer, int output,
                     const EventValues& events, const Execution& execution,
                     const std::vector<RowFunction>& rows = {},
-                    const std::vector<int>& stop_steps = {}) {
+                    const std::vector<int>& stop_steps = {},
+                    const std::vector<int>* people_rows = nullptr,
+                    const std::function<void()>& flush_answers = {}) {
   Solution s;
   const int S = static_cast<int>(p.states.size());
   batch::Model m;
@@ -116,6 +117,8 @@ inline Solution run(const Description& d, const Planned& p, const plan::Grid& gr
     x.transition = p.exits[state_exits[r.owner][r.index]].transition;
     state_answers.push_back(answer(x, b.contexts()[r.context]));
   }
+  if (flush_answers)
+    flush_answers();
   std::map<int, std::vector<double>> inputs;
   for (int id : b.event_inputs()) {
     if (!events)
@@ -142,10 +145,14 @@ inline Solution run(const Description& d, const Planned& p, const plan::Grid& gr
     }
     task_answers.push_back(answer(x, b.contexts()[r.context]));
   }
+  if (flush_answers)
+    flush_answers();
   batch::Options o;
-  o.whole = true;
+  o.whole = !static_cast<bool>(execution.on_record);
   o.slots = std::max(1, std::min(std::max(1, execution.threads), B));
-  if (output >= 0) {
+  if (execution.on_record) {
+    o.need_density = true;
+  } else if (output >= 0) {
     o.rec_mask = plan::record_mask(output, grid.probability.set);
     o.need_density = plan::needs_density(output);
   }
@@ -153,9 +160,9 @@ inline Solution run(const Description& d, const Planned& p, const plan::Grid& gr
   const int effective_threads =
       (B == 1 && spec.N < 2 * threading::kMinStepsPerWorker) ? 1 : std::max(1, execution.threads);
   if (!rows.empty()) {
-    gpu::IrRegistry functions;
+    ir::IrRegistry functions;
     register_rows(rows, functions);
-    runtime::group_rows(spec, functions, s.row_groups);
+    runtime::group_rows(spec, functions, s.row_groups, effective_threads);
   }
   spec.stop_step = stop_steps;
   s.solver = std::make_unique<Solver>(spec);
@@ -164,36 +171,54 @@ inline Solution run(const Description& d, const Planned& p, const plan::Grid& gr
   s.report.precision = "float64";
   s.report.row_groups = static_cast<int>(s.solver->groups.size());
   const auto run_cpu = [&](int threads) {
-    const KernelEntry* resolved = nullptr;
-    KernelEntry provided{};
-    if (execution.kernel_mode == KernelMode::Auto) {
-      resolved = execution.kernel;
-      if (resolved == nullptr && execution.kernel_provider && s.solver->io.structure != nullptr) {
-        if (const KernelEntry* found = execution.kernel_provider(s.solver->io.structure)) {
-          provided = *found;
-          provided.group = execution.group;
-          resolved = &provided;
+    s.report.kernel = "compiled";
+    s.report.device_name = "CPU (" + std::to_string(threads) + " threads)";
+    return 1e3 * solve_whole(
+                     *s.solver, threads,
+                     [&execution] {
+                       if (execution.interrupt)
+                         execution.interrupt();
+                     },
+                     execution.group);
+  };
+  if (execution.on_record) {
+    s.report.kernel = "compiled";
+    s.report.device = "cpu";
+    s.report.device_name = "CPU (" + std::to_string(effective_threads) + " threads)";
+    const int intervals = plan::recording_intervals(grid.N, grid.record_every);
+    const int n_stream = s.solver->n_stream;
+    s.solver->R = intervals;
+    if (n_stream > 0) {
+      s.solver->stream_rec.reset_zero(
+          static_cast<std::size_t>(s.solver->B) * static_cast<std::size_t>(intervals) *
+              static_cast<std::size_t>(n_stream),
+          std::max(1, effective_threads));
+    }
+    execution.on_record(0, *s.solver, people_rows);
+    int step = 0;
+    for (int r = 0; r < intervals; ++r) {
+      const int n_end = step + std::min(grid.N - step, grid.record_every);
+      smkov::run_steps(*s.solver, step, n_end, nullptr, nullptr, 0, effective_threads,
+                       [&execution] {
+                         if (execution.interrupt)
+                           execution.interrupt();
+                       });
+      step = n_end;
+      execution.on_record(r + 1, *s.solver, people_rows);
+      if (n_stream > 0) {
+        for (int b_idx = 0; b_idx < s.solver->B; ++b_idx) {
+          double* dst =
+              s.solver->stream_rec.data() +
+              (static_cast<std::size_t>(b_idx) * static_cast<std::size_t>(intervals) + r) *
+                  static_cast<std::size_t>(n_stream);
+          const double* src =
+              s.solver->stream.data() + static_cast<std::size_t>(b_idx) * n_stream;
+          std::memcpy(dst, src, static_cast<std::size_t>(n_stream) * sizeof(double));
         }
+        std::fill(s.solver->stream.begin(), s.solver->stream.end(), 0.0);
       }
     }
-    s.report.kernel = resolved != nullptr ? "compiled" : "generic";
-    s.report.device_name = "CPU (" + std::to_string(threads) + " threads)";
-    const auto solve = [&](int used) {
-      return solve_whole(*s.solver, used, resolved, [&execution] {
-        if (execution.interrupt)
-          execution.interrupt();
-      });
-    };
-    // A group solves its states once, which is often too little work for every thread.
-    if (threads > 1 && resolved != nullptr && resolved->group && s.solver->shared_states &&
-        s.solver->io.structure != nullptr) {
-      const std::string key =
-          threading::thread_calibration_key(s.solver->io.structure, s.solver->B, threads);
-      return 1e3 * threading::run_calibrated(key, threads, solve);
-    }
-    return 1e3 * solve(threads);
-  };
-  if (execution.device) {
+  } else if (execution.device) {
     execution.device(*s.solver, rows, run_cpu);
     if (execution.sync_report) {
       execution.sync_report(s.report);
@@ -278,7 +303,7 @@ inline ExprSpec tabulate(const Function& fn, const batch::Context& ctx, SolveSto
                       block_values.data());
     for (std::size_t j = 0; j < block_t.size(); ++j) {
       if (!std::isfinite(block_values[j]))
-        fail_non_finite(storage, block_row[j], block_t[j], block_d[j]);
+        fail_non_finite(storage, block_row[j], block_t[j], block_d[j], block_values[j]);
       values[block_cell[j]] = block_values[j];
     }
     block_t.clear();
@@ -302,7 +327,7 @@ inline ExprSpec tabulate(const Function& fn, const batch::Context& ctx, SolveSto
         if (!fn.evaluate_block) {
           const double value = fn.evaluate(t, d, individual);
           if (!std::isfinite(value))
-            fail_non_finite(storage, b, t, d);
+            fail_non_finite(storage, b, t, d, value);
           values[cell] = value;
           continue;
         }
@@ -388,8 +413,8 @@ inline void describe_cashflows(Description& description, const Cashflows& cashfl
       if (event) {
         const auto& at = payment.event;
         if ((at.size() != 1 && at.size() != static_cast<std::size_t>(individuals)) ||
-            std::any_of(at.begin(), at.end(), [](double x) { return !std::isfinite(x); })) {
-          fail("Event in '%s' needs a finite time or duration, scalar or per individual.",
+            std::any_of(at.begin(), at.end(), [](double x) { return std::isnan(x); })) {
+          fail("Event in '%s' needs a non-missing time or duration, scalar or per individual.",
                component.name.c_str());
         }
         p.event_key = std::to_string(event_keys.try_emplace(at, event_keys.size()).first->second);
@@ -412,10 +437,8 @@ inline Result collect(Solution& solved, const Description& d, const Planned& pla
     result.states.push_back(d.ss.states[index]);
   for (int i = 0; i <= intervals; ++i)
     result.times.push_back(i * grid.record_every * grid.h);
-  std::vector<double> terminals(static_cast<std::size_t>(s.B) * s.n_terminal);
-  smkov::cashflows(s, nullptr, terminals.data(), false);
   std::vector<double*> streams;
-  int terminal = 0;
+  std::vector<double*> term_outs;
   std::size_t view_index = 0;
   result.outputs.reserve(request.outputs.size());
   for (const Output& output : request.outputs) {
@@ -439,7 +462,7 @@ inline Result collect(Solution& solved, const Description& d, const Planned& pla
         if (type == 3) {
           values.arrays.push_back(
               {"tail_duration", array.axes, array.dimensions,
-               std::vector<double>(array.values.size(), grid.probability.value)});
+               threading::make_filled(array.values.size(), grid.probability.value, threads)});
         }
         values.arrays.push_back(std::move(array));
       }
@@ -451,8 +474,9 @@ inline Result collect(Solution& solved, const Description& d, const Planned& pla
     values.arrays.reserve(view.leaves.size());
     for (const std::string& name : view.leaves) {
       if (view.terminal) {
-        const auto first = terminals.begin() + static_cast<std::size_t>(terminal++) * s.B;
-        values.arrays.push_back({name, {"individual"}, {s.B}, {first, first + s.B}});
+        values.arrays.push_back(
+            {name, {"individual"}, {s.B}, threading::make_zeros(static_cast<std::size_t>(s.B), threads)});
+        term_outs.push_back(values.arrays.back().values.data());
       } else {
         values.arrays.push_back(
             {name,
@@ -464,13 +488,34 @@ inline Result collect(Solution& solved, const Description& d, const Planned& pla
     }
     result.outputs.push_back(std::move(values));
   }
+  if (!term_outs.empty() && s.B > 0) {
+    const int n_term = static_cast<int>(term_outs.size());
+    const int team = threading::memory_team(threads, static_cast<std::size_t>(s.B) * n_term);
+    if (n_term == 1 && s.n_terminal == 1) {
+      threading::for_static(team, s.B, [&](int, int b_beg, int b_end) {
+        std::memcpy(term_outs[0] + b_beg, s.terminal.data() + b_beg,
+                    static_cast<std::size_t>(b_end - b_beg) * sizeof(double));
+      });
+    } else {
+      threading::for_static(team, s.B, [&](int, int b_beg, int b_end) {
+        for (int b = b_beg; b < b_end; ++b) {
+          const double* src = s.terminal.data() + static_cast<std::size_t>(b) * s.n_terminal;
+          for (int j = 0; j < n_term; ++j) {
+            term_outs[static_cast<std::size_t>(j)][b] = src[j];
+          }
+        }
+      });
+    }
+  }
   stream_all(s, streams.data(), threads);
   for (const auto& output : result.outputs) {
     for (const auto& array : output.arrays) {
+      if (array.name == "tail_duration")
+        continue;
       if (!complete && array.axes[0] == "time")
         continue;
       if (!all_finite(array.values.data(), array.values.size(), threads)) {
-        fail("Output '%s' contains a non-finite value.", output.name.c_str());
+        fail("The solve produced non-finite values in '%s'.", output.name.c_str());
       }
     }
   }

@@ -31,15 +31,14 @@ test_that("the sm_cpp() cache key follows the contents of the installed headers"
       native_deps
   ))
   expect_false(any(
-    c("smkov/cpu/solver.h", "smkov/model/plan.h", "smkov/cpu/fused.h") %in%
+    c("smkov/cpu/solver.h", "smkov/model/plan.h") %in%
       native_deps
   ))
-  fused_deps <- smkov:::header_deps(inc, "smkov/cpu/fused.h")
+  solver_deps <- smkov:::header_deps(inc, "smkov/cpu/solver.h")
   expect_true(all(
-    c("smkov/cpu/fused.h", "smkov/cpu/kernel.h", "smkov/base/fastmath.h", "smkov/base/simd.h") %in%
-      fused_deps
+    c("smkov/cpu/solver.h", "smkov/cpu/kernel.h", "smkov/base/fastmath.h", "smkov/base/simd.h") %in%
+      solver_deps
   ))
-  expect_false(any(c("smkov/cpu/solver.h", "smkov/model/plan.h") %in% fused_deps))
   skip_on_cran()
   skip_if_not(has_compiler(), "no C++ toolchain")
   dir <- withr::local_tempdir()

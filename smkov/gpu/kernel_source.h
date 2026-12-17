@@ -319,6 +319,17 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
     push_meta(static_cast<std::size_t>(c.sk));
     gk.packed.factor_meta_id.emplace(key, id);
   };
+  auto register_ir_x_meta = [&](const double* x, int nx) {
+    const std::pair<const double*, int> xkey{x, nx};
+    if (gk.packed.ir_x_meta_id.find(xkey) != gk.packed.ir_x_meta_id.end())
+      return;
+    auto xsoa = gk.packed.soa_ir_x.find(xkey);
+    const std::size_t id =
+        push_meta(xsoa != gk.packed.soa_ir_x.end() ? xsoa->second : gk.packed.table_offset.at(x));
+    push_meta(xsoa != gk.packed.soa_ir_x.end() ? 1u : static_cast<std::size_t>(nx));
+    push_meta(xsoa != gk.packed.soa_ir_x.end() ? static_cast<std::size_t>(gk.packed.soa_B) : 1u);
+    gk.packed.ir_x_meta_id.emplace(xkey, id);
+  };
   detail::visit_model_expressions(s, [&](const smkov::engine::Expr& ex) {
     for (const auto& term : ex.terms) {
       for (const auto& f : term) {
@@ -338,21 +349,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
             ensure_table_meta(f.x);
           } else {
             ensure_table_meta(f.par);
-            const std::pair<const double*, int> xkey{f.x, f.nx};
-            if (gk.packed.ir_x_meta_id.find(xkey) == gk.packed.ir_x_meta_id.end()) {
-              auto xsoa = gk.packed.soa_ir_x.find(xkey);
-              if (xsoa != gk.packed.soa_ir_x.end()) {
-                const std::size_t id = push_meta(xsoa->second);
-                push_meta(1u);
-                push_meta(static_cast<std::size_t>(gk.packed.soa_B));
-                gk.packed.ir_x_meta_id.emplace(xkey, id);
-              } else {
-                const std::size_t id = push_meta(gk.packed.table_offset.at(f.x));
-                push_meta(static_cast<std::size_t>(f.nx));
-                push_meta(1u);
-                gk.packed.ir_x_meta_id.emplace(xkey, id);
-              }
-            }
+            register_ir_x_meta(f.x, f.nx);
           }
         } else if (f.p != nullptr) {
           const SoaTableKey key{f.p, f.sb, f.sn, f.sk};
@@ -381,21 +378,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
     register_coord_meta(grp.t);
     register_coord_meta(grp.d);
     ensure_table_meta(grp.par);
-    const std::pair<const double*, int> xkey{grp.x, grp.nx};
-    if (gk.packed.ir_x_meta_id.find(xkey) == gk.packed.ir_x_meta_id.end()) {
-      auto xsoa = gk.packed.soa_ir_x.find(xkey);
-      if (xsoa != gk.packed.soa_ir_x.end()) {
-        const std::size_t id = push_meta(xsoa->second);
-        push_meta(1u);
-        push_meta(static_cast<std::size_t>(gk.packed.soa_B));
-        gk.packed.ir_x_meta_id.emplace(xkey, id);
-      } else {
-        const std::size_t id = push_meta(gk.packed.table_offset.at(grp.x));
-        push_meta(static_cast<std::size_t>(grp.nx));
-        push_meta(1u);
-        gk.packed.ir_x_meta_id.emplace(xkey, id);
-      }
-    }
+    register_ir_x_meta(grp.x, grp.nx);
   }
   gk.packed.ev_meta_id.assign(s.tasks.size(), 0);
   gk.packed.dur_cell_meta_id.assign(s.tasks.size(), 0);
@@ -1030,70 +1013,416 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
     return overrides;
   };
 
-  // The cooperative pass writes lane-private reductions and starts its row in
-  // D_CUR. The 1D pass accumulates directly into local ex_e variables and reads its in-place SoA row.
-  const auto emit_density_cell = [&](std::ostream& out, int state, int slot,
-                                     detail::HoistScope& hoist, bool coop, bool tail) {
-    const auto& sd = s.st[state];
-    const char* indent = coop ? "          " : "        ";
-    const char* hoist_indent = coop ? "        " : "      ";
-    const char* cell = tail ? "SM_TL" : "k";
-    const detail::FactorOverrides group_overrides =
-        emit_state_ir_groups(out, state, indent, "n", cell);
-    const detail::FactorOverrides* ov = group_overrides.empty() ? nullptr : &group_overrides;
-    const auto grid = [&](const auto& expression) {
-      return detail::emit_expr_hoisted(expression, gk.packed, "b", "n", cell, hoist, hoist_indent,
-                                       ov);
-    };
-    out << indent << "const sm_real d = " << (coop ? "D_CUR(" : "D_SO(") << slot << ", " << cell
-        << ");\n";
-    if (!sd.exits.empty()) {
-      out << indent << "sm_real tot = SM_C(0.0), em = SM_C(0.0), tf = SM_C(1.0);\n";
-      for (int exit : sd.exits) {
-        out << indent << "const sm_real dh_" << exit << " = sm_clip(h * "
-            << grid(s.exits[exit].grid) << ");";
-        if (coop)
-          out << " ";
-        else
-          out << "\n" << indent;
-        out << "tot += dh_" << exit << ";\n";
-      }
-      out << indent << "sm_survival_one(tot, &em, &tf);\n";
-      for (int exit : sd.exits)
-        out << indent << (coop ? "p_ex_" : "ex_") << exit << " += d * (dh_" << exit << " * tf);\n";
-      if (!tail && coop) {
-        out << indent << "if (k == 0) { tot0_" << state << " = tot;";
-        for (int exit : sd.exits)
-          out << " dh0_" << exit << " = dh_" << exit << ";";
-        out << " }\n";
-      }
-    }
-    if (state_needs_mf[state])
-      out << indent << "const sm_real mf = sm_half_survival(tot, em);\n";
-    for (int task : state_tasks[state]) {
-      const auto& tk = s.tasks[task];
-      if (tk.kind == smkov::engine::DURATION) {
-        if (!tail && coop) {
-          out << indent << "if (k == dc_" << task << ") { s_dur_mass[" << task << "] = d; s_dur_on["
-              << task << "] = 1; }\n";
-        } else if (!tail) {
-          out << indent << "if ((k) == dc_" << task << ") { dur_mass_" << task << " = d; dur_on_"
-              << task << " = 1; }\n";
+  // Record probabilities and streams at recording step `r = (n + 1) / rec_every`.
+  // Shared across 1D SoA, 2D Cooperative, and Cohort Pass 1.
+  auto emit_step_records = [&](bool coop, bool cohort_pass1) {
+    os << "    if ((n + 1) % rec_every == 0) {\n"
+       << "      const int r = (n + 1) / rec_every;\n";
+    if (s.rec_mask != 0) {
+      const char* d_arr = coop ? "D_CUR" : "D_SO";
+      for (int i = 0; i < S; ++i) {
+        const bool is_coh = cohort_pass1 && topo.is_cohort[i];
+        os << "      { const size_t at = (size_t)r + T * ((size_t)lb + cB * " << i << "UL);\n";
+        if (s.rec_mask & 3) {
+          if (s.st[i].empty || is_coh) {
+            os << "        const sm_real v = SM_C(0.0);\n";
+          } else if (s.st[i].scalar || cohort_pass1) {
+            os << "        const sm_real v = ds_" << i << ";\n";
+          } else if (coop) {
+            os << "        const int hi_rec = s_act_hi[" << i << "];\n"
+               << "        sm_real pv_loc = SM_C(0.0);\n"
+               << "        for (int k = lid; k < hi_rec; k += lsz) pv_loc += D_CUR(" << dens_slot[i]
+               << ", k);\n";
+            if (s.has_tail) {
+              os << "        if (lid == 0 && s_act_tail[" << i << "]) pv_loc += D_CUR("
+                 << dens_slot[i] << ", SM_TL);\n";
+            }
+            os << "        const sm_real v = sm_wg_sum(s_red, pv_loc, lid, lsz);\n";
+          } else {
+            os << "        sm_real v = SM_C(0.0); for (int k = act_lo_" << i << "; k < act_hi_" << i
+               << "; ++k) v += D_SO(" << dens_slot[i] << ", k);\n";
+            if (s.has_tail) {
+              os << "        if (act_tail_" << i << ") v += D_SO(" << dens_slot[i] << ", SM_TL);\n";
+            }
+          }
+          if (coop)
+            os << "        if (lid == 0) {\n";
+          if (s.rec_mask & 2)
+            os << "        rec1[at] = v;\n";
+          if (s.rec_mask & 1)
+            os << "        rec0[at] = "
+               << (s.st[i].has_point ? ("v + pv_" + std::to_string(i)) : "v") << ";\n";
+          if (coop)
+            os << "        }\n";
         }
-        continue;
+        if (s.rec_mask & 12) {
+          if (coop)
+            os << "        if (lid == 0) {\n";
+          if (s.rec_mask & 4)
+            os << "        rec2[at] = "
+               << (s.st[i].has_point ? ("pv_" + std::to_string(i))
+                                     : ("init0[(size_t)b * SM_S + " + std::to_string(i) + "]"))
+               << ";\n";
+          if (s.rec_mask & 8) {
+            if (!cohort_pass1 && s.has_tail && dens_slot[i] >= 0)
+              os << "        rec3[at] = " << d_arr << "(" << dens_slot[i] << ", SM_TL);\n";
+            else
+              os << "        rec3[at] = SM_C(0.0);\n";
+          }
+          if (coop)
+            os << "        }\n";
+        }
+        if (s.rec_mask & 16) {
+          os << "        const size_t str4 = T * cB * (size_t)SM_S;\n";
+          if (s.st[i].empty || (cohort_pass1 && !s.st[i].scalar)) {
+            os << "        " << kr_loop(coop) << " rec4[at + str4 * (size_t)k] = SM_C(0.0);\n";
+          } else if (s.st[i].scalar) {
+            os << "        " << lane0(coop) << "rec4[at] = ds_" << i << ";\n"
+               << "        for (int k = " << (coop ? "lid + 1" : "1") << "; k < SM_KR; "
+               << (coop ? "k += lsz" : "++k") << ") rec4[at + str4 * (size_t)k] = SM_C(0.0);\n";
+          } else {
+            os << "        " << kr_loop(coop) << " rec4[at + str4 * (size_t)k] = " << d_arr << "("
+               << dens_slot[i] << ", k);\n";
+          }
+        }
+        os << "      }\n";
       }
-      out << indent;
-      if (tk.kind == smkov::engine::SCHEDULED)
-        out << "if (ev_on_" << task << ") ";
-      out << (coop ? "p_tc_" : "task_c_") << task << " += ";
-      if (tk.kind == smkov::engine::TRANSITION_LUMP)
-        out << "(d * dh_" << tk.exit << " * tf)";
-      else
-        out << (tk.kind == smkov::engine::STATE_RATE && !sd.exits.empty() ? "(d * mf)" : "d");
-      out << " * " << grid(tk.grid) << ";\n";
     }
-    out << indent << (coop && tail ? "tail_cell = " : "const sm_real sur = ")
-        << (sd.exits.empty() ? "d" : "sm_survive_em(d, em)") << ";\n";
+    emit_step_streams(coop);
+    os << "    }\n";
+  };
+
+  // Unified density-state loop emitter for BOTH 1D SoA (`coop == false`) and
+  // 2D Cooperative (`coop == true`), with automatic k-invariant exit hoisting
+  // (full kconst and partial flat-exit hoisting) in both modes.
+  auto emit_state_density_loop = [&](int i, int sl, bool coop) {
+    const auto& sd = s.st[i];
+    bool all_kconst = !sd.exits.empty();
+    for (int exit : sd.exits) {
+      for (const auto& term : s.exits[exit].grid.terms) {
+        for (const auto& fac : term) {
+          if (detail::factor_varies_k(fac))
+            all_kconst = false;
+        }
+      }
+    }
+    std::vector<int> flat_exits;
+    std::vector<int> var_exits;
+    if (!all_kconst) {
+      for (int exit : sd.exits) {
+        bool flat = true;
+        for (const auto& term : s.exits[exit].grid.terms) {
+          for (const auto& fac : term) {
+            if (detail::factor_varies_k(fac))
+              flat = false;
+          }
+        }
+        for (int ti : state_tasks[i]) {
+          if (s.tasks[ti].kind == smkov::engine::TRANSITION_LUMP && s.tasks[ti].exit == exit)
+            flat = false;
+        }
+        (flat ? flat_exits : var_exits).push_back(exit);
+      }
+    }
+    const bool has_flat = !all_kconst && !flat_exits.empty();
+    const char* d_rd = coop ? "D_CUR(" : "D_SO(";
+    const char* cell_ind = "          ";
+    const char* hoist_ind = coop ? "        " : "      ";
+    const char* ex_pfx = coop ? "p_ex_" : "ex_";
+    const char* tc_pfx = coop ? "p_tc_" : "task_c_";
+
+    detail::HoistScope hoist;
+    std::ostringstream body_os;
+
+    if (all_kconst) {
+      body_os << "        sm_real tot = SM_C(0.0), em = SM_C(0.0), tf = SM_C(1.0);\n";
+      for (int exit : sd.exits) {
+        body_os << "        const sm_real dh_" << exit << " = sm_clip(h * "
+                << detail::emit_expr_hoisted(s.exits[exit].grid, gk.packed, "b", "n", "0", hoist,
+                                             hoist_ind, nullptr)
+                << ");\n"
+                << "        tot += dh_" << exit << ";\n";
+      }
+      body_os << "        sm_survival_one(tot, &em, &tf);\n";
+      if (state_needs_mf[i])
+        body_os << "        const sm_real mf = sm_half_survival(tot, em);\n";
+      if (coop) {
+        body_os << "        if (lid == 0) { tot0_" << i << " = tot;";
+        for (int exit : sd.exits)
+          body_os << " dh0_" << exit << " = dh_" << exit << ";";
+        body_os << " }\n";
+      }
+      body_os << "        sm_real " << (coop ? "p_d_sum" : "d_sum") << " = SM_C(0.0);\n";
+    } else if (has_flat) {
+      body_os << "        sm_real t_flat = SM_C(0.0), " << (coop ? "p_df_sum" : "df_sum")
+              << " = SM_C(0.0);\n";
+      if (!coop) {
+        for (int exit : var_exits)
+          body_os << "        sm_real ex_" << exit << " = SM_C(0.0);\n";
+      }
+      for (int exit : flat_exits) {
+        body_os << "        const sm_real fdh_" << exit << " = sm_clip(h * "
+                << detail::emit_expr_hoisted(s.exits[exit].grid, gk.packed, "b", "n", "0", hoist,
+                                             hoist_ind, nullptr)
+                << ");\n"
+                << "        t_flat += fdh_" << exit << ";\n";
+      }
+    } else if (!coop) {
+      for (int exit : sd.exits)
+        body_os << "        sm_real ex_" << exit << " = SM_C(0.0);\n";
+    }
+
+    auto emit_cell = [&](const char* cell, bool is_tail) {
+      const detail::FactorOverrides group_overrides =
+          emit_state_ir_groups(body_os, i, cell_ind, "n", cell);
+      const detail::FactorOverrides* ov = group_overrides.empty() ? nullptr : &group_overrides;
+      const auto grid = [&](const auto& expression) {
+        return detail::emit_expr_hoisted(expression, gk.packed, "b", "n", cell, hoist, hoist_ind,
+                                         ov);
+      };
+      body_os << cell_ind << "const sm_real d = " << d_rd << sl << ", " << cell << ");\n";
+      if (all_kconst) {
+        body_os << cell_ind << (coop ? "p_d_sum" : "d_sum") << " += d;\n";
+      } else if (!sd.exits.empty()) {
+        body_os << cell_ind << "sm_real tot = " << (has_flat ? "t_flat" : "SM_C(0.0)")
+                << ", em = SM_C(0.0), tf = SM_C(1.0);\n";
+        const auto& loop_exits = has_flat ? var_exits : sd.exits;
+        for (int exit : loop_exits) {
+          body_os << cell_ind << "const sm_real dh_" << exit << " = sm_clip(h * "
+                  << grid(s.exits[exit].grid) << "); tot += dh_" << exit << ";\n";
+        }
+        body_os << cell_ind << "sm_survival_one(tot, &em, &tf);\n";
+        if (has_flat)
+          body_os << cell_ind << (coop ? "p_df_sum" : "df_sum") << " += d * tf;\n";
+        for (int exit : loop_exits) {
+          body_os << cell_ind << ex_pfx << exit << " += d * (dh_" << exit << " * tf);\n";
+        }
+        if (!is_tail && coop) {
+          body_os << cell_ind << "if (k == 0) { tot0_" << i << " = tot;";
+          if (has_flat) {
+            for (int exit : flat_exits)
+              body_os << " dh0_" << exit << " = fdh_" << exit << ";";
+          }
+          for (int exit : loop_exits)
+            body_os << " dh0_" << exit << " = dh_" << exit << ";";
+          body_os << " }\n";
+        }
+        if (state_needs_mf[i])
+          body_os << cell_ind << "const sm_real mf = sm_half_survival(tot, em);\n";
+      }
+      for (int task : state_tasks[i]) {
+        const auto& tk = s.tasks[task];
+        if (tk.kind == smkov::engine::DURATION) {
+          if (!is_tail) {
+            if (coop) {
+              body_os << cell_ind << "if (k == dc_" << task << ") { s_dur_mass[" << task
+                      << "] = d; s_dur_on[" << task << "] = 1; }\n";
+            } else {
+              body_os << cell_ind << "if ((k) == dc_" << task << ") { dur_mass_" << task
+                      << " = d; dur_on_" << task << " = 1; }\n";
+            }
+          }
+          continue;
+        }
+        body_os << cell_ind;
+        if (tk.kind == smkov::engine::SCHEDULED)
+          body_os << "if (ev_on_" << task << ") ";
+        body_os << tc_pfx << task << " += ";
+        if (tk.kind == smkov::engine::TRANSITION_LUMP)
+          body_os << "(d * (dh_" << tk.exit << " * tf))";
+        else
+          body_os << (tk.kind == smkov::engine::STATE_RATE && !sd.exits.empty() ? "(d * mf)" : "d");
+        body_os << " * " << grid(tk.grid) << ";\n";
+      }
+      body_os << cell_ind << (coop && is_tail ? "tail_cell = " : "const sm_real sur = ")
+              << (sd.exits.empty() ? "d" : "sm_survive_em(d, em)") << ";\n";
+    };
+
+    if (!coop) {
+      if (s.has_tail) {
+        body_os << "        sm_real tail_sur = SM_C(0.0);\n"
+                << "        if (tnz_s) {\n";
+        emit_cell("SM_TL", true);
+        body_os << "          tail_sur = sur;\n"
+                << "        }\n";
+      }
+      body_os << "        sm_real s_last = SM_C(0.0);\n"
+              << "        for (int k = hi_s - 1; k >= lo_s; --k) {\n";
+      emit_cell("k", false);
+      if (Wt == 1) {
+        body_os << "          D_SO(" << sl << ", 0) = sur;\n";
+      } else if (s.has_tail) {
+        body_os << "          if (k == SM_WT - 2) D_SO(" << sl
+                << ", SM_WT - 1) = tail_sur + sur;\n"
+                << "          else D_SO(" << sl << ", k + 1) = sur;\n";
+      } else {
+        body_os << "          if (k == SM_WT - 1) s_last = sur;\n"
+                << "          else if (k == SM_WT - 2) D_SO(" << sl
+                << ", SM_WT - 1) = (hi_s == SM_WT ? s_last : SM_C(0.0)) + sur;\n"
+                << "          else D_SO(" << sl << ", k + 1) = sur;\n";
+      }
+      body_os << "        }\n";
+      if (all_kconst) {
+        for (int exit : sd.exits)
+          body_os << "        raw_" << s.exits[exit].target << " += d_sum * (dh_" << exit
+                  << " * tf);\n";
+      } else if (has_flat) {
+        for (int exit : flat_exits)
+          body_os << "        raw_" << s.exits[exit].target << " += df_sum * fdh_" << exit << ";\n";
+        for (int exit : var_exits)
+          body_os << "        raw_" << s.exits[exit].target << " += ex_" << exit << ";\n";
+      } else {
+        for (int exit : sd.exits)
+          body_os << "        raw_" << s.exits[exit].target << " += ex_" << exit << ";\n";
+      }
+      if (Wt > 1) {
+        body_os << "        if (hi_s > lo_s && lo_s < SM_WT - 1) D_SO(" << sl
+                << ", lo_s) = SM_C(0.0);\n";
+      }
+      if (s.has_tail && Wt >= 2) {
+        body_os << "        if (hi_s < SM_WT - 1) D_SO(" << sl << ", SM_TL) = tail_sur;\n";
+      }
+      os << "    {\n";
+      for (int ti : state_tasks[i]) {
+        const auto& tk = s.tasks[ti];
+        if (tk.kind == smkov::engine::SCHEDULED) {
+          os << "      const int ev_on_" << ti << " = (ints[meta[" << gk.packed.ev_meta_id[ti]
+             << "] + (size_t)b] == n);\n";
+        } else if (tk.kind == smkov::engine::DURATION) {
+          os << "      const int dc_" << ti << " = ints[meta[" << gk.packed.dur_cell_meta_id[ti]
+             << "] + (size_t)b];\n";
+        }
+      }
+      os << "      const int lo_s = act_lo_" << i << ", hi_s = act_hi_" << i
+         << ", tnz_s = act_tail_" << i << ";\n"
+         << "      if ((hi_s > lo_s) || tnz_s) {\n"
+         << hoist.decls.str() << body_os.str() << "      }\n"
+         << "    }\n";
+      return;
+    }
+
+    // 2D Cooperative loop + batched WG reductions
+    if (s.has_tail) {
+      body_os << "        sm_real tail_cell = SM_C(0.0);\n"
+              << "        if (lid == 0 && tnz_s) {\n";
+      emit_cell("SM_TL", true);
+      body_os << "        }\n";
+    }
+    body_os << "        for (int k = lid; k < hi_s; k += lsz) {\n";
+    emit_cell("k", false);
+    if (Wt == 1) {
+      body_os << "          D_NXT(" << sl << ", 0) = sur;\n";
+    } else {
+      body_os << "          if (k < SM_WT - 2) D_NXT(" << sl << ", k + 1) = sur;\n"
+              << "          else if (k == SM_WT - 2) D_NXT(" << sl << ", SM_WT - 1) = sur;\n"
+              << "          else if (k == SM_WT - 1) s_last_cell = sur;\n";
+    }
+    body_os << "        }\n"
+            << "        barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);\n";
+    if (Wt >= 2) {
+      body_os << "        if (lid == 0) {\n";
+      if (s.has_tail) {
+        body_os << "          if (hi_s >= SM_WT - 1) D_NXT(" << sl << ", SM_WT - 1) += tail_cell;\n"
+                << "          else D_NXT(" << sl << ", SM_TL) = tail_cell;\n";
+      } else {
+        body_os << "          if (hi_s == SM_WT) D_NXT(" << sl << ", SM_WT - 1) += s_last_cell;\n";
+      }
+      body_os << "        }\n";
+    }
+    std::vector<std::pair<std::string, std::string>> red_vars;
+    if (all_kconst) {
+      body_os << "        sm_real d_sum_tot = SM_C(0.0);\n";
+      red_vars.emplace_back("p_d_sum", "d_sum_tot");
+    } else if (has_flat) {
+      body_os << "        sm_real df_sum_tot = SM_C(0.0);\n";
+      red_vars.emplace_back("p_df_sum", "df_sum_tot");
+      for (int e : var_exits)
+        red_vars.emplace_back("p_ex_" + std::to_string(e), "exit_sum_" + std::to_string(e));
+    } else {
+      for (int e : sd.exits)
+        red_vars.emplace_back("p_ex_" + std::to_string(e), "exit_sum_" + std::to_string(e));
+    }
+    for (int ti : state_tasks[i]) {
+      if (s.tasks[ti].kind != smkov::engine::DURATION)
+        red_vars.emplace_back("p_tc_" + std::to_string(ti), "task_c_" + std::to_string(ti));
+    }
+    const int n_red = static_cast<int>(red_vars.size());
+    const int batch_cap = std::max(1, gk.max_red_channels);
+    for (int r0 = 0; r0 < n_red; r0 += batch_cap) {
+      const int r_cnt = std::min(batch_cap, n_red - r0);
+      for (int c = 0; c < r_cnt; ++c)
+        body_os << "        s_red[" << c << " * lsz + lid] = " << red_vars[r0 + c].first << ";\n";
+      body_os << "        barrier(CLK_LOCAL_MEM_FENCE);\n"
+              << "        for (int off = lsz >> 1; off > 0; off >>= 1) {\n"
+              << "          if (lid < off) {\n";
+      for (int c = 0; c < r_cnt; ++c) {
+        body_os << "            s_red[" << c << " * lsz + lid] += s_red[" << c
+                << " * lsz + lid + off];\n";
+      }
+      body_os << "          }\n"
+              << "          barrier(CLK_LOCAL_MEM_FENCE);\n"
+              << "        }\n"
+              << "        if (lid == 0) {\n";
+      for (int c = 0; c < r_cnt; ++c)
+        body_os << "          " << red_vars[r0 + c].second << " = s_red[" << c << " * lsz];\n";
+      body_os << "        }\n";
+      if (r0 + r_cnt < n_red || gk.n_dens_states > 1)
+        body_os << "        barrier(CLK_LOCAL_MEM_FENCE);\n";
+    }
+    if (all_kconst) {
+      body_os << "        if (lid == 0) {\n";
+      for (int e : sd.exits)
+        body_os << "          exit_sum_" << e << " = d_sum_tot * (dh_" << e << " * tf);\n";
+      body_os << "        }\n";
+    } else if (has_flat) {
+      body_os << "        if (lid == 0) {\n";
+      for (int e : flat_exits)
+        body_os << "          exit_sum_" << e << " = df_sum_tot * fdh_" << e << ";\n";
+      body_os << "        }\n";
+    }
+    for (int ti : state_tasks[i]) {
+      if (s.tasks[ti].kind == smkov::engine::DURATION) {
+        body_os << "        if (lid == 0) { dur_mass_" << ti << " = s_dur_mass[" << ti
+                << "]; dur_on_" << ti << " = s_dur_on[" << ti << "]; }\n";
+      }
+    }
+
+    os << "    {\n"
+       << "      const int hi_s = s_act_hi[" << i << "];\n"
+       << "      const int tnz_s = "
+       << (s.has_tail ? ("s_act_tail[" + std::to_string(i) + "]") : "0") << ";\n"
+       << "      if (hi_s == 0 && !tnz_s) {\n";
+    if (!sd.exits.empty()) {
+      os << "        if (lid == 0) {\n";
+      emit_hazards_at_zero(i, "          ");
+      os << "        }\n";
+    }
+    os << "      } else {\n";
+    if (!all_kconst) {
+      const auto& p_exits = has_flat ? var_exits : sd.exits;
+      for (int e : p_exits)
+        os << "        sm_real p_ex_" << e << " = SM_C(0.0);\n";
+    }
+    for (int ti : state_tasks[i]) {
+      const auto& tk = s.tasks[ti];
+      if (tk.kind != smkov::engine::DURATION)
+        os << "        sm_real p_tc_" << ti << " = SM_C(0.0);\n";
+      if (tk.kind == smkov::engine::SCHEDULED) {
+        os << "        const int ev_on_" << ti << " = (ints[meta[" << gk.packed.ev_meta_id[ti]
+           << "] + (size_t)b] == n);\n";
+      } else if (tk.kind == smkov::engine::DURATION) {
+        os << "        const int dc_" << ti << " = ints[meta[" << gk.packed.dur_cell_meta_id[ti]
+           << "] + (size_t)b];\n";
+      }
+    }
+    os << hoist.decls.str();
+    if (!all_kconst && !sd.exits.empty() && s.has_tail) {
+      os << "        if (lid == 0 && hi_s == 0) {\n";
+      emit_hazards_at_zero(i, "          ");
+      os << "        }\n";
+    }
+    os << body_os.str() << "      }\n"
+       << "    }\n";
   };
 
   // ============================================================================
@@ -1121,263 +1450,11 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
       emit_point_hazards(i, false);
       if (sd.empty)
         continue;
-
       if (sd.scalar) {
         emit_scalar_state(i, false, /*inline_raw=*/true);
         continue;
       }
-
-      const int sl = dens_slot[i];
-      bool kconst_exits = !sd.exits.empty();
-      for (int exit : sd.exits) {
-        for (const auto& term : s.exits[exit].grid.terms) {
-          for (const auto& fac : term) {
-            if (fac.fn != nullptr ? fac.d.sk != 0 : fac.sk != 0)
-              kconst_exits = false;
-          }
-        }
-      }
-      detail::HoistScope hoist;
-      std::ostringstream body_os;
-      if (kconst_exits) {
-        body_os << "        sm_real tot = SM_C(0.0), em = SM_C(0.0), tf = SM_C(1.0);\n";
-        for (int exit : sd.exits) {
-          body_os << "        const sm_real dh_" << exit << " = sm_clip(h * "
-                  << detail::emit_expr_hoisted(s.exits[exit].grid, gk.packed, "b", "n", "0", hoist,
-                                               "      ", nullptr)
-                  << ");\n"
-                  << "        tot += dh_" << exit << ";\n";
-        }
-        body_os << "        sm_survival_one(tot, &em, &tf);\n";
-        if (state_needs_mf[i])
-          body_os << "        const sm_real mf = sm_half_survival(tot, em);\n";
-        body_os << "        sm_real d_sum = SM_C(0.0);\n";
-        auto emit_kconst_cell = [&](const char* cell, bool is_tail) {
-          const char* ind = "          ";
-          body_os << ind << "const sm_real d = D_SO(" << sl << ", " << cell << ");\n"
-                  << ind << "d_sum += d;\n";
-          for (int task : state_tasks[i]) {
-            const auto& tk = s.tasks[task];
-            if (tk.kind == smkov::engine::DURATION) {
-              if (!is_tail) {
-                body_os << ind << "if ((k) == dc_" << task << ") { dur_mass_" << task
-                        << " = d; dur_on_" << task << " = 1; }\n";
-              }
-              continue;
-            }
-            body_os << ind;
-            if (tk.kind == smkov::engine::SCHEDULED)
-              body_os << "if (ev_on_" << task << ") ";
-            body_os << "task_c_" << task << " += ";
-            if (tk.kind == smkov::engine::TRANSITION_LUMP)
-              body_os << "(d * dh_" << tk.exit << " * tf)";
-            else
-              body_os << (tk.kind == smkov::engine::STATE_RATE ? "(d * mf)" : "d");
-            body_os << " * "
-                    << detail::emit_expr_hoisted(tk.grid, gk.packed, "b", "n", cell, hoist,
-                                                 "      ", nullptr)
-                    << ";\n";
-          }
-          body_os << ind << "const sm_real sur = sm_survive_em(d, em);\n";
-        };
-        if (s.has_tail) {
-          body_os << "        sm_real tail_sur = SM_C(0.0);\n"
-                  << "        if (tnz_s) {\n";
-          emit_kconst_cell("SM_TL", true);
-          body_os << "          tail_sur = sur;\n"
-                  << "        }\n";
-        }
-        body_os << "        sm_real s_last = SM_C(0.0);\n"
-                << "        for (int k = hi_s - 1; k >= lo_s; --k) {\n";
-        emit_kconst_cell("k", false);
-        if (Wt == 1) {
-          body_os << "          D_SO(" << sl << ", 0) = sur;\n";
-        } else if (s.has_tail) {
-          body_os << "          if (k == SM_WT - 2) D_SO(" << sl
-                  << ", SM_WT - 1) = tail_sur + sur;\n"
-                  << "          else D_SO(" << sl << ", k + 1) = sur;\n";
-        } else {
-          body_os << "          if (k == SM_WT - 1) s_last = sur;\n"
-                  << "          else if (k == SM_WT - 2) D_SO(" << sl
-                  << ", SM_WT - 1) = (hi_s == SM_WT ? s_last : SM_C(0.0)) + sur;\n"
-                  << "          else D_SO(" << sl << ", k + 1) = sur;\n";
-        }
-        body_os << "        }\n";
-        for (int exit : sd.exits) {
-          body_os << "        raw_" << s.exits[exit].target << " += d_sum * (dh_" << exit
-                  << " * tf);\n";
-        }
-        if (Wt > 1) {
-          body_os << "        if (hi_s > lo_s && lo_s < SM_WT - 1) D_SO(" << sl
-                  << ", lo_s) = SM_C(0.0);\n";
-        }
-        if (s.has_tail && Wt >= 2) {
-          body_os << "        if (hi_s < SM_WT - 1) D_SO(" << sl << ", SM_TL) = tail_sur;\n";
-        }
-      } else {
-        auto exit_is_flat = [&](int exit) -> bool {
-          for (const auto& term : s.exits[exit].grid.terms) {
-            for (const auto& fac : term) {
-              if (detail::factor_varies_k(fac))
-                return false;
-            }
-          }
-          for (int ti : state_tasks[i]) {
-            if (s.tasks[ti].kind == smkov::engine::TRANSITION_LUMP && s.tasks[ti].exit == exit)
-              return false;
-          }
-          return true;
-        };
-        std::vector<int> flat_exits;
-        std::vector<int> var_exits;
-        for (int exit : sd.exits) {
-          if (exit_is_flat(exit))
-            flat_exits.push_back(exit);
-          else
-            var_exits.push_back(exit);
-        }
-        if (flat_exits.empty()) {
-          for (int exit : sd.exits)
-            body_os << "        sm_real ex_" << exit << " = SM_C(0.0);\n";
-          if (s.has_tail) {
-            body_os << "        sm_real tail_sur = SM_C(0.0);\n"
-                    << "        if (tnz_s) {\n";
-            emit_density_cell(body_os, i, sl, hoist, /*coop=*/false, /*tail=*/true);
-            body_os << "          tail_sur = sur;\n"
-                    << "        }\n";
-          }
-          body_os << "        sm_real s_last = SM_C(0.0);\n"
-                  << "        for (int k = hi_s - 1; k >= lo_s; --k) {\n";
-          emit_density_cell(body_os, i, sl, hoist, /*coop=*/false, /*tail=*/false);
-          if (Wt == 1) {
-            body_os << "          D_SO(" << sl << ", 0) = sur;\n";
-          } else if (s.has_tail) {
-            body_os << "          if (k == SM_WT - 2) D_SO(" << sl
-                    << ", SM_WT - 1) = tail_sur + sur;\n"
-                    << "          else D_SO(" << sl << ", k + 1) = sur;\n";
-          } else {
-            body_os << "          if (k == SM_WT - 1) s_last = sur;\n"
-                    << "          else if (k == SM_WT - 2) D_SO(" << sl
-                    << ", SM_WT - 1) = (hi_s == SM_WT ? s_last : SM_C(0.0)) + sur;\n"
-                    << "          else D_SO(" << sl << ", k + 1) = sur;\n";
-          }
-          body_os << "        }\n";
-          for (int exit : sd.exits)
-            body_os << "        raw_" << s.exits[exit].target << " += ex_" << exit << ";\n";
-        } else {
-          // Hoist k-invariant exits out of the inner duration loop and fold
-          // their exit totals with a single df_sum += d * tf accumulator.
-          body_os << "        sm_real t_flat = SM_C(0.0), df_sum = SM_C(0.0);\n";
-          for (int exit : var_exits)
-            body_os << "        sm_real ex_" << exit << " = SM_C(0.0);\n";
-          for (int exit : flat_exits) {
-            body_os << "        const sm_real fdh_" << exit << " = sm_clip(h * "
-                    << detail::emit_expr_hoisted(s.exits[exit].grid, gk.packed, "b", "n", "0",
-                                                 hoist, "      ", nullptr)
-                    << ");\n"
-                    << "        t_flat += fdh_" << exit << ";\n";
-          }
-          auto emit_hoisted_cell = [&](const char* cell, bool tail) {
-            const char* indent = "          ";
-            const detail::FactorOverrides group_overrides =
-                emit_state_ir_groups(body_os, i, indent, "n", cell);
-            const detail::FactorOverrides* ov =
-                group_overrides.empty() ? nullptr : &group_overrides;
-            const auto grid = [&](const auto& expression) {
-              return detail::emit_expr_hoisted(expression, gk.packed, "b", "n", cell, hoist,
-                                               "      ", ov);
-            };
-            body_os << indent << "const sm_real d = D_SO(" << sl << ", " << cell << ");\n"
-                    << indent << "sm_real tot = t_flat, em = SM_C(0.0), tf = SM_C(1.0);\n";
-            for (int exit : var_exits) {
-              body_os << indent << "const sm_real dh_" << exit << " = sm_clip(h * "
-                      << grid(s.exits[exit].grid) << ");\n"
-                      << indent << "tot += dh_" << exit << ";\n";
-            }
-            body_os << indent << "sm_survival_one(tot, &em, &tf);\n"
-                    << indent << "df_sum += d * tf;\n";
-            for (int exit : var_exits) {
-              body_os << indent << "ex_" << exit << " += d * (dh_" << exit << " * tf);\n";
-            }
-            if (state_needs_mf[i])
-              body_os << indent << "const sm_real mf = sm_half_survival(tot, em);\n";
-            for (int task : state_tasks[i]) {
-              const auto& tk = s.tasks[task];
-              if (tk.kind == smkov::engine::DURATION) {
-                if (!tail) {
-                  body_os << indent << "if ((k) == dc_" << task << ") { dur_mass_" << task
-                          << " = d; dur_on_" << task << " = 1; }\n";
-                }
-                continue;
-              }
-              body_os << indent;
-              if (tk.kind == smkov::engine::SCHEDULED)
-                body_os << "if (ev_on_" << task << ") ";
-              body_os << "task_c_" << task << " += ";
-              if (tk.kind == smkov::engine::TRANSITION_LUMP)
-                body_os << "(d * dh_" << tk.exit << " * tf)";
-              else
-                body_os << (tk.kind == smkov::engine::STATE_RATE ? "(d * mf)" : "d");
-              body_os << " * " << grid(tk.grid) << ";\n";
-            }
-            body_os << indent << "const sm_real sur = sm_survive_em(d, em);\n";
-          };
-          if (s.has_tail) {
-            body_os << "        sm_real tail_sur = SM_C(0.0);\n"
-                    << "        if (tnz_s) {\n";
-            emit_hoisted_cell("SM_TL", true);
-            body_os << "          tail_sur = sur;\n"
-                    << "        }\n";
-          }
-          body_os << "        sm_real s_last = SM_C(0.0);\n"
-                  << "        for (int k = hi_s - 1; k >= lo_s; --k) {\n";
-          emit_hoisted_cell("k", false);
-          if (Wt == 1) {
-            body_os << "          D_SO(" << sl << ", 0) = sur;\n";
-          } else if (s.has_tail) {
-            body_os << "          if (k == SM_WT - 2) D_SO(" << sl
-                    << ", SM_WT - 1) = tail_sur + sur;\n"
-                    << "          else D_SO(" << sl << ", k + 1) = sur;\n";
-          } else {
-            body_os << "          if (k == SM_WT - 1) s_last = sur;\n"
-                    << "          else if (k == SM_WT - 2) D_SO(" << sl
-                    << ", SM_WT - 1) = (hi_s == SM_WT ? s_last : SM_C(0.0)) + sur;\n"
-                    << "          else D_SO(" << sl << ", k + 1) = sur;\n";
-          }
-          body_os << "        }\n";
-          for (int exit : flat_exits)
-            body_os << "        raw_" << s.exits[exit].target << " += df_sum * fdh_" << exit
-                    << ";\n";
-          for (int exit : var_exits)
-            body_os << "        raw_" << s.exits[exit].target << " += ex_" << exit << ";\n";
-        }
-        if (Wt > 1) {
-          body_os << "        if (hi_s > lo_s && lo_s < SM_WT - 1) D_SO(" << sl
-                  << ", lo_s) = SM_C(0.0);\n";
-        }
-        if (s.has_tail && Wt >= 2) {
-          body_os << "        if (hi_s < SM_WT - 1) D_SO(" << sl << ", SM_TL) = tail_sur;\n";
-        }
-      }
-
-      os << "    {\n";
-      for (int ti : state_tasks[i]) {
-        const auto& tk = s.tasks[ti];
-        if (tk.kind == smkov::engine::SCHEDULED) {
-          os << "      const int ev_on_" << ti << " = (ints[meta[" << gk.packed.ev_meta_id[ti]
-             << "] + (size_t)b] == n);\n";
-        } else if (tk.kind == smkov::engine::DURATION) {
-          os << "      const int dc_" << ti << " = ints[meta[" << gk.packed.dur_cell_meta_id[ti]
-             << "] + (size_t)b];\n";
-        }
-      }
-      os << "      const int lo_s = act_lo_" << i << ", hi_s = act_hi_" << i
-         << ", tnz_s = act_tail_" << i << ";\n"
-         << "      if ((hi_s > lo_s) || tnz_s) {\n";
-      os << hoist.decls.str();
-      os << body_os.str();
-      os << "      }\n"
-         << "    }\n";
+      emit_state_density_loop(i, dens_slot[i], /*coop=*/false);
     }
 
     emit_scalar_phase234(os, "    ", false, /*inline_raw=*/true);
@@ -1423,59 +1500,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
       }
     }
 
-    os << "    if ((n + 1) % rec_every == 0) {\n"
-       << "      const int r = (n + 1) / rec_every;\n";
-    if (s.rec_mask != 0) {
-      for (int i = 0; i < S; ++i) {
-        os << "      { const size_t at = (size_t)r + T * ((size_t)lb + cB * " << i << "UL);\n";
-        if (s.rec_mask & 3) {
-          if (s.st[i].empty) {
-            os << "        const sm_real v = SM_C(0.0);\n";
-          } else if (s.st[i].scalar) {
-            os << "        const sm_real v = ds_" << i << ";\n";
-          } else {
-            os << "        sm_real v = SM_C(0.0); for (int k = act_lo_" << i << "; k < act_hi_" << i
-               << "; ++k) v += D_SO(" << dens_slot[i] << ", k);\n";
-            if (s.has_tail) {
-              os << "        if (act_tail_" << i << ") v += D_SO(" << dens_slot[i] << ", SM_TL);\n";
-            }
-          }
-          if (s.rec_mask & 2)
-            os << "        rec1[at] = v;\n";
-          if (s.rec_mask & 1)
-            os << "        rec0[at] = "
-               << (s.st[i].has_point ? ("v + pv_" + std::to_string(i)) : "v") << ";\n";
-        }
-        if (s.rec_mask & 4)
-          os << "        rec2[at] = "
-             << (s.st[i].has_point ? ("pv_" + std::to_string(i))
-                                   : ("init0[(size_t)b * SM_S + " + std::to_string(i) + "]"))
-             << ";\n";
-        if (s.rec_mask & 8) {
-          if (s.has_tail && dens_slot[i] >= 0)
-            os << "        rec3[at] = D_SO(" << dens_slot[i] << ", SM_TL);\n";
-          else
-            os << "        rec3[at] = SM_C(0.0);\n";
-        }
-        if (s.rec_mask & 16) {
-          os << "        const size_t str4 = T * cB * (size_t)SM_S;\n";
-          if (s.st[i].empty) {
-            os << "        for (int k = 0; k < SM_KR; ++k) rec4[at + str4 * (size_t)k] = "
-                  "SM_C(0.0);\n";
-          } else if (s.st[i].scalar) {
-            os << "        rec4[at] = ds_" << i << ";\n"
-               << "        for (int k = 1; k < SM_KR; ++k) rec4[at + str4 * (size_t)k] = "
-                  "SM_C(0.0);\n";
-          } else {
-            os << "        for (int k = 0; k < SM_KR; ++k) rec4[at + str4 * (size_t)k] = D_SO("
-               << dens_slot[i] << ", k);\n";
-          }
-        }
-        os << "      }\n";
-      }
-    }
-    emit_step_streams(false);
-    os << "    }\n";
+    emit_step_records(/*coop=*/false, /*cohort_pass1=*/false);
     os << "  }\n";
     emit_kernel_tail(false);
     os << "#undef D_SO\n"
@@ -1552,122 +1577,11 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
       emit_point_hazards(i, true);
       if (sd.empty)
         continue;
-
       if (sd.scalar) {
         emit_scalar_state(i, true);
         continue;
       }
-
-      const int sl = dens_slot[i];
-      detail::HoistScope hoist2d;
-      std::ostringstream loop_os;
-      if (s.has_tail) {
-        loop_os << "        sm_real tail_cell = SM_C(0.0);\n"
-                << "        if (lid == 0 && tnz_s) {\n";
-        emit_density_cell(loop_os, i, sl, hoist2d, /*coop=*/true, /*tail=*/true);
-        loop_os << "        }\n";
-      }
-      loop_os << "        for (int k = lid; k < hi_s; k += lsz) {\n";
-      emit_density_cell(loop_os, i, sl, hoist2d, /*coop=*/true, /*tail=*/false);
-      if (Wt == 1) {
-        loop_os << "          D_NXT(" << sl << ", 0) = sur;\n";
-      } else {
-        loop_os << "          if (k < SM_WT - 2) D_NXT(" << sl << ", k + 1) = sur;\n"
-                << "          else if (k == SM_WT - 2) D_NXT(" << sl << ", SM_WT - 1) = sur;\n"
-                << "          else if (k == SM_WT - 1) s_last_cell = sur;\n";
-      }
-      loop_os << "        }\n"
-              << "        barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);\n";
-      if (Wt >= 2) {
-        loop_os << "        if (lid == 0) {\n";
-        if (s.has_tail) {
-          loop_os << "          if (hi_s >= SM_WT - 1) D_NXT(" << sl
-                  << ", SM_WT - 1) += tail_cell;\n"
-                  << "          else D_NXT(" << sl << ", SM_TL) = tail_cell;\n";
-        } else {
-          loop_os << "          if (hi_s == SM_WT) D_NXT(" << sl
-                  << ", SM_WT - 1) += s_last_cell;\n";
-        }
-        loop_os << "        }\n";
-      }
-
-      // Collect all reduction channels for state i and reduce in batches of gk.max_red_channels.
-      std::vector<std::pair<std::string, std::string>> red_vars;
-      for (int e : sd.exits) {
-        red_vars.emplace_back("p_ex_" + std::to_string(e), "exit_sum_" + std::to_string(e));
-      }
-      for (int ti : state_tasks[i]) {
-        if (s.tasks[ti].kind != smkov::engine::DURATION) {
-          red_vars.emplace_back("p_tc_" + std::to_string(ti), "task_c_" + std::to_string(ti));
-        }
-      }
-      const int n_red = static_cast<int>(red_vars.size());
-      const int batch_cap = std::max(1, gk.max_red_channels);
-      for (int r0 = 0; r0 < n_red; r0 += batch_cap) {
-        const int r_cnt = std::min(batch_cap, n_red - r0);
-        for (int c = 0; c < r_cnt; ++c) {
-          loop_os << "        s_red[" << c << " * lsz + lid] = " << red_vars[r0 + c].first << ";\n";
-        }
-        loop_os << "        barrier(CLK_LOCAL_MEM_FENCE);\n"
-                << "        for (int off = lsz >> 1; off > 0; off >>= 1) {\n"
-                << "          if (lid < off) {\n";
-        for (int c = 0; c < r_cnt; ++c) {
-          loop_os << "            s_red[" << c << " * lsz + lid] += s_red[" << c
-                  << " * lsz + lid + off];\n";
-        }
-        loop_os << "          }\n"
-                << "          barrier(CLK_LOCAL_MEM_FENCE);\n"
-                << "        }\n"
-                << "        if (lid == 0) {\n";
-        for (int c = 0; c < r_cnt; ++c) {
-          loop_os << "          " << red_vars[r0 + c].second << " = s_red[" << c << " * lsz];\n";
-        }
-        loop_os << "        }\n";
-        if (r0 + r_cnt < n_red || gk.n_dens_states > 1) {
-          loop_os << "        barrier(CLK_LOCAL_MEM_FENCE);\n";
-        }
-      }
-      for (int ti : state_tasks[i]) {
-        if (s.tasks[ti].kind == smkov::engine::DURATION) {
-          loop_os << "        if (lid == 0) { dur_mass_" << ti << " = s_dur_mass[" << ti
-                  << "]; dur_on_" << ti << " = s_dur_on[" << ti << "]; }\n";
-        }
-      }
-
-      os << "    {\n"
-         << "      const int hi_s = s_act_hi[" << i << "];\n"
-         << "      const int tnz_s = "
-         << (s.has_tail ? ("s_act_tail[" + std::to_string(i) + "]") : "0") << ";\n"
-         << "      if (hi_s == 0 && !tnz_s) {\n";
-      if (!sd.exits.empty()) {
-        os << "        if (lid == 0) {\n";
-        emit_hazards_at_zero(i, "          ");
-        os << "        }\n";
-      }
-      os << "      } else {\n";
-      for (int e : sd.exits)
-        os << "        sm_real p_ex_" << e << " = SM_C(0.0);\n";
-      for (int ti : state_tasks[i]) {
-        const auto& tk = s.tasks[ti];
-        if (tk.kind != smkov::engine::DURATION)
-          os << "        sm_real p_tc_" << ti << " = SM_C(0.0);\n";
-        if (tk.kind == smkov::engine::SCHEDULED) {
-          os << "        const int ev_on_" << ti << " = (ints[meta[" << gk.packed.ev_meta_id[ti]
-             << "] + (size_t)b] == n);\n";
-        } else if (tk.kind == smkov::engine::DURATION) {
-          os << "        const int dc_" << ti << " = ints[meta[" << gk.packed.dur_cell_meta_id[ti]
-             << "] + (size_t)b];\n";
-        }
-      }
-      os << hoist2d.decls.str();
-      if (!sd.exits.empty() && s.has_tail) {
-        os << "        if (lid == 0 && hi_s == 0) {\n";
-        emit_hazards_at_zero(i, "          ");
-        os << "        }\n";
-      }
-      os << loop_os.str();
-      os << "      }\n"
-         << "    }\n";
+      emit_state_density_loop(i, dens_slot[i], /*coop=*/true);
     }
 
     os << "    if (lid == 0) {\n";
@@ -1699,68 +1613,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
        << "    barrier(" << dens_fence << ");\n"
        << "    { const size_t tmp_b = cur_base; cur_base = nxt_base; nxt_base = tmp_b; }\n";
 
-    os << "    if ((n + 1) % rec_every == 0) {\n"
-       << "      const int r = (n + 1) / rec_every;\n";
-    if (s.rec_mask != 0) {
-      for (int i = 0; i < S; ++i) {
-        os << "      { const size_t at = (size_t)r + T * ((size_t)lb + cB * " << i << "UL);\n";
-        if (s.rec_mask & 3) {
-          if (s.st[i].empty) {
-            os << "        const sm_real v = SM_C(0.0);\n";
-          } else if (s.st[i].scalar) {
-            os << "        const sm_real v = ds_" << i << ";\n";
-          } else {
-            os << "        const int hi_rec = s_act_hi[" << i << "];\n"
-               << "        sm_real pv_loc = SM_C(0.0);\n"
-               << "        for (int k = lid; k < hi_rec; k += lsz) pv_loc += D_CUR(" << dens_slot[i]
-               << ", k);\n";
-            if (s.has_tail) {
-              os << "        if (lid == 0 && s_act_tail[" << i << "]) pv_loc += D_CUR("
-                 << dens_slot[i] << ", SM_TL);\n";
-            }
-            os << "        const sm_real v = sm_wg_sum(s_red, pv_loc, lid, lsz);\n";
-          }
-          os << "        if (lid == 0) {\n";
-          if (s.rec_mask & 2)
-            os << "          rec1[at] = v;\n";
-          if (s.rec_mask & 1)
-            os << "          rec0[at] = "
-               << (s.st[i].has_point ? ("v + pv_" + std::to_string(i)) : "v") << ";\n";
-          os << "        }\n";
-        }
-        os << "        if (lid == 0) {\n";
-        if (s.rec_mask & 4)
-          os << "          rec2[at] = "
-             << (s.st[i].has_point ? ("pv_" + std::to_string(i))
-                                   : ("init0[(size_t)b * SM_S + " + std::to_string(i) + "]"))
-             << ";\n";
-        if (s.rec_mask & 8) {
-          if (s.has_tail && dens_slot[i] >= 0)
-            os << "          rec3[at] = D_CUR(" << dens_slot[i] << ", SM_TL);\n";
-          else
-            os << "          rec3[at] = SM_C(0.0);\n";
-        }
-        os << "        }\n";
-        if (s.rec_mask & 16) {
-          os << "        const size_t str4 = T * cB * (size_t)SM_S;\n";
-          if (s.st[i].empty) {
-            os << "        for (int k = lid; k < SM_KR; k += lsz) rec4[at + str4 * (size_t)k] = "
-                  "SM_C(0.0);\n";
-          } else if (s.st[i].scalar) {
-            os << "        if (lid == 0) rec4[at] = ds_" << i << ";\n"
-               << "        for (int k = lid + 1; k < SM_KR; k += lsz) rec4[at + str4 * (size_t)k] "
-                  "= SM_C(0.0);\n";
-          } else {
-            os << "        for (int k = lid; k < SM_KR; k += lsz) rec4[at + str4 * (size_t)k] = "
-                  "D_CUR("
-               << dens_slot[i] << ", k);\n";
-          }
-        }
-        os << "      }\n";
-      }
-    }
-    emit_step_streams(true);
-    os << "    }\n";
+    emit_step_records(/*coop=*/true, /*cohort_pass1=*/false);
     os << "  }\n";
     emit_kernel_tail(true);
     os << "#undef D_CUR\n#undef D_NXT\n}\n";
@@ -1856,46 +1709,7 @@ inline GeneratedKernel generate_opencl_kernel(const smkov::Solver& s, LaunchMode
          << ";\n";
     }
 
-    os << "    if ((n + 1) % rec_every == 0) {\n"
-       << "      const int r = (n + 1) / rec_every;\n";
-    if (s.rec_mask != 0) {
-      for (int i = 0; i < S; ++i) {
-        os << "      { const size_t at = (size_t)r + T * ((size_t)lb + cB * " << i << "UL);\n";
-        if (s.rec_mask & 3) {
-          if (s.st[i].empty || topo.is_cohort[i]) {
-            os << "        const sm_real v = SM_C(0.0);\n";
-          } else {
-            os << "        const sm_real v = ds_" << i << ";\n";
-          }
-          if (s.rec_mask & 2)
-            os << "        rec1[at] = v;\n";
-          if (s.rec_mask & 1)
-            os << "        rec0[at] = "
-               << (s.st[i].has_point ? ("v + pv_" + std::to_string(i)) : "v") << ";\n";
-        }
-        if (s.rec_mask & 4)
-          os << "        rec2[at] = "
-             << (s.st[i].has_point ? ("pv_" + std::to_string(i))
-                                   : ("init0[(size_t)b * SM_S + " + std::to_string(i) + "]"))
-             << ";\n";
-        if (s.rec_mask & 8)
-          os << "        rec3[at] = SM_C(0.0);\n";
-        if (s.rec_mask & 16) {
-          os << "        const size_t str4 = T * cB * (size_t)SM_S;\n";
-          if (s.st[i].scalar) {
-            os << "        rec4[at] = ds_" << i << ";\n"
-               << "        for (int k = 1; k < SM_KR; ++k) rec4[at + str4 * (size_t)k] = "
-                  "SM_C(0.0);\n";
-          } else {
-            os << "        for (int k = 0; k < SM_KR; ++k) rec4[at + str4 * (size_t)k] = "
-                  "SM_C(0.0);\n";
-          }
-        }
-        os << "      }\n";
-      }
-    }
-    emit_step_streams(false);
-    os << "    }\n";
+    emit_step_records(/*coop=*/false, /*cohort_pass1=*/true);
     os << "  }\n";
     emit_kernel_tail(false);
     os << "}\n\n";

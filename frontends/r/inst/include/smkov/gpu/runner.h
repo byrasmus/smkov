@@ -402,15 +402,55 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
   double kern_ms_acc = 0.0;
   double d2h_ms_acc = 0.0;
 
+  auto copy_out = [&](const void* src, std::size_t elems, double* dst) {
+    if (is_f32) {
+      const float* sf = static_cast<const float*>(src);
+      for (std::size_t i = 0; i < elems; ++i)
+        dst[i] = static_cast<double>(sf[i]);
+    } else {
+      std::memcpy(dst, src, elems * sizeof(double));
+    }
+  };
+  auto scatter_pinned_chunk = [&](int sl, int b0, int chunk_B) {
+    const char* pin = static_cast<const char*>(pinned_ptr[sl]);
+    for (int type = 0; type < 5; ++type) {
+      if (!(s.rec_mask & (1 << type)))
+        continue;
+      const std::size_t elems = T * static_cast<std::size_t>(chunk_B) *
+                                static_cast<std::size_t>(s.S) *
+                                (type == 4 ? static_cast<std::size_t>(s.Kr) : 1u);
+      const char* src = pin + rec_stage_off[type] * elem_sz;
+      const double* src_d = reinterpret_cast<const double*>(src);
+      if (is_f32) {
+        copy_out(src, elems, rec_stage.data());
+        src_d = rec_stage.data();
+      }
+      detail::scatter_rec_chunk(src_d, s.rec_ptr[type], type, b0, chunk_B, s.B, s.S, s.Kr, s.R);
+    }
+    if (s.n_stream > 0) {
+      const std::size_t elems = static_cast<std::size_t>(chunk_B) * static_cast<std::size_t>(s.R) *
+                                static_cast<std::size_t>(s.n_stream);
+      const std::size_t dst_off = static_cast<std::size_t>(b0) * static_cast<std::size_t>(s.R) *
+                                  static_cast<std::size_t>(s.n_stream);
+      copy_out(pin + stream_stage_off * elem_sz, elems, s.stream_rec.data() + dst_off);
+    }
+    if (s.n_terminal > 0) {
+      const std::size_t elems =
+          static_cast<std::size_t>(chunk_B) * static_cast<std::size_t>(s.n_terminal);
+      const std::size_t dst_off =
+          static_cast<std::size_t>(b0) * static_cast<std::size_t>(s.n_terminal);
+      copy_out(pin + term_stage_off * elem_sz, elems, s.terminal.data() + dst_off);
+    }
+  };
+
   if (!use_overlap) {
     for (int b0 = 0; b0 < s.B; b0 += max_chunk) {
       const int chunk_B = std::min(max_chunk, s.B - b0);
       ++n_chunks;
 
       const auto t_k = std::chrono::steady_clock::now();
-      if (!enqueue_chunk_kernels(0, b0, chunk_B, nullptr)) {
+      if (!enqueue_chunk_kernels(0, b0, chunk_B, nullptr))
         return false;
-      }
       st = a.Finish(rt->queue.get());
       if (st != cl::kSuccess) {
         err = "clFinish failed (" + std::to_string(st) + ")";
@@ -423,25 +463,16 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
                               const char* label) -> bool {
         if (elems == 0)
           return true;
-        if (is_f32) {
-          st = a.EnqueueReadBuffer(rt->queue.get(), buf, 1, 0, elems * sizeof(float),
-                                   f32_stage.data(), 0, nullptr, nullptr);
-          if (st != cl::kSuccess) {
-            err = std::string("clEnqueueReadBuffer(") + label + ") failed (" + std::to_string(st) +
-                  ")";
-            return false;
-          }
-          for (std::size_t i = 0; i < elems; ++i)
-            dst[i] = static_cast<double>(f32_stage[i]);
-          return true;
-        }
-        st = a.EnqueueReadBuffer(rt->queue.get(), buf, 1, 0, elems * sizeof(double), dst, 0,
-                                 nullptr, nullptr);
+        void* raw = is_f32 ? static_cast<void*>(f32_stage.data()) : static_cast<void*>(dst);
+        st = a.EnqueueReadBuffer(rt->queue.get(), buf, 1, 0, elems * elem_sz, raw, 0, nullptr,
+                                 nullptr);
         if (st != cl::kSuccess) {
           err =
               std::string("clEnqueueReadBuffer(") + label + ") failed (" + std::to_string(st) + ")";
           return false;
         }
+        if (is_f32)
+          copy_out(f32_stage.data(), elems, dst);
         return true;
       };
 
@@ -514,9 +545,8 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
       if (!pending.read_events.empty()) {
         std::vector<cl::cl_handle> raw;
         raw.reserve(pending.read_events.size());
-        for (const auto& ev : pending.read_events) {
+        for (const auto& ev : pending.read_events)
           raw.push_back(ev.get());
-        }
         st = a.WaitForEvents(static_cast<cl::cl_uint>(raw.size()), raw.data());
         pending.read_events.clear();
         if (st != cl::kSuccess) {
@@ -524,57 +554,7 @@ inline bool Runner::execute_on_gpu(smkov::Solver& s, const DeviceInfo& dev, cons
           return false;
         }
       }
-      const int sl = pending.slot;
-      const int b0 = pending.b0;
-      const int chunk_B = pending.chunk_B;
-      const double* pin_d = static_cast<const double*>(pinned_ptr[sl]);
-      const float* pin_f = static_cast<const float*>(pinned_ptr[sl]);
-      for (int type = 0; type < 5; ++type) {
-        if (!(s.rec_mask & (1 << type)))
-          continue;
-        const std::size_t elems = T * static_cast<std::size_t>(chunk_B) *
-                                  static_cast<std::size_t>(s.S) *
-                                  (type == 4 ? static_cast<std::size_t>(s.Kr) : 1u);
-        if (is_f32) {
-          const float* src_f = pin_f + rec_stage_off[type];
-          double* dst_d = rec_stage.data();
-          for (std::size_t i = 0; i < elems; ++i)
-            dst_d[i] = static_cast<double>(src_f[i]);
-          detail::scatter_rec_chunk(dst_d, s.rec_ptr[type], type, b0, chunk_B, s.B, s.S, s.Kr, s.R);
-        } else {
-          detail::scatter_rec_chunk(pin_d + rec_stage_off[type], s.rec_ptr[type], type, b0, chunk_B,
-                                    s.B, s.S, s.Kr, s.R);
-        }
-      }
-      if (s.n_stream > 0) {
-        const std::size_t elems = static_cast<std::size_t>(chunk_B) *
-                                  static_cast<std::size_t>(s.R) *
-                                  static_cast<std::size_t>(s.n_stream);
-        const std::size_t dst_off = static_cast<std::size_t>(b0) * static_cast<std::size_t>(s.R) *
-                                    static_cast<std::size_t>(s.n_stream);
-        double* dst_d = s.stream_rec.data() + dst_off;
-        if (is_f32) {
-          const float* src_f = pin_f + stream_stage_off;
-          for (std::size_t i = 0; i < elems; ++i)
-            dst_d[i] = static_cast<double>(src_f[i]);
-        } else {
-          std::memcpy(dst_d, pin_d + stream_stage_off, elems * sizeof(double));
-        }
-      }
-      if (s.n_terminal > 0) {
-        const std::size_t elems =
-            static_cast<std::size_t>(chunk_B) * static_cast<std::size_t>(s.n_terminal);
-        const std::size_t dst_off =
-            static_cast<std::size_t>(b0) * static_cast<std::size_t>(s.n_terminal);
-        double* dst_d = s.terminal.data() + dst_off;
-        if (is_f32) {
-          const float* src_f = pin_f + term_stage_off;
-          for (std::size_t i = 0; i < elems; ++i)
-            dst_d[i] = static_cast<double>(src_f[i]);
-        } else {
-          std::memcpy(dst_d, pin_d + term_stage_off, elems * sizeof(double));
-        }
-      }
+      scatter_pinned_chunk(pending.slot, pending.b0, pending.chunk_B);
       d2h_ms_acc += detail::elapsed_ms(t_w);
       pending.active = false;
       return true;
@@ -778,7 +758,7 @@ inline SolveReport Runner::solve(smkov::Solver& s, const SolveOptions& opt) {
   SolveOptions bounded = opt;
   bounded.cpu_threads = probe_host(opt.cpu_threads).cpu_threads;
   return solve(s, bounded, [&](int threads) {
-    smkov::solve_whole(s, threads, nullptr, [] {});
+    smkov::solve_whole(s, threads, [] {});
     return detail::elapsed_ms(start);
   });
 }
@@ -887,30 +867,8 @@ namespace detail {
 // O(1) scan checking whether any transition, payment, or weight expression uses
 // a non-table factor (e.g. compiled IR, neural net, or XGBoost forest).
 inline bool has_non_table_expression(const smkov::Solver& s) noexcept {
-  for (const auto& x : s.exits) {
-    if (!smkov::detail::is_table_expression(x.grid) || !smkov::detail::is_table_expression(x.point))
-      return true;
-  }
-  for (const auto& tk : s.tasks) {
-    if (!smkov::detail::is_table_expression(tk.grid) ||
-        !smkov::detail::is_table_expression(tk.point) ||
-        !smkov::detail::is_table_expression(tk.inflow) ||
-        !smkov::detail::is_table_expression(tk.chain) ||
-        !smkov::detail::is_table_expression(tk.value)) {
-      return true;
-    }
-  }
-  for (const auto& at : s.atts) {
-    if (!smkov::detail::is_table_expression(at.weight))
-      return true;
-  }
-  for (const auto& vw : s.views) {
-    if (!smkov::detail::is_table_expression(vw.w_mid) ||
-        !smkov::detail::is_table_expression(vw.w_left)) {
-      return true;
-    }
-  }
-  return false;
+  return !detail::visit_model_expressions(
+      s, [](const smkov::engine::Expr& e) { return smkov::detail::is_table_expression(e); });
 }
 
 }  // namespace detail

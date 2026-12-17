@@ -217,18 +217,13 @@ def test_jact_calls_the_same_predictions_in_every_case(case, same_result):
     same_result(native, jact.solve(model(rate), initial, 3, 6, **options))
 
 
-def test_compiled_kernel_and_threads_give_the_same_predictions(monkeypatch, same_result):
-    from smkov import _kernels
-
+def test_compiled_kernel_and_threads_give_the_same_predictions(same_result):
     rate = smkov.Predictor(Recovery()).intensity(features)
     options = {"record_every": 3, "age": AGE, "cashflows": cashflows(rate), "cashflow_views": VIEWS}
-    generic = smkov.solve(model(rate), "healthy", 4, 6, kernel="generic", threads=1, **options)
-    monkeypatch.setattr(_kernels, "COMPILE_AFTER", 0.0)
-    smkov.solve(model(rate), "healthy", 4, 6, **options)
-    smkov.kernels(wait=True, timeout=300)
+    single = smkov.solve(model(rate), "healthy", 4, 6, threads=1, **options)
     compiled = smkov.solve(model(rate), "healthy", 4, 6, threads=4, **options)
     assert smkov.report(compiled).kernel == "compiled"
-    same_result(compiled, generic)
+    same_result(compiled, single)
 
 
 class Keeper:

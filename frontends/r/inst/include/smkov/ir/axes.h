@@ -105,6 +105,21 @@ inline void prod_factors(const Graph& g, int id, bool inverse,
     out.emplace_back(id, inverse);
   }
 }
+
+inline bool costly_scalar(const std::string& op) {
+  return op == "exp" || op == "expm1" || op == "log" || op == "log1p" || op == "sin" ||
+         op == "cos" || op == "tanh" || op == "sm_lookup" || op == "sm_interp";
+}
+
+inline bool is_costly_op(const std::string& op) {
+  return costly_scalar(op) || op == "dot" || op == "sm_find_interval";
+}
+
+inline int costly_op_weight(const std::string& op, std::size_t arity = 0) {
+  if (op == "sm_find_interval" || (op == "dot" && arity >= 32))
+    return 2;
+  return costly_scalar(op) ? 1 : 0;
+}
 }  // namespace detail
 
 // The output of a one-output graph as a sum of products, each factor on the
@@ -352,10 +367,7 @@ inline std::vector<std::vector<int>> split_table_roots(
   auto is_costly_subtree = [&](int id) -> bool {
     const std::vector<int> nodes = reachable(g, {id});
     for (int nd : nodes) {
-      const std::string& o = g.op[nd];
-      if (o == "exp" || o == "expm1" || o == "log" || o == "log1p" || o == "log2" || o == "log10" ||
-          o == "sin" || o == "cos" || o == "tanh" || o == "sm_lookup" || o == "sm_interp" ||
-          o == "sm_find_interval" || o == "dot") {
+      if (detail::is_costly_op(g.op[nd]) || g.op[nd] == "log2" || g.op[nd] == "log10") {
         return true;
       }
     }
@@ -543,11 +555,6 @@ inline std::vector<char> mark_duration_branches(const Graph& g, StageScores& s) 
   return duration;
 }
 
-inline bool costly_scalar(const std::string& op) {
-  return op == "exp" || op == "expm1" || op == "log" || op == "log1p" || op == "sin" ||
-         op == "cos" || op == "tanh" || op == "sm_lookup" || op == "sm_interp";
-}
-
 inline StageScores stage_scores(const Graph& g, int out,
                                 const std::map<std::string, Axes>& leaf_axes) {
   check_id(g, out);
@@ -567,11 +574,8 @@ inline StageScores stage_scores(const Graph& g, int out,
   std::vector<int> weight(n, 0);
   std::vector<char> costly(n, 0);
   for (int i = 0; i < n; ++i) {
-    weight[i] = costly_scalar(g.op[i]) ? 1 : 0;
-    if (g.op[i] == "sm_find_interval" || (g.op[i] == "dot" && g.args[i].size() >= 32))
-      weight[i] = 2;
-    costly[i] = is_any(i, {"log", "log1p", "sin", "cos", "tanh", "dot", "sm_lookup", "sm_interp",
-                           "sm_find_interval"});
+    weight[i] = costly_op_weight(g.op[i], g.args[i].size());
+    costly[i] = is_costly_op(g.op[i]) ? 1 : 0;
   }
   std::vector<std::vector<int>> work(n);
   s.score.assign(n, 0);
@@ -646,8 +650,34 @@ inline StageScores stage_scores(const Graph& g, int out,
     const bool narrow = !s.branch_blocked[i] && any_substantial_duration && s.ax[i].size() == 1 &&
                         duration[i] && s.score[i] == 1;
     s.candidate[i] = s.substantial[i] || narrow;
-    s.candidates += s.candidate[i];
   }
+  // A cheap wrapper with only constants/scalars around one substantial cut on the
+  // same axes (e.g. 0.25 * g or -g) belongs with the consumer so different scaled
+  // consumers share a single staged table for g.
+  for (int i : s.nodes) {
+    if (!s.candidate[i] || detail::is_costly_op(g.op[i]))
+      continue;
+    const std::string& op = g.op[i];
+    if (op != "neg" && op != "+" && op != "-" && op != "*" && op != "/")
+      continue;
+    int sub_child = -1;
+    bool peelable = true;
+    for (int a : g.args[i]) {
+      if (s.ax[a].empty() && g.op[a] == "const")
+        continue;
+      if (sub_child < 0 && s.substantial[a] && s.ax[a] == s.ax[i]) {
+        sub_child = a;
+      } else {
+        peelable = false;
+        break;
+      }
+    }
+    if (peelable && sub_child >= 0) {
+      s.candidate[i] = 0;
+    }
+  }
+  for (int i : s.nodes)
+    s.candidates += s.candidate[i];
   return s;
 }
 
@@ -680,13 +710,115 @@ inline StageRoots stage_roots(const Graph& g, int out,
   return r;
 }
 
+// Compact axis bitmask classifying each IR node's grid dependencies, including
+// pure entry-time (t - d) dependence along cohort characteristics.
+enum AxisMask : unsigned char {
+  kAxisNone = 0,
+  kAxisB = 1,
+  kAxisN = 2,
+  kAxisK = 4,
+  kAxisEntry = 8  // depends on (n, k) exclusively via exact (t - d)
+};
+
+// Classify every node in `g` by its grid axes and prove which nodes depend on
+// (t, d) exclusively through entry time e = t - d (for example demand(max(0, t - d))
+// or supplier_price(t - d)). Any independent read of `t` or `d` clears kAxisEntry
+// and sets the full kAxisN / kAxisK bits instead.
+inline std::vector<unsigned char> axis_masks(const Graph& g,
+                                             const std::map<std::string, Axes>& leaf_axes) {
+  const std::vector<Axes> ax = axes(g, leaf_axes);
+  const int n = g.size();
+  std::vector<unsigned char> mask(static_cast<std::size_t>(n), kAxisNone);
+  const auto is_leaf_named = [&](int id, const char* nm) {
+    return id >= 0 && g.op[id] == "leaf" && g.name[id] == nm;
+  };
+  const auto is_neg_d = [&](int id) {
+    return id >= 0 && g.op[id] == "neg" && g.args[id].size() == 1 && is_leaf_named(g.args[id][0], "d");
+  };
+  for (int i = 0; i < n; ++i) {
+    unsigned char m = kAxisNone;
+    for (const std::string& a : ax[i]) {
+      if (a == "b")
+        m |= kAxisB;
+      else if (a == "n")
+        m |= kAxisN;
+      else if (a == "k")
+        m |= kAxisK;
+    }
+    const std::string& op = g.op[i];
+    const auto& args = g.args[i];
+    if ((op == "-" && args.size() == 2 && is_leaf_named(args[0], "t") &&
+         is_leaf_named(args[1], "d")) ||
+        (op == "+" && args.size() == 2 &&
+         ((is_leaf_named(args[0], "t") && is_neg_d(args[1])) ||
+          (is_neg_d(args[0]) && is_leaf_named(args[1], "t"))))) {
+      mask[i] = static_cast<unsigned char>((m & kAxisB) | kAxisEntry);
+      continue;
+    }
+    if (!args.empty()) {
+      bool any_entry = false;
+      bool any_raw_nk = false;
+      for (int a : args) {
+        const unsigned char am = mask[a];
+        if ((am & kAxisEntry) != 0)
+          any_entry = true;
+        if ((am & (kAxisN | kAxisK)) != 0)
+          any_raw_nk = true;
+      }
+      if (any_entry && !any_raw_nk) {
+        mask[i] = static_cast<unsigned char>((m & kAxisB) | kAxisEntry);
+        continue;
+      }
+    }
+    mask[i] = m;
+  }
+  return mask;
+}
+
+// Nodes reachable from `outs` whose (n, k) dependence is proven to flow solely
+// through entry time (t - d) and that are worth hoisting (costly or feeding a
+// non-entry consumer).
+inline std::vector<int> entry_time_cuts(const Graph& g, const std::vector<int>& outs,
+                                        const std::map<std::string, Axes>& leaf_axes) {
+  const std::vector<unsigned char> masks = axis_masks(g, leaf_axes);
+  const std::vector<int> nodes = reachable(g, outs);
+  std::vector<char> has_costly(static_cast<std::size_t>(g.size()), 0);
+  for (int i : nodes) {
+    if ((masks[i] & kAxisEntry) == 0)
+      continue;
+    has_costly[i] = detail::is_costly_op(g.op[i]) ? 1 : 0;
+    for (int a : g.args[i]) {
+      if ((masks[a] & kAxisEntry) != 0)
+        has_costly[i] |= has_costly[a];
+    }
+  }
+  std::vector<char> chosen(static_cast<std::size_t>(g.size()), 0);
+  for (int i : nodes) {
+    if ((masks[i] & kAxisEntry) != 0)
+      continue;
+    for (int a : g.args[i]) {
+      if ((masks[a] & kAxisEntry) != 0 && has_costly[a])
+        chosen[a] = 1;
+    }
+  }
+  for (int o : outs) {
+    if ((masks[o] & kAxisEntry) != 0 && has_costly[o])
+      chosen[o] = 1;
+  }
+  std::vector<int> cuts;
+  for (int i : nodes) {
+    if (chosen[i])
+      cuts.push_back(i);
+  }
+  return cuts;
+}
+
 // Why operations on fewer axes than the output are computed at every point
 // of a compiled row instead of once on their own axes (a bit set). A staged
 // table costs a load per point and its own pass, which pays only for
 // expensive work:
 enum Recompute {
-  // no costly elementary function (exp counts as cheap) and fewer than
-  // kStageArithmetic arithmetic operations
+  // no costly elementary function and fewer than kStageArithmetic arithmetic operations
   RECOMPUTE_CHEAP = 1,
   // a single costly operation: staged only beside a heavier duration table,
   // on rows with enough active points
@@ -761,7 +893,16 @@ inline int recompute_reasons(const Graph& g, int out, const std::map<std::string
               : s.score[i] == 1             ? RECOMPUTE_COSTLY
                                             : RECOMPUTE_UNEXPLAINED;
     } else {
-      bits |= s.score[i] >= 1 ? RECOMPUTE_COSTLY : RECOMPUTE_CHEAP;
+      bool uncovered_costly = detail::is_costly_op(g.op[i]);
+      if (!uncovered_costly) {
+        for (int a : g.args[i]) {
+          if (!covered[a] && s.score[a] >= 1) {
+            uncovered_costly = true;
+            break;
+          }
+        }
+      }
+      bits |= uncovered_costly ? RECOMPUTE_COSTLY : RECOMPUTE_CHEAP;
     }
   }
   return bits;

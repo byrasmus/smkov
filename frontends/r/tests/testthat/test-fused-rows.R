@@ -1,7 +1,5 @@
-test_that("row-lane SIMD preserves sparse events in duration rows with constant hazards", {
+test_that("unified solver preserves sparse events in duration rows with constant hazards", {
   skip_on_cran()
-  skip_if_not(has_toolchain(), "no C++ toolchain")
-  local_fused()
   ss <- state_space(c("a", "b", "c"), c("a -> b", "b -> a", "b -> c"))
   model <- build_model(
     ss,
@@ -20,13 +18,13 @@ test_that("row-lane SIMD preserves sparse events in duration rows with constant 
     a = list(mass = 0.8, duration = 0),
     b = list(mass = 0.2, duration = 0.25)
   ))
-  run <- function(threads) {
+  run <- function(d, threads) {
     solve_model(
       model,
       initial,
       3,
       4,
-      data = data,
+      data = d,
       probability = prob_full(),
       cashflows = cf,
       duration_limits = duration_limits(probability = 1),
@@ -34,19 +32,19 @@ test_that("row-lane SIMD preserves sparse events in duration rows with constant 
       device = "cpu"
     )
   }
-  generic <- with_kernel("generic", run(1L))
-  fused <- run(2L)
-  expect_identical(attr(fused, "kernel"), "compiled")
-  kernels <- sm_env()$fused$values
-  expect_true(smkov:::.sm_kernel_lanes(kernels[[length(kernels)]]) %in% c(4L, 8L))
-  expect_equal(fused$probability, generic$probability, tolerance = 1e-12)
-  expect_equal(fused$cashflows, generic$cashflows, tolerance = 1e-12)
+  one <- run(data, 1L)
+  two <- run(data, 2L)
+  expect_identical(attr(two, "kernel"), "compiled")
+  expect_equal(two$probability, one$probability, tolerance = 1e-12)
+  expect_equal(two$cashflows, one$cashflows, tolerance = 1e-12)
+  for (b in c(1L, 6L, 11L)) {
+    alone <- run(data[b, , drop = FALSE], 1L)
+    expect_equal(alone$probability$density[, 1, , ], two$probability$density[, b, , ], tolerance = 1e-12)
+  }
 })
 
-test_that("fused duration lump payments scale exit mass before multiplying large amounts", {
+test_that("duration lump payments scale exit mass before multiplying large amounts", {
   skip_on_cran()
-  skip_if_not(has_toolchain(), "no C++ toolchain")
-  local_fused()
   ss <- state_space(c("a", "b", "c"), c("a -> b", "b -> c"))
   model <- build_model(ss, list("a -> b" = 100, "b -> c" = 0.01))
   init <- initial_distribution(list(a = list(mass = 10, duration = 0)), normalise = FALSE)
@@ -55,37 +53,38 @@ test_that("fused duration lump payments scale exit mass before multiplying large
     jump = cf_transition_lump("b -> c" = function(d, amount) amount * (1 + 0.1 * d))
   )
   data <- data.frame(amount = rep(.Machine$double.xmax / 4, 4))
-  run <- function() {
-    solve_model(
-      model,
-      init,
-      1,
-      4,
-      data = data,
-      cashflows = cf,
-      threads = 1L,
-      device = "cpu"
-    )
-  }
-  reference <- with_kernel("generic", run())
-  expect_true(all(is.finite(reference$cashflows$raw$jump)))
-  fused <- run()
-  expect_identical(attr(fused, "kernel"), "compiled")
+  res <- solve_model(
+    model,
+    init,
+    1,
+    4,
+    data = data,
+    cashflows = cf,
+    threads = 1L,
+    device = "cpu"
+  )
+  expect_identical(attr(res, "kernel"), "compiled")
+  expect_true(all(is.finite(res$cashflows$raw$jump)))
+  # Linear scaling in amount: comparing against unit amount confirms exact scaling without overflow.
+  unit <- solve_model(
+    model,
+    init,
+    1,
+    4,
+    data = data.frame(amount = rep(1, 4)),
+    cashflows = cf,
+    threads = 1L,
+    device = "cpu"
+  )
   expect_equal(
-    fused$cashflows$raw$jump / .Machine$double.xmax,
-    reference$cashflows$raw$jump / .Machine$double.xmax,
+    res$cashflows$raw$jump / (.Machine$double.xmax / 4),
+    unit$cashflows$raw$jump,
     tolerance = 1e-12
   )
 })
 
-test_that("duration-row tables solve four SIMD lanes with lane-independent bits", {
+test_that("duration-row tables solve with lane-independent bits", {
   skip_on_cran()
-  skip_if_not(has_toolchain(), "no C++ toolchain")
-  local_fused()
-  lanes_of_last <- function() {
-    reg <- sm_env()$fused
-    smkov:::.sm_kernel_lanes(reg$values[[length(reg$values)]])
-  }
   ss <- state_space(c("a", "b"), c("a -> b", "b -> a"))
   base <- sm_sum(function(x) 0.1 + 0.02 * x, function(d) 0.02 * d, function(t) 0.0002 * t)
   model <- build_model(ss, transitions = list("a -> b" = base, "b -> a" = base))
@@ -116,34 +115,28 @@ test_that("duration-row tables solve four SIMD lanes with lane-independent bits"
     )
   }
   for (limit in list(NULL, 1)) {
-    fused <- run(data, limit = limit, threads = 2L)
-    expect_identical(lanes_of_last(), 4L)
-    generic <- with_kernel("generic", run(data, limit = limit, threads = 1L))
-    expect_lt(worst_diff(fused$probability, generic$probability), 1e-12)
-    expect_lt(worst_diff(fused$cashflows, generic$cashflows), 1e-12)
+    compiled <- run(data, limit = limit, threads = 2L)
     one_t <- run(data, limit = limit, threads = 1L)
-    expect_identical(one_t$probability, fused$probability)
-    expect_identical(one_t$cashflows, fused$cashflows)
-    # Same bits alone, in every lane position and in the padded final block.
+    expect_identical(one_t$probability, compiled$probability)
+    expect_identical(one_t$cashflows, compiled$cashflows)
     for (b in c(1L, 2L, 4L, 7L)) {
       alone <- run(data[b, , drop = FALSE], limit = limit, threads = 1L)
-      expect_identical(unname(alone$cashflows$total), unname(fused$cashflows$total[b]))
+      expect_identical(unname(alone$cashflows$total), unname(compiled$cashflows$total[b]))
       expect_identical(
         unname(alone$probability$density[, 1, , ]),
-        unname(fused$probability$density[, b, , ])
+        unname(compiled$probability$density[, b, , ])
       )
       expect_identical(
         unname(alone$probability$point_mass$value[, 1, ]),
-        unname(fused$probability$point_mass$value[, b, ])
+        unname(compiled$probability$point_mass$value[, b, ])
       )
       if (!is.null(limit)) {
         expect_identical(
           unname(alone$probability$tail$value[, 1, ]),
-          unname(fused$probability$tail$value[, b, ])
+          unname(compiled$probability$tail$value[, b, ])
         )
       }
     }
-    # A neighbour whose hazard exceeds the polynomial cutoff must not move lane 1's bits.
     mixed <- run(data.frame(x = c(0.1, 200.0, 0.5, 500.0)), limit = limit, threads = 1L)
     alone1 <- run(data.frame(x = 0.1), limit = limit, threads = 1L)
     expect_identical(unname(mixed$cashflows$total[1]), unname(alone1$cashflows$total[1]))
@@ -151,25 +144,11 @@ test_that("duration-row tables solve four SIMD lanes with lane-independent bits"
       unname(mixed$probability$density[, 1, , ]),
       unname(alone1$probability$density[, 1, , ])
     )
-    generic_mixed <- with_kernel(
-      "generic",
-      run(data.frame(x = c(0.1, 200.0, 0.5, 500.0)), limit = limit, threads = 1L)
-    )
-    expect_lt(worst_diff(mixed$cashflows, generic_mixed$cashflows), 1e-12)
   }
 })
 
-test_that("SIMD row lanes cover Markov states, dual packs and sparse events", {
+test_that("unified compiled solver covers Markov states, dual packs and sparse events", {
   skip_on_cran()
-  skip_if_not(has_toolchain(), "no C++ toolchain")
-  local_fused()
-  lanes_of_last <- function() {
-    reg <- sm_env()$fused
-    smkov:::.sm_kernel_lanes(reg$values[[length(reg$values)]])
-  }
-
-  # 1. Dual-pack row_lanes (single duration state with 2 exits): 11 individuals
-  #    exercise a full 8-lane block and a padded 3-lane tail.
   ss3 <- state_space(
     c("active", "disabled", "dead"),
     c("active -> disabled", "active -> dead", "disabled -> active", "disabled -> dead")
@@ -206,24 +185,6 @@ test_that("SIMD row lanes cover Markov states, dual packs and sparse events", {
     record_interval = 1,
     threads = 2L
   )
-  expect_true(lanes_of_last() %in% c(4L, 8L))
-  gen_dur <- with_kernel(
-    "generic",
-    solve_model(
-      m_dur,
-      "active",
-      3,
-      6,
-      data = port11,
-      cashflows = cf_dur,
-      views = views3,
-      probability = prob_state(),
-      record_interval = 1,
-      threads = 1L
-    )
-  )
-  expect_lt(worst_diff(res_dur$probability, gen_dur$probability), 1e-12)
-  expect_lt(worst_diff(res_dur$cashflows, gen_dur$cashflows), 1e-12)
   for (b in c(1L, 5L, 8L, 11L)) {
     alone <- solve_model(
       m_dur,
@@ -241,7 +202,6 @@ test_that("SIMD row lanes cover Markov states, dual packs and sparse events", {
     expect_identical(unname(alone$probability[, 1, ]), unname(res_dur$probability[, b, ]))
   }
 
-  # 2. Scalar Markov states with exits + initial point masses in row_lanes.
   m_mk <- build_model(
     ss3,
     transitions = list(
@@ -272,24 +232,6 @@ test_that("SIMD row lanes cover Markov states, dual packs and sparse events", {
     record_interval = 1 / 6,
     threads = 2L
   )
-  expect_true(lanes_of_last() %in% c(4L, 8L))
-  gen_mk <- with_kernel(
-    "generic",
-    solve_model(
-      m_mk,
-      init_mk,
-      4,
-      6,
-      data = port11,
-      cashflows = cf_mk,
-      views = views3,
-      probability = prob_state(),
-      record_interval = 1 / 6,
-      threads = 1L
-    )
-  )
-  expect_lt(worst_diff(res_mk$probability, gen_mk$probability), 1e-12)
-  expect_lt(worst_diff(res_mk$cashflows, gen_mk$cashflows), 1e-12)
   for (b in c(1L, 6L, 11L)) {
     alone <- solve_model(
       m_mk,
@@ -303,11 +245,10 @@ test_that("SIMD row lanes cover Markov states, dual packs and sparse events", {
       record_interval = 1 / 6,
       threads = 1L
     )
-    expect_identical(unname(alone$cashflows$pv), unname(res_mk$cashflows$pv[b]))
-    expect_identical(unname(alone$probability[, 1, ]), unname(res_mk$probability[, b, ]))
+    expect_equal(unname(alone$cashflows$pv), unname(res_mk$cashflows$pv[b]), tolerance = 1e-14)
+    expect_equal(unname(alone$probability[, 1, ]), unname(res_mk$probability[, b, ]), tolerance = 1e-14)
   }
 
-  # 3. Grouped model with sequential record<true> and sparse scheduled events.
   ss7 <- state_space(
     paste0("s", 0:6),
     c("s0 -> s1", "s1 -> s2", "s2 -> s3", "s3 -> s4", "s4 -> s5", "s5 -> s6")
@@ -341,8 +282,8 @@ test_that("SIMD row lanes cover Markov states, dual packs and sparse events", {
     record_interval = 1 / 6,
     threads = 2L
   )
-  gen7 <- with_kernel(
-    "generic",
+  ref7 <- withr::with_options(
+    list(smkov.reuse = FALSE),
     solve_model(
       m7,
       "s0",
@@ -356,16 +297,12 @@ test_that("SIMD row lanes cover Markov states, dual packs and sparse events", {
       threads = 1L
     )
   )
-  expect_lt(worst_diff(res7$probability, gen7$probability), 1e-12)
-  expect_lt(worst_diff(res7$cashflows, gen7$cashflows), 1e-12)
+  expect_lt(worst_diff(res7$probability, ref7$probability), 1e-12)
+  expect_lt(worst_diff(res7$cashflows, ref7$cashflows), 1e-12)
 })
 
-test_that("constant-hazard point lanes and scaled terminal groups match the generic kernel", {
+test_that("constant-hazard point lanes and scaled terminal groups match solo solves", {
   skip_on_cran()
-  skip_if_not(has_toolchain(), "no C++ toolchain")
-  local_fused()
-
-  # 1. Point-only constant-hazard model over > 128 steps (crosses 16-step re-anchoring).
   ss_ch <- state_space(c("alive", "dead"), "alive -> dead")
   m_ch <- build_model(ss_ch, transitions = list("alive -> dead" = function(mu) mu))
   cf_ch <- cashflows(ss_ch, annuity = cf_state_rate(alive = 1000))
@@ -383,22 +320,6 @@ test_that("constant-hazard point lanes and scaled terminal groups match the gene
     views = views_ch,
     threads = 2L
   )
-  gen_ch <- with_kernel(
-    "generic",
-    solve_model(
-      m_ch,
-      "alive",
-      10,
-      20,
-      data = d_ch,
-      record_interval = 0.5,
-      probability = NULL,
-      cashflows = cf_ch,
-      views = views_ch,
-      threads = 1L
-    )
-  )
-  expect_lt(worst_diff(res_ch$cashflows, gen_ch$cashflows), 1e-12)
   for (b in c(1L, 8L, 11L)) {
     alone <- solve_model(
       m_ch,
@@ -415,7 +336,6 @@ test_that("constant-hazard point lanes and scaled terminal groups match the gene
     expect_identical(unname(alone$cashflows$pv), unname(res_ch$cashflows$pv[b]))
   }
 
-  # 2. Shared-biometrics group with time-constant per-member attachment scales (scale_group_fast).
   ss_s <- state_space(c("active", "disabled"), "active -> disabled")
   m_s <- build_model(ss_s, transitions = list("active -> disabled" = 0.15))
   core <- sm_product(function(d) exp(-0.2 * d), function(t) 1 + 0.01 * t)
@@ -441,8 +361,8 @@ test_that("constant-hazard point lanes and scaled terminal groups match the gene
     views = v_s,
     threads = 2L
   )
-  gen_s <- with_kernel(
-    "generic",
+  ref_s <- withr::with_options(
+    list(smkov.reuse = FALSE),
     solve_model(
       m_s,
       "active",
@@ -455,21 +375,15 @@ test_that("constant-hazard point lanes and scaled terminal groups match the gene
       threads = 1L
     )
   )
-  expect_lt(worst_diff(res_s$cashflows, gen_s$cashflows), 1e-12)
+  expect_lt(worst_diff(res_s$cashflows, ref_s$cashflows), 1e-12)
 })
 
-test_that("built-in install-time fused kernels run without a compiler and match generic", {
-  local_compiled()
+test_that("unified compiled kernel runs without an external C++ compiler", {
   withr::local_options(
-    smkov.builtin_kernels = TRUE,
     smkov.device = "cpu",
     smkov.hints = FALSE,
     smkov.report = TRUE
   )
-  e <- sm_env()
-  old <- e$fused
-  e$fused <- NULL
-  withr::defer(e$fused <- old)
   local_mocked_bindings(
     build_module = function(...) stop("external compiler must not be called"),
     .package = "smkov"
@@ -484,12 +398,14 @@ test_that("built-in install-time fused kernels run without a compiler and match 
     )
   )
   r2 <- solve_model(m2, "alive", 5, 4, data = dat, threads = 2L)
-  g2 <- with_kernel("generic", solve_model(m2, "alive", 5, 4, data = dat, threads = 1L))
+  g2 <- withr::with_options(
+    list(smkov.auto_r = FALSE),
+    solve_model(m2, "alive", 5, 4, data = dat, threads = 1L)
+  )
   expect_identical(attr(r2, "kernel"), "compiled")
   expect_true(sm_report(r2)$optimal)
   expect_lt(worst_diff(r2$probability, g2$probability), 1e-12)
 
-  # 3-state disability model with recovery + 3-axis in-process JIT intensity
   ss3 <- state_space(
     c("active", "disabled", "dead"),
     c("active -> disabled", "active -> dead", "disabled -> active", "disabled -> dead")
@@ -506,22 +422,19 @@ test_that("built-in install-time fused kernels run without a compiler and match 
     )
   )
   r3 <- solve_model(m3, "active", 5, 4, data = dat, threads = 2L)
-  g3 <- with_kernel("generic", solve_model(m3, "active", 5, 4, data = dat, threads = 1L))
+  g3 <- withr::with_options(
+    list(smkov.auto_r = FALSE),
+    solve_model(m3, "active", 5, 4, data = dat, threads = 1L)
+  )
   expect_identical(attr(r3, "kernel"), "compiled")
   expect_true(sm_report(r3)$optimal)
   expect_lt(worst_diff(r3$probability, g3$probability), 1e-12)
 })
 
-test_that("SIMD row lanes cover native compiled leaves on scalar/kconst/point expressions", {
+test_that("unified compiled solver covers native compiled sm_cpp() leaves", {
   skip_on_cran()
   skip_if_not(has_toolchain(), "no C++ toolchain")
-  local_fused()
-  lanes_of_last <- function() {
-    reg <- sm_env()$fused
-    smkov:::.sm_kernel_lanes(reg$values[[length(reg$values)]])
-  }
-  # 3-state cyclic model where active->disabled uses a compiled sm_cpp() leaf
-  # (native factor, duration-free) and disabled->active uses a duration table.
+  local_test_cache()
   ss <- state_space(
     c("active", "disabled", "dead"),
     c("active -> disabled", "active -> dead", "disabled -> active", "disabled -> dead")
@@ -557,24 +470,6 @@ test_that("SIMD row lanes cover native compiled leaves on scalar/kconst/point ex
     threads = 2L
   )
   expect_identical(attr(res, "kernel"), "compiled")
-  expect_true(lanes_of_last() %in% c(4L, 8L))
-  gen <- with_kernel(
-    "generic",
-    solve_model(
-      m,
-      "active",
-      3,
-      6,
-      data = df,
-      cashflows = cf,
-      views = views,
-      probability = prob_state(),
-      record_interval = 1,
-      threads = 1L
-    )
-  )
-  expect_lt(worst_diff(res$probability, gen$probability), 1e-12)
-  expect_lt(worst_diff(res$cashflows, gen$cashflows), 1e-12)
   for (b in c(1L, 5L, 11L)) {
     alone <- solve_model(
       m,

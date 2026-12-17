@@ -12,7 +12,6 @@
 
 #include "../inst/include/smkov_plugin.h"
 #include "r_errors.h"
-#include "r_grid_inputs.h"
 
 using namespace Rcpp;
 namespace tbl = smkov::interp_table;
@@ -26,6 +25,40 @@ List sm_table_compare(NumericVector actual, NumericVector reference) {
   return List::create(_["n"] = actual.size(), _["row"] = out.worst + 1,
                       _["max_abs_err"] = out.max_abs, _["max_rel_err"] = out.max_rel,
                       _["max_combined_err"] = out.max_combined, _["rmse"] = out.rmse);
+}
+
+// [[Rcpp::export(.sm_table_sample_grid, rng = false)]]
+List sm_table_sample_grid(IntegerVector axis_sizes, int max_points) {
+  if (max_points < 1)
+    stop("internal: max_points must be positive.");
+  std::vector<std::size_t> sizes(static_cast<std::size_t>(axis_sizes.size()));
+  for (R_xlen_t i = 0; i < axis_sizes.size(); ++i) {
+    if (axis_sizes[i] < 1)
+      stop("internal: grid axis size must be positive.");
+    sizes[static_cast<std::size_t>(i)] = static_cast<std::size_t>(axis_sizes[i]);
+  }
+  smkov::table::GridSample sample;
+  SM_R_ERRORS(sample = smkov::table::sample_grid(sizes, static_cast<std::size_t>(max_points));)
+  List cols(static_cast<R_xlen_t>(sample.axis_indices.size()));
+  for (std::size_t a = 0; a < sample.axis_indices.size(); ++a) {
+    IntegerVector v(no_init(static_cast<R_xlen_t>(sample.count)));
+    for (std::size_t i = 0; i < sample.count; ++i)
+      v[static_cast<R_xlen_t>(i)] = static_cast<int>(sample.axis_indices[a][i]) + 1;
+    cols[static_cast<R_xlen_t>(a)] = v;
+  }
+  return cols;
+}
+
+// [[Rcpp::export(.sm_table_check_deterministic, rng = false)]]
+int sm_table_check_deterministic(NumericVector first, NumericVector second, double rel_tol) {
+  if (first.size() != second.size())
+    stop("internal: determinism probe vectors must have the same length.");
+  std::size_t bad = 0u;
+  bool ok = true;
+  SM_R_ERRORS(ok = smkov::table::check_deterministic(first.begin(), second.begin(),
+                                                     static_cast<std::size_t>(first.size()),
+                                                     rel_tol, &bad);)
+  return ok ? 0 : static_cast<int>(bad) + 1;
 }
 
 // Validate, sort, and pack grouped rows directly from raw columns without
@@ -193,26 +226,5 @@ NumericVector sm_table_eval(NumericVector par, SEXP group_id, SEXP t_val, SEXP d
   SM_R_ERRORS(tbl::eval_direct(par.begin(), static_cast<std::size_t>(par.size()), g_ptr, t_ptr,
                                d_ptr, off_ptr, static_cast<std::size_t>(n_pts), threads,
                                out.begin());)
-  return out;
-}
-
-// Group-deduplicated tabulation for < 3-axis grouped sm_table without t_offset.
-// [[Rcpp::export(.sm_table_tabulate_grouped, rng = false)]]
-NumericVector sm_table_tabulate_grouped(List tco, List dco, NumericVector group_x,
-                                        NumericVector par, int nb, int nn, int nk, int threads,
-                                        SEXP k_map) {
-  if (nb < 1 || nn < 1 || nk < 1)
-    stop("internal: invalid grouped table dimensions");
-  const bool mapped = TYPEOF(k_map) == INTSXP;
-  const int nk_out = mapped ? static_cast<int>(XLENGTH(k_map)) : nk;
-  const double cells = static_cast<double>(nb) * nn * nk_out;
-  if (cells > smkov::table::kMaxTableCells)
-    stop("A table of %.0f values is too large; use a smaller `batch_size`.", cells);
-  const smkov_r::TableCoordinate t(tco);
-  const smkov_r::TableCoordinate d(dco);
-  NumericVector out(no_init(static_cast<R_xlen_t>(cells)));
-  SM_R_ERRORS(tbl::tabulate_grouped(t.view(), d.view(), group_x.begin(), nb, par.begin(),
-                                    static_cast<std::size_t>(par.size()), nn, nk, threads,
-                                    out.begin(), mapped ? INTEGER(k_map) : nullptr, nk_out);)
   return out;
 }

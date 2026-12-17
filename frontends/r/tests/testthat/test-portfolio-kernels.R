@@ -49,24 +49,21 @@ run_mixed_horizons <- function(
 }
 
 individual_horizon_results <- function(fixture, steps_per_unit = 4L, probability = prob_state()) {
-  with_kernel(
-    "generic",
-    lapply(seq_along(fixture$horizons), function(row) {
-      horizon <- fixture$horizons[row]
-      result <- run_mixed_horizons(
-        fixture,
-        row,
-        1 / steps_per_unit,
-        1L,
-        1L,
-        "cpu",
-        ceiling(horizon),
-        steps_per_unit = steps_per_unit,
-        probability = probability
-      )
-      list(result = result, horizon = horizon)
-    })
-  )
+  lapply(seq_along(fixture$horizons), function(row) {
+    horizon <- fixture$horizons[row]
+    result <- run_mixed_horizons(
+      fixture,
+      row,
+      1 / steps_per_unit,
+      1L,
+      1L,
+      "cpu",
+      ceiling(horizon),
+      steps_per_unit = steps_per_unit,
+      probability = probability
+    )
+    list(result = result, horizon = horizon)
+  })
 }
 
 expect_individual_horizons <- function(
@@ -122,15 +119,14 @@ expect_individual_horizons <- function(
   }
 }
 
-test_that("generic portfolios preserve individual horizons across batches and threads", {
-  withr::local_options(smkov.kernel = "generic")
+test_that("portfolios preserve individual horizons across batches and threads", {
   fixture <- mixed_horizon_fixture(TRUE)
   rows <- seq_along(fixture$horizons)
   reference <- individual_horizon_results(fixture)
   for (threads in 1:2) {
     for (batch_size in c(9L, length(rows))) {
       result <- run_mixed_horizons(fixture, rows, 1, batch_size, threads, "cpu")
-      expect_identical(attr(result, "kernel"), "generic")
+      expect_identical(attr(result, "kernel"), "compiled")
       expect_individual_horizons(result, reference)
     }
   }
@@ -155,29 +151,13 @@ test_that("generic portfolios preserve individual horizons across batches and th
   )
 })
 
-test_that("fused point, row and scalar paths preserve individual horizons", {
-  skip_on_cran()
-  skip_if_not(has_toolchain(), "no C++ toolchain")
-  local_fused()
-  withr::local_options(smkov.builtin_kernels = FALSE)
-  for (path in c("point", "row", "scalar")) {
-    # Cashflow-only survival keeps only the initial point state live (kPointOnly).
-    prob <- if (path == "point") NULL else prob_state()
-    fixture <- mixed_horizon_fixture(path != "point")
+test_that("point-only and density paths preserve individual horizons", {
+  for (prob in list(NULL, prob_state())) {
+    fixture <- mixed_horizon_fixture(!is.null(prob))
     rows <- seq_along(fixture$horizons)
     reference <- individual_horizon_results(fixture, probability = prob)
-    before <- n_fused()
-    result <- withr::with_options(
-      list(smkov.fused_outline = path == "scalar"),
-      run_mixed_horizons(fixture, rows, 1, 9L, 2L, "cpu", probability = prob)
-    )
-    expect_identical(attr(result, "kernel"), "compiled", info = path)
-    expect_true(n_fused() > before, info = path)
-    if (smkov:::.sm_simd_available()) {
-      modules <- sm_env()$fused$values
-      lanes <- smkov:::.sm_kernel_lanes(modules[[length(modules)]])
-      expect_identical(lanes > 1L, path != "scalar", info = path)
-    }
+    result <- run_mixed_horizons(fixture, rows, 1, 9L, 2L, "cpu", probability = prob)
+    expect_identical(attr(result, "kernel"), "compiled")
     expect_individual_horizons(result, reference)
   }
 })
@@ -185,7 +165,6 @@ test_that("fused point, row and scalar paths preserve individual horizons", {
 test_that("OpenCL layouts preserve individual horizons through an uneven final chunk", {
   skip_if_not(has_fp64_test_gpu(), "no usable float64 OpenCL GPU")
   withr::local_options(
-    smkov.kernel = "generic",
     smkov.gpu_fallback = FALSE,
     smkov.gpu_max_chunk = 6L
   )

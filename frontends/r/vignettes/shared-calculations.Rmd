@@ -13,7 +13,7 @@ knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
 # nothing and writes no cache; the numbers are the same.
 compile <- identical(Sys.getenv("SMKOV_VIGNETTE_COMPILE"), "true")
 if (!compile) {
-  options(smkov.kernel = "generic", smkov.auto_r = FALSE, smkov.hints = FALSE)
+  options(smkov.auto_r = FALSE, smkov.hints = FALSE)
 }
 options(smkov.threads = 2)
 ```

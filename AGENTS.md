@@ -91,6 +91,16 @@ features, speed, error messages, examples, documentation and tests.
   real training runs. Compare imported predictions with the training library and projections
   with an independent oracle. Extend this check when adding an exchange format or a supported
   model family, and test that an incompatible file is rejected by every reader.
+- **Nothing shareable lives in a frontend (hard rule).** If any algorithm,
+  validator, parser, planner, schema/layout rule, caching or build policy,
+  diagnostic classifier, file format reader/writer, or helper can reasonably be
+  shared across frontends, it MUST live in `smkov/` and MUST NOT live in a
+  frontend. Before writing or keeping code in `frontends/r/`, `frontends/python/`,
+  or `frontends/c/`, ask whether another frontend needs or could benefit from
+  the same rule; if yes, put the single implementation in `smkov/` and expose a
+  thin binding. Frontends own only language syntax/AST translation, host FFI
+  and object lifetimes, language-idiomatic public APIs/presentation, and interop
+  with host libraries (such as R `stats::glm`/formulas or Python JAX/Polars).
 - **One way to run a function.** A frontend translates the functions of its language to a
   `smkov::ir::Graph` and hands it to the runtime with its data and parameters.
   `smkov/` (`smkov/ir/`, `smkov/jit/`, `smkov/module/`, `smkov/gpu/`) owns the passes,
@@ -105,23 +115,10 @@ features, speed, error messages, examples, documentation and tests.
   on the same hardware, operating system and backend with identical model, inputs,
   precision, threads and execution settings. Measure startup and warm calls separately.
   Treat reproducible frontend slowdowns outside measurement noise as regressions.
-- **The compiled kernel is never slower.** The default switches from the generic kernel to
-  the kernel compiled for the model as soon as that is ready. It never times the two against
-  each other while it runs. So the compiled kernel must be at least as fast as the generic one
-  for every state space and every input (rates, payments, grids, duration limits and data),
-  size, thread count, platform and backend, so that the default is always the fastest choice.
-  Check it with paired timings over generated models that vary all of these, not only over
-  the benchmark scenarios. Its results may differ from the generic kernel's in the last
-  digits (about 1e-16). A model where it is slower is a
-  regression: fix the kernel, not the choice, and add the model to the paired timings. The
-  rule lives in `smkov/` and is the same in every frontend.
-- **One kernel choice.** Users never pick a kernel to get speed. The kernel choice has two
-  values: `auto`, the default, which switches to the compiled kernel when it is ready, and
-  `generic`, which never compiles. `generic` serves places that may not compile, such as
-  help-page examples, results identical to the last digit for a whole session, and
-  debugging. No mode forces compilation: tests and timings wait for the kernel and read from
-  the report which kernel ran.
-- **Same modes.** The kernel choice, the device choice and every other mode have the same
+- **One compiled kernel.** There is one compiled projection engine in `smkov/`
+  and no `generic` fallback kernel. Every model runs through the compiled path
+  (or OpenCL GPU when requested/selected) without user-facing kernel switches.
+- **Same modes.** The device choice and every other mode have the same
   values, default and meaning in R, Python, C++ and C, expressed the usual way of the
   language (an argument, an option or an enum). A new mode or a changed default reaches every
   frontend in the same change, or the coverage table names the gap.
@@ -134,7 +131,7 @@ features, speed, error messages, examples, documentation and tests.
 The costly errors in this repository return a plausible number. No test fails,
 no message appears, and the generic path hides a broken fast one. They sit where
 the same quantity can be computed in two ways: machine code and bytecode, SIMD
-and scalar, compiled and generic kernels, batches and single people, CPU and GPU.
+and scalar, compiled CPU and specialized fast-path kernels, batches and single people, CPU and GPU.
 
 ### Where they come from
 
@@ -184,8 +181,10 @@ and scalar, compiled and generic kernels, batches and single people, CPU and GPU
 - [ ] Changes to IR passes, lowering, emitters, the evaluator or `fastmath` pass
       `smkov_random_programs 20000` from the CMake build, besides `ctest`.
       Changes to the solvers or the planning pass `smkov_random_portfolios 1000`.
+- [ ] No logic that can reasonably be shared across frontends lives in
+      `frontends/`; it is owned by `smkov/` with thin frontend bindings.
 - [ ] The same numbers come from AVX2 dispatch and `-DSMKOV_NO_DISPATCH`, from
-      the generic and the compiled kernel, from one and several threads, and from
+      JIT and bytecode, from one and several threads, and from
       CPU and OpenCL. List the combinations you could not run.
 - [ ] A new fast path has a test against the general path that also asserts that
       the fast path was used.
@@ -197,7 +196,5 @@ and scalar, compiled and generic kernels, batches and single people, CPU and GPU
       second one before adding yours.
 - [ ] Hot-path changes have paired timings with a second copy of the base build,
       which shows the noise.
-- [ ] Paired timings show the compiled kernel at least as fast as the generic one on
-      the models that the change touches.
 - [ ] Checks that run on one platform only are named in the pull request, with
       the platforms still unverified.

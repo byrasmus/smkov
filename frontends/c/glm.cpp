@@ -111,13 +111,7 @@ void read_control(const smkov_v1_glm_control& input, const glm::DesignMatrix& ma
 
 gpu::GlmGpuOptions read_device(const smkov_v1_glm_options& input) {
   gpu::GlmGpuOptions device;
-  const std::string_view mode = input.device ? input.device : "auto";
-  if (mode == "cpu")
-    device.mode = gpu::GlmDeviceMode::kCpu;
-  else if (mode == "gpu")
-    device.mode = gpu::GlmDeviceMode::kGpu;
-  else if (mode != "auto")
-    smkov::fail("GLM device must be 'auto', 'cpu' or 'gpu'.");
+  device.mode = gpu::parse_glm_device_mode(input.device ? input.device : "auto");
   device.device_index = smkov_c::device_index(input.device_index);
   device.allow_cpu_fallback = !smkov_c::flag(input.require_device, "require_device");
   return device;

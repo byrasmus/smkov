@@ -11,12 +11,11 @@ parity_space <- function() {
   )
 }
 
-# The same solve by the named kernel. It fails if another kernel ran.
-solve_by <- function(kernel, ...) {
-  local_kernel(kernel)
+# Solve with the unified compiled CPU engine and assert it ran.
+solve_by <- function(...) {
   withr::local_options(smkov.report = TRUE, smkov.hints = FALSE)
   result <- solve_model(..., threads = 2L, device = "cpu")
-  expect_identical(unique(sm_report(result)$kernel), kernel)
+  expect_identical(unique(sm_report(result)$kernel), "compiled")
   result
 }
 
@@ -45,9 +44,8 @@ test_that("people in one group keep their own amounts and waiting times", {
   amounts <- list(function(amount) amount, function(t, amount) amount * (1 + 0.1 * t))
   for (amount in amounts) {
     flows <- cashflows(ss, lump = cf_duration_event(at = list(ill = \(wait) wait), ill = amount))
-    run <- function(kernel, rows) {
-      result <- solve_by(
-        kernel,
+    run <- function(rows, threads = 2L) {
+      result <- solve_model(
         model,
         "active",
         4,
@@ -55,14 +53,16 @@ test_that("people in one group keep their own amounts and waiting times", {
         data = data[rows, , drop = FALSE],
         cashflows = flows,
         views = views,
-        probability = NULL
+        probability = NULL,
+        threads = threads,
+        device = "cpu"
       )
       as.numeric(unlist(result$cashflows))
     }
-    alone <- vapply(seq_len(people), function(i) run("generic", i), 0)
+    alone <- vapply(seq_len(people), function(i) run(i, 1L), 0)
     expect_gt(min(alone), 0)
-    expect_equal(run("compiled", seq_len(people)), alone, tolerance = 1e-12)
-    expect_equal(run("generic", seq_len(people)), alone, tolerance = 1e-12)
+    expect_equal(run(seq_len(people), 2L), alone, tolerance = 1e-12)
+    expect_equal(run(seq_len(people), 1L), alone, tolerance = 1e-12)
   }
 })
 
@@ -79,9 +79,8 @@ test_that("arrivals after a pause longer than the duration limit are counted onc
       "ill -> dead" = function(t, d, x) (0.3 + 0.2 * pmin(d, 2)) * x * (1 + 0.01 * t)
     )
   )
-  run <- function(kernel, limit = NULL) {
+  run <- function(limit = NULL) {
     solve_by(
-      kernel,
       model,
       "active",
       10,
@@ -90,17 +89,14 @@ test_that("arrivals after a pause longer than the duration limit are counted onc
       duration_limits = duration_limits(intensity = limit, probability = limit)
     )
   }
-  without_limit <- run("generic")
-  for (kernel in c("generic", "compiled")) {
-    limited <- run(kernel, 2)
-    expect_equal(limited$probability, without_limit$probability, tolerance = 1e-12, info = kernel)
-    expect_equal(
-      unname(rowSums(limited$probability[, 1, ])),
-      rep(1, 41),
-      tolerance = 1e-12,
-      info = kernel
-    )
-  }
+  without_limit <- run()
+  limited <- run(2)
+  expect_equal(limited$probability, without_limit$probability, tolerance = 1e-12)
+  expect_equal(
+    unname(rowSums(limited$probability[, 1, ])),
+    rep(1, 41),
+    tolerance = 1e-12
+  )
 })
 
 # A model with random hazards and payments, and a value for each person wherever
@@ -157,15 +153,13 @@ random_parity_model <- function(seed) {
   )
 }
 
-test_that("both kernels give each person of a random portfolio the numbers of a solve alone", {
+test_that("unified compiled engine gives each person of a random portfolio the numbers of a solve alone", {
   skip_on_cran()
-  skip_if_not(has_toolchain(), "no C++ toolchain")
   for (seed in 1:5) {
     case <- random_parity_model(seed)
     for (views in list(list(pv = view_total(cumulate = TRUE)), list(raw = view_raw()))) {
-      run <- function(kernel, rows) {
+      run <- function(rows) {
         solve_by(
-          kernel,
           case$model,
           "active",
           4,
@@ -177,11 +171,10 @@ test_that("both kernels give each person of a random portfolio the numbers of a 
         )
       }
       everyone <- seq_len(nrow(case$data))
-      together <- run("generic", everyone)
+      together <- run(everyone)
       info <- paste("seed", seed, names(views))
-      expect_same_numbers(run("compiled", everyone), together, info = info)
       for (person in c(1L, 5L, 9L)) {
-        alone <- run("generic", person)
+        alone <- run(person)
         one <- together$probability[, person, , drop = FALSE]
         expect_lt(worst_diff(one, alone$probability), 1e-12, label = info)
       }
@@ -222,7 +215,7 @@ test_that("step-by-step evaluation in R uses the rate beyond the duration limit"
   )
   expect_tree_equal(
     do.call(solve_in_r, arguments),
-    do.call(solve_by, c("generic", arguments))$probability,
+    do.call(solve_by, arguments)$probability,
     tol = 1e-12
   )
 })
@@ -238,7 +231,7 @@ test_that("step-by-step evaluation in R aligns `t` with the people", {
     )
   )
   people <- data.frame(x = c(0.5, 1, 2))
-  expected <- solve_by("generic", model, "a", 3, 12, data = people)$probability
+  expected <- solve_by(model, "a", 3, 12, data = people)$probability
   expect_tree_equal(solve_in_r(model, "a", 3, 12, data = people), expected, tol = 1e-12)
   for (b in 1:3) {
     alone <- solve_in_r(model, "a", 3, 12, data = people[b, , drop = FALSE])

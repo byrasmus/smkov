@@ -1,47 +1,20 @@
-test_that("portfolio allocation rejects lengths beyond R's vector limit", {
-  expect_error(
-    .sm_assemble_portfolio_prob(
-      list(),
-      list(),
-      list(),
-      2L,
-      1L,
-      2^28L,
-      2^27L,
-      1L,
-      3L,
-      "probability"
-    ),
-    "Portfolio probability output is too large"
+test_that("portfolio assembly masks post-horizon entries and checks finiteness", {
+  ss <- state_space(c("a", "b"), "a -> b")
+  m <- build_model(ss, transitions = list("a -> b" = function(t, age) 0.01 * (age + t)))
+  cf <- cashflows(ss, pay = cf_state_rate(a = 10))
+  res <- solve_model(
+    m,
+    initial = c("a", "a"),
+    horizon = c(1, 3),
+    steps_per_unit = 4,
+    data = data.frame(age = c(40, 50)),
+    record_interval = 1,
+    cashflows = cf,
+    views = list(raw = view_raw(), tot = view_total(cumulate = TRUE))
   )
-  expect_error(
-    .sm_assemble_portfolio_cf(list(), list(), 2^28L, 2^27L, TRUE),
-    "Portfolio cashflow output is too large"
-  )
-})
-
-test_that("portfolio assembly verifies R buffer shapes before borrowing them", {
-  expect_error(
-    .sm_assemble_portfolio_prob(
-      list(matrix(1, 2L, 2L)),
-      list(1L),
-      list(),
-      1L,
-      1L,
-      2L,
-      1L,
-      1L,
-      2L,
-      "probability"
-    ),
-    "bucket probability array dimensions"
-  )
-  expect_error(
-    .sm_assemble_portfolio_cf(list(matrix(1, 2L, 2L)), list(1L), 2L, 1L, TRUE),
-    "streamed cashflow dimensions"
-  )
-  expect_error(
-    .sm_assemble_portfolio_cf(list(c(1, 2)), list(1L), 0L, 1L, FALSE),
-    "terminal cashflow length"
-  )
+  expect_true(all(is.na(res$probability[3:4, 1L, ])))
+  expect_true(all(is.finite(res$probability[1:2, 1L, ])))
+  expect_true(all(is.finite(res$probability[, 2L, ])))
+  expect_equal(res$cashflows$raw$pay[2:3, 1L], c(0, 0), ignore_attr = TRUE)
+  expect_true(all(is.finite(res$cashflows$tot)))
 })

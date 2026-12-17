@@ -78,33 +78,17 @@
 #' )
 #' mu
 #'
-#' old <- options(smkov.kernel = "generic")
 #' ss <- state_space(c("alive", "dead"), "alive -> dead")
 #' m <- build_model(ss, transitions = list("alive -> dead" = mu))
 #' res <- solve_model(m, "alive", horizon = 5, steps_per_unit = 12,
 #'                    data = data.frame(sex = c("F", "M"), age = c(40, 50)),
 #'                    record_interval = 5, threads = 1)
 #' res$probability[, , "alive"]
-#' options(old)
 #' @export
 sm_table_from_model <- function(
-  model,
-  t = NULL,
-  d = NULL,
-  by = NULL,
-  t_offset = NULL,
-  t_col = NULL,
-  d_col = NULL,
-  constants = NULL,
-  type = "response",
-  ...,
-  method = "linear",
-  continuity = "right",
-  extrapolate = "error",
-  missing_group = "error",
-  clamp_nonneg = FALSE,
-  verify = TRUE,
-  tol = NULL
+  model, t = NULL, d = NULL, by = NULL, t_offset = NULL, t_col = NULL, d_col = NULL,
+  constants = NULL, type = "response", ..., method = "linear", continuity = "right",
+  extrapolate = "error", missing_group = "error", clamp_nonneg = FALSE, verify = TRUE, tol = NULL
 ) {
   check_flag(clamp_nonneg, "`clamp_nonneg`")
   verify_n <- parse_verify_count(verify)
@@ -112,53 +96,24 @@ sm_table_from_model <- function(
     if (!is.numeric(tol) || length(tol) != 1L || !is.finite(tol) || tol <= 0) {
       sm_abort("`tol` must be NULL or a single positive finite number.")
     }
-    if (verify_n < 1L) {
-      sm_abort("`tol` requires `verify` to be TRUE or a positive integer.")
-    }
+    if (verify_n < 1L) sm_abort("`tol` requires `verify` to be TRUE or a positive integer.")
   }
   dots <- list(...)
-
-  has_t <- !is.null(t)
-  has_d <- !is.null(d)
-  t_knots <- if (has_t) {
-    table_clean_knots(t, "`t`")
-  }
-  d_knots <- if (has_d) {
-    table_clean_knots(d, "`d`")
-  }
+  has_t <- !is.null(t); has_d <- !is.null(d)
+  t_knots <- if (has_t) table_clean_knots(t, "`t`")
+  d_knots <- if (has_d) table_clean_knots(d, "`d`")
   if (!is.null(t_offset)) {
     check_name(t_offset, "`t_offset`")
-    if (!has_t) {
-      sm_abort("`t_offset` requires `t` knots to be supplied.")
-    }
+    if (!has_t) sm_abort("`t_offset` requires `t` knots to be supplied.")
   }
-
-  t_name <- if (has_t) {
-    nm <- t_col %||% t_offset %||% "t"
-    check_name(nm, "`t_col`")
-    nm
-  }
-  d_name <- if (has_d) {
-    nm <- d_col %||% "d"
-    check_name(nm, "`d_col`")
-    nm
-  }
-  if (has_t && has_d && identical(t_name, d_name)) {
-    sm_abort("`t_col` and `d_col` must be different column names.")
-  }
+  t_name <- if (has_t) { nm <- t_col %||% t_offset %||% "t"; check_name(nm, "`t_col`"); nm }
+  d_name <- if (has_d) { nm <- d_col %||% "d"; check_name(nm, "`d_col`"); nm }
+  if (has_t && has_d && identical(t_name, d_name)) sm_abort("`t_col` and `d_col` must be different column names.")
 
   by_df <- table_expand_by(by)
-  by_names <- if (is.null(by_df)) {
-    character(0)
-  } else {
-    names(by_df)
-  }
-  if (has_t && t_name %in% by_names) {
-    sm_abort("`t_col` ('", t_name, "') cannot also be in `by`.")
-  }
-  if (has_d && d_name %in% by_names) {
-    sm_abort("`d_col` ('", d_name, "') cannot also be in `by`.")
-  }
+  by_names <- if (is.null(by_df)) character(0) else names(by_df)
+  if (has_t && t_name %in% by_names) sm_abort("`t_col` ('", t_name, "') cannot also be in `by`.")
+  if (has_d && d_name %in% by_names) sm_abort("`d_col` ('", d_name, "') cannot also be in `by`.")
   const_list <- table_check_constants(constants, c(by_names, t_name, d_name))
 
   grid_df <- table_build_grid(by_df, t_knots, d_knots, t_name, d_name)
@@ -166,68 +121,29 @@ sm_table_from_model <- function(
   vals <- table_call_model(model, pred_df, type, dots, clamp_nonneg, "sm_table_from_model()")
 
   val_col <- ".sm_value"
-  while (val_col %in% names(grid_df)) {
-    val_col <- paste0(val_col, "_")
-  }
+  while (val_col %in% names(grid_df)) val_col <- paste0(val_col, "_")
   grid_df[[val_col]] <- vals
 
   tbl <- sm_table(
-    grid_df,
-    value = val_col,
-    t = t_name,
-    d = d_name,
-    by = if (length(by_names)) {
-      by_names
-    },
-    t_offset = t_offset,
-    method = method,
-    continuity = continuity,
-    extrapolate = extrapolate,
-    missing_group = missing_group
+    grid_df, value = val_col, t = t_name, d = d_name, by = if (length(by_names)) by_names,
+    t_offset = t_offset, method = method, continuity = continuity,
+    extrapolate = extrapolate, missing_group = missing_group
   )
-
-  # Keep model column schema for print() and sm_table_check().
   meta <- tbl$terms[[1L]][[1L]]$native$table_meta
   meta$model_schema <- list(
-    t_knots = t_knots,
-    d_knots = d_knots,
-    by_df = by_df,
-    t_name = t_name,
-    d_name = d_name,
-    constants = const_list,
-    clamp_nonneg = clamp_nonneg
+    t_knots = t_knots, d_knots = d_knots, by_df = by_df,
+    t_name = t_name, d_name = d_name, constants = const_list, clamp_nonneg = clamp_nonneg
   )
   if (verify_n > 0L) {
-    # Fail closed on non-deterministic or stateful predict functions.
-    probe1 <- table_call_model(
-      model,
-      pred_df[1L, , drop = FALSE],
-      type,
-      dots,
-      clamp_nonneg,
-      "sm_table_from_model()"
-    )
-    if (abs(probe1[1L] - vals[1L]) > engine_const("probe_rel_tol") * max(1.0, abs(vals[1L]))) {
-      sm_abort(
-        "sm_table_from_model(): `model` is non-deterministic ",
-        "(repeated evaluation on row 1 gave ",
-        format(vals[1L]),
-        " and ",
-        format(probe1[1L]),
-        ")."
-      )
-    }
+    table_assert_deterministic(model, pred_df, vals, type, dots, clamp_nonneg, "sm_table_from_model()")
     chk <- table_verify_midpoints(tbl, meta, model, type, dots, clamp_nonneg, verify_n)
     if (!is.null(chk)) {
       meta$accuracy <- chk
       if (!is.null(tol) && chk$max_combined_err > tol) {
         sm_abort(
-          "sm_table_from_model(): midpoint interpolation error exceeds `tol` = ",
-          format(tol),
-          " (max abs err = ",
-          format(chk$max_abs_err, digits = 3L),
-          ", max rel err = ",
-          format(chk$max_rel_err, digits = 3L),
+          "sm_table_from_model(): midpoint interpolation error exceeds `tol` = ", format(tol),
+          " (max abs err = ", format(chk$max_abs_err, digits = 3L),
+          ", max rel err = ", format(chk$max_rel_err, digits = 3L),
           "). Supply denser knots or increase `tol`."
         )
       }
@@ -272,98 +188,188 @@ sm_table_from_model <- function(
 #' tbl <- sm_table_from_model(fn, t = seq(0, 10, by = 1), verify = FALSE)
 #' sm_table_check(tbl, fn)
 #' @export
-sm_table_check <- function(
-  table,
-  model,
-  newdata = NULL,
-  n = 200L,
-  constants = NULL,
-  type = "response",
-  ...,
-  clamp_nonneg = NULL
-) {
-  if (!inherits(table, "sm_table")) {
-    sm_abort("`table` must be an sm_table object.")
-  }
+sm_table_check <- function(table, model, newdata = NULL, n = 200L, constants = NULL, type = "response", ..., clamp_nonneg = NULL) {
+  if (!inherits(table, "sm_table")) sm_abort("`table` must be an sm_table object.")
   meta <- table$terms[[1L]][[1L]]$native$table_meta
   schema <- meta$model_schema
-  clamp <- if (is.null(clamp_nonneg)) {
-    isTRUE(schema$clamp_nonneg)
-  } else {
-    check_flag(clamp_nonneg, "`clamp_nonneg`")
-    clamp_nonneg
-  }
+  clamp <- if (is.null(clamp_nonneg)) isTRUE(schema$clamp_nonneg) else { check_flag(clamp_nonneg, "`clamp_nonneg`"); clamp_nonneg }
   dots <- list(...)
 
   if (is.null(newdata)) {
-    if (is.null(schema)) {
-      sm_abort("Supply `newdata` when checking a table created directly with sm_table().")
-    }
+    if (is.null(schema)) sm_abort("Supply `newdata` when checking a table created directly with sm_table().")
     n_mid <- parse_verify_count(n)
-    if (n_mid < 1L) {
-      sm_abort("`n` must be a positive integer.")
-    }
+    if (n_mid < 1L) sm_abort("`n` must be a positive integer.")
     if (!is.null(constants)) {
-      meta$model_schema$constants <- table_check_constants(
-        constants,
-        c(meta$by, schema$t_name, schema$d_name)
-      )
+      meta$model_schema$constants <- table_check_constants(constants, c(meta$by, schema$t_name, schema$d_name))
     }
     res <- table_verify_midpoints(table, meta, model, type, dots, clamp, n_mid)
-    if (is.null(res)) {
-      sm_abort("Table has no interior knot intervals to check; supply `newdata` directly.")
-    }
+    if (is.null(res)) sm_abort("Table has no interior knot intervals to check; supply `newdata` directly.")
     return(res)
   }
 
-  if (!is.data.frame(newdata) || nrow(newdata) < 1L) {
-    sm_abort("`newdata` must be a non-empty data.frame.")
-  }
+  if (!is.data.frame(newdata) || nrow(newdata) < 1L) sm_abort("`newdata` must be a non-empty data.frame.")
   const_use <- if (!is.null(constants)) {
     table_check_constants(constants, names(newdata))
   } else if (!is.null(schema$constants)) {
     schema$constants[setdiff(names(schema$constants), names(newdata))]
   }
-
   model_nd <- table_attach_constants(newdata, const_use)
-  t_name <- if (!is.null(schema$t_name)) {
-    schema$t_name
-  } else {
-    meta$t_col %||% "t"
-  }
+  t_name <- schema$t_name %||% meta$t_col %||% "t"
   tbl_t <- NULL
   if (meta$has_t && meta$has_t_offset) {
     if ("t" %in% names(newdata)) {
-      if (identical(t_name, meta$t_offset)) {
-        model_nd[[t_name]] <- as.numeric(newdata[[t_name]]) + as.numeric(newdata[["t"]])
-      }
+      if (identical(t_name, meta$t_offset)) model_nd[[t_name]] <- as.numeric(newdata[[t_name]]) + as.numeric(newdata[["t"]])
     } else if (meta$t_offset %in% names(newdata)) {
       tbl_t <- rep(0.0, nrow(newdata))
     }
   }
-  got <- if (is.null(tbl_t)) {
-    stats::predict(table, newdata)
-  } else {
-    stats::predict(table, newdata, t = tbl_t)
-  }
+  got <- if (is.null(tbl_t)) stats::predict(table, newdata) else stats::predict(table, newdata, t = tbl_t)
   want <- table_call_model(model, model_nd, type, dots, clamp, "sm_table_check()")
   table_error_summary(newdata, got, want)
 }
 
 #' @export
 print.sm_table_check <- function(x, ...) {
-  cat(
-    sprintf(
-      "<sm_table_check> n = %d | max abs err = %.3g | max rel err = %.3g | rmse = %.3g\n",
-      x$n,
-      x$max_abs_err,
-      x$max_rel_err,
-      x$rmse
-    )
-  )
-  if (!is.null(x$worst)) {
-    cat("  worst point:\n")
-    print(x$worst, row.names = FALSE)
-  }
+  cat(sprintf("<sm_table_check> n = %d | max abs err = %.3g | max rel err = %.3g | rmse = %.3g\n",
+              x$n, x$max_abs_err, x$max_rel_err, x$rmse))
+  if (!is.null(x$worst)) { cat("  worst point:\n"); print(x$worst, row.names = FALSE) }
   invisible(x)
+}
+
+# ---- internal helpers for sm_table_from_model() -----------------------------
+
+parse_verify_count <- function(verify) {
+  if (isFALSE(verify)) return(0L)
+  if (isTRUE(verify)) return(200L)
+  if (is.numeric(verify) && length(verify) == 1L && is.finite(verify) && verify >= 0 && as.integer(verify) == verify) {
+    return(as.integer(verify))
+  }
+  sm_abort("`verify` must be TRUE, FALSE, or a non-negative integer.")
+}
+
+table_clean_knots <- function(x, what) {
+  if (!is.numeric(x) || !length(x)) sm_abort(what, " must be a non-empty numeric vector of knots.")
+  x <- as.numeric(x)
+  if (anyNA(x) || !all(is.finite(x))) sm_abort(what, " knots must be finite non-missing numbers.")
+  sort(unique(x))
+}
+
+table_expand_by <- function(by) {
+  if (is.null(by)) return(NULL)
+  if (is.data.frame(by)) {
+    if (nrow(by) < 1L || ncol(by) < 1L) sm_abort("`by` data.frame must have at least one row and one column.")
+    nms <- names(by)
+    if (is.null(nms) || any(!nzchar(nms)) || anyDuplicated(nms) > 0L) sm_abort("`by` data.frame must have unique non-empty column names.")
+    out <- unique(by); rownames(out) <- NULL
+    return(out)
+  }
+  if (!is.list(by) || !length(by)) sm_abort("`by` must be NULL, a named list of levels, or a data.frame.")
+  nms <- names(by)
+  if (is.null(nms) || any(!nzchar(nms)) || anyDuplicated(nms) > 0L) sm_abort("`by` list must have unique non-empty names.")
+  clean <- lapply(seq_along(by), function(j) {
+    v <- by[[j]]
+    if (!length(v) || anyNA(v)) sm_abort("`by` entry '", nms[j], "' must be non-empty without NA.")
+    if (is.factor(v)) factor(unique(as.character(v)), levels = levels(v)) else unique(v)
+  })
+  names(clean) <- nms
+  out <- expand.grid(clean, KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE)
+  rownames(out) <- NULL
+  out
+}
+
+table_check_constants <- function(constants, forbidden) {
+  if (is.null(constants)) return(list())
+  if (!is.list(constants) || !length(constants)) sm_abort("`constants` must be NULL or a non-empty named list of scalar values.")
+  nms <- names(constants)
+  if (is.null(nms) || any(!nzchar(nms)) || anyDuplicated(nms) > 0L) sm_abort("`constants` must have unique non-empty names.")
+  clash <- intersect(nms, forbidden)
+  if (length(clash)) sm_abort("`constants` cannot reuse column name '", clash[1L], "'.")
+  for (i in seq_along(constants)) if (length(constants[[i]]) != 1L) sm_abort("`constants` entry '", nms[i], "' must have length 1.")
+  constants
+}
+
+table_build_grid <- function(by_df, t_knots, d_knots, t_name, d_name) {
+  ng <- if (is.null(by_df)) 1L else nrow(by_df)
+  nt <- if (is.null(t_knots)) 1L else length(t_knots)
+  nd <- if (is.null(d_knots)) 1L else length(d_knots)
+  total <- as.double(ng) * as.double(nt) * as.double(nd)
+  if (total > 5e7) sm_abort(sprintf("Tabulation grid has %.0f rows (limit 5e7); use fewer knots or groups.", total))
+  cols <- list()
+  if (!is.null(by_df)) {
+    rep_g <- rep(seq_len(ng), each = nt * nd)
+    for (nm in names(by_df)) cols[[nm]] <- by_df[[nm]][rep_g]
+  }
+  if (!is.null(t_knots)) cols[[t_name]] <- rep(rep(t_knots, each = nd), times = ng)
+  if (!is.null(d_knots)) cols[[d_name]] <- rep(d_knots, times = ng * nt)
+  if (!length(cols)) return(data.frame(.row = 1L))
+  as.data.frame(cols, stringsAsFactors = FALSE, check.names = FALSE)
+}
+
+table_attach_constants <- function(df, constants) {
+  if (!length(constants)) return(df)
+  out <- df; nr <- nrow(out)
+  for (nm in names(constants)) out[[nm]] <- rep(constants[[nm]], nr)
+  out
+}
+
+table_call_model <- function(model, newdata, type, dots, clamp_nonneg, label) {
+  raw <- if (is.function(model)) {
+    do.call(model, c(list(newdata), dots))
+  } else {
+    do.call(stats::predict, c(list(model, newdata = newdata), if (!is.null(type)) list(type = type), dots))
+  }
+  if (is.list(raw) && !is.data.frame(raw) && is.numeric(raw$predictions)) raw <- raw$predictions
+  rows <- nrow(newdata)
+  count <- if (is.array(raw)) length(raw) else rows
+  if (count == rows) { raw <- as.numeric(raw); count <- length(raw) }
+  if (count != rows) sm_abort(label, ": model returned ", count, " value(s) for ", rows, " grid row(s).")
+  if (anyNA(raw) || !all(is.finite(raw))) sm_abort(label, ": model returned NA or non-finite predictions.")
+  if (clamp_nonneg) raw <- pmax(raw, 0.0)
+  raw
+}
+
+table_assert_deterministic <- function(model, df, vals, type, dots, clamp_nonneg, label) {
+  probe <- table_call_model(model, df[1L, , drop = FALSE], type, dots, clamp_nonneg, label)
+  if (.sm_table_check_deterministic(vals[1L], probe[1L], engine_const("probe_rel_tol")) > 0L) {
+    sm_abort(
+      label, ": model is non-deterministic (repeated evaluation on row 1 gave ",
+      format(vals[1L]), " and ", format(probe[1L]), ")."
+    )
+  }
+}
+
+table_verify_midpoints <- function(tbl, meta, model, type, dots, clamp_nonneg, max_n) {
+  sc <- meta$model_schema
+  mid <- function(k) if (length(k) >= 2L) 0.5 * (k[-length(k)] + k[-1L]) else k
+  if (length(sc$t_knots) < 2L && length(sc$d_knots) < 2L) return(NULL)
+  t_mid <- mid(sc$t_knots); d_mid <- mid(sc$d_knots)
+  ng <- if (is.null(sc$by_df)) 1L else nrow(sc$by_df)
+  nt <- max(1L, length(t_mid)); nd <- max(1L, length(d_mid))
+  idx <- .sm_table_sample_grid(as.integer(c(ng, nt, nd)), as.integer(max_n))
+  ig_i <- idx[[1L]]; it_i <- idx[[2L]]; id_i <- idx[[3L]]
+  n_sel <- length(ig_i)
+
+  mid_df <- list()
+  if (!is.null(sc$by_df)) for (nm in names(sc$by_df)) mid_df[[nm]] <- sc$by_df[[nm]][ig_i]
+  if (!is.null(t_mid)) mid_df[[sc$t_name]] <- t_mid[it_i]
+  if (!is.null(d_mid)) mid_df[[sc$d_name]] <- d_mid[id_i]
+  mid_df <- as.data.frame(mid_df, stringsAsFactors = FALSE, check.names = FALSE)
+  want <- table_call_model(model, table_attach_constants(mid_df, sc$constants), type, dots, clamp_nonneg, "sm_table_check()")
+
+  got <- if (meta$has_t && meta$has_t_offset) {
+    tbl_df <- mid_df; tbl_df[[meta$t_offset]] <- mid_df[[sc$t_name]]
+    stats::predict(tbl, newdata = tbl_df, t = rep(0.0, n_sel), d = if (meta$has_d) mid_df[[sc$d_name]])
+  } else {
+    stats::predict(tbl, newdata = if (meta$has_by) mid_df[meta$by], t = if (meta$has_t) mid_df[[sc$t_name]], d = if (meta$has_d) mid_df[[sc$d_name]])
+  }
+  table_error_summary(mid_df, got, want)
+}
+
+table_error_summary <- function(df, got, want) {
+  metrics <- .sm_table_compare(got, want)
+  wi <- metrics$row; metrics$row <- NULL
+  worst <- df[wi, , drop = FALSE]
+  worst$model <- want[wi]; worst$table <- got[wi]; worst$abs_err <- metrics$max_abs_err
+  metrics$worst <- worst
+  structure(metrics, class = "sm_table_check")
 }

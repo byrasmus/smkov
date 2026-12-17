@@ -3,6 +3,7 @@
 import jact
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from jact import cashflows as cf
 
 import smkov
@@ -43,7 +44,6 @@ def solve():
         cashflows=cashflows,
         cashflow_views=views,
         age=np.array([30.0, 50.0]),
-        kernel="generic",
     )
 
 
@@ -77,3 +77,57 @@ def test_a_solve_makes_the_table_only_when_it_is_read(monkeypatch):
     assert made == []
     assert report.functions == report.functions
     assert len(made) == 1
+
+
+def test_progress_callback_and_report_batches(capsys):
+    model = SPACE.build(
+        transitions={
+            ("healthy", "ill"): lambda t, d, *, age, **_: (
+                0.002 * jnp.exp(0.05 * (age[:, None] + t))
+            ),
+            ("healthy", "dead"): lambda t, d, **_: 0.004,
+            ("ill", "healthy"): lambda t, d, **_: 0.05,
+            ("ill", "dead"): lambda t, d, **_: 0.02,
+        }
+    )
+    events: list[smkov.ProgressEvent] = []
+    res = smkov.solve(
+        model,
+        np.array([0, 0, 2, 2]),
+        horizon=np.array([2.0, 4.0, 2.0, 4.0]),
+        steps_per_unit=4,
+        record_every=4,
+        age=np.array([30.0, 40.0, 50.0, 60.0]),
+        threads=1,
+        progress=events.append,
+    )
+    rep = smkov.report(res)
+    assert rep is not None
+    assert len(events) >= 2
+    assert rep.batches == tuple(events)
+    assert events[0].batch == 1
+    assert events[-1].batch == events[-1].total_batches == len(events)
+    assert events[-1].individuals_done == events[-1].individuals_total == 4
+    assert events[-1].eta_seconds == 0.0
+    assert events[-1].kernel == "compiled"
+    assert "batch " in str(events[0])
+
+    # progress=True writes human-readable progress lines to stderr.
+    smkov.solve(model, "healthy", 2, 4, age=np.array([35.0, 45.0]), threads=1, progress=True)
+    assert "batch 1/1:" in capsys.readouterr().err
+
+    # PreparedProjection.solve() supports progress= as well.
+    prep = smkov.prepare(model, "healthy", 2, 4, age=np.array([35.0, 45.0]), threads=1)
+    prep_events: list[smkov.ProgressEvent] = []
+    prep_res = prep.solve(age=np.array([36.0, 46.0]), progress=prep_events.append)
+    assert len(prep_events) == 1
+    assert smkov.report(prep_res).batches == tuple(prep_events)
+
+    # Callback exceptions propagate cleanly, and invalid progress values raise TypeError.
+    def abort(_event: smkov.ProgressEvent) -> None:
+        raise RuntimeError("stop-progress")
+
+    with pytest.raises(RuntimeError, match="stop-progress"):
+        smkov.solve(model, "healthy", 2, 4, age=np.array([35.0]), threads=1, progress=abort)
+    with pytest.raises(TypeError, match="progress must be a boolean or a callable"):
+        smkov.solve(model, "healthy", 2, 4, age=np.array([35.0]), threads=1, progress="yes")  # type: ignore[arg-type]

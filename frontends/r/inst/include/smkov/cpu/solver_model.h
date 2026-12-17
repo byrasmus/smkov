@@ -80,7 +80,6 @@ struct FactorSpec {
   const double* par = nullptr;
   std::size_t par_len = 0;
   int cache = -1;
-  int slot = -1;
   int group = -1;
   int output = 0;
   int duration_prefix = 0;  // Positive when IR proves a constant suffix.
@@ -166,8 +165,6 @@ struct ModelSpec {
   double h = 0;   // step size
   int n_dyn = 0;  // per-step buffers (step-major mode only)
   int n_cache = 0;
-  int n_slots = 0;              // compiled-row slots in the structure
-  std::vector<int> slot_cache;  // slot -> cache slot, n_slots values
   std::vector<RowGroupSpec> groups;
   bool need_density = false;  // keep every density cell (no scalar states)
   std::vector<StateSpec> states;
@@ -225,7 +222,6 @@ struct Factor {
   long nx = 0;
   const double* par = nullptr;
   int cache = -1;  // shared evaluation slot for identical native rows
-  int slot = -1;   // the same row's slot in a compiled kernel's structure (mapped to `cache`)
   int group = -1;  // the row group that evaluates this row with others, or -1
   int output = 0;  // this row's output in its group
   // Number of leading regular cells with distinct durations: with a duration
@@ -334,7 +330,6 @@ struct Bounds {
   long W = 1;
   int regular_cells = 1;
   int n_cache = 0;
-  int n_slots = 0;
   std::vector<int> group_outputs;  // outputs of each row group
 };
 
@@ -437,9 +432,6 @@ inline Factor make_factor(const FactorSpec& f, const Bounds& g) {
     out.cache = f.cache;
     if (out.cache >= g.n_cache)
       fail("internal: native cache slot out of range");
-    out.slot = f.slot;
-    if (out.slot >= g.n_slots || (out.slot < 0) != (out.cache < 0))
-      fail("internal: native slot out of range");
     out.group = f.group;
     out.output = f.output;
     if (out.group >= static_cast<int>(g.group_outputs.size()) ||

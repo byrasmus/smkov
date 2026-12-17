@@ -7,7 +7,6 @@
 //   cmake -S . -B build
 //   cmake --build build && ctest --test-dir build
 
-#include <smkov/cpu/fused.h>  // Also verify the fused header in standalone builds.
 #include <smkov/cpu/solver.h>
 
 #include <cmath>
@@ -48,7 +47,7 @@ int main() {
 
   smkov::Solver solver(m);
   for (int th : {1, 4}) {
-    smkov::solve_whole(solver, th, nullptr, [] {});
+    smkov::solve_whole(solver, th, [] {});
 
     // (time, individual, state), column-major
     const std::vector<double>& occupancy = smkov::recorded(solver, 0);

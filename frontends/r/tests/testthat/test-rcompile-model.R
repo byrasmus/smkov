@@ -30,7 +30,7 @@ disability_reference <- local({
 
 test_that("the disability model evaluated in R matches the oracle", {
   case <- disability_reference()
-  expect_identical(attr(case$res, "kernel"), "generic")
+  expect_identical(attr(case$res, "kernel"), "compiled")
   expect_matches_oracle(case)
   # every individual's mass stays 1 over the horizon
   expect_equal(
@@ -59,7 +59,6 @@ test_that("the compiled kernel solves the sm_r() disability model as R does", {
   skip_on_cran()
   skip_if_not(has_compiler(), "no C++ toolchain")
   local_test_cache()
-  local_compiled()
   reference <- disability_reference()
   no_r_fallback()
   fused <- disability_case(spec = sm_r)
@@ -86,7 +85,7 @@ test_that("hand-written sm_cpp() functions give the disability model's R values"
   reference <- disability_reference()
   hand <- disability_case(spec = cpp_twin)
   expect_same_paths(hand$res, reference$res)
-  fused <- with_compiled(disability_case(spec = cpp_twin))
+  fused <- disability_case(spec = cpp_twin)
   expect_identical(attr(fused$res, "kernel"), "compiled")
   expect_same_paths(fused$res, reference$res)
 })

@@ -459,17 +459,15 @@ test_that("view_table() and view_*(as_df = TRUE) filter by from, to and id witho
   # Underlying arrays are still kept in full.
   expect_identical(filtered$cashflows$tab, full$cashflows$tab)
 
-  # Plan cache is reused across different view filters.
-  old_plans <- .sm_env$plans
-  withr::defer(.sm_env$plans <- old_plans)
-  .sm_env$plans <- list()
+  # Compiled IR function cache is reused across different view filters.
+  sm_env <- smkov:::.sm_env
   solve_formulas(outputs = list(tab = view_table(a = ~disability)), horizon = 3)
-  planned <- length(.sm_env$plans)
+  cached <- length(sm_env$ir_fn_cache)
   solve_formulas(
     outputs = list(tab = view_table(a = ~disability, from = 1, to = 2, id = 1)),
     horizon = 3
   )
-  expect_length(.sm_env$plans, planned)
+  expect_length(sm_env$ir_fn_cache, cached)
 
   # sm_prepare() preserves view filters.
   prep <- sm_prepare(

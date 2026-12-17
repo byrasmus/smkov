@@ -1555,58 +1555,14 @@ inline bool solve_individual(SolverT& s, int b, const FftPlan& plan, ThreadWork&
 namespace smkov {
 namespace fft_volterra {
 
-// Whether no state can be entered again after it was left.
 template <class SolverT>
-inline bool is_acyclic(const SolverT& s) {
-  std::vector<char> reached(static_cast<std::size_t>(s.S));
-  for (int start = 0; start < s.S; ++start) {
-    std::fill(reached.begin(), reached.end(), 0);
-    std::vector<int> open{start};
-    while (!open.empty()) {
-      const int from = open.back();
-      open.pop_back();
-      for (int e : s.st[from].exits) {
-        const int to = s.exits[e].target;
-        if (to == start)
-          return false;
-        if (reached[static_cast<std::size_t>(to)] == 0) {
-          reached[static_cast<std::size_t>(to)] = 1;
-          open.push_back(to);
-        }
-      }
-    }
-  }
-  return true;
-}
-
-// Whether the FFT beats a compiled kernel from the size where it beats the generic one.
-// An acyclic model needs no recursion over the steps, which makes the FFT up to four times
-// as fast (measured for 192 to 372 steps and 4 to 64 people, with 1 and 6 threads). The
-// kernel stays faster for models with cycles, for a few people and for people who share
-// their states, whom it solves as one.
-template <class SolverT>
-inline bool beats_compiled_kernel_early(const SolverT& s) {
-  constexpr int kLeastPeople = 4;
-  if (s.B < kLeastPeople || !is_acyclic(s))
-    return false;
-  for (const auto& e : s.exits) {
-    if (!detail::is_b_invariant_expr(e.grid) || !detail::is_b_invariant_expr(e.point))
-      return true;
-  }
-  return false;
-}
-
-template <class SolverT>
-inline bool eligible(const SolverT& s, bool has_fused_kernel) {
+inline bool eligible(const SolverT& s) {
   if (!s.whole)
     return false;
   if (s.rec_mask & 16)
     return false;  // full 3D density grid is O(R * Kr)
-  // Crossover: FFT beats generic O(N * min(N, Wt)) around N >= 192, Wt >= 64,
-  // and beats SIMD fused kernels around N >= 384, Wt >= 128 (earlier for acyclic models).
+  // Crossover: FFT beats O(N * min(N, Wt)) around N >= 192, Wt >= 64.
   if (s.N < 192 || s.Wt < 64)
-    return false;
-  if (has_fused_kernel && (s.N < 384 || s.Wt < 128) && !beats_compiled_kernel_early(s))
     return false;
 
   // Need at least one duration-varying density state with exits (otherwise

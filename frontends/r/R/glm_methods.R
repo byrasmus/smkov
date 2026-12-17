@@ -128,62 +128,50 @@ glm_dispersion <- function(object, dispersion = NULL) {
   dispersion %||% object$dispersion %||% 1.0
 }
 
+glm_cov_unscaled <- function(object) {
+  p <- object$rank
+  if (p < 1L) return(matrix(numeric(0), 0L, 0L))
+  piv <- object$qr$pivot[seq_len(p)]
+  ord <- order(piv)
+  cov <- chol2inv(object$qr$qr[seq_len(p), seq_len(p), drop = FALSE])[ord, ord, drop = FALSE]
+  cn <- names(object$coefficients)[piv[ord]]
+  dimnames(cov) <- list(cn, cn)
+  cov
+}
+
 #' @export
 vcov.sm_glm <- function(object, dispersion = NULL, ...) {
-  disp <- glm_dispersion(object, dispersion)
-  p <- object$rank
-  if (p < 1L) {
-    return(matrix(numeric(0), 0L, 0L))
-  }
-  piv <- object$qr$pivot[seq_len(p)]
-  r_sub <- object$qr$qr[seq_len(p), seq_len(p), drop = FALSE]
-  cov_unscaled <- chol2inv(r_sub)
-  ord <- order(piv)
-  cov_scaled <- disp * cov_unscaled[ord, ord, drop = FALSE]
-  cn <- names(object$coefficients)[piv[ord]]
-  dimnames(cov_scaled) <- list(cn, cn)
-  cov_scaled
+  cov <- glm_cov_unscaled(object)
+  if (!nrow(cov)) return(cov)
+  glm_dispersion(object, dispersion) * cov
 }
 
 #' @export
 summary.sm_glm <- function(object, dispersion = NULL, correlation = FALSE, ...) {
   disp <- glm_dispersion(object, dispersion)
-  fixed <- object$family$family %in%
-    c("poisson", "binomial") ||
+  fixed <- object$family$family %in% c("poisson", "binomial") ||
     startsWith(tolower(object$family$family), "negative binomial")
   est_disp <- (object$sm_glm_spec$estimated_dispersion %||% !fixed) && is.null(dispersion)
 
   p <- object$rank
   aliased <- is.na(object$coefficients)
+  cov_unscaled <- glm_cov_unscaled(object)
+  cov_scaled <- if (p > 0L) disp * cov_unscaled else cov_unscaled
   if (p > 0L) {
-    piv <- object$qr$pivot[seq_len(p)]
-    ord <- order(piv)
-    piv_ord <- piv[ord]
-    coef_p <- object$coefficients[piv_ord]
-    cov_unscaled <- chol2inv(object$qr$qr[seq_len(p), seq_len(p), drop = FALSE])[
-      ord,
-      ord,
-      drop = FALSE
-    ]
-    cov_scaled <- disp * cov_unscaled
+    cn <- rownames(cov_unscaled)
+    coef_p <- object$coefficients[cn]
     se <- sqrt(diag(cov_scaled))
     tval <- coef_p / se
-    if (est_disp) {
-      pval <- 2 * stats::pt(-abs(tval), df = object$df.residual)
-      coef_table <- cbind(coef_p, se, tval, pval)
-      colnames(coef_table) <- c("Estimate", "Std. Error", "t value", "Pr(>|t|)")
+    pval <- if (est_disp) 2 * stats::pt(-abs(tval), df = object$df.residual) else 2 * stats::pnorm(-abs(tval))
+    coef_table <- cbind(coef_p, se, tval, pval)
+    colnames(coef_table) <- if (est_disp) {
+      c("Estimate", "Std. Error", "t value", "Pr(>|t|)")
     } else {
-      pval <- 2 * stats::pnorm(-abs(tval))
-      coef_table <- cbind(coef_p, se, tval, pval)
-      colnames(coef_table) <- c("Estimate", "Std. Error", "z value", "Pr(>|z|)")
+      c("Estimate", "Std. Error", "z value", "Pr(>|z|)")
     }
-    rownames(coef_table) <- names(object$coefficients)[piv_ord]
-    dimnames(cov_unscaled) <- list(rownames(coef_table), rownames(coef_table))
-    dimnames(cov_scaled) <- dimnames(cov_unscaled)
+    rownames(coef_table) <- cn
   } else {
     coef_table <- matrix(numeric(0), 0L, 4L)
-    cov_unscaled <- matrix(numeric(0), 0L, 0L)
-    cov_scaled <- cov_unscaled
   }
 
   structure(

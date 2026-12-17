@@ -120,14 +120,12 @@ mu <- sm_table_from_model(
 )
 mu
 
-old <- options(smkov.kernel = "generic")
 ss <- state_space(c("alive", "dead"), "alive -> dead")
 m <- build_model(ss, transitions = list("alive -> dead" = mu))
 res <- solve_model(m, "alive", horizon = 5, steps_per_unit = 12,
                    data = data.frame(sex = c("F", "M"), age = c(40, 50)),
                    record_interval = 5, threads = 1)
 res$probability[, , "alive"]
-options(old)
 }
 \seealso{
 \code{\link[=sm_table]{sm_table()}}, \code{\link[=sm_table_check]{sm_table_check()}}, \code{\link[=predict.sm_table]{predict.sm_table()}},

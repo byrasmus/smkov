@@ -34,7 +34,7 @@ VIEWS = {
     "present_value": cf.Total(weight=lambda t, **_: 1.03**-t, terminal=True),
 }
 AGE = jnp.asarray([40.0, 55.0, 70.0, 62.0])
-OPTIONS = {"steps_per_unit": 12, "record_every": 6, "threads": 1, "kernel": "generic"}
+OPTIONS = {"steps_per_unit": 12, "record_every": 6, "threads": 1}
 
 
 def solve(**options):

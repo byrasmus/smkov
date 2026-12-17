@@ -85,7 +85,7 @@ test_that("solve_model validates its arguments", {
 })
 
 test_that("every solve rejects matrix columns before subsetting policy rows", {
-  withr::local_options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+  withr::local_options(smkov.auto_r = FALSE)
   ss <- state_space(c("alive", "dead"), "alive -> dead")
   model <- build_model(ss, transitions = list("alive -> dead" = function(rate) rate))
   prepared <- sm_prepare(model, "alive", 2L, 1L, data = list(rate = 0.1), threads = 1L)
@@ -117,7 +117,7 @@ test_that("input names must identify a single data column or parameter", {
 })
 
 test_that("every solve entry point rejects data without rows", {
-  withr::local_options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+  withr::local_options(smkov.auto_r = FALSE)
   ss <- state_space(c("alive", "dead"), "alive -> dead")
   model <- build_model(ss, transitions = list("alive -> dead" = function(rate) rate))
   prepared <- sm_prepare(model, "alive", 2L, 1L, data = list(rate = 0.1), threads = 1L)
@@ -145,7 +145,7 @@ test_that("a data frame without columns still sets the number of individuals", {
 })
 
 test_that("threads and batch sizes must be positive whole numbers", {
-  withr::local_options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+  withr::local_options(smkov.auto_r = FALSE)
   ss <- state_space(c("alive", "dead"), "alive -> dead")
   model <- build_model(ss, transitions = list("alive -> dead" = function(rate) rate))
   data <- list(rate = c(0.1, 0.2))
@@ -166,7 +166,7 @@ test_that("threads and batch sizes must be positive whole numbers", {
 })
 
 test_that("views need unique non-empty names in every planning entry point", {
-  withr::local_options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+  withr::local_options(smkov.auto_r = FALSE)
   ss <- ss_id()
   model <- model_id(ss)
   cf <- basic_cf(ss)
@@ -305,7 +305,7 @@ test_that("initial distributions are validated and normalised", {
 })
 
 test_that("factor initial states are read by their labels, not their codes", {
-  withr::local_options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+  withr::local_options(smkov.auto_r = FALSE)
   model <- model_id()
   states <- c("disabled", "healthy", "dead", "healthy")
   # Levels in another order than the model's states, so codes and labels differ.
@@ -569,7 +569,7 @@ test_that("sm_check() sizes streamed output beyond the integer range without all
   expect_identical(checked$outputs$bytes, 8 * count * count)
 })
 test_that("a large batch cap preserves row bounds in all solve entry points", {
-  withr::local_options(smkov.kernel = "generic", smkov.device = "cpu")
+  withr::local_options(smkov.device = "cpu")
   ss <- state_space(c("a", "b"), "a -> b")
   model <- build_model(ss, list("a -> b" = function(rate) rate))
   data <- data.frame(rate = c(0.01, 0.02, 0.03))

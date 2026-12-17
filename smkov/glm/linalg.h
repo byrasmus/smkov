@@ -595,20 +595,55 @@ inline void unscale_cholesky_r(PivotedCholResult& res, const std::vector<double>
   }
 }
 
-// Complete-pivoted Cholesky on equilibrated symmetric PSD matrix H (p x p,
-// row-major, upper triangle read). Columns with zero or linearly dependent
-// diagonal after equilibration are pushed to the tail and excluded from rank.
-// When any pivot falls in the borderline band around `tol`, symmetric Jacobi
-// eigendecomposition verifies the numerical rank at zero cost on normal fits.
-inline PivotedCholResult pivoted_cholesky(const double* h_mat, int p, double tol = 1e-11,
-                                          double ridge_add = 0.0) {
+// Shared Schur-complement update for both complete-pivoted and left-to-right Cholesky.
+inline void dispatch_chol_update(const double* a_row, const double* rk, double* r_col,
+                                 const int* pivot, double* diag_rem, int p, int k, double inv_r_kk,
+                                 int chol_threads) {
+  const int rem = p - (k + 1);
+  if (rem <= 0) {
+    return;
+  }
+#if SM_HAVE_SIMD && SM_X86_AVX512_DISPATCH
+  const bool use_avx512 = smkov::detail::cpu_has_avx512();
+#endif
+#if SM_HAVE_SIMD && SM_X86_DISPATCH
+  const bool use_avx2 = smkov::detail::cpu_has_avx2_fma();
+#endif
+  auto run_range = [&](int j_beg, int j_end) {
+#if SM_HAVE_SIMD && SM_X86_AVX512_DISPATCH
+    if (use_avx512) {
+      chol_update_block_avx512(a_row, rk, r_col, pivot, diag_rem, p, k, j_beg, j_end, inv_r_kk);
+      return;
+    }
+#endif
+#if SM_HAVE_SIMD && SM_X86_DISPATCH
+    if (use_avx2) {
+      chol_update_block_avx2(a_row, rk, r_col, pivot, diag_rem, p, k, j_beg, j_end, inv_r_kk);
+      return;
+    }
+#endif
+    chol_update_block<SM_NATIVE_WIDTH>(a_row, rk, r_col, pivot, diag_rem, p, k, j_beg, j_end,
+                                       inv_r_kk);
+  };
+  if (chol_threads > 1 && rem >= 128 && k >= 64) {
+    const int team = std::min(chol_threads, rem / 32);
+    smkov::threading::for_static(
+        team, rem, [&](int, int beg, int end) { run_range(k + 1 + beg, k + 1 + end); });
+  } else {
+    run_range(k + 1, p);
+  }
+}
+
+// Unified equilibrated Cholesky factorisation: complete pivoting (LeftToRight=false)
+// or LINPACK dqrdc2 left-to-right column order (LeftToRight=true).
+template <bool LeftToRight>
+inline PivotedCholResult cholesky_factor(const double* h_mat, int p, double tol, double ridge_add) {
   PivotedCholResult res;
   res.p = p;
   res.rank = 0;
   res.r_mat.assign(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
   res.pivot.resize(static_cast<std::size_t>(p));
   std::iota(res.pivot.begin(), res.pivot.end(), 0);
-
   if (p <= 0) {
     return res;
   }
@@ -620,131 +655,132 @@ inline PivotedCholResult pivoted_cholesky(const double* h_mat, int p, double tol
     return res;
   }
 
-  // Working upper-triangular factor in column-major order: r_col[j * p + r] = R_eq(r, j).
-  // Contiguous columns enable SIMD 4-column dot products and contiguous pivot swaps.
   std::vector<double> r_col(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
+  std::vector<double> tmp_col(LeftToRight ? static_cast<std::size_t>(p) : 0u, 0.0);
   double min_accepted = std::numeric_limits<double>::infinity();
   double max_rejected = 0.0;
-#if SM_HAVE_SIMD && SM_X86_AVX512_DISPATCH
-  const bool use_avx512 = smkov::detail::cpu_has_avx512();
-#endif
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-  const bool use_avx2 = smkov::detail::cpu_has_avx2_fma();
-#endif
   const int chol_threads = (p >= 256) ? std::max(1, smkov::threading::max_threads()) : 1;
 
-  for (int k = 0; k < p; ++k) {
-    int best = k;
-    double best_val = diag_rem[static_cast<std::size_t>(res.pivot[static_cast<std::size_t>(k)])];
-    for (int j = k + 1; j < p; ++j) {
-      const double cand =
-          diag_rem[static_cast<std::size_t>(res.pivot[static_cast<std::size_t>(j)])];
-      if (cand > best_val) {
-        best_val = cand;
-        best = j;
+  int k_rem = p;
+  for (int k = 0; k < k_rem; ++k) {
+    double piv_val = 0.0;
+    if constexpr (!LeftToRight) {
+      int best = k;
+      piv_val = diag_rem[static_cast<std::size_t>(res.pivot[static_cast<std::size_t>(k)])];
+      for (int j = k + 1; j < p; ++j) {
+        const double cand =
+            diag_rem[static_cast<std::size_t>(res.pivot[static_cast<std::size_t>(j)])];
+        if (cand > piv_val) {
+          piv_val = cand;
+          best = j;
+        }
       }
-    }
-    if (best_val <= tol || !std::isfinite(best_val)) {
-      if (std::isfinite(best_val) && best_val > max_rejected) {
-        max_rejected = best_val;
+      if (piv_val <= tol || !std::isfinite(piv_val)) {
+        if (std::isfinite(piv_val) && piv_val > max_rejected) {
+          max_rejected = piv_val;
+        }
+        break;
       }
-      break;
-    }
-    if (best_val < min_accepted) {
-      min_accepted = best_val;
-    }
-    if (best != k) {
-      std::swap(res.pivot[static_cast<std::size_t>(k)], res.pivot[static_cast<std::size_t>(best)]);
-      if (k > 0) {
-        std::swap_ranges(r_col.data() + static_cast<std::size_t>(k) * p,
-                         r_col.data() + static_cast<std::size_t>(k) * p + k,
-                         r_col.data() + static_cast<std::size_t>(best) * p);
+      min_accepted = std::min(min_accepted, piv_val);
+      if (best != k) {
+        std::swap(res.pivot[static_cast<std::size_t>(k)],
+                  res.pivot[static_cast<std::size_t>(best)]);
+        if (k > 0) {
+          std::swap_ranges(r_col.data() + static_cast<std::size_t>(k) * p,
+                           r_col.data() + static_cast<std::size_t>(k) * p + k,
+                           r_col.data() + static_cast<std::size_t>(best) * p);
+        }
+      }
+    } else {
+      while (k < k_rem) {
+        const int pk = res.pivot[static_cast<std::size_t>(k)];
+        const double d = diag_rem[static_cast<std::size_t>(pk)];
+        if (scale[static_cast<std::size_t>(pk)] > 0.0 && std::isfinite(d) && d > tol) {
+          min_accepted = std::min(min_accepted, d);
+          piv_val = d;
+          break;
+        }
+        if (std::isfinite(d) && d > 0.0 && d > max_rejected) {
+          max_rejected = d;
+        }
+        for (int j = k; j < p - 1; ++j) {
+          res.pivot[static_cast<std::size_t>(j)] = res.pivot[static_cast<std::size_t>(j + 1)];
+        }
+        res.pivot[static_cast<std::size_t>(p - 1)] = pk;
+        if (k > 0) {
+          std::memcpy(tmp_col.data(), r_col.data() + static_cast<std::size_t>(k) * p,
+                      static_cast<std::size_t>(k) * sizeof(double));
+          for (int j = k; j < p - 1; ++j) {
+            std::memcpy(r_col.data() + static_cast<std::size_t>(j) * p,
+                        r_col.data() + static_cast<std::size_t>(j + 1) * p,
+                        static_cast<std::size_t>(k) * sizeof(double));
+          }
+          std::memcpy(r_col.data() + static_cast<std::size_t>(p - 1) * p, tmp_col.data(),
+                      static_cast<std::size_t>(k) * sizeof(double));
+        }
+        --k_rem;
+      }
+      if (k >= k_rem) {
+        break;
       }
     }
 
     const int pk = res.pivot[static_cast<std::size_t>(k)];
-    const double r_kk = std::sqrt(best_val);
+    const double r_kk = std::sqrt(piv_val);
     double* rk = r_col.data() + static_cast<std::size_t>(k) * p;
     rk[k] = r_kk;
-    const double inv_r_kk = 1.0 / r_kk;
-    const double* a_row = a_mat.data() + static_cast<std::size_t>(pk) * p;
-    const int rem = p - (k + 1);
-    if (rem > 0) {
-      auto run_range = [&](int j_beg, int j_end) {
-#if SM_HAVE_SIMD && SM_X86_AVX512_DISPATCH
-        if (use_avx512) {
-          chol_update_block_avx512(a_row, rk, r_col.data(), res.pivot.data(), diag_rem.data(), p, k,
-                                   j_beg, j_end, inv_r_kk);
-          return;
-        }
-#endif
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-        if (use_avx2) {
-          chol_update_block_avx2(a_row, rk, r_col.data(), res.pivot.data(), diag_rem.data(), p, k,
-                                 j_beg, j_end, inv_r_kk);
-          return;
-        }
-#endif
-        chol_update_block<SM_NATIVE_WIDTH>(a_row, rk, r_col.data(), res.pivot.data(),
-                                           diag_rem.data(), p, k, j_beg, j_end, inv_r_kk);
-      };
-      if (chol_threads > 1 && rem >= 128 && k >= 64) {
-        const int team = std::min(chol_threads, rem / 32);
-        smkov::threading::for_static(
-            team, rem, [&](int, int beg, int end) { run_range(k + 1 + beg, k + 1 + end); });
-      } else {
-        run_range(k + 1, p);
-      }
-    }
+    dispatch_chol_update(a_mat.data() + static_cast<std::size_t>(pk) * p, rk, r_col.data(),
+                         res.pivot.data(), diag_rem.data(), p, k, 1.0 / r_kk, chol_threads);
     res.rank = k + 1;
   }
 
   res.min_eq_pivot = std::isfinite(min_accepted) ? min_accepted : 0.0;
   res.max_rejected_eq_pivot = max_rejected;
 
-  // Borderline-rank SVD verification: triggers only when a pivot lands near
-  // `tol` (0 ns overhead on well-conditioned or clearly collinear designs).
-  if (ridge_add == 0.0 && tol > 0.0 && p >= 2 && p <= 512) {
-    const double ambig_lo = tol * 1e-3;
-    const double ambig_hi = std::min(1e-4, tol * 1e3);
-    if (min_accepted <= ambig_hi || max_rejected > ambig_lo) {
-      std::vector<double> evals;
-      std::vector<double> evecs;
-      symmetric_tridiag_eigen(a_mat.data(), p, evals, evecs);
-      double max_eval = 0.0;
-      for (int k = 0; k < p; ++k) {
-        if (evals[static_cast<std::size_t>(k)] > max_eval &&
-            std::isfinite(evals[static_cast<std::size_t>(k)])) {
-          max_eval = evals[static_cast<std::size_t>(k)];
-        }
-      }
-      if (max_eval > 0.0) {
-        const double cutoff = tol * std::max(1.0, max_eval);
-        int svd_rank = 0;
-        double min_eval_kept = std::numeric_limits<double>::infinity();
-        double max_eval_rej = 0.0;
+  // Borderline-rank SVD verification for complete-pivoted Cholesky.
+  if constexpr (!LeftToRight) {
+    if (ridge_add == 0.0 && tol > 0.0 && p >= 2 && p <= 512) {
+      const double ambig_lo = tol * 1e-3;
+      const double ambig_hi = std::min(1e-4, tol * 1e3);
+      if (min_accepted <= ambig_hi || max_rejected > ambig_lo) {
+        std::vector<double> evals;
+        std::vector<double> evecs;
+        symmetric_tridiag_eigen(a_mat.data(), p, evals, evecs);
+        double max_eval = 0.0;
         for (int k = 0; k < p; ++k) {
-          const double ev = evals[static_cast<std::size_t>(k)];
-          if (!std::isfinite(ev)) {
-            continue;
-          }
-          if (ev > cutoff) {
-            ++svd_rank;
-            min_eval_kept = std::min(min_eval_kept, ev / max_eval);
-          } else if (ev > 0.0) {
-            max_eval_rej = std::max(max_eval_rej, ev / max_eval);
+          if (evals[static_cast<std::size_t>(k)] > max_eval &&
+              std::isfinite(evals[static_cast<std::size_t>(k)])) {
+            max_eval = evals[static_cast<std::size_t>(k)];
           }
         }
-        if (std::isfinite(min_eval_kept)) {
-          res.min_eq_pivot = std::min(res.min_eq_pivot, min_eval_kept);
-        }
-        res.max_rejected_eq_pivot = std::max(res.max_rejected_eq_pivot, max_eval_rej);
-        res.used_svd_fallback = true;
-        res.svd_scale = scale;
-        res.svd_evals = std::move(evals);
-        res.svd_evecs = std::move(evecs);
-        if (svd_rank < res.rank) {
-          res.rank = svd_rank;
+        if (max_eval > 0.0) {
+          const double cutoff = tol * std::max(1.0, max_eval);
+          int svd_rank = 0;
+          double min_eval_kept = std::numeric_limits<double>::infinity();
+          double max_eval_rej = 0.0;
+          for (int k = 0; k < p; ++k) {
+            const double ev = evals[static_cast<std::size_t>(k)];
+            if (!std::isfinite(ev)) {
+              continue;
+            }
+            if (ev > cutoff) {
+              ++svd_rank;
+              min_eval_kept = std::min(min_eval_kept, ev / max_eval);
+            } else if (ev > 0.0) {
+              max_eval_rej = std::max(max_eval_rej, ev / max_eval);
+            }
+          }
+          if (std::isfinite(min_eval_kept)) {
+            res.min_eq_pivot = std::min(res.min_eq_pivot, min_eval_kept);
+          }
+          res.max_rejected_eq_pivot = std::max(res.max_rejected_eq_pivot, max_eval_rej);
+          res.used_svd_fallback = true;
+          res.svd_scale = scale;
+          res.svd_evals = std::move(evals);
+          res.svd_evecs = std::move(evecs);
+          if (svd_rank < res.rank) {
+            res.rank = svd_rank;
+          }
         }
       }
     }
@@ -754,118 +790,14 @@ inline PivotedCholResult pivoted_cholesky(const double* h_mat, int p, double tol
   return res;
 }
 
-// Left-to-right LINPACK dqrdc2-order Cholesky on equilibrated symmetric PSD matrix H.
-// Preserves formula order of active columns while rotating zero/collinear columns to the
-// back, keeping trailing R_12 exact for uncentring and aliased-effect projection.
+inline PivotedCholResult pivoted_cholesky(const double* h_mat, int p, double tol = 1e-11,
+                                          double ridge_add = 0.0) {
+  return cholesky_factor<false>(h_mat, p, tol, ridge_add);
+}
+
 inline PivotedCholResult dqrdc2_cholesky(const double* h_mat, int p, double tol = 1e-11,
                                          double ridge_add = 0.0) {
-  PivotedCholResult res;
-  res.p = p;
-  res.rank = 0;
-  res.r_mat.assign(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
-  res.pivot.resize(static_cast<std::size_t>(p));
-  std::iota(res.pivot.begin(), res.pivot.end(), 0);
-
-  if (p <= 0) {
-    return res;
-  }
-
-  std::vector<double> scale;
-  std::vector<double> a_mat;
-  std::vector<double> diag_rem;
-  if (!equilibrate_gram(h_mat, p, ridge_add, res, scale, a_mat, diag_rem)) {
-    return res;
-  }
-
-  std::vector<double> r_col(static_cast<std::size_t>(p) * static_cast<std::size_t>(p), 0.0);
-  std::vector<double> tmp_col(static_cast<std::size_t>(p), 0.0);
-  double min_accepted = std::numeric_limits<double>::infinity();
-  double max_rejected = 0.0;
-#if SM_HAVE_SIMD && SM_X86_AVX512_DISPATCH
-  const bool use_avx512 = smkov::detail::cpu_has_avx512();
-#endif
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-  const bool use_avx2 = smkov::detail::cpu_has_avx2_fma();
-#endif
-  const int chol_threads = (p >= 256) ? std::max(1, smkov::threading::max_threads()) : 1;
-
-  int k_rem = p;
-  for (int k = 0; k < k_rem; ++k) {
-    while (k < k_rem) {
-      const int pk = res.pivot[static_cast<std::size_t>(k)];
-      const double d = diag_rem[static_cast<std::size_t>(pk)];
-      if (scale[static_cast<std::size_t>(pk)] > 0.0 && std::isfinite(d) && d > tol) {
-        if (d < min_accepted) {
-          min_accepted = d;
-        }
-        break;
-      }
-      if (std::isfinite(d) && d > 0.0 && d > max_rejected) {
-        max_rejected = d;
-      }
-      const int dropped_piv = res.pivot[static_cast<std::size_t>(k)];
-      for (int j = k; j < p - 1; ++j) {
-        res.pivot[static_cast<std::size_t>(j)] = res.pivot[static_cast<std::size_t>(j + 1)];
-      }
-      res.pivot[static_cast<std::size_t>(p - 1)] = dropped_piv;
-      if (k > 0) {
-        std::memcpy(tmp_col.data(), r_col.data() + static_cast<std::size_t>(k) * p,
-                    static_cast<std::size_t>(k) * sizeof(double));
-        for (int j = k; j < p - 1; ++j) {
-          std::memcpy(r_col.data() + static_cast<std::size_t>(j) * p,
-                      r_col.data() + static_cast<std::size_t>(j + 1) * p,
-                      static_cast<std::size_t>(k) * sizeof(double));
-        }
-        std::memcpy(r_col.data() + static_cast<std::size_t>(p - 1) * p, tmp_col.data(),
-                    static_cast<std::size_t>(k) * sizeof(double));
-      }
-      --k_rem;
-    }
-    if (k >= k_rem) {
-      break;
-    }
-
-    const int pk = res.pivot[static_cast<std::size_t>(k)];
-    const double r_kk = std::sqrt(diag_rem[static_cast<std::size_t>(pk)]);
-    double* rk = r_col.data() + static_cast<std::size_t>(k) * p;
-    rk[k] = r_kk;
-    const double inv_r_kk = 1.0 / r_kk;
-    const double* a_row = a_mat.data() + static_cast<std::size_t>(pk) * p;
-    const int rem = p - (k + 1);
-    if (rem > 0) {
-      auto run_range = [&](int j_beg, int j_end) {
-#if SM_HAVE_SIMD && SM_X86_AVX512_DISPATCH
-        if (use_avx512) {
-          chol_update_block_avx512(a_row, rk, r_col.data(), res.pivot.data(), diag_rem.data(), p, k,
-                                   j_beg, j_end, inv_r_kk);
-          return;
-        }
-#endif
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-        if (use_avx2) {
-          chol_update_block_avx2(a_row, rk, r_col.data(), res.pivot.data(), diag_rem.data(), p, k,
-                                 j_beg, j_end, inv_r_kk);
-          return;
-        }
-#endif
-        chol_update_block<SM_NATIVE_WIDTH>(a_row, rk, r_col.data(), res.pivot.data(),
-                                           diag_rem.data(), p, k, j_beg, j_end, inv_r_kk);
-      };
-      if (chol_threads > 1 && rem >= 128 && k >= 64) {
-        const int team = std::min(chol_threads, rem / 32);
-        smkov::threading::for_static(
-            team, rem, [&](int, int beg, int end) { run_range(k + 1 + beg, k + 1 + end); });
-      } else {
-        run_range(k + 1, p);
-      }
-    }
-    res.rank = k + 1;
-  }
-
-  res.min_eq_pivot = std::isfinite(min_accepted) ? min_accepted : 0.0;
-  res.max_rejected_eq_pivot = max_rejected;
-  unscale_cholesky_r(res, scale, r_col, p);
-  return res;
+  return cholesky_factor<true>(h_mat, p, tol, ridge_add);
 }
 
 // Transform an upper-triangular factor R_cent (from centred columns x_j - c_j)
