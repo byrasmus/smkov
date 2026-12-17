@@ -205,9 +205,7 @@ def cpp(
             UserWarning,
             stacklevel=2,
         )
-    whole = NativeFunction(
-        module, data, params, _core.cpp_code_axes(code, data), wanted, code=code
-    )
+    whole = NativeFunction(module, data, params, _core.cpp_code_axes(code, data), wanted, code=code)
     if not split:
         return whole
     terms = _split(code, data, params, includes, wanted, flags)

@@ -24,9 +24,7 @@ def test_opencl_portfolio_against_integrated_hazard():
     gpu = next((d for d in smkov.devices() if d.index is not None and d.supports_float64), None)
     if gpu is None:
         pytest.skip("no usable float64 OpenCL GPU")
-    solve = partial(
-        smkov.solve, device="gpu:1d", gpu_fallback=False, gpu_device=gpu.index
-    )
+    solve = partial(smkov.solve, device="gpu:1d", gpu_fallback=False, gpu_device=gpu.index)
     check_integrated_hazard(19, 4, solve, "gpu", reported_device="gpu-1d")
 
 

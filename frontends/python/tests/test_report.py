@@ -82,7 +82,9 @@ def test_a_solve_makes_the_table_only_when_it_is_read(monkeypatch):
 def test_progress_callback_and_report_batches(capsys):
     model = SPACE.build(
         transitions={
-            ("healthy", "ill"): lambda t, d, *, age, **_: 0.002 * jnp.exp(0.05 * (age[:, None] + t)),
+            ("healthy", "ill"): lambda t, d, *, age, **_: (
+                0.002 * jnp.exp(0.05 * (age[:, None] + t))
+            ),
             ("healthy", "dead"): lambda t, d, **_: 0.004,
             ("ill", "healthy"): lambda t, d, **_: 0.05,
             ("ill", "dead"): lambda t, d, **_: 0.02,

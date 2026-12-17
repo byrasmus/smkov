@@ -39,9 +39,7 @@ def _projection(rate):
 def _solve_both(rate, same_result):
     model, options = _projection(rate)
     expected = jact.solve(model, **options)
-    native = smkov.solve(
-        model, engine="smkov", device="cpu", threads=1, **options
-    )
+    native = smkov.solve(model, engine="smkov", device="cpu", threads=1, **options)
     same_result(native, expected)
 
 

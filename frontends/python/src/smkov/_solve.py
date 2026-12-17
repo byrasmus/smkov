@@ -376,7 +376,7 @@ def concrete_program(
     *,
     use_cache: bool,
 ) -> tuple[Program, Any, dict[str, Any], tuple[EventSource, ...]]:
-    """Lower a concrete projection and prepare its engine inputs, shared by check() and prepare()."""
+    """Lower a concrete projection and prepare engine inputs, shared by check() and prepare()."""
     states = tuple(model.state_space.states)
     distribution, start = concrete_start(states, initial, initial_duration)
     distribution.validate_for_model(states)
@@ -393,9 +393,7 @@ def concrete_program(
     )
 
     def lower() -> Program:
-        return lower_solve(
-            model, initial_states, values, individuals, settings.fields, *static
-        )[0]
+        return lower_solve(model, initial_states, values, individuals, settings.fields, *static)[0]
 
     if use_cache:
         known = (initial_states, individuals, settings.fields.nodes, *static)

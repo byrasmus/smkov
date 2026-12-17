@@ -1124,14 +1124,24 @@ def test_shared_multi_exp_policy_duration_subexpression_matches_jact(same_result
         )
 
     space = jact.StateSpace(["a", "b"], [("a", "b"), ("b", "a")])
-    model = space.build(transitions={("a", "b"): lambda t, d, **_: 0.08, ("b", "a"): lambda t, d, **_: 0.04})
+    model = space.build(
+        transitions={("a", "b"): lambda t, d, **_: 0.08, ("b", "a"): lambda t, d, **_: 0.04}
+    )
     cashflows = space.cashflows(
         {
             "benefit": cf.StateRate(
-                {"b": lambda t, d, *, wage, **_: jnp.maximum(0.0, (wage[:, None] - t) * payment_fraction(d, wage))}
+                {
+                    "b": lambda t, d, *, wage, **_: jnp.maximum(
+                        0.0, (wage[:, None] - t) * payment_fraction(d, wage)
+                    )
+                }
             ),
             "reserve": cf.StateRate(
-                {"b": lambda t, d, *, wage, **_: 0.25 * payment_fraction(d, wage) * jnp.exp(-0.02 * t)}
+                {
+                    "b": lambda t, d, *, wage, **_: (
+                        0.25 * payment_fraction(d, wage) * jnp.exp(-0.02 * t)
+                    )
+                }
             ),
         }
     )
