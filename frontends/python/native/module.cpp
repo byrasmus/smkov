@@ -1,7 +1,6 @@
 // The smkov._core extension module: method table and the result buffer type.
 
 #include <smkov/base/fastmath.h>
-#include <smkov/module/compile_ledger.h>
 #include <smkov/table/validation.h>
 
 #include "python_support.h"
@@ -61,8 +60,50 @@ PyObject* compare_table(PyObject*, PyObject* args) noexcept {
   });
 }
 
+PyObject* sample_table_grid(PyObject*, PyObject* args) noexcept {
+  return translate_errors([&] {
+    TupleView fields(args);
+    TupleView raw_sizes(fields[0]);
+    std::vector<std::size_t> sizes(raw_sizes.size());
+    for (std::size_t i = 0; i < raw_sizes.size(); ++i) {
+      const int v = to_int(raw_sizes[i]);
+      if (v < 1)
+        throw smkov::error("Grid axis sizes must be positive.");
+      sizes[i] = static_cast<std::size_t>(v);
+    }
+    const int limit = to_int(fields[1]);
+    if (limit < 1)
+      throw smkov::error("max_points must be positive.");
+    const auto sample = smkov::table::sample_grid(sizes, static_cast<std::size_t>(limit));
+    Ref cols(PyTuple_New(static_cast<Py_ssize_t>(sample.axis_indices.size())));
+    for (std::size_t a = 0; a < sample.axis_indices.size(); ++a) {
+      Ref col(PyTuple_New(static_cast<Py_ssize_t>(sample.count)));
+      for (std::size_t i = 0; i < sample.count; ++i) {
+        PyTuple_SetItem(col.get(), static_cast<Py_ssize_t>(i),
+                        Ref(PyLong_FromSize_t(sample.axis_indices[a][i])).release());
+      }
+      PyTuple_SetItem(cols.get(), static_cast<Py_ssize_t>(a), col.release());
+    }
+    return cols;
+  });
+}
+
+PyObject* check_deterministic(PyObject*, PyObject* args) noexcept {
+  return translate_errors([&] {
+    TupleView fields(args);
+    ArrayView<double> first(fields[0]);
+    ArrayView<double> repeat(fields[1]);
+    if (first.size() != repeat.size())
+      throw smkov::error("Determinism probe vectors must have the same size.");
+    const bool ok = smkov::table::check_deterministic(first.data(), repeat.data(), first.size(),
+                                                      to_double(fields[2]));
+    return Ref(PyBool_FromLong(ok ? 1 : 0));
+  });
+}
+
 PyMethodDef methods[] = {
     {"solve", solve, METH_VARARGS, "Solve a model given as names, IR nodes and arrays."},
+    {"describe", describe, METH_VARARGS, "Describe a solve grid and outputs without solving."},
     {"prepare_projection", prepare_projection, METH_VARARGS, "Prepare a native projection plan."},
     {"default_threads", default_threads, METH_NOARGS,
      "All processors, or the limit that OMP_NUM_THREADS and OMP_THREAD_LIMIT set."},
@@ -73,24 +114,25 @@ PyMethodDef methods[] = {
     {"rate_limits", rate_limits, METH_NOARGS, "Return the rate file byte and node limits."},
     {"encode_rate", encode_rate, METH_VARARGS, "Encode a scalar rate graph."},
     {"encode_rate_network", encode_rate_network, METH_VARARGS, "Encode a fitted rate network."},
-    {"decode_rate", decode_rate, METH_O, "Decode and validate a scalar rate file."},
+    {"is_json_file", is_json_file, METH_O, "Detect whether a rate file starts with JSON."},
+    {"read_rate_file", read_rate_file, METH_O, "Read and decode a scalar rate file."},
+    {"write_rate_file", write_rate_file, METH_VARARGS, "Atomically write a rate file."},
     {"compare_table", compare_table, METH_VARARGS, "Compare table and model predictions."},
+    {"sample_table_grid", sample_table_grid, METH_VARARGS, "Sample evenly spaced Cartesian grid indices."},
+    {"check_deterministic", check_deterministic, METH_VARARGS, "Check repeated model predictions for determinism."},
     {"is_machine_code", is_machine_code, METH_VARARGS,
      "Whether an IR function runs as machine code on this computer."},
     {"kernel_flags", kernel_flags, METH_VARARGS,
-     "The compiler flags for kernels on this computer."},
-    {"load_kernel", load_kernel, METH_VARARGS,
-     "Load the kernel of a model structure from disk, or compile it."},
-    {"forget_kernels", forget_kernels, METH_NOARGS, "Unload the compiled kernels."},
+     "The compiler flags for smkov.cpp() functions on this computer."},
     {"cpp_module", cpp_module, METH_VARARGS, "Compile and load an intensity written in C++."},
     {"native_pointer", native_pointer, METH_VARARGS,
      "Wrap the row and points functions of another library."},
     {"cpp_split", cpp_split, METH_VARARGS,
-     "Split a C++ expression into a sum of products by the inputs its parts read."},
-    {"cpp_identifiers", cpp_identifiers, METH_VARARGS, "The identifiers in C++ code."},
+     "Split a C++ expression into bound sum-of-products parts."},
+    {"cpp_code_axes", cpp_code_axes, METH_VARARGS, "Solver axis bitmask read by C++ code."},
     {"native_points", native_points, METH_VARARGS, "Evaluate a C++ function at points."},
-    {"reserved_cpp_name", reserved_cpp_name, METH_VARARGS,
-     "Whether a name is reserved in the code of a C++ function."},
+    {"validate_cpp_names", validate_cpp_names, METH_VARARGS,
+     "Validate data and parameter C++ identifiers."},
     {"simd_available", simd_available, METH_NOARGS,
      "Whether C++ functions are compiled with SIMD instructions on this computer."},
     {"fit_glm", fit_glm, METH_VARARGS, "Fit a GLM on structured design blocks."},
@@ -170,12 +212,7 @@ PyMODINIT_FUNC PyInit__core() {
        PyModule_AddIntConstant(module, "INTERVAL_LOWER_BOUND", smkov::math::kIntervalLowerBound) !=
            0 ||
        PyModule_AddIntConstant(module, "INTERVAL_NAN_LAST", smkov::math::kIntervalNanLast) != 0 ||
-       PyModule_AddStringConstant(module, "BUILD_COMPILER", SMKOV_BUILD_COMPILER) != 0 ||
-       smkov_python::add_float(module, "COMPILE_AFTER", smkov::runtime::kCompileAfterSeconds) !=
-           0 ||
-       PyModule_AddIntConstant(module, "MAX_KERNELS",
-                               static_cast<long>(smkov::runtime::CompileLedger::kMaxStructures)) !=
-           0)) {
+       PyModule_AddStringConstant(module, "BUILD_COMPILER", SMKOV_BUILD_COMPILER) != 0)) {
     Py_DECREF(module);
     return nullptr;
   }

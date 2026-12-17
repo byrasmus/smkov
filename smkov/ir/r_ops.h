@@ -11,7 +11,7 @@
 #ifndef SMKOV_R_OPS_H
 #define SMKOV_R_OPS_H
 
-#include <smkov/cpu/plugin.h>
+#include <smkov/base/fastmath.h>
 
 #include <cmath>
 #include <limits>

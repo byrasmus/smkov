@@ -261,6 +261,77 @@ inline std::string key_text(const Graph& g, const std::vector<int>& out) {
   return key;
 }
 
+// Slot-canonical key text: maps data column names to @x<col>, parameter/ext base names to
+// @p<slot>[elem], and table/ext_table names to @t<slot> while preserving "t", "d", exact
+// IEEE-754 constant bits (format17), and slot counts (n_data, n_params). Two graphs that differ
+// only in user leaf names at identical runtime slots produce the same key and share machine code.
+inline std::string canonical_key_text(const Graph& g, const std::vector<int>& out,
+                                      const std::vector<std::string>& data_names,
+                                      const std::vector<std::string>& param_names) {
+  std::unordered_map<std::string, int> data_slot;
+  data_slot.reserve(data_names.size());
+  for (std::size_t i = 0; i < data_names.size(); ++i)
+    data_slot.emplace(data_names[i], static_cast<int>(i));
+  std::unordered_map<std::string, int> param_slot;
+  param_slot.reserve(param_names.size());
+  for (std::size_t i = 0; i < param_names.size(); ++i)
+    param_slot.emplace(param_names[i], static_cast<int>(i));
+
+  const std::vector<int> ids = part_order(g, out);
+  std::vector<int> new_id(g.size(), 0);
+  for (std::size_t j = 0; j < ids.size(); ++j)
+    new_id[ids[j]] = static_cast<int>(j) + 1;
+
+  std::string key = "ir " + format_int(kIrVersion) + " d=" + format_int(data_names.size()) +
+                    " p=" + format_int(param_names.size());
+  for (int i : ids) {
+    const std::string& o = g.op[i];
+    std::string rhs;
+    if (o == "const") {
+      rhs = "const(" + format17(g.val[i]) + ")";
+    } else if (o == "leaf" || o == "ext" || o == "table" || o == "ext_table") {
+      const std::string nm = g.named[i] ? g.name[i] : "NA";
+      const bool is_table = (o == "table" || o == "ext_table");
+      if (o == "leaf" && (nm == "t" || nm == "d")) {
+        rhs = "leaf(" + nm + ")";
+      } else if (o == "leaf" && data_slot.count(nm)) {
+        rhs = "leaf(@x" + format_int(data_slot[nm]) + ")";
+      } else {
+        const std::string base = is_table ? nm : leaf_base(nm);
+        const auto pit = param_slot.find(base);
+        if (pit != param_slot.end()) {
+          if (is_table) {
+            rhs = "table(@t" + format_int(pit->second) + ")";
+          } else {
+            rhs = o + "(@p" + format_int(pit->second) + nm.substr(base.size()) + ")";
+          }
+        } else {
+          rhs = o + "(" + nm + ")";
+        }
+      }
+    } else {
+      rhs = o + "(";
+      for (std::size_t j = 0; j < g.args[i].size(); ++j) {
+        if (j)
+          rhs += ", ";
+        rhs += "%" + format_int(new_id[g.args[i][j]]);
+      }
+      if (o == "sm_find_interval" && !std::isnan(g.val[i])) {
+        rhs += ", flags=" + format_int(static_cast<long long>(g.val[i]));
+      }
+      rhs += ")";
+    }
+    key += "\n%" + format_int(new_id[i]) + " = " + rhs;
+  }
+  key += "\nout ";
+  for (std::size_t j = 0; j < out.size(); ++j) {
+    if (j)
+      key += ", ";
+    key += "%" + format_int(new_id[out[j]]);
+  }
+  return key;
+}
+
 }  // namespace ir
 }  // namespace smkov
 

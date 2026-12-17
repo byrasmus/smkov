@@ -13,7 +13,7 @@ knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 7, fig.height
 # nothing and writes no cache; the numbers are the same.
 compile <- identical(Sys.getenv("SMKOV_VIGNETTE_COMPILE"), "true")
 if (!compile) {
-  options(smkov.kernel = "generic", smkov.auto_r = FALSE, smkov.hints = FALSE)
+  options(smkov.auto_r = FALSE, smkov.hints = FALSE)
 }
 options(smkov.threads = 2)
 ```
@@ -284,8 +284,6 @@ data.frame(
 ```
 
 ```{r check-copies, include = FALSE}
-# Small checks do not need a compiled kernel.
-kernel_option <- options(smkov.kernel = "generic")
 # The unsplit model has one paid-up block and one conversion.
 merged_ss <- state_space(
   c("active", "disabled", "paid_up", "paid_up_disabled", "dead", "surrendered"),
@@ -328,7 +326,6 @@ stopifnot(
   "Without behaviour nothing is paid up or surrendered" =
     all(without$outputs$occupancy[,, c("paid_up", "forgone", "surrendered")] == 0)
 )
-options(kernel_option)
 ```
 
 ## The blocks need not be hierarchical
@@ -365,11 +362,6 @@ states. A factor that also depends on the duration in the state the policyholder
 leaves is written the same way, with `d` in the two conversion rates.
 
 ## A check with cycles
-
-```{r, include = FALSE}
-# The last model is a small check and does not need a compiled kernel.
-options(smkov.kernel = "generic")
-```
 
 Constant rates with a changing factor have an exact answer that does not use the
 splitting. With $\rho(t) = 1 - 0.7 e^{-0.2 t}$, the ordinary probabilities $p$,

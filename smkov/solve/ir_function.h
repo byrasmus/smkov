@@ -7,8 +7,10 @@
 #include <smkov/ir/lowering.h>
 #include <smkov/ir/opt.h>
 #include <smkov/module/ir_cache.h>
+#include <smkov/solve/native_block.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -86,11 +88,171 @@ class IrFunction {
     return axes_;
   }
 
+  bool is_compiled() const {
+    return compiled_.load(std::memory_order_acquire);
+  }
+
+  bool is_jit() const {
+    for (const auto& term : terms()) {
+      for (const auto& factor : term) {
+        if (factor.module != nullptr && !factor.module->is_jit()) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  struct Inspection {
+    unsigned axes = 0;
+    bool is_jit = true;
+    int n_terms = 0;
+    std::vector<int> factor_axes;
+    std::vector<std::string> factor_keys;
+    int stage_decision = 0;
+    std::vector<int> stage_axes;
+    std::vector<std::string> stage_keys;
+    int stage_k = 1;
+    int stage_recompute = 0;
+    int row_recompute = 0;
+  };
+
+  Inspection inspect(int n_ind = 1, int n_time = 1, int n_dur = 1, bool same_covs = false,
+                     double dur_step = 1.0, bool has_dur_limit = false,
+                     double dur_limit = 0.0) const {
+    const auto& ts = terms();
+    Inspection out;
+    out.axes = axes_;
+    out.n_terms = static_cast<int>(ts.size());
+    out.stage_k = n_dur;
+    std::vector<double> dur_index(static_cast<std::size_t>(std::max(1, n_dur)), 0.0);
+    if (n_dur > 0) {
+      int unique_d = n_dur;
+      if (has_dur_limit && dur_step > 0.0) {
+        const int cap = static_cast<int>(std::floor(dur_limit / dur_step + 1e-9)) + 1;
+        if (cap > 0 && cap < n_dur) {
+          unique_d = cap;
+        }
+      }
+      out.stage_k = unique_d;
+      for (int i = 0; i < n_dur; ++i) {
+        dur_index[static_cast<std::size_t>(i)] = static_cast<double>(std::min(i, unique_d - 1));
+      }
+    }
+    auto ptr_key = [](const std::shared_ptr<smkov::jit::CompiledIr>& mod, unsigned axes) {
+      return std::to_string(reinterpret_cast<std::uintptr_t>(mod->row_fn())) + ":" +
+             std::to_string(axes);
+    };
+    auto cut_eval_count = [&](unsigned axes, int nk_use) -> double {
+      double c = 1.0;
+      if (axes & kIndividualAxis) c *= static_cast<double>(n_ind);
+      if (axes & kTimeAxis) c *= static_cast<double>(n_time);
+      if (axes & kDurationAxis) c *= static_cast<double>(nk_use);
+      return c;
+    };
+    const auto la = leaf_axes();
+    for (const auto& term : ts) {
+      for (const auto& factor : term) {
+        if (factor.module == nullptr) {
+          continue;
+        }
+        if (!factor.module->is_jit()) {
+          out.is_jit = false;
+        }
+        out.factor_axes.push_back(static_cast<int>(factor.axes));
+        out.factor_keys.push_back(ptr_key(factor.module, factor.axes));
+        if (factor.axes == kAllAxes && factor.graph != nullptr && factor.out >= 0) {
+          out.row_recompute |= smkov::ir::recompute_reasons(*factor.graph, factor.out, la, {});
+          if (factor.stage != nullptr) {
+            if (n_time > 1 && n_dur >= smkov::runtime::kStagedMinCells && !same_covs) {
+              const bool any_d = factor.stage->base.any_duration ||
+                                 (factor.stage->extended != nullptr &&
+                                  factor.stage->extended->any_duration);
+              const int nk_use = any_d ? out.stage_k : n_dur;
+              std::vector<double> base_counts;
+              for (const auto& cut : factor.stage->base.cuts) {
+                base_counts.push_back(cut_eval_count(cut.axes, nk_use));
+              }
+              std::vector<double> ext_counts;
+              if (factor.stage->extended != nullptr) {
+                for (const auto& cut : factor.stage->extended->cuts) {
+                  ext_counts.push_back(cut_eval_count(cut.axes, nk_use));
+                }
+              }
+              out.stage_decision = smkov::runtime::decide_staged_budget(
+                  n_ind, n_time, dur_index.data(), n_dur, factor.stage->base.any_duration,
+                  base_counts.data(), base_counts.size(), factor.stage->extended != nullptr,
+                  ext_counts.empty() ? nullptr : ext_counts.data(), ext_counts.size());
+              if (out.stage_decision > 0) {
+                const auto& var =
+                    (out.stage_decision == 2 && factor.stage->extended != nullptr)
+                        ? *factor.stage->extended
+                        : factor.stage->base;
+                for (const auto& cut : var.cuts) {
+                  out.stage_axes.push_back(static_cast<int>(cut.axes));
+                  out.stage_keys.push_back(ptr_key(cut.module, cut.axes));
+                }
+                out.stage_recompute |=
+                    smkov::ir::recompute_reasons(*factor.graph, factor.out, la, var.config.cuts);
+              }
+            } else if (n_dur < smkov::runtime::kStagedMinCells) {
+              out.row_recompute |= 16;  // RECOMPUTE_ROW_SMALL
+            }
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  // Evaluate the compiled sum-of-products at `count` sample points (t[i], d[i], data_cols[c][i]).
+  std::vector<double> eval_points(const double* t, const double* d, std::size_t count,
+                                  const double* const* data_cols, int nx,
+                                  const double* const* param_ptrs, const std::size_t* param_lens,
+                                  std::size_t n_params) const {
+    std::vector<double> out(count, 0.0);
+    if (count == 0u) {
+      return out;
+    }
+    std::vector<double> x_row(static_cast<std::size_t>(std::max(1, nx)), 0.0);
+    std::vector<double> prod(count);
+    for (const auto& term : terms()) {
+      std::fill(prod.begin(), prod.end(), 1.0);
+      for (const auto& factor : term) {
+        if (factor.module == nullptr) {
+          for (std::size_t i = 0; i < count; ++i) {
+            prod[i] *= factor.scale;
+          }
+          continue;
+        }
+        const auto par_block = smkov::runtime::pack_compiled_ir_params(
+            factor.module->is_jit(), param_ptrs, param_lens, n_params, factor.module->bytecode());
+        for (std::size_t i = 0; i < count; ++i) {
+          for (int c = 0; c < nx; ++c) {
+            x_row[static_cast<std::size_t>(c)] = data_cols[c][i];
+          }
+          double val = 0.0;
+          const double dv = d[i];
+          factor.module->row_fn()(t[i], &dv, 1, x_row.data(), par_block.data(), &val);
+          prod[i] *= factor.scale * val;
+        }
+      }
+      for (std::size_t i = 0; i < count; ++i) {
+        out[i] += prod[i];
+      }
+    }
+    return out;
+  }
+
   // The expression as a sum of products.
   const Terms& terms() const {
+    if (compiled_.load(std::memory_order_acquire)) {
+      return terms_;
+    }
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (terms_.empty()) {
+    if (!compiled_.load(std::memory_order_relaxed)) {
       terms_ = build_terms();
+      compiled_.store(true, std::memory_order_release);
     }
     return terms_;
   }
@@ -164,7 +326,7 @@ class IrFunction {
       }
     }
     Factor single = compile(graph, out, axes_);
-    if (split_axes_ && axes_ == kAllAxes && single.module != nullptr) {
+    if (axes_ == kAllAxes && single.module != nullptr) {
       single.stage = build_stage(graph, out, la);
     }
     Terms terms{{std::move(single)}};
@@ -200,15 +362,8 @@ class IrFunction {
       variant->config.cut_varies_d.push_back(cut.uses_d ? 1 : 0);
       variant->cuts.push_back(std::move(cut));
     }
-    std::string key =
-        runtime::ir_compile_cache_key(graph, out, data_names_, param_names_, allow_jit_);
-    key += "|stage:" + std::to_string(variant->config.stage_par_start) + ":" +
-           std::to_string(variant->config.b_data_col);
-    for (std::size_t i = 0; i < variant->config.cuts.size(); ++i) {
-      key += (i == 0 ? ":" : ",");
-      key += std::to_string(variant->config.cuts[i]);
-      key += variant->config.cut_varies_d[i] ? "d" : "s";
-    }
+    const std::string key = runtime::ir_compile_cache_key(graph, out, data_names_, param_names_,
+                                                          allow_jit_, variant->config);
     variant->module = runtime::compile_ir_cached(graph, out, data_names_, param_names_, allow_jit_,
                                                  variant->config, key);
     if (!variant->module || !variant->module->ok()) {
@@ -320,6 +475,7 @@ class IrFunction {
   bool split_axes_;
   unsigned axes_ = 0;
   mutable std::mutex mutex_;
+  mutable std::atomic<bool> compiled_{false};
   mutable Terms terms_;
 };
 

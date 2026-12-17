@@ -467,7 +467,9 @@ def tabulate(
     frame = _grid_frame(axes, [axis.points[row] for axis, row in zip(axes, rows, strict=True)])
     values = predict(frame, constants)
     again = predict(frame.head(_REPEATED_ROWS), constants)
-    if not np.array_equal(again, values[: again.size]):
+    if not _core.check_deterministic(
+        np.ascontiguousarray(values[: again.size]), np.ascontiguousarray(again), 0.0
+    ):
         raise ValueError(
             "The model gave other predictions for the same rows. smkov.tabulate() needs a "
             "deterministic model; fix its random state."
@@ -553,9 +555,7 @@ def _predictor(model: Any) -> Callable[[pl.DataFrame, Mapping[str, Any]], np.nda
 
 def _midpoints(axes: tuple[_Axis, ...], limit: int) -> tuple[pl.DataFrame, dict[str, np.ndarray]]:
     sizes = tuple(len(axis.points) if axis.factor else len(axis.points) - 1 for axis in axes)
-    total = math.prod(sizes)
-    chosen = np.unique(np.linspace(0, total - 1, min(limit, total)).round().astype(np.int64))
-    cells = np.unravel_index(chosen, sizes)
+    cells = tuple(np.asarray(col, dtype=np.int64) for col in _core.sample_table_grid(sizes, limit))
     decoded = []
     encoded = {}
     for axis, cell in zip(axes, cells, strict=True):

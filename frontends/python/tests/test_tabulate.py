@@ -92,7 +92,7 @@ def test_interpolation_options_can_differ_by_axis_and_run_in_native_projections(
 
     rate = table.intensity(lambda t, d: {"time": t, "duration": d})
     model = SPACE.build(transitions={("alive", "dead"): rate})
-    result = smkov.solve(model, "alive", 3, 2, device="cpu", kernel="generic", threads=1)
+    result = smkov.solve(model, "alive", 3, 2, device="cpu", threads=1)
     assert smkov.report(result).device == "cpu"
     # Each step uses the hazard at its midpoint, with elapsed time equal to duration.
     rates = np.array([0.0425, 0.0475, 0.0825, 0.0875, 0, 0])
@@ -119,12 +119,12 @@ def test_the_table_runs_natively_and_gives_the_numbers_of_the_same_jax_function(
             )
         }
     )
-    options = {"engine": "smkov", "kernel": "generic", "threads": 1}
+    options = {"engine": "smkov", "threads": 1}
     age = np.array([30.0, 52.0, 71.0])
     result = smkov.solve(
         SPACE.build(transitions={("alive", "dead"): rate}), "alive", 20, 12, age=age, **options
     )
-    assert smkov.report(result).kernel == "generic"
+    assert smkov.report(result).kernel == "compiled"
     reference = smkov.solve(by_hand, "alive", 20, 12, age=age, **options)
     np.testing.assert_allclose(result.probability, reference.probability, rtol=1e-14, atol=0)
 

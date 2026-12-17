@@ -140,17 +140,7 @@ sm_cpp <- function(
   if (anyNA(data) || anyNA(includes)) {
     sm_abort("`data` and `includes` must not contain NA.")
   }
-  for (nm in c(data, par$names)) {
-    if (make.names(nm) != nm || grepl(".", nm, fixed = TRUE)) {
-      sm_abort("'", nm, "' is not a valid C++ identifier.")
-    }
-    if (.sm_is_reserved_cpp_name(nm)) {
-      sm_abort("'", nm, "' is reserved in sm_cpp() code; use another name.")
-    }
-  }
-  if (anyDuplicated(c(data, par$names)) > 0L) {
-    sm_abort("Names in `data` and `params` must be unique.")
-  }
+  .sm_validate_cpp_names(data, par$names)
   native <- cpp_native(code, data, par, includes)
   mod <- native_module(native, simd, verbose = verbose)
   native$scalar_fallback <- is.na(simd) && !isTRUE(mod$simd) && .sm_simd_available()
@@ -176,18 +166,16 @@ sm_cpp <- function(
 }
 
 # The description of an sm_cpp() function: its code and what it reads.
-cpp_native <- function(code, data, par, includes) {
-  ident <- function(x) {
-    grepl(paste0("(^|[^A-Za-z0-9_.])", x, "([^A-Za-z0-9_]|$)"), code, perl = TRUE)
-  }
+cpp_native <- function(code, data, par, includes, axes = NULL) {
+  bits <- if (is.null(axes)) .sm_cpp_code_axes(code, data) else as.integer(axes)
   list(
     code = code,
     data = data,
     params = par$names,
     param_lengths = par$lengths,
     includes = includes,
-    uses_t = ident("t"),
-    uses_d = ident("d"),
+    uses_t = bitwAnd(bits, 1L) != 0L,
+    uses_d = bitwAnd(bits, 2L) != 0L,
     flags = cpp_compile_flags(),
     module = TRUE
   )
@@ -198,14 +186,6 @@ cpp_loaded <- function(native, mod) {
   native$ptr <- mod$ptr
   native$points <- mod$points
   native$pkg <- mod$pkg # set when the module comes from a package (R/precompile.R)
-  native$ir_jit <- isTRUE(mod$jit)
-  native$ir_interp <- isTRUE(mod$interp)
-  if (!is.null(mod$bytecode)) {
-    native$ir_bytecode <- mod$bytecode
-  }
-  if (!is.null(mod$ir_counter)) {
-    native$ir_counter <- mod$ir_counter
-  }
   attr(native, "compiled_bytes") <- attr(mod, "compiled_bytes", exact = TRUE)
   native
 }
@@ -404,4 +384,141 @@ sm_package_flags <- function() {
   cat("# src/Makevars.win", .win_avx2_lines, "PKG_CXXFLAGS = $(SM_WIN_AVX2)", sep = "\n")
   cat("\n")
   invisible(.win_avx2_flags)
+}
+
+# Below 32 KiB a separate binding usually costs more than a copy.
+.shared_parameter_min <- 4096L
+
+# Covariate and parameter blocks for a native leaf (sm_cpp, sm_native, sm_xgboost).
+native_block <- function(
+  nat,
+  data,
+  params,
+  individuals,
+  label,
+  extra = list(),
+  rows = NULL,
+  cache = NULL
+) {
+  cols <- list()
+  if (length(nat$data)) {
+    miss <- setdiff(nat$data, names(data))
+    if (length(miss)) {
+      sm_abort(label, ": '", miss[1L], "' is not a data column.")
+    }
+    cols <- lapply(nat$data, function(nm) {
+      v <- data[[nm]]
+      if (!is.numeric(v) && !is.logical(v)) {
+        sm_abort(label, ": data column '", nm, "' must be numeric.")
+      }
+      if (is.double(v)) v else as.numeric(v)
+    })
+  }
+  vals <- list()
+  if (length(nat$params)) {
+    miss <- setdiff(nat$params, c(names(params), names(nat$values)))
+    if (length(miss)) {
+      sm_abort(label, ": '", miss[1L], "' is not in `params`.")
+    }
+    vals <- lapply(seq_along(nat$params), function(i) {
+      nm <- nat$params[i]
+      captured <- nat$values[[nm]]
+      v <- captured %||% params[[nm]]
+      if (!(is.numeric(v) || is.logical(v)) || !length(v)) {
+        sm_abort(label, ": parameter '", nm, "' must be numeric.")
+      }
+      want <- nat$param_lengths[i]
+      if (!is.null(want) && !is.na(want) && length(v) != want) {
+        sm_abort(
+          label,
+          ": parameter '",
+          nm,
+          "' has ",
+          length(v),
+          " value(s) but the function was declared with ",
+          want,
+          "."
+        )
+      }
+      shared <- !is.null(cache) &&
+        is.null(captured) &&
+        !is.object(params) &&
+        !is.object(v) &&
+        length(v) >= .shared_parameter_min
+      if (shared) {
+        key <- paste0("parameter:", match(nm, names(params)))
+        checked <- cache[[key]]
+        if (!is.null(checked)) {
+          return(checked)
+        }
+      }
+      if (!is.double(v)) {
+        v <- as.numeric(v)
+      }
+      if (anyNA(v)) {
+        sm_abort(label, ": parameters contain NA.")
+      }
+      if (shared) {
+        cache[[key]] <- v
+      }
+      v
+    })
+  }
+  n_par <- sum(lengths(vals))
+  if (!is.null(nat$n_params) && nat$n_params != n_par) {
+    sm_abort(
+      label,
+      " reads ",
+      nat$n_params,
+      " parameter value(s) but `params` supplies ",
+      n_par,
+      "."
+    )
+  }
+  if (length(extra)) {
+    vals <- c(vals, extra)
+  }
+  constants <- engine_const()
+  packed <- .sm_native_pack_block(
+    cols,
+    as.integer(individuals),
+    isTRUE(nat$xgboost),
+    vals,
+    if (isTRUE(nat$module)) constants$par_layout[["module"]] else constants$par_layout[["raw"]],
+    NULL
+  )
+  covariate_error <- constants$covariate_error
+  if (packed$cov_error == covariate_error[["na"]]) {
+    native_block_bad_value(label, nat$data, cols, rows, is.na, "NA")
+  }
+  if (packed$cov_error == covariate_error[["non_finite"]]) {
+    native_block_bad_value(label, nat$data, cols, rows, is.infinite, "an infinite value")
+  }
+  if (packed$cov_error == covariate_error[["xgb_range"]]) {
+    sm_abort(label, ": data columns must be missing or finite in single precision.")
+  }
+  list(x = packed$x, par = packed$par, binding = NULL)
+}
+
+native_block_bad_value <- function(label, names, cols, rows, bad, what) {
+  for (j in seq_along(cols)) {
+    row <- which(bad(cols[[j]]))
+    if (length(row)) {
+      row <- row[1L]
+      if (!is.null(rows)) {
+        row <- rows[row]
+      }
+      sm_abort(
+        label,
+        ": data column '",
+        names[j],
+        "' has ",
+        what,
+        " in row ",
+        row,
+        ". Remove or fill that row before solving."
+      )
+    }
+  }
+  sm_abort("internal: the covariate packer rejected a value no data column holds.")
 }

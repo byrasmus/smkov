@@ -99,11 +99,15 @@ struct Function {
     double scale = 1.0;
   };
 
+  // Immutable parameter and covariate buffers shared across bindings, buckets and packed blocks.
+  using SharedParam = std::shared_ptr<const std::vector<double>>;
+  using SharedCovariates = std::shared_ptr<const std::vector<double>>;
+
   // An expression with the values of its data columns and parameters.
   struct IrBinding {
     std::shared_ptr<const IrFunction> function;
-    std::vector<double> x_packed;
-    std::vector<std::vector<double>> param_values;
+    SharedCovariates x_packed;
+    std::vector<SharedParam> param_values;
   };
 
   // A sum of products of functions, each read on the grid of its own axes: a part of `d`
@@ -143,8 +147,9 @@ struct Function {
   }
 
   // The sum over `terms` of the product of each term's functions. A part is a constant, a
-  // native function or an IR function; its axes are those it reads.
-  static Function sum_of_products(Terms terms) {
+  // native function or an IR function (or, when `allow_callbacks` is true, a callback or
+  // nested sum of products); its axes are those it reads.
+  static Function sum_of_products(Terms terms, bool allow_callbacks = false) {
     if (terms.empty())
       fail("A sum of products needs at least one term.");
     Function f(0.0);
@@ -152,7 +157,7 @@ struct Function {
       if (term.empty())
         fail("Each term of a sum of products needs at least one function.");
       for (const Function& part : term) {
-        if (part.is_callback() || part.terms)
+        if (!allow_callbacks && (part.is_callback() || part.terms))
           fail("The parts of a sum of products must be constants, native or IR functions.");
         f.axes |= part.axes;
       }
@@ -211,20 +216,75 @@ struct Function {
   // Give an expression its values. Binding the same expression again reuses its machine code.
   // A table may hold numbers that no lookup uses, such as an infinite last limit, so a frontend
   // that traces functions can allow non-finite parameters.
-  static Function bind(std::shared_ptr<const IrFunction> function,
-                       const std::vector<const double*>& data_cols, int individuals,
-                       std::vector<std::vector<double>> param_values,
-                       bool allow_non_finite_params = false) {
+  static Function bind_shared(std::shared_ptr<const IrFunction> function, SharedCovariates x_packed,
+                              int individuals, std::vector<SharedParam> param_values,
+                              bool allow_non_finite_params = false) {
     if (function == nullptr) {
       fail("An IR function is required.");
     }
     const auto& data_names = function->data_names();
     const auto& param_names = function->param_names();
-    if (data_names.size() != data_cols.size()) {
-      fail("IR data_names and data_cols must have the same length.");
-    }
     if (param_names.size() != param_values.size()) {
       fail("IR param_names and param_values must have the same length.");
+    }
+    const std::size_t nx = data_names.size();
+    if (nx > 0) {
+      if (individuals < 1) {
+        fail("IR function with data columns requires a positive individual count.");
+      }
+      if (!x_packed || x_packed->size() < static_cast<std::size_t>(individuals) * nx) {
+        fail("IR function covariate buffer is shorter than individuals * nx.");
+      }
+    }
+    for (std::size_t p = 0; p < param_values.size(); ++p) {
+      if (!param_values[p]) {
+        fail("Missing parameter vector '%s' for IR function.", param_names[p].c_str());
+      }
+      if (!allow_non_finite_params) {
+        for (double v : *param_values[p]) {
+          if (!std::isfinite(v)) {
+            fail("Non-finite parameter value in '%s' for IR function.", param_names[p].c_str());
+          }
+        }
+      }
+    }
+    auto irb = std::make_shared<IrBinding>();
+    irb->x_packed = std::move(x_packed);
+    irb->param_values = std::move(param_values);
+    Function f(0.0);
+    f.axes = function->axes();
+    irb->function = std::move(function);
+    f.ir_binding = std::move(irb);
+    return f;
+  }
+
+  static SharedCovariates pack_ir_covariates(const std::vector<const double*>& data_cols,
+                                             int individuals,
+                                             int threads = threading::max_threads()) {
+    const int nx = static_cast<int>(data_cols.size());
+    if (nx == 0) {
+      return nullptr;
+    }
+    auto packed = std::make_shared<std::vector<double>>(static_cast<std::size_t>(individuals) *
+                                                        static_cast<std::size_t>(nx));
+    const auto err = smkov::runtime::pack_covariates(data_cols.data(), nx, individuals, false,
+                                                     packed->data(), threads);
+    if (err != smkov::runtime::CovariateError::Ok) {
+      fail("IR function covariates must be finite (no NA, NaN, or Inf).");
+    }
+    return packed;
+  }
+
+  static Function bind_shared(std::shared_ptr<const IrFunction> function,
+                              const std::vector<const double*>& data_cols, int individuals,
+                              std::vector<SharedParam> param_values,
+                              bool allow_non_finite_params = false) {
+    if (function == nullptr) {
+      fail("An IR function is required.");
+    }
+    const auto& data_names = function->data_names();
+    if (data_names.size() != data_cols.size()) {
+      fail("IR data_names and data_cols must have the same length.");
     }
     if (!data_names.empty() && individuals < 1) {
       fail("IR function with data columns requires a positive individual count.");
@@ -234,30 +294,44 @@ struct Function {
         fail("Missing covariate column '%s' for IR function.", data_names[j].c_str());
       }
     }
-    for (std::size_t p = 0; p < param_values.size() && !allow_non_finite_params; ++p) {
-      for (double v : param_values[p]) {
-        if (!std::isfinite(v)) {
-          fail("Non-finite parameter value in '%s' for IR function.", param_names[p].c_str());
-        }
-      }
-    }
-    auto irb = std::make_shared<IrBinding>();
-    const int nx = static_cast<int>(data_names.size());
-    if (nx > 0) {
-      irb->x_packed.resize(static_cast<std::size_t>(individuals) * static_cast<std::size_t>(nx));
-      const auto err = smkov::runtime::pack_covariates(data_cols.data(), nx, individuals, false,
-                                                       irb->x_packed.data());
-      if (err != smkov::runtime::CovariateError::Ok) {
-        fail("IR function covariates must be finite (no NA, NaN, or Inf).");
-      }
-    }
-    irb->param_values = std::move(param_values);
-    Function f(0.0);
-    f.axes = function->axes();
-    irb->function = std::move(function);
-    f.ir_binding = std::move(irb);
-    return f;
+    SharedCovariates x_packed = pack_ir_covariates(data_cols, individuals);
+    return bind_shared(std::move(function), std::move(x_packed), individuals,
+                       std::move(param_values), allow_non_finite_params);
   }
+
+  static Function bind(std::shared_ptr<const IrFunction> function,
+                       const std::vector<const double*>& data_cols, int individuals,
+                       std::vector<std::vector<double>> param_values,
+                       bool allow_non_finite_params = false) {
+    std::vector<SharedParam> shared;
+    shared.reserve(param_values.size());
+    for (auto& v : param_values) {
+      shared.push_back(std::make_shared<const std::vector<double>>(std::move(v)));
+    }
+    return bind_shared(std::move(function), data_cols, individuals, std::move(shared),
+                       allow_non_finite_params);
+  }
+};
+
+// Deduplicates packed covariate blocks shared across multiple IR functions of a solve.
+class CovariatePackCache {
+ public:
+  Function::SharedCovariates get_or_pack(const std::vector<const double*>& cols, int individuals,
+                                         int threads = threading::max_threads()) {
+    if (cols.empty()) {
+      return nullptr;
+    }
+    auto it = cache_.find(cols);
+    if (it != cache_.end()) {
+      return it->second;
+    }
+    Function::SharedCovariates shared = Function::pack_ir_covariates(cols, individuals, threads);
+    cache_.emplace(cols, shared);
+    return shared;
+  }
+
+ private:
+  std::map<std::vector<const double*>, Function::SharedCovariates> cache_;
 };
 
 class Model {
@@ -350,6 +424,10 @@ using Output = std::variant<ProbabilityOutput, CashflowOutput>;
 struct Aggregation {
   // Empty for unit weights, one weight for all, or one weight per individual.
   std::vector<double> weights;
+  // Optional explicit grouping keys (used by frontends with dynamic/character columns).
+  bool explicit_keys = false;
+  std::vector<std::vector<double>> double_keys;
+  std::vector<std::vector<int>> int_keys;
 };
 
 struct SolveRequest {
@@ -362,6 +440,8 @@ struct SolveRequest {
   std::vector<Output> outputs{ProbabilityOutput{}};
   // Collapse equivalent rows before projection and retain one total column per output.
   std::optional<Aggregation> aggregation;
+  // Require per-individual initial masses to sum to 1 (false when caller allows unnormalised mass).
+  bool check_unit_mass = true;
 };
 
 // A function that a solver calls for each row of durations, as a device needs it.
@@ -378,15 +458,10 @@ struct RowFunction {
   int par_head_base = 0;  // of a staged function: 0 in compiled modules, 1 in bytecode
 };
 
-// Kernel selection mode shared across every frontend:
-// - Auto (default): uses built-in or compiled model kernels when ready.
-// - Generic: never compiles or dispatches a compiled model kernel.
-enum class KernelMode { Auto = 0, Generic = 1 };
-
 // Summary of how a solve executed (device, kernel, fallback, and shared row groups).
 struct ExecutionReport {
-  std::string kernel = "generic";  // "generic", "compiled", "gpu", or "mixed"
-  std::string device = "cpu";      // "cpu", "gpu-1d", "gpu-2d-coop", "gpu-cohort", or "mixed"
+  std::string kernel = "compiled";  // "compiled", "gpu", or "mixed"
+  std::string device = "cpu";       // "cpu", "gpu-1d", "gpu-2d-coop", "gpu-cohort", or "mixed"
   std::string device_name;
   std::string precision = "float64";
   std::string fallback_reason;
@@ -401,16 +476,20 @@ using RunOnCpu = std::function<double(int threads)>;
 struct Execution {
   int threads = smkov::threading::max_threads();
   std::function<void()> interrupt;  // called on the calling thread, may throw
-  KernelMode kernel_mode = KernelMode::Auto;
-  const KernelEntry* kernel = nullptr;
-  std::function<const KernelEntry*(const char* structure)> kernel_provider;
   bool group = true;
+  bool prefer_gpu = false;
   int batch_size = 2000;  // maximum individuals per solve bucket on CPU
   // Solves the prepared solver in place of solve_whole(), for example on a GPU
   // (smkov/solve/gpu.h).
   std::function<void(Solver&, const std::vector<RowFunction>&, const RunOnCpu&)> device;
   // Optional hook called after `device` completes to copy device report fields.
   std::function<void(ExecutionReport&)> sync_report;
+  // Optional callback invoked at every recording time r = 0..intervals with the live Solver state
+  // and the subset of individual indices in this batch (or nullptr for all individuals).
+  // Forces step-by-step CPU execution with density maintained.
+  std::function<void(int r, const Solver&, const std::vector<int>* rows)> on_record;
+  // Base index used when reporting an individual in error messages (0 for C++/Python/C, 1 for R).
+  int index_base = 0;
 
   Execution() = default;
   Execution(int threads_in, std::function<void()> interrupt_in = {})
@@ -435,12 +514,21 @@ struct AggregationSummary {
   double total_weight;
 };
 
+struct BucketDescription {
+  int individuals = 0;
+  std::vector<std::string> initial_states;
+  int min_steps = 0;
+  int max_steps = 0;
+  bool uniform_horizon = true;
+};
+
 struct Result {
   std::vector<std::string> states;
   std::vector<double> times;
   std::vector<double> durations;  // regular duration cell midpoints, when recorded
   std::vector<OutputResult> outputs;
   std::optional<AggregationSummary> aggregation;
+  std::vector<BucketDescription> buckets;
   ExecutionReport report;
 
   const OutputResult& at(const std::string& name) const {
@@ -449,6 +537,31 @@ struct Result {
         return output;
     fail("Unknown output '%s'.", name.c_str());
   }
+};
+
+struct OutputDescription {
+  std::string name;
+  bool is_probability = false;
+  int probability_type = -1;
+  bool terminal = false;
+  std::vector<std::string> leaves;
+  double bytes = 0.0;
+};
+
+struct SolveDescription {
+  int individuals = 0;
+  std::vector<std::string> states;
+  int point_states = 0;
+  int steps = 0;
+  int steps_per_unit = 0;
+  int record_every = 1;
+  int intervals = 0;
+  int duration_cells = 0;
+  bool has_tail = false;
+  int batches = 1;
+  std::vector<double> times;
+  std::vector<OutputDescription> outputs;
+  std::vector<BucketDescription> buckets;
 };
 
 }  // namespace model

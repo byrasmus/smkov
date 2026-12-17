@@ -9,7 +9,7 @@
 #include <smkov/solve/batch.h>
 #include <smkov/solve/native_block.h>
 #include <smkov/solve/types.h>
-#include <smkov/table/tabulate.h>
+#include <smkov/table/table.h>
 
 #include <algorithm>
 #include <cmath>
@@ -17,7 +17,9 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -46,6 +48,20 @@ inline bool same_array(const ArraySpec& a, const ArraySpec& b) {
          same_bytes(a.v, b.v, a.len);
 }
 
+inline std::uint64_t sample_bytes_hash(const double* data, std::size_t count) {
+  std::uint64_t h = static_cast<std::uint64_t>(count) * 0x9E3779B97F4A7C15ULL;
+  if (count == 0u || data == nullptr) {
+    return h;
+  }
+  const std::size_t idxs[3] = {0u, count / 2u, count - 1u};
+  for (std::size_t idx : idxs) {
+    std::uint64_t bits = 0u;
+    std::memcpy(&bits, data + idx, sizeof(bits));
+    h ^= bits + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+  }
+  return h;
+}
+
 // A finished table and everything it was computed from. The buffers behind the pointers live
 // as long as the solve.
 struct SharedTable {
@@ -54,32 +70,175 @@ struct SharedTable {
   int rows[3] = {1, 1, 1};
   ArraySpec t;
   ArraySpec d;
+  std::uint64_t fingerprint = 0;
   const std::vector<double>* values = nullptr;
 
+  void compute_fingerprint() {
+    std::uint64_t h = reinterpret_cast<std::uintptr_t>(call.row_fn);
+    auto mix = [&](std::uint64_t v) {
+      h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    };
+    mix(static_cast<std::uint64_t>(call.nx));
+    mix(static_cast<std::uint64_t>(rows[0]));
+    mix(static_cast<std::uint64_t>(rows[1]));
+    mix(static_cast<std::uint64_t>(rows[2]));
+    mix(sample_bytes_hash(t.v, t.len));
+    mix(sample_bytes_hash(d.v, d.len));
+    mix(sample_bytes_hash(call.par, call.par_len));
+    mix(sample_bytes_hash(call.x, x_count));
+    fingerprint = h;
+  }
+
   bool same_arguments(const SharedTable& other) const {
-    return call.row_fn == other.call.row_fn && call.nx == other.call.nx &&
-           call.par_len == other.call.par_len && std::equal(rows, rows + 3, other.rows) &&
-           same_array(t, other.t) && same_array(d, other.d) &&
-           same_bytes(call.par, other.call.par, call.par_len) &&
+    return fingerprint == other.fingerprint && call.row_fn == other.call.row_fn &&
+           call.nx == other.call.nx && call.par_len == other.call.par_len &&
+           std::equal(rows, rows + 3, other.rows) && same_array(t, other.t) &&
+           same_array(d, other.d) && same_bytes(call.par, other.call.par, call.par_len) &&
            same_bytes(call.x, other.call.x, x_count);
   }
+};
+
+struct ParBlockKey {
+  bool is_jit = false;
+  const void* bytecode = nullptr;
+  std::vector<const double*> ptrs;
+  std::vector<std::size_t> lengths;
+
+  bool operator<(const ParBlockKey& o) const {
+    return std::tie(is_jit, bytecode, ptrs, lengths) <
+           std::tie(o.is_jit, o.bytecode, o.ptrs, o.lengths);
+  }
+};
+
+struct ParBlockStore {
+  std::deque<std::vector<double>> blocks;
+  std::map<ParBlockKey, const std::vector<double>*> cache;
+};
+
+struct PendingTableJob {
+  NativeCall call;
+  smkov::table::TableCoord time;
+  smkov::table::TableCoord duration;
+  int rows[3] = {1, 1, 1};
+  std::vector<double>* values = nullptr;
+  bool check_finite = true;
 };
 
 struct SolveStorage {
   std::deque<std::vector<double>> tables;
   std::vector<SharedTable> shared;
-  std::deque<std::vector<double>> par_blocks;
+  std::vector<PendingTableJob> pending_tables;
+  bool defer_small_tables = false;
+  ParBlockStore own_par_blocks;
+  ParBlockStore* par_store = &own_par_blocks;
   std::vector<std::shared_ptr<const void>> owners;
   std::vector<RowFunction> row_functions;
   // Where the solved people are in the request, or null for everybody.
   const std::vector<int>* people = nullptr;
+  int index_base = 0;
   double zero = 0.0;
   double dummy_x = 0.0;
 };
 
-[[noreturn]] inline void fail_non_finite(const SolveStorage& storage, int row, double t, double d) {
-  fail("Model function returned a non-finite value at individual %d (t=%g, d=%g).",
-       storage.people == nullptr ? row : (*storage.people)[static_cast<std::size_t>(row)], t, d);
+[[noreturn]] inline void fail_non_finite(const SolveStorage& storage, int row, double t, double d,
+                                         double value = std::numeric_limits<double>::quiet_NaN()) {
+  const int who =
+      (storage.people == nullptr ? row : (*storage.people)[static_cast<std::size_t>(row)]) +
+      storage.index_base;
+  if (storage.index_base == 0) {
+    fail(
+        "Model function returned a non-finite value at individual %d (t=%g, d=%g); the solve was "
+        "not run.",
+        who, t, d);
+  }
+  const char* kind =
+      std::isnan(value)
+          ? "NaN (NA or NaN, non-finite)"
+          : (std::isinf(value) ? (value > 0 ? "Inf (non-finite values)" : "-Inf (non-finite values)")
+                               : "non-finite values");
+  fail("Model function returned %s (t=%g, d=%g) for individual %d; the solve was not run%s", kind,
+       t, d, who,
+       std::isnan(value) ? " (if a parameter vector was read past its end, check its length)."
+                         : ".");
+}
+
+inline void check_table_finite_or_fail(const std::vector<double>& values, const int (&rows)[3],
+                                       const smkov::table::TableCoord& time,
+                                       const smkov::table::TableCoord& duration,
+                                       const SolveStorage& storage, int threads) {
+  if (smkov::all_finite(values.data(), values.size(), std::max(1, threads))) {
+    return;
+  }
+  const auto bad = std::find_if(values.begin(), values.end(),
+                                [](double value) { return !std::isfinite(value); });
+  const auto cell = static_cast<long>(bad - values.begin());
+  const long k = cell % rows[2];
+  const long n = cell / rows[2] % rows[1];
+  const long b = cell / rows[2] / rows[1];
+  const auto at = [&](const smkov::table::TableCoord& c) {
+    return c.p[static_cast<std::size_t>(b * c.sb + n * c.sn + k * c.sk)];
+  };
+  fail_non_finite(storage, static_cast<int>(b), at(time), at(duration), *bad);
+}
+
+// Execute queued independent small/medium native table jobs in parallel,
+// reporting any non-finite value in deterministic job order.
+inline void flush_pending_tables(SolveStorage& storage, int threads) {
+  if (storage.pending_tables.empty()) {
+    return;
+  }
+  auto jobs = std::move(storage.pending_tables);
+  storage.pending_tables.clear();
+  const std::size_t count = jobs.size();
+  if (count == 1u || threads <= 1) {
+    for (const PendingTableJob& job : jobs) {
+      smkov::table::tabulate_rows(job.call.row_fn, job.call.points_fn, job.time, job.duration,
+                                  job.call.x, job.call.x_len, job.call.nx, job.call.par,
+                                  job.call.par_len, job.rows[0], job.rows[1], job.rows[2],
+                                  std::max(1, threads), job.values->data(), nullptr, 0,
+                                  job.call.x_batch_fn);
+      if (job.check_finite) {
+        check_table_finite_or_fail(*job.values, job.rows, job.time, job.duration, storage, threads);
+      }
+    }
+    return;
+  }
+  std::vector<unsigned char> non_finite(count, 0);
+  const int team = std::min<int>(threads, static_cast<int>(count));
+  threading::for_static(team, count, [&](int, std::size_t beg, std::size_t end) {
+    for (std::size_t i = beg; i < end; ++i) {
+      const PendingTableJob& job = jobs[i];
+      smkov::table::tabulate_rows(job.call.row_fn, job.call.points_fn, job.time, job.duration,
+                                  job.call.x, job.call.x_len, job.call.nx, job.call.par,
+                                  job.call.par_len, job.rows[0], job.rows[1], job.rows[2], 1,
+                                  job.values->data(), nullptr, 0, job.call.x_batch_fn);
+      if (job.check_finite && !smkov::all_finite(job.values->data(), job.values->size(), 1)) {
+        non_finite[i] = 1;
+      }
+    }
+  });
+  for (std::size_t i = 0; i < count; ++i) {
+    if (non_finite[i]) {
+      const PendingTableJob& job = jobs[i];
+      check_table_finite_or_fail(*job.values, job.rows, job.time, job.duration, storage, 1);
+    }
+  }
+}
+
+inline const std::vector<double>& get_or_pack_ir_params(
+    SolveStorage& storage, bool is_jit, const std::vector<double>& bytecode,
+    const std::vector<const double*>& groups, const std::vector<std::size_t>& lengths) {
+  ParBlockStore& store = *storage.par_store;
+  ParBlockKey key{is_jit, is_jit ? nullptr : static_cast<const void*>(bytecode.data()), groups,
+                  lengths};
+  auto it = store.cache.find(key);
+  if (it != store.cache.end()) {
+    return *it->second;
+  }
+  const auto& packed = store.blocks.emplace_back(runtime::pack_compiled_ir_params(
+      is_jit, groups.data(), lengths.data(), groups.size(), bytecode));
+  store.cache.emplace(std::move(key), &packed);
+  return packed;
 }
 
 // Subsets of the batch axes retain the individual, step, duration order.
@@ -192,7 +351,7 @@ inline void probe_native(const NativeCall& call, int individuals, const batch::C
                                                            t_max, d_first, d_min, d_max, false,
                                                            call.x, call.nx, call.par);
   if (!probe.ok) {
-    fail_non_finite(storage, probe.row, probe.t, probe.d);
+    fail_non_finite(storage, probe.row, probe.t, probe.d, probe.value);
   }
 }
 
@@ -204,11 +363,14 @@ inline FactorSpec constant_factor(double value, SolveStorage& storage) {
 }
 
 // The values of a function on the axes it depends on. Equal functions of equal arguments
-// share one table within a solve.
+// share one table within a solve. When `allow_defer` is true and the table is small enough
+// not to saturate all threads on its own, enqueue it into `storage.pending_tables` so
+// `flush_pending_tables()` computes many independent tables concurrently across threads.
 inline const std::vector<double>& tabulate_native(const NativeCall& call, unsigned axes,
                                                   const batch::Context& ctx,
                                                   const FactorLayout& layout, int threads,
-                                                  SolveStorage& storage) {
+                                                  SolveStorage& storage, bool check_finite = true,
+                                                  bool allow_defer = false) {
   const auto [sizes, used, rows] = layout;
   SharedTable table;
   table.call = call;
@@ -217,8 +379,12 @@ inline const std::vector<double>& tabulate_native(const NativeCall& call, unsign
   const ArraySpec nowhere{&storage.zero, 1};
   table.t = (axes & Function::time) ? context_array(ctx.t, sizes, storage.zero) : nowhere;
   table.d = (axes & Function::duration) ? context_array(ctx.d, sizes, storage.zero) : nowhere;
+  table.compute_fingerprint();
   for (const SharedTable& other : storage.shared) {
     if (other.same_arguments(table)) {
+      if (!allow_defer && !storage.pending_tables.empty()) {
+        flush_pending_tables(storage, threads);
+      }
       return *other.values;
     }
   }
@@ -227,20 +393,25 @@ inline const std::vector<double>& tabulate_native(const NativeCall& call, unsign
   auto& values = storage.tables.emplace_back(static_cast<std::size_t>(count));
   const auto time = table_coord_from(table.t, used);
   const auto duration = table_coord_from(table.d, used);
+  constexpr long kDeferMaxCells = 16384;
+  if (allow_defer && storage.defer_small_tables && threads > 1 && count < kDeferMaxCells) {
+    PendingTableJob job;
+    job.call = call;
+    job.time = time;
+    job.duration = duration;
+    std::copy_n(rows, 3, job.rows);
+    job.values = &values;
+    job.check_finite = check_finite;
+    storage.pending_tables.push_back(job);
+    table.values = &values;
+    storage.shared.push_back(table);
+    return values;
+  }
   smkov::table::tabulate_rows(call.row_fn, call.points_fn, time, duration, call.x, call.x_len,
                               call.nx, call.par, call.par_len, rows[0], rows[1], rows[2],
                               std::max(1, threads), values.data(), nullptr, 0, call.x_batch_fn);
-  if (!smkov::all_finite(values.data(), values.size(), std::max(1, threads))) {
-    const auto bad = std::find_if(values.begin(), values.end(),
-                                  [](double value) { return !std::isfinite(value); });
-    const auto cell = static_cast<long>(bad - values.begin());
-    const long k = cell % rows[2];
-    const long n = cell / rows[2] % rows[1];
-    const long b = cell / rows[2] / rows[1];
-    const auto at = [&](const smkov::table::TableCoord& c) {
-      return c.p[static_cast<std::size_t>(b * c.sb + n * c.sn + k * c.sk)];
-    };
-    fail_non_finite(storage, static_cast<int>(b), at(time), at(duration));
+  if (check_finite) {
+    check_table_finite_or_fail(values, rows, time, duration, storage, threads);
   }
   table.values = &values;
   storage.shared.push_back(table);
@@ -287,17 +458,29 @@ inline FactorSpec bind_native_factor(NativeCall call, unsigned axes, double scal
     factor.par = call.par;
     factor.par_len = call.par_len;
     factor.cache = -1;
-    factor.slot = -1;
     return factor;
   }
 
-  const std::vector<double>* values = &tabulate_native(call, axes, ctx, layout, threads, storage);
+  const bool can_defer = (scale == 1.0);
+  const std::vector<double>* values =
+      &tabulate_native(call, axes, ctx, layout, threads, storage, true, can_defer);
   if (scale != 1.0) {
-    auto& scaled = storage.tables.emplace_back(values->size());
-    std::transform(values->begin(), values->end(), scaled.begin(),
-                   [scale](double value) { return scale * value; });
-    if (!smkov::all_finite(scaled.data(), scaled.size(), 1)) {
-      fail("A model function times its factor %g is not finite.", scale);
+    // Ensure a previously deferred shared table has been computed before scaling it.
+    if (!storage.pending_tables.empty()) {
+      flush_pending_tables(storage, threads);
+    }
+    const std::size_t sz = values->size();
+    auto& scaled = storage.tables.emplace_back(sz);
+    const double* src = values->data();
+    double* dst = scaled.data();
+    const int team = threading::memory_team(threads, sz);
+    threading::for_static(team, sz, [src, dst, scale](int, std::size_t beg, std::size_t end) {
+      for (std::size_t i = beg; i < end; ++i) {
+        dst[i] = scale * src[i];
+      }
+    });
+    if (!smkov::all_finite(dst, sz, team)) {
+      fail("A model function times its factor %g is non-finite.", scale);
     }
     values = &scaled;
   }
@@ -349,8 +532,9 @@ inline bool try_stage_ir_factor(const Function::IrBinding& irb, const IrFunction
     return false;
   }
   const int nx = static_cast<int>(irb.function->data_names().size());
+  const double* x_ptr = (irb.x_packed && !irb.x_packed->empty()) ? irb.x_packed->data() : nullptr;
   if (layout.rows[0] > 1 && nx > 0 &&
-      runtime::covariates_all_identical(irb.x_packed.data(), nx, layout.rows[0])) {
+      runtime::covariates_all_identical(x_ptr, nx, layout.rows[0])) {
     return false;
   }
 
@@ -433,9 +617,8 @@ inline bool try_stage_ir_factor(const Function::IrBinding& irb, const IrFunction
     tv.insert(tv.end(), ctx.t.v.begin(), ctx.t.v.end());
   }
   for (const auto& cut : variant.cuts) {
-    const auto& cut_par = storage.par_blocks.emplace_back(
-        runtime::pack_compiled_ir_params(cut.module->is_jit(), groups.data(), lengths.data(),
-                                         groups.size(), cut.module->bytecode()));
+    const auto& cut_par = get_or_pack_ir_params(storage, cut.module->is_jit(),
+                                                cut.module->bytecode(), groups, lengths);
     NativeCall cut_call;
     cut_call.row_fn = cut.module->row_fn();
     cut_call.points_fn = cut.module->points_fn();
@@ -447,7 +630,7 @@ inline bool try_stage_ir_factor(const Function::IrBinding& irb, const IrFunction
     cut_call.par_len = cut_par.size();
     const FactorLayout cl = resolve_factor_layout(table_ctx, cut.axes);
     const std::vector<double>& vals =
-        tabulate_native(cut_call, cut.axes, table_ctx, cl, threads, storage);
+        tabulate_native(cut_call, cut.axes, table_ctx, cl, threads, storage, false);
     FactorSpec strides;
     set_table_strides(strides, cl.rows);
     auto& cv = extra_vecs.emplace_back();
@@ -475,12 +658,13 @@ inline bool try_stage_ir_factor(const Function::IrBinding& irb, const IrFunction
     all_groups.push_back(ev.data());
     all_lengths.push_back(ev.size());
   }
-  const auto& staged_par = storage.par_blocks.emplace_back(runtime::pack_compiled_ir_params(
-      variant.module->is_jit(), all_groups.data(), all_lengths.data(), all_groups.size(),
-      variant.module->bytecode()));
+  const auto& staged_par = storage.own_par_blocks.blocks.emplace_back(
+      runtime::pack_compiled_ir_params(variant.module->is_jit(), all_groups.data(),
+                                       all_lengths.data(), all_groups.size(),
+                                       variant.module->bytecode()));
   auto& staged_x = storage.tables.emplace_back(static_cast<std::size_t>(layout.rows[0]) *
                                                static_cast<std::size_t>(nx + 1));
-  runtime::append_row_index_covariate(irb.x_packed.data(), nx, layout.rows[0], staged_x.data());
+  runtime::append_row_index_covariate(x_ptr, nx, layout.rows[0], staged_x.data());
 
   if (!runtime::probe_staged_parity(
           whole_call.row_fn, whole_call.x, whole_call.nx, whole_call.par, variant.module->row_fn(),
@@ -521,9 +705,11 @@ inline ExprSpec evaluate_ir_function(const Function::IrBinding& irb, const batch
                                      int threads, SolveStorage& storage) {
   std::vector<const double*> groups;
   std::vector<std::size_t> lengths;
+  groups.reserve(irb.param_values.size());
+  lengths.reserve(irb.param_values.size());
   for (const auto& values : irb.param_values) {
-    groups.push_back(values.data());
-    lengths.push_back(values.size());
+    groups.push_back(values->data());
+    lengths.push_back(values->size());
   }
   ExprSpec expr;
   for (const auto& term : irb.function->terms()) {
@@ -534,15 +720,14 @@ inline ExprSpec evaluate_ir_function(const Function::IrBinding& irb, const batch
         factors.push_back(constant_factor(part.scale, storage));
         continue;
       }
-      const auto& par_block = storage.par_blocks.emplace_back(
-          runtime::pack_compiled_ir_params(part.module->is_jit(), groups.data(), lengths.data(),
-                                           groups.size(), part.module->bytecode()));
+      const auto& par_block = get_or_pack_ir_params(storage, part.module->is_jit(),
+                                                    part.module->bytecode(), groups, lengths);
       NativeCall call;
       call.row_fn = part.module->row_fn();
       call.points_fn = part.module->points_fn();
       call.x_batch_fn = part.module->x_batch_fn();
-      call.x = irb.x_packed.data();
-      call.x_len = irb.x_packed.size();
+      call.x = (irb.x_packed && !irb.x_packed->empty()) ? irb.x_packed->data() : nullptr;
+      call.x_len = irb.x_packed ? irb.x_packed->size() : 0u;
       call.nx = static_cast<int>(irb.function->data_names().size());
       call.par = par_block.data();
       call.par_len = par_block.size();

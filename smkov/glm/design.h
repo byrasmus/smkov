@@ -1591,6 +1591,13 @@ inline bool try_compress_rows(const DesignMatrix& dm, const double* y, const dou
     cap = new_cap;
   };
 
+  const double mu_ref =
+      (spec.family == FamilyKind::kBinomial || spec.family == FamilyKind::kQuasiBinomial ||
+       (spec.family == FamilyKind::kQuasi && spec.quasi_var_kind == 1))
+          ? 0.5
+          : 1.0;
+  double dev_full_ref = 0.0;
+
   for (std::size_t i = 0; i < dm.n_rows; ++i) {
     const double wi = prior_w != nullptr ? prior_w[i] : 1.0;
     if (wi <= 0.0) {
@@ -1607,6 +1614,7 @@ inline bool try_compress_rows(const DesignMatrix& dm, const double* y, const dou
       }
       slot = (slot + 1) & (cap - 1);
     }
+    const double exp_off = poisson_log_offset ? smkov::math::exp(offset[i]) : 0.0;
     if (gid == 0xffffffffu) {
       if (rep_row.size() >= max_uniq) {
         return false;
@@ -1624,15 +1632,16 @@ inline bool try_compress_rows(const DesignMatrix& dm, const double* y, const dou
       sum_w.push_back(wi);
       sum_wy.push_back(wi * y[i]);
       if (poisson_log_offset) {
-        sum_wexp.push_back(wi * smkov::math::exp(offset[i]));
+        sum_wexp.push_back(wi * exp_off);
       }
     } else {
       sum_w[gid] += wi;
       sum_wy[gid] += wi * y[i];
       if (poisson_log_offset) {
-        sum_wexp[gid] += wi * smkov::math::exp(offset[i]);
+        sum_wexp[gid] += wi * exp_off;
       }
     }
+    dev_full_ref += wi * unit_deviance(spec, y[i], poisson_log_offset ? exp_off : mu_ref);
   }
 
   const std::size_t m = rep_row.size();
@@ -1685,36 +1694,13 @@ inline bool try_compress_rows(const DesignMatrix& dm, const double* y, const dou
 
   // Exact deviance offset: sum_i pw_i * d(y_i, mu_0) - sum_g pw_g * d(y_g, mu_0)
   // is mathematically independent of mu for every exponential-family GLM!
-  // Compute it once at a neutral positive reference mu_ref (e.g. 0.5 for binomial,
-  // 1.0 otherwise) so deviance(compressed) + deviance_const == deviance(full).
-  const double mu_ref =
-      (spec.family == FamilyKind::kBinomial || spec.family == FamilyKind::kQuasiBinomial ||
-       (spec.family == FamilyKind::kQuasi && spec.quasi_var_kind == 1))
-          ? 0.5
-          : 1.0;
-  double dev_full_ref = 0.0;
+  // `dev_full_ref` was accumulated in the first pass above (reusing exp(offset[i])).
   double dev_comp_ref = 0.0;
   if (poisson_log_offset) {
-    for (std::size_t i = 0; i < dm.n_rows; ++i) {
-      const double wi = prior_w != nullptr ? prior_w[i] : 1.0;
-      if (wi <= 0.0) {
-        continue;
-      }
-      const double mu_i = smkov::math::exp(offset[i]);
-      dev_full_ref += wi * unit_deviance(spec, y[i], mu_i);
-    }
     for (std::size_t g = 0; g < m; ++g) {
-      const double mu_g = sum_wexp[g];
-      dev_comp_ref += unit_deviance(spec, out.y[g], mu_g);
+      dev_comp_ref += unit_deviance(spec, out.y[g], sum_wexp[g]);
     }
   } else {
-    for (std::size_t i = 0; i < dm.n_rows; ++i) {
-      const double wi = prior_w != nullptr ? prior_w[i] : 1.0;
-      if (wi <= 0.0) {
-        continue;
-      }
-      dev_full_ref += wi * unit_deviance(spec, y[i], mu_ref);
-    }
     for (std::size_t g = 0; g < m; ++g) {
       dev_comp_ref += out.prior_w[g] * unit_deviance(spec, out.y[g], mu_ref);
     }
@@ -1802,23 +1788,42 @@ inline double extreme_power2_scale(double max_abs) {
   return (std::isfinite(s) && s > 0.0) ? s : 1.0;
 }
 
-inline double column_max_abs(const double* src, const double* prior_w, std::size_t n) {
-  double max_abs = 0.0;
-  for (std::size_t i = 0; i < n; ++i) {
-    if (prior_w != nullptr && prior_w[i] <= 0.0) {
-      continue;
+inline double column_max_abs(const double* src, const double* prior_w, std::size_t n,
+                             int threads = 1) {
+  const int team = threading::memory_team(threads, n);
+  if (team <= 1) {
+    double max_abs = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (prior_w != nullptr && prior_w[i] <= 0.0) {
+        continue;
+      }
+      const double a = std::fabs(src[i]);
+      if (a > max_abs) {
+        max_abs = a;
+      }
     }
-    const double a = std::fabs(src[i]);
-    if (a > max_abs) {
-      max_abs = a;
-    }
+    return max_abs;
   }
-  return max_abs;
+  std::vector<double> partial(static_cast<std::size_t>(team), 0.0);
+  threading::for_static(team, n, [&](int tid, std::size_t beg, std::size_t end) {
+    double loc = 0.0;
+    for (std::size_t i = beg; i < end; ++i) {
+      if (prior_w != nullptr && prior_w[i] <= 0.0) {
+        continue;
+      }
+      const double a = std::fabs(src[i]);
+      if (a > loc) {
+        loc = a;
+      }
+    }
+    partial[static_cast<std::size_t>(tid)] = loc;
+  });
+  return *std::max_element(partial.begin(), partial.end());
 }
 
 inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* prior_w,
                                        bool intercept_penalised, CentredDesignData& out,
-                                       bool force_full_scan = false) {
+                                       bool force_full_scan = false, int threads = 1) {
   out.active = false;
   out.has_shifts = false;
   out.has_scales = false;
@@ -2000,18 +2005,21 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
         return entry.scaled;
       }
     }
-    const double full_max = column_max_abs(src, prior_w, n);
+    const double full_max = column_max_abs(src, prior_w, n, threads);
     const double s = extreme_power2_scale(full_max);
     if (s == 1.0) {
       scaled_cache.push_back(ScaledPtrCache{src, src, 1.0});
       factor_out = 1.0;
       return src;
     }
-    out.shifted_cols.emplace_back(n);
+    out.shifted_cols.push_back(threading::make_zeros(n, threads));
     double* dst = out.shifted_cols.back().data();
-    for (std::size_t i = 0; i < n; ++i) {
-      dst[i] = src[i] * s;
-    }
+    const int team = threading::memory_team(threads, n);
+    threading::for_static(team, n, [&](int, std::size_t beg, std::size_t end) {
+      for (std::size_t i = beg; i < end; ++i) {
+        dst[i] = src[i] * s;
+      }
+    });
     scaled_cache.push_back(ScaledPtrCache{src, dst, s});
     factor_out = s;
     return dst;
@@ -2022,7 +2030,7 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
         dm.blocks[cand.block_idx].num_cols[static_cast<std::size_t>(cand.local_col)];
     bool did_centre = false;
     if (cand.want_centre && unit_intercept) {
-      const double full_max = column_max_abs(src, prior_w, n);
+      const double full_max = column_max_abs(src, prior_w, n, threads);
       int exp2 = 0;
       (void)std::frexp(full_max > 0.0 ? full_max : 1.0, &exp2);
       const double s_norm = std::ldexp(1.0, -exp2);
@@ -2030,15 +2038,43 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
       double sw = 0.0;
       double s_d = 0.0;
       double s_d2 = 0.0;
-      for (std::size_t i = 0; i < n; ++i) {
-        const double wi = prior_w != nullptr ? prior_w[i] : 1.0;
-        if (wi <= 0.0) {
-          continue;
+      const int team = threading::memory_team(threads, n);
+      if (team <= 1) {
+        for (std::size_t i = 0; i < n; ++i) {
+          const double wi = prior_w != nullptr ? prior_w[i] : 1.0;
+          if (wi <= 0.0) {
+            continue;
+          }
+          const double d = src[i] * s_norm - m0;
+          sw += wi;
+          s_d += wi * d;
+          s_d2 += wi * d * d;
         }
-        const double d = src[i] * s_norm - m0;
-        sw += wi;
-        s_d += wi * d;
-        s_d2 += wi * d * d;
+      } else {
+        std::vector<double> p_sw(static_cast<std::size_t>(team), 0.0);
+        std::vector<double> p_sd(static_cast<std::size_t>(team), 0.0);
+        std::vector<double> p_sd2(static_cast<std::size_t>(team), 0.0);
+        threading::for_static(team, n, [&](int tid, std::size_t beg, std::size_t end) {
+          double l_sw = 0.0, l_sd = 0.0, l_sd2 = 0.0;
+          for (std::size_t i = beg; i < end; ++i) {
+            const double wi = prior_w != nullptr ? prior_w[i] : 1.0;
+            if (wi <= 0.0) {
+              continue;
+            }
+            const double d = src[i] * s_norm - m0;
+            l_sw += wi;
+            l_sd += wi * d;
+            l_sd2 += wi * d * d;
+          }
+          p_sw[static_cast<std::size_t>(tid)] = l_sw;
+          p_sd[static_cast<std::size_t>(tid)] = l_sd;
+          p_sd2[static_cast<std::size_t>(tid)] = l_sd2;
+        });
+        for (int t = 0; t < team; ++t) {
+          sw += p_sw[static_cast<std::size_t>(t)];
+          s_d += p_sd[static_cast<std::size_t>(t)];
+          s_d2 += p_sd2[static_cast<std::size_t>(t)];
+        }
       }
       if (sw > 0.0) {
         const double mean_off = s_d / sw;
@@ -2048,26 +2084,47 @@ inline bool maybe_centre_dense_columns(const DesignMatrix& dm, const double* pri
         const double full_mean = std::ldexp(scaled_mean, exp2);
         if (std::isfinite(full_mean) && std::fabs(scaled_mean) > kShiftToSdThreshold * scaled_sd &&
             full_mean != 0.0) {
-          out.shifted_cols.emplace_back(n);
+          out.shifted_cols.push_back(threading::make_zeros(n, threads));
           double* dst = out.shifted_cols.back().data();
           double post_max = 0.0;
-          for (std::size_t i = 0; i < n; ++i) {
-            const double v = src[i] - full_mean;
-            dst[i] = v;
-            if (prior_w == nullptr || prior_w[i] > 0.0) {
-              const double a = std::fabs(v);
-              if (a > post_max) {
-                post_max = a;
+          if (team <= 1) {
+            for (std::size_t i = 0; i < n; ++i) {
+              const double v = src[i] - full_mean;
+              dst[i] = v;
+              if (prior_w == nullptr || prior_w[i] > 0.0) {
+                const double a = std::fabs(v);
+                if (a > post_max) {
+                  post_max = a;
+                }
               }
             }
+          } else {
+            std::vector<double> p_max(static_cast<std::size_t>(team), 0.0);
+            threading::for_static(team, n, [&](int tid, std::size_t beg, std::size_t end) {
+              double lmax = 0.0;
+              for (std::size_t i = beg; i < end; ++i) {
+                const double v = src[i] - full_mean;
+                dst[i] = v;
+                if (prior_w == nullptr || prior_w[i] > 0.0) {
+                  const double a = std::fabs(v);
+                  if (a > lmax) {
+                    lmax = a;
+                  }
+                }
+              }
+              p_max[static_cast<std::size_t>(tid)] = lmax;
+            });
+            post_max = *std::max_element(p_max.begin(), p_max.end());
           }
           out.col_shifts[static_cast<std::size_t>(cand.global_col)] = full_mean;
           out.has_shifts = true;
           const double s_post = extreme_power2_scale(post_max);
           if (s_post != 1.0) {
-            for (std::size_t i = 0; i < n; ++i) {
-              dst[i] *= s_post;
-            }
+            threading::for_static(team, n, [&](int, std::size_t beg, std::size_t end) {
+              for (std::size_t i = beg; i < end; ++i) {
+                dst[i] *= s_post;
+              }
+            });
             out.col_scales[static_cast<std::size_t>(cand.global_col)] = s_post;
             out.has_scales = true;
           }

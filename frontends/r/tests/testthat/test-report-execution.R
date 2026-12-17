@@ -1,6 +1,6 @@
 test_that("reports count custom probability callbacks and identify fitted intensities", {
   local_report()
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.allow_fallback = TRUE)
+  withr::local_options(smkov.hints = TRUE, smkov.allow_fallback = TRUE)
   env <- smkov:::.sm_env
   old <- env$hinted
   withr::defer(env$hinted <- old)
@@ -48,7 +48,7 @@ test_that("native hints name the transition and the suggested replacements work"
   skip_if_not(has_compiler(), "no C++ toolchain")
   local_report()
   local_test_cache()
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.allow_fallback = TRUE)
+  withr::local_options(smkov.hints = TRUE, smkov.allow_fallback = TRUE)
   env <- smkov:::.sm_env
   old <- env$hinted
   withr::defer(env$hinted <- old)
@@ -152,53 +152,27 @@ test_that("rewriting unsupported R expressions as advised reaches the compiled p
   }
 })
 
-test_that("optimal needs the compiled kernel", {
+test_that("compiled solves report optimal with no hints", {
   local_report()
-  skip_on_cran()
   m <- build_model(
     report_ss(),
     transitions = list("alive -> dead" = function(t, age) 0.001 * exp(0.08 * (age + t - 40)))
   )
-  generic <- withr::with_options(
-    list(smkov.kernel = "generic"),
-    sm_report(solve_model(m, "alive", 3, 4, data = report_data))
-  )
-  expect_identical(generic$kernel, "generic")
-  expect_false(generic$optimal)
-  skip_if_not(
-    nzchar(Sys.which("g++")) || nzchar(Sys.getenv("RTOOLS44_HOME")) || nzchar(Sys.which("clang++")),
-    "no toolchain"
-  )
-  local_test_cache()
-  fused <- with_compiled(
-    sm_report(solve_model(m, "alive", 3, 4, data = report_data))
-  )
-  expect_identical(fused$kernel, "compiled")
-  expect_true(fused$optimal)
-  local_compiled()
+  rep <- sm_report(solve_model(m, "alive", 3, 4, data = report_data))
+  expect_identical(rep$kernel, "compiled")
+  expect_true(rep$optimal)
   withr::local_options(smkov.hints = TRUE)
   expect_message(solve_model(m, "alive", 3, 4, data = report_data), NA)
 })
 
-test_that("results show the kernel and strict mode requires the fused path", {
-  withr::local_options(smkov.report = FALSE, smkov.kernel = "generic")
+test_that("results show the compiled kernel and pass strict mode", {
+  withr::local_options(smkov.report = FALSE, smkov.strict = TRUE)
   m <- build_model(report_ss(), transitions = list("alive -> dead" = 0.01))
-  run <- function() solve_model(m, "alive", 2, 4)
-  expect_output(print(run()), "kernel: generic", fixed = TRUE)
-  withr::local_options(smkov.strict = TRUE)
-  expect_error(run(), "Strict solve requires the fused kernel")
-  # every bucket of a portfolio with its own horizons is held to the same
-  expect_error(solve_model(m, "alive", c(1, 2), 4), "Strict solve requires the fused kernel")
-  skip_on_cran()
-  skip_if_not(
-    nzchar(Sys.which("g++")) || nzchar(Sys.getenv("RTOOLS44_HOME")) || nzchar(Sys.which("clang++")),
-    "no toolchain"
-  )
-  local_test_cache()
-  local_compiled()
-  result <- run()
+  result <- solve_model(m, "alive", 2, 4)
   expect_output(print(result), "kernel: compiled", fixed = TRUE)
   expect_true(sm_report(result)$optimal)
+  port <- solve_model(m, "alive", c(1, 2), 4)
+  expect_true(sm_report(port)$optimal)
 })
 
 test_that("sm_report() wants a result that recorded a report", {
@@ -245,7 +219,7 @@ test_that("a plain function the translation cannot take is traced and compiled, 
   old <- env$hinted
   withr::defer(env$hinted <- old)
   env$hinted <- NULL
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.allow_fallback = TRUE)
+  withr::local_options(smkov.hints = TRUE, smkov.allow_fallback = TRUE)
   expect_message(res <- run(f), "N05: Intensity 'disabled -> dead'. Expression", fixed = TRUE)
   expect_message(run(f), NA)
   row <- sm_report(res)$table
@@ -272,7 +246,7 @@ test_that("a trace too large to compile unrolled stays in R with N14", {
   automatic <- smkov:::r_auto_traced(big)
   expect_null(automatic$spec)
   expect_identical(automatic$trace_failure$code, "N14")
-  withr::local_options(smkov.hints = TRUE, smkov.kernel = "generic", smkov.allow_fallback = TRUE)
+  withr::local_options(smkov.hints = TRUE, smkov.allow_fallback = TRUE)
   env <- smkov:::.sm_env
   old <- env$hinted
   withr::defer(env$hinted <- old)
@@ -294,7 +268,7 @@ test_that("a trace too large to compile unrolled stays in R with N14", {
 
 test_that("one-axis math stays tier A and symbolic loop bounds report N01", {
   local_report()
-  withr::local_options(smkov.hints = FALSE, smkov.kernel = "generic", smkov.auto_r = TRUE)
+  withr::local_options(smkov.hints = FALSE, smkov.auto_r = TRUE)
   ss <- state_space(c("alive", "dead"), "alive -> dead")
   f_axis <- function(d) 0.01 + 0.002 * (plogis(d) + pweibull(d, 1.5, 2.0) + 0.1 * sinh(d * 0.2))
   m <- build_model(ss, transitions = list("alive -> dead" = f_axis))

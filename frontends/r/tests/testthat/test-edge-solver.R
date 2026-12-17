@@ -361,66 +361,36 @@ test_that("every probability output has its own layout", {
 })
 
 test_that("the C++ kernel rejects malformed input instead of crashing", {
-  # A malformed model spec is rejected by the engine itself (native CTest verification);
-  # here the R binding's batch and step entry points.
-  grid <- smkov:::.sm_grid(1L, 3L, 1L, NULL, NULL, NULL)
-  model <- list(
-    states = list(list(
-      has_point = TRUE,
-      incoming = FALSE,
-      exit_target = integer()
-    )),
-    tasks = list(),
-    atts = list(),
-    views = list()
+  # Direct validation of the C++ solve entry point (.sm_solve_model).
+  m_spec <- list(states = "a", transitions = list())
+  g_spec <- list(
+    steps = 3L,
+    steps_per_unit = 3L,
+    record_every = 1L,
+    probability = NULL,
+    intensity = NULL,
+    payment = NULL
   )
-  batch <- function(individuals, masses = list(c(1, 1)), durations = list(c(0, 0))) {
-    smkov:::.sm_batch(grid, model, masses, durations, individuals, TRUE)
+  init_spec <- list(list(state = "a", mass = c(1, 1), duration = c(0, 0)))
+  out_spec <- list(prob_type = 0L, views = list())
+  run_raw <- function(n = 2L, init = init_spec, grid = g_spec) {
+    smkov:::.sm_solve_model(
+      m_spec, grid, init, as.integer(n), NULL, out_spec, 1L, 2000L,
+      "cpu", "", NULL, NULL, NULL, NULL, TRUE
+    )
   }
-  expect_error(batch(0L), "at least one individual")
-  expect_error(batch(2L, masses = list(c(1, 1, 1))), "initial masses")
-  expect_error(batch(2L, masses = list()), "one initial mass and duration per state")
-  b <- batch(2L)
-  options <- list(
-    n_dyn = 0L,
-    n_cache = 0L,
-    n_slots = 0L,
-    slot_cache = integer(),
-    need_density = FALSE,
-    whole = FALSE,
-    track_active = FALSE,
-    slots = 1L,
-    rec_mask = 0L
+  expect_error(run_raw(n = 0L), "at least 1|positive")
+  expect_error(
+    run_raw(n = 2L, init = list(list(state = "a", mass = c(1, 1, 1), duration = c(0, 0)))),
+    "length|individual|initial"
   )
-  none <- logical()
-  graph <- smkov:::.sm_answer_graph(
-    integer(),
-    numeric(),
-    numeric(),
-    none,
-    none,
-    none,
-    none,
-    list(),
-    list()
+  expect_error(
+    run_raw(n = 2L, init = list(list(state = "missing", mass = c(1, 1), duration = c(0, 0)))),
+    "Unknown|state"
   )
-  create <- function(batch) {
-    smkov:::.sm_create_batch_answered(batch$ptr, smkov:::.sm_answers(graph), options)
-  }
-  expect_error(create(b), "events not placed")
-  smkov:::.sm_batch_place(b$ptr, integer(), list())
-  ptr <- create(b)
-  expect_error(smkov:::.sm_run(ptr, 0L, 10L, list(), 1L), "out of bounds")
-  expect_error(smkov:::.sm_run(ptr, 0L, 1L, list(1), 1L), "per-step buffers")
-
-  # a transition whose intensity has no answer
-  model$states <- list(
-    utils::modifyList(model$states[[1]], list(exit_target = 1L)),
-    utils::modifyList(model$states[[1]], list(incoming = TRUE, has_point = FALSE))
-  )
-  unanswered <- batch(2L, list(c(1, 1), NULL), list(c(0, 0), NULL))
-  smkov:::.sm_batch_place(unanswered$ptr, integer(), list())
-  expect_error(create(unanswered), "one answer per request")
+  bad_grid <- g_spec
+  bad_grid$steps <- 0L
+  expect_error(run_raw(grid = bad_grid), "positive|steps")
 })
 
 test_that("a scalar horizon may end between whole time units", {

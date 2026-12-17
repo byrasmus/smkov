@@ -14,7 +14,6 @@
 #define SMKOV_RUNTIME_MODULE_RUNTIME_H
 
 #include <smkov/base/error.h>
-#include <smkov/cpu/kernel.h>
 #include <smkov/cpu/plugin.h>
 #include <smkov/module/calibration.h>
 #include <smkov/module/compiled_module_cache.h>
@@ -387,58 +386,6 @@ struct LoadedNativeFunction {
     fn.compiled_bytes = detail::file_size_or_zero(path);
     fn.owner = std::move(lib);
     return fn;
-  }
-};
-
-// Uniform handle for a built-in or dynamically loaded `smkov/fused.h` kernel.
-struct LoadedFusedKernel {
-  sm_kernel_solve_fn solve = nullptr;
-  sm_kernel_work_fn work = nullptr;
-  sm_kernel_check_fn check = nullptr;
-  sm_kernel_lanes_fn lanes = nullptr;
-  sm_kernel_work_fn counter_offset = nullptr;
-  bool builtin = false;
-  std::size_t compiled_bytes = 0;
-  std::shared_ptr<const void> owner;
-
-  bool ok() const noexcept {
-    return solve != nullptr && work != nullptr && check != nullptr;
-  }
-
-  template <class BuiltinEntry>
-  static LoadedFusedKernel from_builtin(const BuiltinEntry* entry) noexcept {
-    LoadedFusedKernel k;
-    if (entry != nullptr) {
-      k.solve = entry->solve;
-      k.work = entry->work;
-      k.check = entry->check;
-      k.lanes = entry->lanes;
-      k.builtin = true;
-    }
-    return k;
-  }
-
-  static LoadedFusedKernel load_shared(const std::filesystem::path& path,
-                                       bool with_counters = false) {
-    auto lib = open_shared_library(path);
-    if (!lib || !*lib) {
-      fail("Cannot open compiled kernel '%s'. Check the cached file and its dependencies.",
-           path.u8string().c_str());
-    }
-    LoadedFusedKernel k;
-    k.solve = lib->symbol<sm_kernel_solve_fn>("sm_fused_solve");
-    k.work = lib->symbol<sm_kernel_work_fn>("sm_fused_work");
-    k.check = lib->symbol<sm_kernel_check_fn>("sm_fused_check");
-    k.lanes = lib->symbol<sm_kernel_lanes_fn>("sm_fused_lanes");
-    if (with_counters) {
-      k.counter_offset = lib->symbol<sm_kernel_work_fn>("sm_fused_counter_offset");
-    }
-    if (!k.ok() || k.lanes == nullptr || (with_counters && k.counter_offset == nullptr)) {
-      fail("The compiled kernel '%s' lacks required entry points.", path.u8string().c_str());
-    }
-    k.compiled_bytes = detail::file_size_or_zero(path);
-    k.owner = std::move(lib);
-    return k;
   }
 };
 

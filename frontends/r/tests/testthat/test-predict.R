@@ -75,7 +75,7 @@ test_that("sm_predict matches intensity_from_model elementwise to 1e-12 across C
     sex = c("F", "M", "F", "M", "F", "M", "F", "M")
   )
 
-  old <- options(smkov.kernel = "generic", smkov.hints = FALSE)
+  old <- options(smkov.hints = FALSE)
   on.exit(options(old), add = TRUE)
 
   r_ref <- solve_model(
@@ -104,8 +104,7 @@ test_that("sm_predict matches intensity_from_model elementwise to 1e-12 across C
   expect_equal(r_bp$cashflows$pv, r_ref$cashflows$pv, tolerance = 1e-12)
 
   # Fused kernel + multi-thread + duration_limits (exercises tail & duration dedup!)
-  old_f <- options(smkov.kernel = "auto")
-  local_compiled()
+  old_f <- options()
   r_lim_ref <- solve_model(
     m_ref,
     "healthy",
@@ -208,7 +207,7 @@ test_that("sm_predict skips inactive cells with bare feature names and enforces 
     ss,
     transitions = list("healthy -> disabled" = 0.03, "disabled -> healthy" = pred)
   )
-  old <- options(smkov.kernel = "generic", smkov.hints = FALSE)
+  old <- options(smkov.hints = FALSE)
   on.exit(options(old), add = TRUE)
   pop <- data.frame(risk = c(1.0, 1.5, 2.0))
   res <- solve_model(
@@ -299,7 +298,7 @@ test_that("sm_predict runs on OpenCL GPU with exact FP64 parity when GPU is avai
   )
   cf <- cashflows(ss, ben = cf_state_rate(disabled = 100))
   pop <- data.frame(age = seq(30, 60, length.out = 12))
-  old <- options(smkov.kernel = "generic", smkov.gpu_fallback = FALSE, smkov.hints = FALSE)
+  old <- options(smkov.gpu_fallback = FALSE, smkov.hints = FALSE)
   on.exit(options(old), add = TRUE)
 
   r_cpu <- solve_model(
@@ -332,7 +331,6 @@ test_that("sm_predict runs on OpenCL GPU with exact FP64 parity when GPU is avai
 })
 
 test_that("clamp_nonneg turns negative predictions into zero in a solve", {
-  withr::local_options(smkov.kernel = "generic")
   fit <- stats::lm(y ~ d, data.frame(d = c(0, 1, 2), y = c(0.5, 0, -0.5)))
   features <- function(d) data.frame(d = d)
   clamped <- sm_predict(fit, features = features, clamp_nonneg = TRUE)

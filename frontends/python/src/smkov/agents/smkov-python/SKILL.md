@@ -48,14 +48,22 @@ description: Use smkov from Python to fit transition rates, project JACT models,
   - Check element-wise maximum deviation per output stream and profile against a
     closed form or JACT (not only a global summary), and test `A -> B -> A`
     input reuse on identical model objects.
-  - Use `smkov.kernels(wait=True)` before measuring warm compiled solves. Report
-    input preparation, cold vs cached compilation, first solve, and warm
+  - Report input preparation, cold vs cached JIT compilation, first solve, and warm
     interleaved A/B median and spread separately; do not use fixed wall-clock
     thresholds in CI. Test `device="gpu", gpu_fallback=False` on compatible hardware.
     Use `gpu_device` to choose an index from `smkov.devices()`, or select a layout
     with `device="gpu:1d"`, `"gpu:2d"` or `"gpu:cohort"`. The default GPU precision
     is float64. `gpu_precision` and `gpu_max_chunk` control precision and chunk size.
-    `kernel="generic"` works without a runtime compiler.
+    Projections always run on the unified compiled kernel with in-process JIT
+    and require no external C++ compiler. Cold IR compilation, small-table
+    batching, row-group preparation, portfolio planning/scattering, aggregation,
+    row-major NumPy output transposition, state-frame extraction, and GLM column
+    centering/scaling parallelize automatically across `threads` with
+    bit-identical results across thread counts.
+  - Pass runtime-bound lookup curves or matrices as `smkov.Table` inputs so
+    `jnp.interp()`, `jnp.searchsorted()`, `jnp.take()`, and indexing lower to
+    O(1) IR `"table"` and O(log M) `sm_find_interval` nodes without recompiling
+    when table values change.
 - For a model JAX cannot trace (scikit-learn, LightGBM, a pipeline), use
   `table = smkov.tabulate(model, {"age": np.arange(20.0, 121.0), "sex": ["female", "male"]})`,
   read `table.check` (raise with `tolerance=`). For a Polars DataFrame of held-out

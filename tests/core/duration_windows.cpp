@@ -114,7 +114,7 @@ std::vector<double> solve(const Tables& t, bool track_active) {
   spec.atts.push_back({0, false, {}});
   spec.views.push_back({{}, {}, true, {{0}}});
   smkov::Solver solver(spec);
-  solver.run_whole(0, 1, 1, smkov::engine::generic_kernel_fn(), 0, false, 1, true);
+  solver.run_whole(0, 1, 1, false);
   std::vector<double> out(solver.rec[0].begin(), solver.rec[0].end());
   out.push_back(solver.terminal[0]);
   return out;

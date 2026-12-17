@@ -41,6 +41,15 @@ inline const char* jit_arch() {
   return jit_available() ? "x86_64-avx2" : "none";
 }
 
+// Which entry points CompiledIr::build() lowers and emits. Callers that only
+// invoke row_fn() can pass kEntryRow to skip emitting points_fn and x_batch_fn.
+enum EntryMask : unsigned {
+  kEntryRow = 1u,
+  kEntryPoints = 2u,
+  kEntryXBatch = 4u,
+  kEntryAll = kEntryRow | kEntryPoints | kEntryXBatch
+};
+
 // Compiled in-process IR module. Owns its executable memory (when is_jit() is
 // true) or its encoded bytecode (when using the portable SIMD evaluator).
 class CompiledIr {
@@ -74,31 +83,51 @@ class CompiledIr {
                                            const std::vector<std::string>& data_names,
                                            const std::vector<std::string>& param_names,
                                            bool allow_jit = true,
-                                           const StageConfig& stage = StageConfig{}) {
+                                           const StageConfig& stage = StageConfig{},
+                                           unsigned entries = kEntryAll, int grid_tiles = 0) {
     auto mod = std::make_shared<CompiledIr>();
     if (out < 0 || out >= g.size())
       return mod;
     if (stage.active && stage.cuts.size() != stage.cut_varies_d.size())
       return mod;
+    if (grid_tiles > 0) {
+      if (!stage.active || stage.cuts.empty() ||
+          stage.cuts.size() >
+              static_cast<std::size_t>((INT_MAX - 32) / 8 / kXBatchTile / grid_tiles))
+        return mod;
+      for (char varies : stage.cut_varies_d)
+        if (!varies)
+          return mod;
+    }
+    const bool need_pts = grid_tiles == 0 && (entries & kEntryPoints) != 0;
+    const bool need_xb = grid_tiles == 0 && (entries & kEntryXBatch) != 0;
     const smkov::ir::StagedGraph staged = smkov::ir::staged_graph(g, {out}, stage);
-    const IrProgram row_prog =
-        lower_staged_ir(staged, data_names, param_names, /*points_mode=*/false, stage);
-    const IrProgram pts_prog =
-        lower_staged_ir(staged, data_names, param_names, /*points_mode=*/true, stage);
-    if (!row_prog.ok || !pts_prog.ok)
+    const IrProgram row_prog = lower_staged_ir(staged, data_names, param_names,
+                                               /*points_mode=*/false, stage, false, grid_tiles);
+    if (!row_prog.ok)
       return mod;
+    IrProgram pts_prog;
+    if (need_pts) {
+      pts_prog = lower_staged_ir(staged, data_names, param_names, /*points_mode=*/true, stage);
+      if (!pts_prog.ok)
+        return mod;
+    }
 
 #if SMKOV_HAVE_X86_64_JIT
     if (allow_jit && jit_available()) {
       x64::Asm a;
       const std::size_t row_off = 0;
       const bool ok_row = x64::emit_function(a, row_prog);
-      a.align(16, 0xCC);
-      const std::size_t pts_off = a.pos();
-      const bool ok_pts = ok_row && x64::emit_function(a, pts_prog);
+      std::size_t pts_off = 0;
+      bool ok_pts = true;
+      if (need_pts) {
+        a.align(16, 0xCC);
+        pts_off = a.pos();
+        ok_pts = ok_row && x64::emit_function(a, pts_prog);
+      }
       std::size_t xbatch_off = 0;
       bool has_xbatch = false;
-      if (ok_pts && !stage.active) {
+      if (ok_row && ok_pts && need_xb && !stage.active) {
         const IrProgram xb_prog =
             lower_staged_ir(staged, data_names, param_names, false, stage, true);
         if (xb_prog.ok && !xb_prog.loop.empty()) {
@@ -114,12 +143,13 @@ class CompiledIr {
       }
       if (ok_row && ok_pts && mod->mem_.commit(a.buf.data(), a.buf.size())) {
         mod->row_fn_ = mod->mem_.entry<sm_row_fn>(row_off);
-        mod->points_fn_ = mod->mem_.entry<sm_points_fn>(pts_off);
+        if (need_pts)
+          mod->points_fn_ = mod->mem_.entry<sm_points_fn>(pts_off);
         if (has_xbatch)
           mod->x_batch_fn_ = mod->mem_.entry<sm_row_fn>(xbatch_off);
         mod->code_bytes_ = a.buf.size();
         mod->is_jit_ = true;
-        mod->ok_ = (mod->row_fn_ != nullptr && mod->points_fn_ != nullptr);
+        mod->ok_ = (mod->row_fn_ != nullptr && (!need_pts || mod->points_fn_ != nullptr));
         if (mod->ok_)
           return mod;
       }
@@ -130,6 +160,13 @@ class CompiledIr {
 
     // Portable SIMD bytecode fallback (works on every platform and under W^X
     // restrictions; zero global state).
+    if (grid_tiles > 0)
+      return mod;
+    if (!need_pts) {
+      pts_prog = lower_staged_ir(staged, data_names, param_names, /*points_mode=*/true, stage);
+      if (!pts_prog.ok)
+        return mod;
+    }
     mod->bytecode_ = encode_bytecode(row_prog, pts_prog);
     mod->row_fn_ = &ir_row_eval;
     mod->points_fn_ = &ir_points_eval;

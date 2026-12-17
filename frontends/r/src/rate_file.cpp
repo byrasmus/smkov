@@ -5,9 +5,16 @@
 #include "r_errors.h"
 #include "r_ir_input.h"
 
-// [[Rcpp::export(.sm_rate_file_limit, rng = false)]]
-int sm_rate_file_limit() {
-  return smkov::ir::kRateFileMaxBytes;
+// [[Rcpp::export(.sm_is_json_file, rng = false)]]
+bool sm_is_json_file(std::string path) {
+  SM_R_ERRORS(return smkov::ir::is_json_file(std::filesystem::u8path(path));)
+}
+
+// [[Rcpp::export(.sm_write_rate_file, rng = false)]]
+void sm_write_rate_file(std::string path, Rcpp::RawVector bytes) {
+  SM_R_ERRORS(smkov::ir::write_rate_file(
+      std::filesystem::u8path(path),
+      {reinterpret_cast<const char*>(RAW(bytes)), static_cast<std::size_t>(bytes.size())});)
 }
 
 // [[Rcpp::export(.sm_encode_rate, rng = false)]]
@@ -30,11 +37,10 @@ Rcpp::RawVector
       return Rcpp::RawVector(bytes.begin(), bytes.end());
     })}
 
-// [[Rcpp::export(.sm_decode_rate, rng = false)]]
-Rcpp::List sm_decode_rate(Rcpp::RawVector bytes) {
+// [[Rcpp::export(.sm_read_rate_file, rng = false)]]
+Rcpp::List sm_read_rate_file(std::string path) {
   SM_R_ERRORS({
-    const auto rate = smkov::ir::decode_rate(
-        {reinterpret_cast<const char*>(RAW(bytes)), static_cast<std::size_t>(bytes.size())});
+    const auto rate = smkov::ir::read_rate_file(std::filesystem::u8path(path));
     const auto& graph = rate.g;
     Rcpp::List args(graph.size());
     Rcpp::CharacterVector names(graph.size(), NA_STRING);

@@ -13,14 +13,18 @@
 #ifndef SMKOV_IR_OPT_H
 #define SMKOV_IR_OPT_H
 
+#include <smkov/cpu/plugin.h>
 #include <smkov/ir/lowering.h>
 #include <smkov/ir/r_ops.h>
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -400,6 +404,104 @@ inline StagedGraph staged_graph(const Graph& graph, const std::vector<int>& outs
   }
   out.nodes = stage.active ? part_order(out.g, out.outs, live_cuts) : reachable(out.g, out.outs);
   return out;
+}
+
+// Backend-neutral binding of a compiled sm_row_fn to its IR graph, data columns
+// x[b * nx + col], parameter offsets par[off], and optional staging config.
+// Shared across CPU row grouping, duration-prefix analysis, and OpenCL emission.
+struct IrBinding {
+  Graph graph;
+  int out = 0;
+  std::map<std::string, int> data_col;     // leaf name -> column in x
+  std::map<std::string, int> par_off;      // leaf/ext base name -> offset in par
+  std::map<std::string, int> par_len_map;  // leaf/ext base name -> runtime length in par
+  std::size_t par_len = 0;                 // optional override when par_len > 0
+  StageConfig stage;
+  int par_head_base = 0;  // of a staged function: 0 in compiled modules, 1 in bytecode
+};
+
+// Registry key: (fn, par) distinguishes shared stateless entry points such as
+// smkov::jit::ir_row_eval, while (fn, nullptr) keys unique compiled pointers.
+using IrKey = std::pair<sm_row_fn, const double*>;
+
+// Thread-safe registry associating host sm_row_fn pointers (and optionally their
+// parameter buffer pointers for shared bytecode evaluators) with their IR binding.
+class IrRegistry {
+ public:
+  void register_fn(sm_row_fn fn, IrBinding binding, const double* par = nullptr) {
+    if (fn == nullptr)
+      return;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (par != nullptr) {
+      const IrKey key{fn, par};
+      if (par_map_.find(key) == par_map_.end()) {
+        par_fifo_.push_back(key);
+        if (par_fifo_.size() > kMaxParEntries) {
+          par_map_.erase(par_fifo_.front());
+          par_fifo_.pop_front();
+        }
+      }
+      par_map_[key] = std::move(binding);
+    } else {
+      map_[fn] = std::move(binding);
+    }
+  }
+
+  bool find(sm_row_fn fn, IrBinding& out, const double* par = nullptr) const {
+    if (fn == nullptr)
+      return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (par != nullptr) {
+      auto pit = par_map_.find(IrKey{fn, par});
+      if (pit != par_map_.end()) {
+        out = pit->second;
+        return true;
+      }
+    }
+    auto it = map_.find(fn);
+    if (it == map_.end())
+      return false;
+    out = it->second;
+    return true;
+  }
+
+  IrKey resolve_key(sm_row_fn fn, const double* par = nullptr) const {
+    if (fn == nullptr)
+      return IrKey{nullptr, nullptr};
+    std::lock_guard<std::mutex> lock(mu_);
+    if (par != nullptr && par_map_.find(IrKey{fn, par}) != par_map_.end()) {
+      return IrKey{fn, par};
+    }
+    return IrKey{fn, nullptr};
+  }
+
+  bool contains(sm_row_fn fn, const double* par = nullptr) const {
+    if (fn == nullptr)
+      return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (par != nullptr && par_map_.find(IrKey{fn, par}) != par_map_.end())
+      return true;
+    return map_.find(fn) != map_.end();
+  }
+
+  void clear() {
+    std::lock_guard<std::mutex> lock(mu_);
+    map_.clear();
+    par_map_.clear();
+    par_fifo_.clear();
+  }
+
+ private:
+  static constexpr std::size_t kMaxParEntries = 1024;
+  mutable std::mutex mu_;
+  std::unordered_map<sm_row_fn, IrBinding> map_;
+  std::map<IrKey, IrBinding> par_map_;
+  std::deque<IrKey> par_fifo_;
+};
+
+inline IrRegistry& global_ir_registry() {
+  static IrRegistry reg;
+  return reg;
 }
 
 }  // namespace ir

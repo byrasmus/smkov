@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-import re
 import shutil
 import warnings
 from collections.abc import Callable, Mapping, Sequence
@@ -21,7 +20,6 @@ from ._table_input import Table
 
 # The bits of smkov::model::Function's axes.
 TIME, DURATION, INDIVIDUAL = 1, 2, 4
-IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 
 
 class NativeFunction:
@@ -207,23 +205,15 @@ def cpp(
             UserWarning,
             stacklevel=2,
         )
-    whole = NativeFunction(module, data, params, _axes(code, data), wanted, code=code)
+    whole = NativeFunction(
+        module, data, params, _core.cpp_code_axes(code, data), wanted, code=code
+    )
     if not split:
         return whole
     terms = _split(code, data, params, includes, wanted, flags)
     if terms is None:
         return whole
     return NativeFunction(module, data, params, whole._axes, wanted, terms, code)
-
-
-def _axes(code: str, data: tuple[str, ...]) -> int:
-    """The axes that code reads: t, d and the data of the individual."""
-    names = set(_core.cpp_identifiers(code))
-    return (
-        (TIME if "t" in names else 0)
-        | (DURATION if "d" in names else 0)
-        | (INDIVIDUAL if names & set(data) else 0)
-    )
 
 
 def _split(
@@ -236,24 +226,22 @@ def _split(
 ) -> tuple[tuple[float | NativeFunction, ...], ...] | None:
     """The terms of the sum of products that code is, each part compiled, or None when the
     code stays whole: it is no such expression, or a part does not compile."""
-    terms = _core.cpp_split(code, data)
+    terms = _core.cpp_split(code, data, params)
     if terms is None:
         return None
     built = []
     for term in terms:
         parts: list[float | NativeFunction] = []
         for part in term:
-            if not isinstance(part, str):
+            if not isinstance(part, tuple):
                 parts.append(float(part))
                 continue
-            names = set(_core.cpp_identifiers(part))
-            used = tuple(name for name in data if name in names)
-            shared = tuple(p for p in params if p in names or f"{p}_" in names)
+            text, used, shared, axes = part
             try:
-                module = _compile(part, used, shared, includes, simd, flags)
+                module = _compile(text, used, shared, includes, simd, flags)
             except ValueError:
                 return None
-            parts.append(NativeFunction(module, used, shared, _axes(part, used), simd, code=part))
+            parts.append(NativeFunction(module, used, shared, axes, simd, code=text))
         built.append(tuple(parts))
     return tuple(built)
 
@@ -425,12 +413,9 @@ def _names(data: Sequence[str], params: Sequence[str]) -> tuple[tuple[str, ...],
         raise TypeError("data and params must be sequences of names, such as ['age'].")
     data, params = tuple(data), tuple(params)
     for name in (*data, *params):
-        if not isinstance(name, str) or not IDENTIFIER.match(name):
+        if not isinstance(name, str):
             raise ValueError(f"'{name}' is not a valid C++ identifier.")
-        if _core.reserved_cpp_name(name):
-            raise ValueError(f"'{name}' is reserved in C++ functions; use another name.")
-    if len(set(data + params)) < len(data + params):
-        raise ValueError("The names in data and params must be unique.")
+    _core.validate_cpp_names(data, params)
     return data, params
 
 

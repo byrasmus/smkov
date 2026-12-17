@@ -74,7 +74,6 @@
 #' )
 #' predict(rec, data.frame(t = c(0, 1), d = c(0.5, 1.5), age = c(40, 50), bmi = c(24, 28)))
 #'
-#' old <- options(smkov.kernel = "generic")
 #' ss <- state_space(c("healthy", "disabled"), c("healthy -> disabled", "disabled -> healthy"))
 #' m <- build_model(ss, transitions = list(
 #'   "healthy -> disabled" = 0.02,
@@ -84,7 +83,6 @@
 #'                    data = data.frame(age = c(40, 55), bmi = c(24, 28)),
 #'                    record_interval = 1, threads = 1)
 #' res$probability[, , "disabled"]
-#' options(old)
 #' @export
 sm_predict <- function(
   model,
@@ -282,79 +280,6 @@ build_predict_features <- function(features, t, d, constants) {
   fn
 }
 
-# Compute memory-safe portfolio batch size for any 3-axis sm_predict() leaves.
-batch_predict_limit <- function(plan, batch_size) {
-  nodes <- plan$ir$nodes
-  if (!length(nodes)) {
-    return(batch_size)
-  }
-  data_names <- names(plan$data)
-  fields <- plan$ir$fields
-  uses_data <- function(args) {
-    if (any(args %in% data_names)) {
-      return(TRUE)
-    }
-    seen <- character(0)
-    queue <- intersect(args, names(fields))
-    while (length(queue)) {
-      nm <- queue[[1L]]
-      queue <- queue[-1L]
-      if (nm %in% seen) {
-        next
-      }
-      seen <- c(seen, nm)
-      fa <- names(formals(fields[[nm]]))
-      if ("..." %in% fa || any(fa %in% data_names)) {
-        return(TRUE)
-      }
-      queue <- c(queue, setdiff(intersect(fa, names(fields)), seen))
-    }
-    FALSE
-  }
-
-  seen_uid <- numeric(0)
-  min_budget <- Inf
-  n_3d <- 0L
-  for (nd in nodes) {
-    if (!identical(nd$op, "factor")) {
-      next
-    }
-    leaf <- nd$leaf
-    bp <- leaf$batch_predict
-    if (is.null(bp) || leaf$uid %in% seen_uid) {
-      next
-    }
-    seen_uid <- c(seen_uid, leaf$uid)
-    args <- bp$arg_names
-    if ("t" %in% args && "d" %in% args && uses_data(args)) {
-      n_3d <- n_3d + 1L
-      min_budget <- min(min_budget, bp$max_memory_bytes)
-    }
-  }
-  if (n_3d == 0L) {
-    return(batch_size)
-  }
-  grid <- plan$grid
-  bytes_per_ind <- as.double(n_3d) * as.double(grid$N) * as.double(grid$Wt) * 8.0
-  if (bytes_per_ind > min_budget) {
-    sm_abort(
-      "sm_predict() needs ",
-      sprintf("%.1f", bytes_per_ind / (1024 * 1024)),
-      " MB for 1 individual (N = ",
-      grid$N,
-      ", Wt = ",
-      grid$Wt,
-      ", ",
-      n_3d,
-      " 3-axis predictor(s)), exceeding max_memory = ",
-      sprintf("%.1f", min_budget / (1024 * 1024)),
-      " MB. Increase `max_memory`, add `duration_limits`, or use `sm_table_from_model()`."
-    )
-  }
-  max_b <- max(1L, as.integer(floor(min_budget / bytes_per_ind)))
-  min(batch_size, max_b)
-}
-
 batch_predict_call <- function(bp, args, expected_n, label, check_det = FALSE) {
   nd <- do.call(bp$features, args)
   if (!is.data.frame(nd)) {
@@ -372,24 +297,7 @@ batch_predict_call <- function(bp, args, expected_n, label, check_det = FALSE) {
   }
   vals <- table_call_model(bp$model, nd, bp$type, bp$dots, bp$clamp_nonneg, label)
   if (check_det && expected_n >= 1L) {
-    probe <- table_call_model(
-      bp$model,
-      nd[1L, , drop = FALSE],
-      bp$type,
-      bp$dots,
-      bp$clamp_nonneg,
-      label
-    )
-    if (abs(probe[1L] - vals[1L]) > engine_const("probe_rel_tol") * max(1.0, abs(vals[1L]))) {
-      sm_abort(
-        label,
-        ": model is non-deterministic (repeated evaluation on row 1 gave ",
-        format(vals[1L]),
-        " and ",
-        format(probe[1L]),
-        ")."
-      )
-    }
+    table_assert_deterministic(bp$model, nd, vals, bp$type, bp$dots, bp$clamp_nonneg, label)
   }
   vals
 }

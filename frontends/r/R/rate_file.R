@@ -89,12 +89,7 @@ encode_glm_rate <- function(object, ...) {
 }
 
 write_rate_file <- function(bytes, file) {
-  temporary <- tempfile(".smkov-rate-", tmpdir = dirname(file))
-  on.exit(unlink(temporary))
-  writeBin(bytes, temporary)
-  if (!file.rename(temporary, file)) {
-    sm_abort("Cannot replace rate file '", file, "'. Check that the destination is writable.")
-  }
+  .sm_write_rate_file(path.expand(file), bytes)
   invisible(file)
 }
 
@@ -102,20 +97,16 @@ write_rate_file <- function(bytes, file) {
 #' @export
 sm_read_rate <- function(file, features = NULL, baseline = NULL) {
   check_name(file, "`file`")
-  stream <- file(file, "rb")
-  on.exit(close(stream))
-  prefix <- readBin(stream, "raw", n = 64L)
-  seek(stream, 0)
-  nonspace <- prefix[!(prefix %in% charToRaw(" \t\r\n"))]
-  if (identical(nonspace[1L], charToRaw("{"))) {
-    label <- paste0("XGBoost model '", file, "'")
-    return(xgb_rate_spec(read_xgb_bytes(stream), features, baseline, label))
+  expanded <- path.expand(file)
+  if (.sm_is_json_file(expanded)) {
+    stream <- file(expanded, "rb")
+    on.exit(close(stream))
+    return(xgb_rate_spec(read_xgb_bytes(stream), features, baseline, paste0("XGBoost model '", file, "'")))
   }
   if (!is.null(features) || !is.null(baseline)) {
     sm_abort("Use `features` and `baseline` when reading an XGBoost model.")
   }
-  graph <- .sm_decode_rate(readBin(stream, "raw", n = .sm_rate_file_limit() + 1L))
-  rate_function_from_graph(graph)
+  rate_function_from_graph(.sm_read_rate_file(expanded))
 }
 
 # Bind the validated operations as ordinary R calls. The same calls are traced

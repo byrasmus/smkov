@@ -65,15 +65,6 @@ inline std::size_t xgboost_node_count(const double* par, std::size_t par_len = 0
   return smkov::xgboost::detail::count_forest_nodes(par, par_len);
 }
 
-inline std::size_t xgboost_par_extent(const double* par, std::size_t par_len = 0u) {
-  if (!valid_xgboost_par(par))
-    return 1u;
-  const std::size_t trees = static_cast<std::size_t>(par[0]);
-  const std::size_t jumps = static_cast<std::size_t>(par[3]);
-  const std::size_t n_nodes = xgboost_node_count(par, par_len);
-  return smkov::xgboost::kParHeaderLen + trees + jumps + 6u * n_nodes;
-}
-
 // Pack a 48B/node double XGBoost forest buffer into compact 16B/node int32 words
 // (4 ints/node: feat_code, left, right, float32 bits) with precomputed float32
 // intercept. Eliminates FP64 instructions and shrinks GPU cache footprint 3x.

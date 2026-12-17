@@ -69,7 +69,6 @@ project_rate <- function(file, reference, device = "cpu") {
   model <- build_model(space, transitions = list("alive -> dead" = rate))
   previous <- options(
     smkov.gpu_fallback = FALSE,
-    smkov.kernel = "generic",
     smkov.cpp_cache = file.path(tempdir(), "smkov-exchange-cache")
   )
   on.exit(options(previous))

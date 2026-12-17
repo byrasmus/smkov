@@ -482,75 +482,6 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
       case OP_BROADCAST:
         lanes::fill<W>(dp, m, sval[a]);
         break;
-      case OP_ADD:
-        lanes::map<W>(dp, m, lanes::Add(), slot(a), slot(b));
-        break;
-      case OP_SUB:
-        lanes::map<W>(dp, m, lanes::Sub(), slot(a), slot(b));
-        break;
-      case OP_MUL:
-        lanes::map<W>(dp, m, lanes::Mul(), slot(a), slot(b));
-        break;
-      case OP_DIV:
-        lanes::map<W>(dp, m, lanes::Div(), slot(a), slot(b));
-        break;
-      case OP_MIN:
-        lanes::map<W>(dp, m, lanes::Min(), slot(a), slot(b));
-        break;
-      case OP_MAX:
-        lanes::map<W>(dp, m, lanes::Max(), slot(a), slot(b));
-        break;
-      case OP_MOD:
-        lanes::map<W>(dp, m, lanes::Mod(), slot(a), slot(b));
-        break;
-      case OP_IDIV:
-        lanes::map<W>(dp, m, lanes::IntDiv(), slot(a), slot(b));
-        break;
-      case OP_LT:
-        lanes::map<W>(dp, m, lanes::Less(), slot(a), slot(b));
-        break;
-      case OP_LE:
-        lanes::map<W>(dp, m, lanes::LessEqual(), slot(a), slot(b));
-        break;
-      case OP_GT:
-        lanes::map<W>(dp, m, lanes::Greater(), slot(a), slot(b));
-        break;
-      case OP_GE:
-        lanes::map<W>(dp, m, lanes::GreaterEqual(), slot(a), slot(b));
-        break;
-      case OP_EQ:
-        lanes::map<W>(dp, m, lanes::Equal(), slot(a), slot(b));
-        break;
-      case OP_NE:
-        lanes::map<W>(dp, m, lanes::NotEqual(), slot(a), slot(b));
-        break;
-      case OP_AND:
-        lanes::map<W>(dp, m, lanes::And(), slot(a), slot(b));
-        break;
-      case OP_OR:
-        lanes::map<W>(dp, m, lanes::Or(), slot(a), slot(b));
-        break;
-      case OP_NEG:
-        lanes::map<W>(dp, m, lanes::Neg(), slot(a));
-        break;
-      case OP_ABS:
-        lanes::map<W>(dp, m, lanes::Abs(), slot(a));
-        break;
-      case OP_SQRT:
-        lanes::map<W>(dp, m, lanes::Sqrt(), slot(a));
-        break;
-      case OP_FLOOR:
-        lanes::map<W>(dp, m, lanes::Floor(), slot(a));
-        break;
-      case OP_CEIL:
-        lanes::map<W>(dp, m, lanes::Ceil(), slot(a));
-        break;
-      case OP_TRUNC:
-        lanes::map<W>(dp, m, lanes::Trunc(), slot(a));
-        break;
-      case OP_NOT:
-        lanes::map<W>(dp, m, lanes::Not(), slot(a));
-        break;
       case OP_FMA:
         lanes::map<W>(dp, m, MulAdd(), slot(a), slot(b), slot(c));
         break;
@@ -861,8 +792,9 @@ SM_INLINE void run_loop_tile(const BytecodeView& bc, double t_scalar, const doub
         break;
       }
       default:
-        for (int j = 0; j < m; ++j)
-          dp[j] = std::numeric_limits<double>::quiet_NaN();
+        if (!with_unary_op(op, [&](const auto& f) { lanes::map<W>(dp, m, f, slot(a)); }) &&
+            !with_binary_op(op, [&](const auto& f) { lanes::map<W>(dp, m, f, slot(a), slot(b)); }))
+          std::fill_n(dp, m, std::numeric_limits<double>::quiet_NaN());
         break;
     }
   }
@@ -930,64 +862,42 @@ SM_INLINE void eval_bytecode(const BytecodeView& bc, double t_scalar, const doub
   }
 }
 
+template <bool Multi = false>
 inline void eval_bc_base(const BytecodeView& bc, double t_scalar, const double* t_vec,
                          const double* d_vec, int n, const double* x, const double* par,
-                         int par_head_base, double* out) {
-  eval_bytecode<kEvalLanes>(bc, t_scalar, t_vec, d_vec, n, x, par, par_head_base, out);
-}
-
-inline void eval_bc_multi_base(const BytecodeView& bc, double t, const double* d, int n,
-                               const double* x, const double* par, int par_head_base, double* out,
-                               int out_stride) {
-  eval_bytecode<kEvalLanes, true>(bc, t, nullptr, d, n, x, par, par_head_base, out, out_stride);
+                         int par_head_base, double* out, int out_stride = 0) {
+  eval_bytecode<kEvalLanes, Multi>(bc, t_scalar, t_vec, d_vec, n, x, par, par_head_base, out,
+                                   out_stride);
 }
 
 #if SM_X86_DISPATCH
-__attribute__((target("avx2,fma"))) inline void eval_bc_avx2(const BytecodeView& bc,
-                                                             double t_scalar, const double* t_vec,
-                                                             const double* d_vec, int n,
-                                                             const double* x, const double* par,
-                                                             int par_head_base, double* out) {
-  eval_bytecode<4>(bc, t_scalar, t_vec, d_vec, n, x, par, par_head_base, out);
-}
-
-__attribute__((target("avx2,fma"))) inline void eval_bc_multi_avx2(
-    const BytecodeView& bc, double t, const double* d, int n, const double* x, const double* par,
-    int par_head_base, double* out, int out_stride) {
-  eval_bytecode<4, true>(bc, t, nullptr, d, n, x, par, par_head_base, out, out_stride);
+template <bool Multi = false>
+__attribute__((target("avx2,fma"))) inline void eval_bc_avx2(
+    const BytecodeView& bc, double t_scalar, const double* t_vec, const double* d_vec, int n,
+    const double* x, const double* par, int par_head_base, double* out, int out_stride = 0) {
+  eval_bytecode<4, Multi>(bc, t_scalar, t_vec, d_vec, n, x, par, par_head_base, out, out_stride);
 }
 #endif
 
-}  // namespace detail
-}  // namespace jit
-}  // namespace smkov
-
-namespace smkov {
-namespace jit {
-namespace detail {
-
+template <bool Multi = false>
 inline void dispatch_bc(const BytecodeView& bc, double t_scalar, const double* t_vec,
                         const double* d_vec, int n, const double* x, const double* par,
-                        int par_head_base, double* out) {
+                        int par_head_base, double* out, int out_stride = 0) {
 #if SM_X86_DISPATCH
   if (smkov::detail::cpu_has_avx2_fma()) {
-    eval_bc_avx2(bc, t_scalar, t_vec, d_vec, n, x, par, par_head_base, out);
+    eval_bc_avx2<Multi>(bc, t_scalar, t_vec, d_vec, n, x, par, par_head_base, out, out_stride);
     return;
   }
 #endif
-  eval_bc_base(bc, t_scalar, t_vec, d_vec, n, x, par, par_head_base, out);
+  eval_bc_base<Multi>(bc, t_scalar, t_vec, d_vec, n, x, par, par_head_base, out, out_stride);
 }
 
-inline void dispatch_bc_multi(const BytecodeView& bc, double t, const double* d, int n,
-                              const double* x, const double* par, int par_head_base, double* out,
-                              int out_stride) {
-#if SM_X86_DISPATCH
-  if (smkov::detail::cpu_has_avx2_fma()) {
-    eval_bc_multi_avx2(bc, t, d, n, x, par, par_head_base, out, out_stride);
-    return;
-  }
-#endif
-  eval_bc_multi_base(bc, t, d, n, x, par, par_head_base, out, out_stride);
+inline bool decode_par_bc(const double* par, bool points_entry, BytecodeView& v) {
+  const double* bc_root = par + static_cast<std::ptrdiff_t>(par[0]);
+  if (bc_root[0] != kBytecodeMagic)
+    return false;
+  const std::ptrdiff_t off = points_entry ? static_cast<std::ptrdiff_t>(bc_root[1]) : 2;
+  return view_one(bc_root + off, v);
 }
 
 // Scalar math helpers (pointer-based C ABI for prologue calls).
@@ -1110,13 +1020,8 @@ inline void ir_row_eval(double t, const double* d, int n, const double* x, const
                         double* out) {
   if (n <= 0)
     return;
-  const double* bc_root = par + static_cast<std::ptrdiff_t>(par[0]);
-  if (bc_root[0] != kBytecodeMagic) {
-    smkov::detail::fail_row(out, n);
-    return;
-  }
   BytecodeView v;
-  if (!detail::view_one(bc_root + 2, v)) {
+  if (!detail::decode_par_bc(par, false, v)) {
     smkov::detail::fail_row(out, n);
     return;
   }
@@ -1127,14 +1032,8 @@ inline void ir_points_eval(const double* t, const double* d, int n, const double
                            const double* par, double* out) {
   if (n <= 0)
     return;
-  const double* bc_root = par + static_cast<std::ptrdiff_t>(par[0]);
-  if (bc_root[0] != kBytecodeMagic) {
-    smkov::detail::fail_row(out, n);
-    return;
-  }
-  const std::ptrdiff_t pts_off = static_cast<std::ptrdiff_t>(bc_root[1]);
   BytecodeView v;
-  if (!detail::view_one(bc_root + pts_off, v)) {
+  if (!detail::decode_par_bc(par, true, v)) {
     smkov::detail::fail_row(out, n);
     return;
   }
@@ -1150,9 +1049,8 @@ inline void eval_row(const IrProgram& prog, double t, const double* d, int n, co
   std::vector<double> buf;
   detail::encode_one(prog, buf);
   BytecodeView v;
-  if (!detail::view_one(buf.data(), v))
-    return;
-  detail::dispatch_bc(v, t, nullptr, d, n, x, par, /*par_head_base=*/0, out);
+  if (detail::view_one(buf.data(), v))
+    detail::dispatch_bc(v, t, nullptr, d, n, x, par, /*par_head_base=*/0, out);
 }
 
 inline void eval_points(const IrProgram& prog, const double* t, const double* d, int n,
@@ -1162,9 +1060,8 @@ inline void eval_points(const IrProgram& prog, const double* t, const double* d,
   std::vector<double> buf;
   detail::encode_one(prog, buf);
   BytecodeView v;
-  if (!detail::view_one(buf.data(), v))
-    return;
-  detail::dispatch_bc(v, 0.0, t, d, n, x, par, /*par_head_base=*/0, out);
+  if (detail::view_one(buf.data(), v))
+    detail::dispatch_bc(v, 0.0, t, d, n, x, par, /*par_head_base=*/0, out);
 }
 
 // Multi-output row function ABI: writes output m (0..M-1) to out[m * out_stride + k].
@@ -1177,17 +1074,12 @@ inline void ir_multi_row_eval(double t, const double* d, int n, const double* x,
                               double* out, int out_stride) {
   if (n <= 0)
     return;
-  const double* bc_root = par + static_cast<std::ptrdiff_t>(par[0]);
-  if (bc_root[0] != kBytecodeMagic) {
-    smkov::detail::fail_row(out, n);
-    return;
-  }
   BytecodeView v;
-  if (!detail::view_one(bc_root + 2, v) || v.n_results <= 0) {
+  if (!detail::decode_par_bc(par, false, v) || v.n_results <= 0) {
     smkov::detail::fail_row(out, n);
     return;
   }
-  detail::dispatch_bc_multi(v, t, d, n, x, par, /*par_head_base=*/1, out, out_stride);
+  detail::dispatch_bc<true>(v, t, nullptr, d, n, x, par, /*par_head_base=*/1, out, out_stride);
 }
 
 // Direct portable evaluation of a multi-output IrProgram (single pass over shared trunk).
@@ -1206,7 +1098,7 @@ inline void eval_multi_row(const IrProgram& prog, double t, const double* d, int
       return;
     bcp = &bc_local;
   }
-  detail::dispatch_bc_multi(*bcp, t, d, n, x, par, /*par_head_base=*/0, out, out_stride);
+  detail::dispatch_bc<true>(*bcp, t, nullptr, d, n, x, par, /*par_head_base=*/0, out, out_stride);
 }
 
 }  // namespace jit

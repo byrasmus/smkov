@@ -1,4 +1,3 @@
-#include <smkov/cpu/builtin_kernels.h>
 #include <smkov/ir/lowering.h>
 #include <smkov/ir/rate_file.h>
 #include <smkov/jit/jit.h>
@@ -20,8 +19,6 @@
 #include <utility>
 
 #include "c_api_support.h"
-
-SMKOV_DEFINE_BUILTIN_KERNELS()
 
 namespace model = smkov::model;
 namespace gpu = smkov::gpu;
@@ -269,14 +266,10 @@ static int32_t run_request(const smkov_v1_model* model, const smkov_v1_request* 
                   static_cast<int>(request->threads));
     }
     execution.threads = request->threads == 0 ? smkov_v1_available_threads() : request->threads;
-    execution.kernel_provider = smkov::runtime::builtin_kernel_provider;
     if (options && options->kernel && *options->kernel) {
-      if (std::strcmp(options->kernel, "auto") == 0) {
-        execution.kernel_mode = model::KernelMode::Auto;
-      } else if (std::strcmp(options->kernel, "generic") == 0) {
-        execution.kernel_mode = model::KernelMode::Generic;
-      } else {
-        smkov::fail("`kernel` must be \"auto\" or \"generic\", not \"%s\".", options->kernel);
+      if (std::strcmp(options->kernel, "auto") != 0 &&
+          std::strcmp(options->kernel, "compiled") != 0) {
+        smkov::fail("`kernel` must be \"auto\" or \"compiled\", not \"%s\".", options->kernel);
       }
     }
     if (request->cancel) {

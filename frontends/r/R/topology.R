@@ -54,22 +54,6 @@ state_space <- function(states, transitions) {
 }
 
 .sm_env <- new.env(parent = emptyenv())
-
-# The value of `expr`, or NULL when an optional fast path fails. The caller then takes
-# the general path with the same numbers. The last error of each `path` is kept, so that
-# the tests can require that there are none.
-try_fast_path <- function(path, expr) {
-  tryCatch(expr, error = function(e) {
-    note_fast_path(path, conditionMessage(e))
-    NULL
-  })
-}
-
-note_fast_path <- function(path, reason) {
-  failures <- .sm_env$fast_path_failures %||% character(0)
-  failures[[path]] <- reason
-  .sm_env$fast_path_failures <- failures
-}
 .sm_env$counter <- 0L
 
 # Unique identifiers without touching the user's random number stream.

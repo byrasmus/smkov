@@ -521,7 +521,7 @@ int main(int argc, char** argv) {
     ir::Trace trace;
     trace.g = program.graph;
     trace.out = {program.outputs[0]};
-    const ir::Lowered lowered = ir::lower(trace, {"t", "d", "x", "y", "p", "w"}, kDataNames, false);
+    const ir::Lowered lowered = ir::lower(trace, {"t", "d", "x", "y", "p", "w"}, kDataNames);
     if (!lowered.failure.empty()) {
       ++not_lowered;
       std::printf("FAILED: seed %u, shared tables: %s\n", seed, lowered.failure.c_str());

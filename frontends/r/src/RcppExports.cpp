@@ -10,126 +10,6 @@ Rcpp::Rostream<true>&  Rcpp::Rcout = Rcpp::Rcpp_cout_get();
 Rcpp::Rostream<false>& Rcpp::Rcerr = Rcpp::Rcpp_cerr_get();
 #endif
 
-// sm_rep_each
-NumericVector sm_rep_each(NumericVector v, int i0, int i1, int each);
-RcppExport SEXP _smkov_sm_rep_each(SEXP vSEXP, SEXP i0SEXP, SEXP i1SEXP, SEXP eachSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< NumericVector >::type v(vSEXP);
-    Rcpp::traits::input_parameter< int >::type i0(i0SEXP);
-    Rcpp::traits::input_parameter< int >::type i1(i1SEXP);
-    Rcpp::traits::input_parameter< int >::type each(eachSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_rep_each(v, i0, i1, each));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_rep_times
-NumericVector sm_rep_times(NumericVector v, int times);
-RcppExport SEXP _smkov_sm_rep_times(SEXP vSEXP, SEXP timesSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< NumericVector >::type v(vSEXP);
-    Rcpp::traits::input_parameter< int >::type times(timesSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_rep_times(v, times));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_numeric_uninit
-NumericVector sm_numeric_uninit(double n);
-RcppExport SEXP _smkov_sm_numeric_uninit(SEXP nSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< double >::type n(nSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_numeric_uninit(n));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_block_store
-void sm_block_store(SEXP out, NumericVector blk, double offset);
-RcppExport SEXP _smkov_sm_block_store(SEXP outSEXP, SEXP blkSEXP, SEXP offsetSEXP) {
-BEGIN_RCPP
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type out(outSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type blk(blkSEXP);
-    Rcpp::traits::input_parameter< double >::type offset(offsetSEXP);
-    sm_block_store(out, blk, offset);
-    return R_NilValue;
-END_RCPP
-}
-// sm_build_active_map
-List sm_build_active_map(NumericVector t_vals, NumericVector d_vals, bool triangular, int regular_cells, bool has_tail);
-RcppExport SEXP _smkov_sm_build_active_map(SEXP t_valsSEXP, SEXP d_valsSEXP, SEXP triangularSEXP, SEXP regular_cellsSEXP, SEXP has_tailSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< NumericVector >::type t_vals(t_valsSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type d_vals(d_valsSEXP);
-    Rcpp::traits::input_parameter< bool >::type triangular(triangularSEXP);
-    Rcpp::traits::input_parameter< int >::type regular_cells(regular_cellsSEXP);
-    Rcpp::traits::input_parameter< bool >::type has_tail(has_tailSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_build_active_map(t_vals, d_vals, triangular, regular_cells, has_tail));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_gather_active_3d
-NumericVector sm_gather_active_3d(NumericVector src, int axis_mask, int b0, int m, int time_steps, int duration_cells, IntegerVector act_n, IntegerVector act_k, IntegerVector act_dst, int n_active);
-RcppExport SEXP _smkov_sm_gather_active_3d(SEXP srcSEXP, SEXP axis_maskSEXP, SEXP b0SEXP, SEXP mSEXP, SEXP time_stepsSEXP, SEXP duration_cellsSEXP, SEXP act_nSEXP, SEXP act_kSEXP, SEXP act_dstSEXP, SEXP n_activeSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< NumericVector >::type src(srcSEXP);
-    Rcpp::traits::input_parameter< int >::type axis_mask(axis_maskSEXP);
-    Rcpp::traits::input_parameter< int >::type b0(b0SEXP);
-    Rcpp::traits::input_parameter< int >::type m(mSEXP);
-    Rcpp::traits::input_parameter< int >::type time_steps(time_stepsSEXP);
-    Rcpp::traits::input_parameter< int >::type duration_cells(duration_cellsSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type act_n(act_nSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type act_k(act_kSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type act_dst(act_dstSEXP);
-    Rcpp::traits::input_parameter< int >::type n_active(n_activeSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_gather_active_3d(src, axis_mask, b0, m, time_steps, duration_cells, act_n, act_k, act_dst, n_active));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_scatter_active_3d
-void sm_scatter_active_3d(SEXP out, NumericVector vals, int b_start, int n_ind, int stride_b, int n_active, IntegerVector src_idx, IntegerVector dst_idx);
-RcppExport SEXP _smkov_sm_scatter_active_3d(SEXP outSEXP, SEXP valsSEXP, SEXP b_startSEXP, SEXP n_indSEXP, SEXP stride_bSEXP, SEXP n_activeSEXP, SEXP src_idxSEXP, SEXP dst_idxSEXP) {
-BEGIN_RCPP
-    Rcpp::traits::input_parameter< SEXP >::type out(outSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type vals(valsSEXP);
-    Rcpp::traits::input_parameter< int >::type b_start(b_startSEXP);
-    Rcpp::traits::input_parameter< int >::type n_ind(n_indSEXP);
-    Rcpp::traits::input_parameter< int >::type stride_b(stride_bSEXP);
-    Rcpp::traits::input_parameter< int >::type n_active(n_activeSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type src_idx(src_idxSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type dst_idx(dst_idxSEXP);
-    sm_scatter_active_3d(out, vals, b_start, n_ind, stride_b, n_active, src_idx, dst_idx);
-    return R_NilValue;
-END_RCPP
-}
-// sm_factor
-SEXP sm_factor(SEXP v, SEXP dims, SEXP sizes);
-RcppExport SEXP _smkov_sm_factor(SEXP vSEXP, SEXP dimsSEXP, SEXP sizesSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< SEXP >::type v(vSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type dims(dimsSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type sizes(sizesSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_factor(v, dims, sizes));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_builtin_kernel
-SEXP sm_builtin_kernel(const std::string& structure);
-RcppExport SEXP _smkov_sm_builtin_kernel(SEXP structureSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< const std::string& >::type structure(structureSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_builtin_kernel(structure));
-    return rcpp_result_gen;
-END_RCPP
-}
 // sm_math
 SEXP sm_math(SEXP x, int id);
 RcppExport SEXP _smkov_sm_math(SEXP xSEXP, SEXP idSEXP) {
@@ -139,42 +19,6 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< SEXP >::type x(xSEXP);
     Rcpp::traits::input_parameter< int >::type id(idSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_math(x, id));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_ir_table
-SEXP sm_ir_table(Rcpp::IntegerMatrix code, Rcpp::NumericVector literals, Rcpp::List inputs, int size, SEXP reference, bool count);
-RcppExport SEXP _smkov_sm_ir_table(SEXP codeSEXP, SEXP literalsSEXP, SEXP inputsSEXP, SEXP sizeSEXP, SEXP referenceSEXP, SEXP countSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< Rcpp::IntegerMatrix >::type code(codeSEXP);
-    Rcpp::traits::input_parameter< Rcpp::NumericVector >::type literals(literalsSEXP);
-    Rcpp::traits::input_parameter< Rcpp::List >::type inputs(inputsSEXP);
-    Rcpp::traits::input_parameter< int >::type size(sizeSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type reference(referenceSEXP);
-    Rcpp::traits::input_parameter< bool >::type count(countSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_ir_table(code, literals, inputs, size, reference, count));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_ir_grid
-SEXP sm_ir_grid(Rcpp::IntegerMatrix code, Rcpp::NumericVector literals, Rcpp::List inputs, std::vector<int> axes, int rows, int cols, int block_rows, SEXP reference, bool count, int threads);
-RcppExport SEXP _smkov_sm_ir_grid(SEXP codeSEXP, SEXP literalsSEXP, SEXP inputsSEXP, SEXP axesSEXP, SEXP rowsSEXP, SEXP colsSEXP, SEXP block_rowsSEXP, SEXP referenceSEXP, SEXP countSEXP, SEXP threadsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< Rcpp::IntegerMatrix >::type code(codeSEXP);
-    Rcpp::traits::input_parameter< Rcpp::NumericVector >::type literals(literalsSEXP);
-    Rcpp::traits::input_parameter< Rcpp::List >::type inputs(inputsSEXP);
-    Rcpp::traits::input_parameter< std::vector<int> >::type axes(axesSEXP);
-    Rcpp::traits::input_parameter< int >::type rows(rowsSEXP);
-    Rcpp::traits::input_parameter< int >::type cols(colsSEXP);
-    Rcpp::traits::input_parameter< int >::type block_rows(block_rowsSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type reference(referenceSEXP);
-    Rcpp::traits::input_parameter< bool >::type count(countSEXP);
-    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_ir_grid(code, literals, inputs, axes, rows, cols, block_rows, reference, count, threads));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -195,16 +39,6 @@ BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_ptr_valid(ptr));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_kernel_abi
-int sm_kernel_abi();
-RcppExport SEXP _smkov_sm_kernel_abi() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_kernel_abi());
     return rcpp_result_gen;
 END_RCPP
 }
@@ -502,18 +336,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_ir_recompute
-int sm_ir_recompute(List graph, int out, List leaf_axes);
-RcppExport SEXP _smkov_sm_ir_recompute(SEXP graphSEXP, SEXP outSEXP, SEXP leaf_axesSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< List >::type graph(graphSEXP);
-    Rcpp::traits::input_parameter< int >::type out(outSEXP);
-    Rcpp::traits::input_parameter< List >::type leaf_axes(leaf_axesSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_ir_recompute(graph, out, leaf_axes));
-    return rcpp_result_gen;
-END_RCPP
-}
 // sm_ir_size
 int sm_ir_size(List graph, IntegerVector out);
 RcppExport SEXP _smkov_sm_ir_size(SEXP graphSEXP, SEXP outSEXP) {
@@ -525,25 +347,9 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_ir_cpp
-List sm_ir_cpp(List graph, int out, SEXP ext_lengths, CharacterVector formals, bool part, IntegerVector cuts, IntegerVector duration_cuts);
-RcppExport SEXP _smkov_sm_ir_cpp(SEXP graphSEXP, SEXP outSEXP, SEXP ext_lengthsSEXP, SEXP formalsSEXP, SEXP partSEXP, SEXP cutsSEXP, SEXP duration_cutsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< List >::type graph(graphSEXP);
-    Rcpp::traits::input_parameter< int >::type out(outSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type ext_lengths(ext_lengthsSEXP);
-    Rcpp::traits::input_parameter< CharacterVector >::type formals(formalsSEXP);
-    Rcpp::traits::input_parameter< bool >::type part(partSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type cuts(cutsSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type duration_cuts(duration_cutsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_ir_cpp(graph, out, ext_lengths, formals, part, cuts, duration_cuts));
-    return rcpp_result_gen;
-END_RCPP
-}
 // sm_ir_lower
-SEXP sm_ir_lower(List graph, IntegerVector out, SEXP ext_lengths, CharacterVector formals, CharacterVector columns, bool emit_code);
-RcppExport SEXP _smkov_sm_ir_lower(SEXP graphSEXP, SEXP outSEXP, SEXP ext_lengthsSEXP, SEXP formalsSEXP, SEXP columnsSEXP, SEXP emit_codeSEXP) {
+SEXP sm_ir_lower(List graph, IntegerVector out, SEXP ext_lengths, CharacterVector formals, CharacterVector columns);
+RcppExport SEXP _smkov_sm_ir_lower(SEXP graphSEXP, SEXP outSEXP, SEXP ext_lengthsSEXP, SEXP formalsSEXP, SEXP columnsSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::traits::input_parameter< List >::type graph(graphSEXP);
@@ -551,47 +357,7 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< SEXP >::type ext_lengths(ext_lengthsSEXP);
     Rcpp::traits::input_parameter< CharacterVector >::type formals(formalsSEXP);
     Rcpp::traits::input_parameter< CharacterVector >::type columns(columnsSEXP);
-    Rcpp::traits::input_parameter< bool >::type emit_code(emit_codeSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_ir_lower(graph, out, ext_lengths, formals, columns, emit_code));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_ir_table_program
-SEXP sm_ir_table_program(List graph, int out, CharacterVector inputs);
-RcppExport SEXP _smkov_sm_ir_table_program(SEXP graphSEXP, SEXP outSEXP, SEXP inputsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< List >::type graph(graphSEXP);
-    Rcpp::traits::input_parameter< int >::type out(outSEXP);
-    Rcpp::traits::input_parameter< CharacterVector >::type inputs(inputsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_ir_table_program(graph, out, inputs));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_ir_duration_arrivals
-IntegerVector sm_ir_duration_arrivals(NumericVector values, IntegerVector steps);
-RcppExport SEXP _smkov_sm_ir_duration_arrivals(SEXP valuesSEXP, SEXP stepsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< NumericVector >::type values(valuesSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type steps(stepsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_ir_duration_arrivals(values, steps));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_ir_compile
-SEXP sm_ir_compile(List graph, int out, CharacterVector data_names, CharacterVector param_names, bool allow_jit, SEXP stage, std::string cache_key);
-RcppExport SEXP _smkov_sm_ir_compile(SEXP graphSEXP, SEXP outSEXP, SEXP data_namesSEXP, SEXP param_namesSEXP, SEXP allow_jitSEXP, SEXP stageSEXP, SEXP cache_keySEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< List >::type graph(graphSEXP);
-    Rcpp::traits::input_parameter< int >::type out(outSEXP);
-    Rcpp::traits::input_parameter< CharacterVector >::type data_names(data_namesSEXP);
-    Rcpp::traits::input_parameter< CharacterVector >::type param_names(param_namesSEXP);
-    Rcpp::traits::input_parameter< bool >::type allow_jit(allow_jitSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type stage(stageSEXP);
-    Rcpp::traits::input_parameter< std::string >::type cache_key(cache_keySEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_ir_compile(graph, out, data_names, param_names, allow_jit, stage, cache_key));
+    rcpp_result_gen = Rcpp::wrap(sm_ir_lower(graph, out, ext_lengths, formals, columns));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -622,471 +388,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_ir_recompute_by_caller
-int sm_ir_recompute_by_caller(int bits);
-RcppExport SEXP _smkov_sm_ir_recompute_by_caller(SEXP bitsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< int >::type bits(bitsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_ir_recompute_by_caller(bits));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_run
-void sm_run(SEXP ptr, int n_from, int n_to, List dyn, int threads);
-RcppExport SEXP _smkov_sm_run(SEXP ptrSEXP, SEXP n_fromSEXP, SEXP n_toSEXP, SEXP dynSEXP, SEXP threadsSEXP) {
-BEGIN_RCPP
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< int >::type n_from(n_fromSEXP);
-    Rcpp::traits::input_parameter< int >::type n_to(n_toSEXP);
-    Rcpp::traits::input_parameter< List >::type dyn(dynSEXP);
-    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
-    sm_run(ptr, n_from, n_to, dyn, threads);
-    return R_NilValue;
-END_RCPP
-}
-// sm_run_whole
-double sm_run_whole(SEXP ptr, int threads, SEXP kernel, SEXP device);
-RcppExport SEXP _smkov_sm_run_whole(SEXP ptrSEXP, SEXP threadsSEXP, SEXP kernelSEXP, SEXP deviceSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type kernel(kernelSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type device(deviceSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_run_whole(ptr, threads, kernel, device));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_gpu_devices
-DataFrame sm_gpu_devices();
-RcppExport SEXP _smkov_sm_gpu_devices() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_gpu_devices());
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_cpu_isa
-std::string sm_cpu_isa();
-RcppExport SEXP _smkov_sm_cpu_isa() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_cpu_isa());
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_gpu_probe_device
-List sm_gpu_probe_device(int index);
-RcppExport SEXP _smkov_sm_gpu_probe_device(SEXP indexSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< int >::type index(indexSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_gpu_probe_device(index));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_gpu_block_device
-void sm_gpu_block_device(std::string fingerprint, std::string reason);
-RcppExport SEXP _smkov_sm_gpu_block_device(SEXP fingerprintSEXP, SEXP reasonSEXP) {
-BEGIN_RCPP
-    Rcpp::traits::input_parameter< std::string >::type fingerprint(fingerprintSEXP);
-    Rcpp::traits::input_parameter< std::string >::type reason(reasonSEXP);
-    sm_gpu_block_device(fingerprint, reason);
-    return R_NilValue;
-END_RCPP
-}
-// sm_gpu_clear_blocked
-void sm_gpu_clear_blocked();
-RcppExport SEXP _smkov_sm_gpu_clear_blocked() {
-BEGIN_RCPP
-    sm_gpu_clear_blocked();
-    return R_NilValue;
-END_RCPP
-}
-// sm_gpu_set_cache_dir
-void sm_gpu_set_cache_dir(std::string dir);
-RcppExport SEXP _smkov_sm_gpu_set_cache_dir(SEXP dirSEXP) {
-BEGIN_RCPP
-    Rcpp::traits::input_parameter< std::string >::type dir(dirSEXP);
-    sm_gpu_set_cache_dir(dir);
-    return R_NilValue;
-END_RCPP
-}
-// sm_gpu_clear_programs
-void sm_gpu_clear_programs();
-RcppExport SEXP _smkov_sm_gpu_clear_programs() {
-BEGIN_RCPP
-    sm_gpu_clear_programs();
-    return R_NilValue;
-END_RCPP
-}
-// sm_gpu_cache_revision
-double sm_gpu_cache_revision();
-RcppExport SEXP _smkov_sm_gpu_cache_revision() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_gpu_cache_revision());
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_gpu_cache_load
-double sm_gpu_cache_load(const std::string& path, const std::string& machine);
-RcppExport SEXP _smkov_sm_gpu_cache_load(SEXP pathSEXP, SEXP machineSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< const std::string& >::type path(pathSEXP);
-    Rcpp::traits::input_parameter< const std::string& >::type machine(machineSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_gpu_cache_load(path, machine));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_gpu_cache_save
-double sm_gpu_cache_save(const std::string& path, const std::string& machine);
-RcppExport SEXP _smkov_sm_gpu_cache_save(SEXP pathSEXP, SEXP machineSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< const std::string& >::type path(pathSEXP);
-    Rcpp::traits::input_parameter< const std::string& >::type machine(machineSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_gpu_cache_save(path, machine));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_gpu_last_report
-List sm_gpu_last_report();
-RcppExport SEXP _smkov_sm_gpu_last_report() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_gpu_last_report());
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_gpu_reset_cache
-void sm_gpu_reset_cache();
-RcppExport SEXP _smkov_sm_gpu_reset_cache() {
-BEGIN_RCPP
-    sm_gpu_reset_cache();
-    return R_NilValue;
-END_RCPP
-}
-// sm_gpu_has_fp64
-bool sm_gpu_has_fp64();
-RcppExport SEXP _smkov_sm_gpu_has_fp64() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_gpu_has_fp64());
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_gpu_register_ir
-void sm_gpu_register_ir(SEXP fn_ptr, List graph, int out, CharacterVector data_cols, CharacterVector par_names, IntegerVector par_offsets, int par_len, SEXP par_key, SEXP stage, SEXP par_lengths);
-RcppExport SEXP _smkov_sm_gpu_register_ir(SEXP fn_ptrSEXP, SEXP graphSEXP, SEXP outSEXP, SEXP data_colsSEXP, SEXP par_namesSEXP, SEXP par_offsetsSEXP, SEXP par_lenSEXP, SEXP par_keySEXP, SEXP stageSEXP, SEXP par_lengthsSEXP) {
-BEGIN_RCPP
-    Rcpp::traits::input_parameter< SEXP >::type fn_ptr(fn_ptrSEXP);
-    Rcpp::traits::input_parameter< List >::type graph(graphSEXP);
-    Rcpp::traits::input_parameter< int >::type out(outSEXP);
-    Rcpp::traits::input_parameter< CharacterVector >::type data_cols(data_colsSEXP);
-    Rcpp::traits::input_parameter< CharacterVector >::type par_names(par_namesSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type par_offsets(par_offsetsSEXP);
-    Rcpp::traits::input_parameter< int >::type par_len(par_lenSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type par_key(par_keySEXP);
-    Rcpp::traits::input_parameter< SEXP >::type stage(stageSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type par_lengths(par_lengthsSEXP);
-    sm_gpu_register_ir(fn_ptr, graph, out, data_cols, par_names, par_offsets, par_len, par_key, stage, par_lengths);
-    return R_NilValue;
-END_RCPP
-}
-// sm_gpu_register_xgboost
-void sm_gpu_register_xgboost(SEXP fn_ptr);
-RcppExport SEXP _smkov_sm_gpu_register_xgboost(SEXP fn_ptrSEXP) {
-BEGIN_RCPP
-    Rcpp::traits::input_parameter< SEXP >::type fn_ptr(fn_ptrSEXP);
-    sm_gpu_register_xgboost(fn_ptr);
-    return R_NilValue;
-END_RCPP
-}
-// sm_kernel_counts
-SEXP sm_kernel_counts(SEXP ptr);
-RcppExport SEXP _smkov_sm_kernel_counts(SEXP ptrSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_kernel_counts(ptr));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_kernel_lanes
-int sm_kernel_lanes(SEXP kernel);
-RcppExport SEXP _smkov_sm_kernel_lanes(SEXP kernelSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type kernel(kernelSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_kernel_lanes(kernel));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_shared_states
-bool sm_shared_states(SEXP ptr);
-RcppExport SEXP _smkov_sm_shared_states(SEXP ptrSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_shared_states(ptr));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_structure
-std::string sm_structure(SEXP ptr);
-RcppExport SEXP _smkov_sm_structure(SEXP ptrSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_structure(ptr));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_records
-SEXP sm_records(SEXP ptr, int type, SEXP tnames, SEXP states);
-RcppExport SEXP _smkov_sm_records(SEXP ptrSEXP, SEXP typeSEXP, SEXP tnamesSEXP, SEXP statesSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< int >::type type(typeSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type tnames(tnamesSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type states(statesSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_records(ptr, type, tnames, states));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_streams
-List sm_streams(SEXP ptr, CharacterVector rows, int threads);
-RcppExport SEXP _smkov_sm_streams(SEXP ptrSEXP, SEXP rowsSEXP, SEXP threadsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< CharacterVector >::type rows(rowsSEXP);
-    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_streams(ptr, rows, threads));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_all_finite
-bool sm_all_finite(SEXP x, int threads);
-RcppExport SEXP _smkov_sm_all_finite(SEXP xSEXP, SEXP threadsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< SEXP >::type x(xSEXP);
-    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_all_finite(x, threads));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_probability
-NumericVector sm_probability(SEXP ptr, int type);
-RcppExport SEXP _smkov_sm_probability(SEXP ptrSEXP, SEXP typeSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< int >::type type(typeSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_probability(ptr, type));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_take_cashflows
-List sm_take_cashflows(SEXP ptr, bool reset_stream);
-RcppExport SEXP _smkov_sm_take_cashflows(SEXP ptrSEXP, SEXP reset_streamSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< bool >::type reset_stream(reset_streamSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_take_cashflows(ptr, reset_stream));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_openmp_procs
-int sm_openmp_procs();
-RcppExport SEXP _smkov_sm_openmp_procs() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_openmp_procs());
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_openmp_threads
-int sm_openmp_threads();
-RcppExport SEXP _smkov_sm_openmp_threads() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_openmp_threads());
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_fused_outlined
-bool sm_fused_outlined(int states);
-RcppExport SEXP _smkov_sm_fused_outlined(SEXP statesSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< int >::type states(statesSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_fused_outlined(states));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_batch
-List sm_batch(List grid, List model, List masses, List durations, int B, bool reuse);
-RcppExport SEXP _smkov_sm_batch(SEXP gridSEXP, SEXP modelSEXP, SEXP massesSEXP, SEXP durationsSEXP, SEXP BSEXP, SEXP reuseSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< List >::type grid(gridSEXP);
-    Rcpp::traits::input_parameter< List >::type model(modelSEXP);
-    Rcpp::traits::input_parameter< List >::type masses(massesSEXP);
-    Rcpp::traits::input_parameter< List >::type durations(durationsSEXP);
-    Rcpp::traits::input_parameter< int >::type B(BSEXP);
-    Rcpp::traits::input_parameter< bool >::type reuse(reuseSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_batch(grid, model, masses, durations, B, reuse));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_batch_place
-List sm_batch_place(SEXP ptr, IntegerVector ids, List values);
-RcppExport SEXP _smkov_sm_batch_place(SEXP ptrSEXP, SEXP idsSEXP, SEXP valuesSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type ids(idsSEXP);
-    Rcpp::traits::input_parameter< List >::type values(valuesSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_batch_place(ptr, ids, values));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_answer_graph
-SEXP sm_answer_graph(IntegerVector kind, NumericVector value, NumericVector uid, LogicalVector t, LogicalVector d, LogicalVector b, LogicalVector exp_, List roots, List programs);
-RcppExport SEXP _smkov_sm_answer_graph(SEXP kindSEXP, SEXP valueSEXP, SEXP uidSEXP, SEXP tSEXP, SEXP dSEXP, SEXP bSEXP, SEXP exp_SEXP, SEXP rootsSEXP, SEXP programsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< IntegerVector >::type kind(kindSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type value(valueSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type uid(uidSEXP);
-    Rcpp::traits::input_parameter< LogicalVector >::type t(tSEXP);
-    Rcpp::traits::input_parameter< LogicalVector >::type d(dSEXP);
-    Rcpp::traits::input_parameter< LogicalVector >::type b(bSEXP);
-    Rcpp::traits::input_parameter< LogicalVector >::type exp_(exp_SEXP);
-    Rcpp::traits::input_parameter< List >::type roots(rootsSEXP);
-    Rcpp::traits::input_parameter< List >::type programs(programsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_answer_graph(kind, value, uid, t, d, b, exp_, roots, programs));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_answers
-SEXP sm_answers(SEXP graph);
-RcppExport SEXP _smkov_sm_answers(SEXP graphSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type graph(graphSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_answers(graph));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_answer_inputs
-void sm_answer_inputs(SEXP answers, List data, List params, int block, bool engine, int threads);
-RcppExport SEXP _smkov_sm_answer_inputs(SEXP answersSEXP, SEXP dataSEXP, SEXP paramsSEXP, SEXP blockSEXP, SEXP engineSEXP, SEXP threadsSEXP) {
-BEGIN_RCPP
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type answers(answersSEXP);
-    Rcpp::traits::input_parameter< List >::type data(dataSEXP);
-    Rcpp::traits::input_parameter< List >::type params(paramsSEXP);
-    Rcpp::traits::input_parameter< int >::type block(blockSEXP);
-    Rcpp::traits::input_parameter< bool >::type engine(engineSEXP);
-    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
-    sm_answer_inputs(answers, data, params, block, engine, threads);
-    return R_NilValue;
-END_RCPP
-}
-// sm_answer
-void sm_answer(SEXP ptr, SEXP answers, std::string which, List roots, Function table, Function factor, Function ready, Function reject, bool reuse);
-RcppExport SEXP _smkov_sm_answer(SEXP ptrSEXP, SEXP answersSEXP, SEXP whichSEXP, SEXP rootsSEXP, SEXP tableSEXP, SEXP factorSEXP, SEXP readySEXP, SEXP rejectSEXP, SEXP reuseSEXP) {
-BEGIN_RCPP
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type answers(answersSEXP);
-    Rcpp::traits::input_parameter< std::string >::type which(whichSEXP);
-    Rcpp::traits::input_parameter< List >::type roots(rootsSEXP);
-    Rcpp::traits::input_parameter< Function >::type table(tableSEXP);
-    Rcpp::traits::input_parameter< Function >::type factor(factorSEXP);
-    Rcpp::traits::input_parameter< Function >::type ready(readySEXP);
-    Rcpp::traits::input_parameter< Function >::type reject(rejectSEXP);
-    Rcpp::traits::input_parameter< bool >::type reuse(reuseSEXP);
-    sm_answer(ptr, answers, which, roots, table, factor, ready, reject, reuse);
-    return R_NilValue;
-END_RCPP
-}
-// sm_create_batch_answered
-SEXP sm_create_batch_answered(SEXP ptr, SEXP answers, List options);
-RcppExport SEXP _smkov_sm_create_batch_answered(SEXP ptrSEXP, SEXP answersSEXP, SEXP optionsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type answers(answersSEXP);
-    Rcpp::traits::input_parameter< List >::type options(optionsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_create_batch_answered(ptr, answers, options));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_prepare_cpp
-SEXP sm_prepare_cpp(List grid, List model, SEXP graph, List roots, bool need_density, int rec_mask, bool reuse);
-RcppExport SEXP _smkov_sm_prepare_cpp(SEXP gridSEXP, SEXP modelSEXP, SEXP graphSEXP, SEXP rootsSEXP, SEXP need_densitySEXP, SEXP rec_maskSEXP, SEXP reuseSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< List >::type grid(gridSEXP);
-    Rcpp::traits::input_parameter< List >::type model(modelSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type graph(graphSEXP);
-    Rcpp::traits::input_parameter< List >::type roots(rootsSEXP);
-    Rcpp::traits::input_parameter< bool >::type need_density(need_densitySEXP);
-    Rcpp::traits::input_parameter< int >::type rec_mask(rec_maskSEXP);
-    Rcpp::traits::input_parameter< bool >::type reuse(reuseSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_prepare_cpp(grid, model, graph, roots, need_density, rec_mask, reuse));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_solve_prepared
-SEXP sm_solve_prepared(SEXP prep_ptr, List data, List params, List init_masses, List init_durations, int B, int threads, SEXP kernel, SEXP device, SEXP tnames, SEXP states, SEXP stream_rows);
-RcppExport SEXP _smkov_sm_solve_prepared(SEXP prep_ptrSEXP, SEXP dataSEXP, SEXP paramsSEXP, SEXP init_massesSEXP, SEXP init_durationsSEXP, SEXP BSEXP, SEXP threadsSEXP, SEXP kernelSEXP, SEXP deviceSEXP, SEXP tnamesSEXP, SEXP statesSEXP, SEXP stream_rowsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type prep_ptr(prep_ptrSEXP);
-    Rcpp::traits::input_parameter< List >::type data(dataSEXP);
-    Rcpp::traits::input_parameter< List >::type params(paramsSEXP);
-    Rcpp::traits::input_parameter< List >::type init_masses(init_massesSEXP);
-    Rcpp::traits::input_parameter< List >::type init_durations(init_durationsSEXP);
-    Rcpp::traits::input_parameter< int >::type B(BSEXP);
-    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type kernel(kernelSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type device(deviceSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type tnames(tnamesSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type states(statesSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type stream_rows(stream_rowsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_solve_prepared(prep_ptr, data, params, init_masses, init_durations, B, threads, kernel, device, tnames, states, stream_rows));
-    return rcpp_result_gen;
-END_RCPP
-}
 // sm_build_module_artifact
 Rcpp::List sm_build_module_artifact(std::string source, std::string flags, std::string cache_dir, std::string module_ext, std::string version_file, int plugin_abi, bool rebuild, bool cached_only, double cache_limit, Rcpp::Function compile_cb, Rcpp::Function loaded_paths, std::string compiler_file);
 RcppExport SEXP _smkov_sm_build_module_artifact(SEXP sourceSEXP, SEXP flagsSEXP, SEXP cache_dirSEXP, SEXP module_extSEXP, SEXP version_fileSEXP, SEXP plugin_abiSEXP, SEXP rebuildSEXP, SEXP cached_onlySEXP, SEXP cache_limitSEXP, SEXP compile_cbSEXP, SEXP loaded_pathsSEXP, SEXP compiler_fileSEXP) {
@@ -1105,16 +406,6 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< Rcpp::Function >::type loaded_paths(loaded_pathsSEXP);
     Rcpp::traits::input_parameter< std::string >::type compiler_file(compiler_fileSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_build_module_artifact(source, flags, cache_dir, module_ext, version_file, plugin_abi, rebuild, cached_only, cache_limit, compile_cb, loaded_paths, compiler_file));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_retained_module_count
-int sm_retained_module_count(Rcpp::NumericVector costs);
-RcppExport SEXP _smkov_sm_retained_module_count(SEXP costsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< Rcpp::NumericVector >::type costs(costsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_retained_module_count(costs));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -1151,24 +442,36 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_cpp_identifiers
-std::vector<std::string> sm_cpp_identifiers(std::string code);
-RcppExport SEXP _smkov_sm_cpp_identifiers(SEXP codeSEXP) {
+// sm_validate_cpp_names
+void sm_validate_cpp_names(std::vector<std::string> data, std::vector<std::string> params);
+RcppExport SEXP _smkov_sm_validate_cpp_names(SEXP dataSEXP, SEXP paramsSEXP) {
 BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type code(codeSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_cpp_identifiers(code));
-    return rcpp_result_gen;
+    Rcpp::traits::input_parameter< std::vector<std::string> >::type data(dataSEXP);
+    Rcpp::traits::input_parameter< std::vector<std::string> >::type params(paramsSEXP);
+    sm_validate_cpp_names(data, params);
+    return R_NilValue;
 END_RCPP
 }
-// sm_cpp_split
-SEXP sm_cpp_split(std::string code, std::vector<std::string> data);
-RcppExport SEXP _smkov_sm_cpp_split(SEXP codeSEXP, SEXP dataSEXP) {
+// sm_cpp_code_axes
+int sm_cpp_code_axes(std::string code, std::vector<std::string> data);
+RcppExport SEXP _smkov_sm_cpp_code_axes(SEXP codeSEXP, SEXP dataSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::traits::input_parameter< std::string >::type code(codeSEXP);
     Rcpp::traits::input_parameter< std::vector<std::string> >::type data(dataSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_cpp_split(code, data));
+    rcpp_result_gen = Rcpp::wrap(sm_cpp_code_axes(code, data));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_cpp_split
+SEXP sm_cpp_split(std::string code, std::vector<std::string> data, std::vector<std::string> params);
+RcppExport SEXP _smkov_sm_cpp_split(SEXP codeSEXP, SEXP dataSEXP, SEXP paramsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< std::string >::type code(codeSEXP);
+    Rcpp::traits::input_parameter< std::vector<std::string> >::type data(dataSEXP);
+    Rcpp::traits::input_parameter< std::vector<std::string> >::type params(paramsSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_cpp_split(code, data, params));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -1193,18 +496,6 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< bool >::type simd(simdSEXP);
     Rcpp::traits::input_parameter< std::string >::type header_mark(header_markSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_emit_precompiled_native_module(symbol_prefix, spec, simd, header_mark));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_emit_fused_module
-std::string sm_emit_fused_module(std::string structure, std::string flags, std::string headers_hash);
-RcppExport SEXP _smkov_sm_emit_fused_module(SEXP structureSEXP, SEXP flagsSEXP, SEXP headers_hashSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type structure(structureSEXP);
-    Rcpp::traits::input_parameter< std::string >::type flags(flagsSEXP);
-    Rcpp::traits::input_parameter< std::string >::type headers_hash(headers_hashSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_emit_fused_module(structure, flags, headers_hash));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -1235,26 +526,6 @@ BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::traits::input_parameter< std::vector<std::string> >::type log(logSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_toolchain_missing(log));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_compiler_oom
-bool sm_compiler_oom(std::vector<std::string> log);
-RcppExport SEXP _smkov_sm_compiler_oom(SEXP logSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::vector<std::string> >::type log(logSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_compiler_oom(log));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_is_reserved_cpp_name
-bool sm_is_reserved_cpp_name(std::string name);
-RcppExport SEXP _smkov_sm_is_reserved_cpp_name(SEXP nameSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type name(nameSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_is_reserved_cpp_name(name));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -1298,88 +569,6 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< bool >::type ok(okSEXP);
     Rcpp::traits::input_parameter< std::vector<std::string> >::type log(logSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_classify_direct_build(ok, log));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_bg_kernel_poll
-Rcpp::List sm_bg_kernel_poll(std::string key);
-RcppExport SEXP _smkov_sm_bg_kernel_poll(SEXP keySEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_bg_kernel_poll(key));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_bg_kernel_submit
-Rcpp::List sm_bg_kernel_submit(std::string key, std::string structure, std::string source, std::string flags, std::string cache_dir, std::string module_ext, std::string version_file, int plugin_abi, double cache_limit, std::string compiler_file, std::string cxx_bin, std::vector<std::string> cxx_prefix_args, std::string path_prefix);
-RcppExport SEXP _smkov_sm_bg_kernel_submit(SEXP keySEXP, SEXP structureSEXP, SEXP sourceSEXP, SEXP flagsSEXP, SEXP cache_dirSEXP, SEXP module_extSEXP, SEXP version_fileSEXP, SEXP plugin_abiSEXP, SEXP cache_limitSEXP, SEXP compiler_fileSEXP, SEXP cxx_binSEXP, SEXP cxx_prefix_argsSEXP, SEXP path_prefixSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
-    Rcpp::traits::input_parameter< std::string >::type structure(structureSEXP);
-    Rcpp::traits::input_parameter< std::string >::type source(sourceSEXP);
-    Rcpp::traits::input_parameter< std::string >::type flags(flagsSEXP);
-    Rcpp::traits::input_parameter< std::string >::type cache_dir(cache_dirSEXP);
-    Rcpp::traits::input_parameter< std::string >::type module_ext(module_extSEXP);
-    Rcpp::traits::input_parameter< std::string >::type version_file(version_fileSEXP);
-    Rcpp::traits::input_parameter< int >::type plugin_abi(plugin_abiSEXP);
-    Rcpp::traits::input_parameter< double >::type cache_limit(cache_limitSEXP);
-    Rcpp::traits::input_parameter< std::string >::type compiler_file(compiler_fileSEXP);
-    Rcpp::traits::input_parameter< std::string >::type cxx_bin(cxx_binSEXP);
-    Rcpp::traits::input_parameter< std::vector<std::string> >::type cxx_prefix_args(cxx_prefix_argsSEXP);
-    Rcpp::traits::input_parameter< std::string >::type path_prefix(path_prefixSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_bg_kernel_submit(key, structure, source, flags, cache_dir, module_ext, version_file, plugin_abi, cache_limit, compiler_file, cxx_bin, cxx_prefix_args, path_prefix));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_bg_kernel_wait
-bool sm_bg_kernel_wait(std::string key, int timeout_ms);
-RcppExport SEXP _smkov_sm_bg_kernel_wait(SEXP keySEXP, SEXP timeout_msSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
-    Rcpp::traits::input_parameter< int >::type timeout_ms(timeout_msSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_bg_kernel_wait(key, timeout_ms));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_bg_kernel_list
-Rcpp::List sm_bg_kernel_list();
-RcppExport SEXP _smkov_sm_bg_kernel_list() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_bg_kernel_list());
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_kernel_solve_time
-bool sm_kernel_solve_time(std::string key, double seconds);
-RcppExport SEXP _smkov_sm_kernel_solve_time(SEXP keySEXP, SEXP secondsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
-    Rcpp::traits::input_parameter< double >::type seconds(secondsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_kernel_solve_time(key, seconds));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_kernel_due
-bool sm_kernel_due(std::string key);
-RcppExport SEXP _smkov_sm_kernel_due(SEXP keySEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type key(keySEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_kernel_due(key));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_kernel_seconds
-Rcpp::NumericVector sm_kernel_seconds();
-RcppExport SEXP _smkov_sm_kernel_seconds() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_kernel_seconds());
     return rcpp_result_gen;
 END_RCPP
 }
@@ -1443,17 +632,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_record_mask
-List sm_record_mask(int output, bool limit);
-RcppExport SEXP _smkov_sm_record_mask(SEXP outputSEXP, SEXP limitSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< int >::type output(outputSEXP);
-    Rcpp::traits::input_parameter< bool >::type limit(limitSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_record_mask(output, limit));
-    return rcpp_result_gen;
-END_RCPP
-}
 // sm_recording_intervals
 int sm_recording_intervals(int n_steps, int record_every);
 RcppExport SEXP _smkov_sm_recording_intervals(SEXP n_stepsSEXP, SEXP record_everySEXP) {
@@ -1462,21 +640,6 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type n_steps(n_stepsSEXP);
     Rcpp::traits::input_parameter< int >::type record_every(record_everySEXP);
     rcpp_result_gen = Rcpp::wrap(sm_recording_intervals(n_steps, record_every));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_record_values
-double sm_record_values(int mask, double times, double individuals, int states, int points, int duration_cells);
-RcppExport SEXP _smkov_sm_record_values(SEXP maskSEXP, SEXP timesSEXP, SEXP individualsSEXP, SEXP statesSEXP, SEXP pointsSEXP, SEXP duration_cellsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< int >::type mask(maskSEXP);
-    Rcpp::traits::input_parameter< double >::type times(timesSEXP);
-    Rcpp::traits::input_parameter< double >::type individuals(individualsSEXP);
-    Rcpp::traits::input_parameter< int >::type states(statesSEXP);
-    Rcpp::traits::input_parameter< int >::type points(pointsSEXP);
-    Rcpp::traits::input_parameter< int >::type duration_cells(duration_cellsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_record_values(mask, times, individuals, states, points, duration_cells));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -1506,22 +669,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_classify_initial_groups
-List sm_classify_initial_groups(int state_count, IntegerVector from, IntegerVector to, IntegerVector start, List masses, int individuals, SEXP positions);
-RcppExport SEXP _smkov_sm_classify_initial_groups(SEXP state_countSEXP, SEXP fromSEXP, SEXP toSEXP, SEXP startSEXP, SEXP massesSEXP, SEXP individualsSEXP, SEXP positionsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< int >::type state_count(state_countSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type from(fromSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type to(toSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type start(startSEXP);
-    Rcpp::traits::input_parameter< List >::type masses(massesSEXP);
-    Rcpp::traits::input_parameter< int >::type individuals(individualsSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type positions(positionsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_classify_initial_groups(state_count, from, to, start, masses, individuals, positions));
-    return rcpp_result_gen;
-END_RCPP
-}
 // sm_indexed_initial_mass
 NumericVector sm_indexed_initial_mass(IntegerVector positions, int state);
 RcppExport SEXP _smkov_sm_indexed_initial_mass(SEXP positionsSEXP, SEXP stateSEXP) {
@@ -1542,38 +689,6 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< std::vector<std::string> >::type from(fromSEXP);
     Rcpp::traits::input_parameter< std::vector<std::string> >::type to(toSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_state_space(states, from, to));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_plan_model
-List sm_plan_model(std::vector<std::string> states, IntegerVector from, IntegerVector to, std::vector<std::string> initial, List components, List views, bool record);
-RcppExport SEXP _smkov_sm_plan_model(SEXP statesSEXP, SEXP fromSEXP, SEXP toSEXP, SEXP initialSEXP, SEXP componentsSEXP, SEXP viewsSEXP, SEXP recordSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::vector<std::string> >::type states(statesSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type from(fromSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type to(toSEXP);
-    Rcpp::traits::input_parameter< std::vector<std::string> >::type initial(initialSEXP);
-    Rcpp::traits::input_parameter< List >::type components(componentsSEXP);
-    Rcpp::traits::input_parameter< List >::type views(viewsSEXP);
-    Rcpp::traits::input_parameter< bool >::type record(recordSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_plan_model(states, from, to, initial, components, views, record));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_aggregate_groups
-List sm_aggregate_groups(int n, List num_cols, List int_cols, SEXP weights, List init_masses, List init_durations, SEXP positions);
-RcppExport SEXP _smkov_sm_aggregate_groups(SEXP nSEXP, SEXP num_colsSEXP, SEXP int_colsSEXP, SEXP weightsSEXP, SEXP init_massesSEXP, SEXP init_durationsSEXP, SEXP positionsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< int >::type n(nSEXP);
-    Rcpp::traits::input_parameter< List >::type num_cols(num_colsSEXP);
-    Rcpp::traits::input_parameter< List >::type int_cols(int_colsSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type weights(weightsSEXP);
-    Rcpp::traits::input_parameter< List >::type init_masses(init_massesSEXP);
-    Rcpp::traits::input_parameter< List >::type init_durations(init_durationsSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type positions(positionsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_aggregate_groups(n, num_cols, int_cols, weights, init_masses, init_durations, positions));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -1612,69 +727,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_portfolio_max_kr
-int sm_portfolio_max_kr(int max_steps, int steps_per_unit, SEXP probability_limit);
-RcppExport SEXP _smkov_sm_portfolio_max_kr(SEXP max_stepsSEXP, SEXP steps_per_unitSEXP, SEXP probability_limitSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< int >::type max_steps(max_stepsSEXP);
-    Rcpp::traits::input_parameter< int >::type steps_per_unit(steps_per_unitSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type probability_limit(probability_limitSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_portfolio_max_kr(max_steps, steps_per_unit, probability_limit));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_assemble_portfolio_prob
-SEXP sm_assemble_portfolio_prob(List bucket_arrays, List bucket_indices, List state_maps, IntegerVector n_steps, int rec_every, int t_max, int s_all, int kr_max, int rank, const std::string& label);
-RcppExport SEXP _smkov_sm_assemble_portfolio_prob(SEXP bucket_arraysSEXP, SEXP bucket_indicesSEXP, SEXP state_mapsSEXP, SEXP n_stepsSEXP, SEXP rec_everySEXP, SEXP t_maxSEXP, SEXP s_allSEXP, SEXP kr_maxSEXP, SEXP rankSEXP, SEXP labelSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< List >::type bucket_arrays(bucket_arraysSEXP);
-    Rcpp::traits::input_parameter< List >::type bucket_indices(bucket_indicesSEXP);
-    Rcpp::traits::input_parameter< List >::type state_maps(state_mapsSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type n_steps(n_stepsSEXP);
-    Rcpp::traits::input_parameter< int >::type rec_every(rec_everySEXP);
-    Rcpp::traits::input_parameter< int >::type t_max(t_maxSEXP);
-    Rcpp::traits::input_parameter< int >::type s_all(s_allSEXP);
-    Rcpp::traits::input_parameter< int >::type kr_max(kr_maxSEXP);
-    Rcpp::traits::input_parameter< int >::type rank(rankSEXP);
-    Rcpp::traits::input_parameter< const std::string& >::type label(labelSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_assemble_portfolio_prob(bucket_arrays, bucket_indices, state_maps, n_steps, rec_every, t_max, s_all, kr_max, rank, label));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_assemble_portfolio_cf
-SEXP sm_assemble_portfolio_cf(List bucket_leaves, List bucket_indices, int r_max, int n, bool is_matrix);
-RcppExport SEXP _smkov_sm_assemble_portfolio_cf(SEXP bucket_leavesSEXP, SEXP bucket_indicesSEXP, SEXP r_maxSEXP, SEXP nSEXP, SEXP is_matrixSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< List >::type bucket_leaves(bucket_leavesSEXP);
-    Rcpp::traits::input_parameter< List >::type bucket_indices(bucket_indicesSEXP);
-    Rcpp::traits::input_parameter< int >::type r_max(r_maxSEXP);
-    Rcpp::traits::input_parameter< int >::type n(nSEXP);
-    Rcpp::traits::input_parameter< bool >::type is_matrix(is_matrixSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_assemble_portfolio_cf(bucket_leaves, bucket_indices, r_max, n, is_matrix));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_portfolio_plan
-List sm_portfolio_plan(IntegerVector n_steps, IntegerVector initial_group, IntegerVector reachable_count, int record_every, int max_kr, bool has_duration_states, int max_batch, bool prefer_gpu, bool exact_horizons_only);
-RcppExport SEXP _smkov_sm_portfolio_plan(SEXP n_stepsSEXP, SEXP initial_groupSEXP, SEXP reachable_countSEXP, SEXP record_everySEXP, SEXP max_krSEXP, SEXP has_duration_statesSEXP, SEXP max_batchSEXP, SEXP prefer_gpuSEXP, SEXP exact_horizons_onlySEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< IntegerVector >::type n_steps(n_stepsSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type initial_group(initial_groupSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type reachable_count(reachable_countSEXP);
-    Rcpp::traits::input_parameter< int >::type record_every(record_everySEXP);
-    Rcpp::traits::input_parameter< int >::type max_kr(max_krSEXP);
-    Rcpp::traits::input_parameter< bool >::type has_duration_states(has_duration_statesSEXP);
-    Rcpp::traits::input_parameter< int >::type max_batch(max_batchSEXP);
-    Rcpp::traits::input_parameter< bool >::type prefer_gpu(prefer_gpuSEXP);
-    Rcpp::traits::input_parameter< bool >::type exact_horizons_only(exact_horizons_onlySEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_portfolio_plan(n_steps, initial_group, reachable_count, record_every, max_kr, has_duration_states, max_batch, prefer_gpu, exact_horizons_only));
-    return rcpp_result_gen;
-END_RCPP
-}
 // sm_plugin_abi
 int sm_plugin_abi();
 RcppExport SEXP _smkov_sm_plugin_abi() {
@@ -1682,19 +734,6 @@ BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
     rcpp_result_gen = Rcpp::wrap(sm_plugin_abi());
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_ir_control
-NumericVector sm_ir_control(SEXP ptr, int n, bool begin);
-RcppExport SEXP _smkov_sm_ir_control(SEXP ptrSEXP, SEXP nSEXP, SEXP beginSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< int >::type n(nSEXP);
-    Rcpp::traits::input_parameter< bool >::type begin(beginSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_ir_control(ptr, n, begin));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -1720,23 +759,6 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_native_probe
-NumericVector sm_native_probe(SEXP ptr, NumericVector t, NumericVector d, NumericVector x, int nx, IntegerVector rows, NumericVector par);
-RcppExport SEXP _smkov_sm_native_probe(SEXP ptrSEXP, SEXP tSEXP, SEXP dSEXP, SEXP xSEXP, SEXP nxSEXP, SEXP rowsSEXP, SEXP parSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type t(tSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type d(dSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type x(xSEXP);
-    Rcpp::traits::input_parameter< int >::type nx(nxSEXP);
-    Rcpp::traits::input_parameter< IntegerVector >::type rows(rowsSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type par(parSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_native_probe(ptr, t, d, x, nx, rows, par));
-    return rcpp_result_gen;
-END_RCPP
-}
 // sm_split_mismatch
 std::string sm_split_mismatch(SEXP whole, List terms, double horizon, double step, IntegerVector labels);
 RcppExport SEXP _smkov_sm_split_mismatch(SEXP wholeSEXP, SEXP termsSEXP, SEXP horizonSEXP, SEXP stepSEXP, SEXP labelsSEXP) {
@@ -1748,100 +770,6 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< double >::type step(stepSEXP);
     Rcpp::traits::input_parameter< IntegerVector >::type labels(labelsSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_split_mismatch(whole, terms, horizon, step, labels));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_native_rows_identical
-bool sm_native_rows_identical(NumericVector x, int nx, int individuals);
-RcppExport SEXP _smkov_sm_native_rows_identical(SEXP xSEXP, SEXP nxSEXP, SEXP individualsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< NumericVector >::type x(xSEXP);
-    Rcpp::traits::input_parameter< int >::type nx(nxSEXP);
-    Rcpp::traits::input_parameter< int >::type individuals(individualsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_native_rows_identical(x, nx, individuals));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_native_append_row_index
-NumericVector sm_native_append_row_index(NumericVector x, int nx, int individuals);
-RcppExport SEXP _smkov_sm_native_append_row_index(SEXP xSEXP, SEXP nxSEXP, SEXP individualsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< NumericVector >::type x(xSEXP);
-    Rcpp::traits::input_parameter< int >::type nx(nxSEXP);
-    Rcpp::traits::input_parameter< int >::type individuals(individualsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_native_append_row_index(x, nx, individuals));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_native_par_gpu_meta
-List sm_native_par_gpu_meta(NumericVector par, int layout_code, int n_params);
-RcppExport SEXP _smkov_sm_native_par_gpu_meta(SEXP parSEXP, SEXP layout_codeSEXP, SEXP n_paramsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< NumericVector >::type par(parSEXP);
-    Rcpp::traits::input_parameter< int >::type layout_code(layout_codeSEXP);
-    Rcpp::traits::input_parameter< int >::type n_params(n_paramsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_native_par_gpu_meta(par, layout_code, n_params));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_staged_budget
-int sm_staged_budget(int individuals, int n_times, NumericVector duration_index, bool has_duration_stage, NumericVector base_counts, bool allow_extended, NumericVector ext_counts);
-RcppExport SEXP _smkov_sm_staged_budget(SEXP individualsSEXP, SEXP n_timesSEXP, SEXP duration_indexSEXP, SEXP has_duration_stageSEXP, SEXP base_countsSEXP, SEXP allow_extendedSEXP, SEXP ext_countsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< int >::type individuals(individualsSEXP);
-    Rcpp::traits::input_parameter< int >::type n_times(n_timesSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type duration_index(duration_indexSEXP);
-    Rcpp::traits::input_parameter< bool >::type has_duration_stage(has_duration_stageSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type base_counts(base_countsSEXP);
-    Rcpp::traits::input_parameter< bool >::type allow_extended(allow_extendedSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type ext_counts(ext_countsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_staged_budget(individuals, n_times, duration_index, has_duration_stage, base_counts, allow_extended, ext_counts));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_staged_parity
-bool sm_staged_parity(SEXP whole_ptr, NumericVector whole_x, int whole_nx, NumericVector whole_par, SEXP staged_ptr, NumericVector staged_x, int staged_nx, NumericVector staged_par, NumericVector time, NumericVector duration, NumericVector duration_index, int individuals);
-RcppExport SEXP _smkov_sm_staged_parity(SEXP whole_ptrSEXP, SEXP whole_xSEXP, SEXP whole_nxSEXP, SEXP whole_parSEXP, SEXP staged_ptrSEXP, SEXP staged_xSEXP, SEXP staged_nxSEXP, SEXP staged_parSEXP, SEXP timeSEXP, SEXP durationSEXP, SEXP duration_indexSEXP, SEXP individualsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< SEXP >::type whole_ptr(whole_ptrSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type whole_x(whole_xSEXP);
-    Rcpp::traits::input_parameter< int >::type whole_nx(whole_nxSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type whole_par(whole_parSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type staged_ptr(staged_ptrSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type staged_x(staged_xSEXP);
-    Rcpp::traits::input_parameter< int >::type staged_nx(staged_nxSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type staged_par(staged_parSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type time(timeSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type duration(durationSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type duration_index(duration_indexSEXP);
-    Rcpp::traits::input_parameter< int >::type individuals(individualsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_staged_parity(whole_ptr, whole_x, whole_nx, whole_par, staged_ptr, staged_x, staged_nx, staged_par, time, duration, duration_index, individuals));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_native_probe_schedule
-SEXP sm_native_probe_schedule(SEXP ptr, int individuals, double t_first, double t_min, double t_max, double d_first, double d_min, double d_max, bool check_endpoints, NumericVector x, int nx, NumericVector par);
-RcppExport SEXP _smkov_sm_native_probe_schedule(SEXP ptrSEXP, SEXP individualsSEXP, SEXP t_firstSEXP, SEXP t_minSEXP, SEXP t_maxSEXP, SEXP d_firstSEXP, SEXP d_minSEXP, SEXP d_maxSEXP, SEXP check_endpointsSEXP, SEXP xSEXP, SEXP nxSEXP, SEXP parSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< int >::type individuals(individualsSEXP);
-    Rcpp::traits::input_parameter< double >::type t_first(t_firstSEXP);
-    Rcpp::traits::input_parameter< double >::type t_min(t_minSEXP);
-    Rcpp::traits::input_parameter< double >::type t_max(t_maxSEXP);
-    Rcpp::traits::input_parameter< double >::type d_first(d_firstSEXP);
-    Rcpp::traits::input_parameter< double >::type d_min(d_minSEXP);
-    Rcpp::traits::input_parameter< double >::type d_max(d_maxSEXP);
-    Rcpp::traits::input_parameter< bool >::type check_endpoints(check_endpointsSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type x(xSEXP);
-    Rcpp::traits::input_parameter< int >::type nx(nxSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type par(parSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_native_probe_schedule(ptr, individuals, t_first, t_min, t_max, d_first, d_min, d_max, check_endpoints, x, nx, par));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -1873,28 +801,6 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< bool >::type tagged(taggedSEXP);
     Rcpp::traits::input_parameter< SEXP >::type source(sourceSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_test_pointer(kind, abi, n_data, n_params, tagged, source));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_native_table
-NumericVector sm_native_table(SEXP ptr, SEXP points, List tco, List dco, NumericVector x, int nx, NumericVector par, int nb, int nn, int nk, int threads, SEXP k_map);
-RcppExport SEXP _smkov_sm_native_table(SEXP ptrSEXP, SEXP pointsSEXP, SEXP tcoSEXP, SEXP dcoSEXP, SEXP xSEXP, SEXP nxSEXP, SEXP parSEXP, SEXP nbSEXP, SEXP nnSEXP, SEXP nkSEXP, SEXP threadsSEXP, SEXP k_mapSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< SEXP >::type ptr(ptrSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type points(pointsSEXP);
-    Rcpp::traits::input_parameter< List >::type tco(tcoSEXP);
-    Rcpp::traits::input_parameter< List >::type dco(dcoSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type x(xSEXP);
-    Rcpp::traits::input_parameter< int >::type nx(nxSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type par(parSEXP);
-    Rcpp::traits::input_parameter< int >::type nb(nbSEXP);
-    Rcpp::traits::input_parameter< int >::type nn(nnSEXP);
-    Rcpp::traits::input_parameter< int >::type nk(nkSEXP);
-    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type k_map(k_mapSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_native_table(ptr, points, tco, dco, x, nx, par, nb, nn, nk, threads, k_map));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -1966,13 +872,24 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_rate_file_limit
-int sm_rate_file_limit();
-RcppExport SEXP _smkov_sm_rate_file_limit() {
+// sm_is_json_file
+bool sm_is_json_file(std::string path);
+RcppExport SEXP _smkov_sm_is_json_file(SEXP pathSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_rate_file_limit());
+    Rcpp::traits::input_parameter< std::string >::type path(pathSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_is_json_file(path));
     return rcpp_result_gen;
+END_RCPP
+}
+// sm_write_rate_file
+void sm_write_rate_file(std::string path, Rcpp::RawVector bytes);
+RcppExport SEXP _smkov_sm_write_rate_file(SEXP pathSEXP, SEXP bytesSEXP) {
+BEGIN_RCPP
+    Rcpp::traits::input_parameter< std::string >::type path(pathSEXP);
+    Rcpp::traits::input_parameter< Rcpp::RawVector >::type bytes(bytesSEXP);
+    sm_write_rate_file(path, bytes);
+    return R_NilValue;
 END_RCPP
 }
 // sm_encode_rate
@@ -2003,13 +920,13 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
-// sm_decode_rate
-Rcpp::List sm_decode_rate(Rcpp::RawVector bytes);
-RcppExport SEXP _smkov_sm_decode_rate(SEXP bytesSEXP) {
+// sm_read_rate_file
+Rcpp::List sm_read_rate_file(std::string path);
+RcppExport SEXP _smkov_sm_read_rate_file(SEXP pathSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< Rcpp::RawVector >::type bytes(bytesSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_decode_rate(bytes));
+    Rcpp::traits::input_parameter< std::string >::type path(pathSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_read_rate_file(path));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -2024,6 +941,313 @@ BEGIN_RCPP
     return rcpp_result_gen;
 END_RCPP
 }
+// sm_ir_function
+SEXP sm_ir_function(List graph, int out, CharacterVector data_names, CharacterVector param_names, bool allow_jit, bool split_axes);
+RcppExport SEXP _smkov_sm_ir_function(SEXP graphSEXP, SEXP outSEXP, SEXP data_namesSEXP, SEXP param_namesSEXP, SEXP allow_jitSEXP, SEXP split_axesSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< List >::type graph(graphSEXP);
+    Rcpp::traits::input_parameter< int >::type out(outSEXP);
+    Rcpp::traits::input_parameter< CharacterVector >::type data_names(data_namesSEXP);
+    Rcpp::traits::input_parameter< CharacterVector >::type param_names(param_namesSEXP);
+    Rcpp::traits::input_parameter< bool >::type allow_jit(allow_jitSEXP);
+    Rcpp::traits::input_parameter< bool >::type split_axes(split_axesSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_ir_function(graph, out, data_names, param_names, allow_jit, split_axes));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_ir_function_info
+List sm_ir_function_info(SEXP fn_ptr, int n_ind, int n_time, int n_dur, bool same_covs, double dur_step, SEXP dur_limit);
+RcppExport SEXP _smkov_sm_ir_function_info(SEXP fn_ptrSEXP, SEXP n_indSEXP, SEXP n_timeSEXP, SEXP n_durSEXP, SEXP same_covsSEXP, SEXP dur_stepSEXP, SEXP dur_limitSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< SEXP >::type fn_ptr(fn_ptrSEXP);
+    Rcpp::traits::input_parameter< int >::type n_ind(n_indSEXP);
+    Rcpp::traits::input_parameter< int >::type n_time(n_timeSEXP);
+    Rcpp::traits::input_parameter< int >::type n_dur(n_durSEXP);
+    Rcpp::traits::input_parameter< bool >::type same_covs(same_covsSEXP);
+    Rcpp::traits::input_parameter< double >::type dur_step(dur_stepSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type dur_limit(dur_limitSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_ir_function_info(fn_ptr, n_ind, n_time, n_dur, same_covs, dur_step, dur_limit));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_ir_function_eval
+NumericVector sm_ir_function_eval(SEXP fn_ptr, NumericVector t, NumericVector d, List data_cols, List param_vals);
+RcppExport SEXP _smkov_sm_ir_function_eval(SEXP fn_ptrSEXP, SEXP tSEXP, SEXP dSEXP, SEXP data_colsSEXP, SEXP param_valsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< SEXP >::type fn_ptr(fn_ptrSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type t(tSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type d(dSEXP);
+    Rcpp::traits::input_parameter< List >::type data_cols(data_colsSEXP);
+    Rcpp::traits::input_parameter< List >::type param_vals(param_valsSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_ir_function_eval(fn_ptr, t, d, data_cols, param_vals));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_plan_active
+List sm_plan_active(CharacterVector states, CharacterVector from, CharacterVector to, CharacterVector initial_states, SEXP cashflows_meta, SEXP views_meta, bool record);
+RcppExport SEXP _smkov_sm_plan_active(SEXP statesSEXP, SEXP fromSEXP, SEXP toSEXP, SEXP initial_statesSEXP, SEXP cashflows_metaSEXP, SEXP views_metaSEXP, SEXP recordSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< CharacterVector >::type states(statesSEXP);
+    Rcpp::traits::input_parameter< CharacterVector >::type from(fromSEXP);
+    Rcpp::traits::input_parameter< CharacterVector >::type to(toSEXP);
+    Rcpp::traits::input_parameter< CharacterVector >::type initial_states(initial_statesSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type cashflows_meta(cashflows_metaSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type views_meta(views_metaSEXP);
+    Rcpp::traits::input_parameter< bool >::type record(recordSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_plan_active(states, from, to, initial_states, cashflows_meta, views_meta, record));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_prepare_projection
+SEXP sm_prepare_projection(List model_spec, List grid_spec, List initial_spec, int individuals, SEXP cashflows_spec, List outputs_spec, SEXP horizons, SEXP aggregation);
+RcppExport SEXP _smkov_sm_prepare_projection(SEXP model_specSEXP, SEXP grid_specSEXP, SEXP initial_specSEXP, SEXP individualsSEXP, SEXP cashflows_specSEXP, SEXP outputs_specSEXP, SEXP horizonsSEXP, SEXP aggregationSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< List >::type model_spec(model_specSEXP);
+    Rcpp::traits::input_parameter< List >::type grid_spec(grid_specSEXP);
+    Rcpp::traits::input_parameter< List >::type initial_spec(initial_specSEXP);
+    Rcpp::traits::input_parameter< int >::type individuals(individualsSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type cashflows_spec(cashflows_specSEXP);
+    Rcpp::traits::input_parameter< List >::type outputs_spec(outputs_specSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type horizons(horizonsSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type aggregation(aggregationSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_prepare_projection(model_spec, grid_spec, initial_spec, individuals, cashflows_spec, outputs_spec, horizons, aggregation));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_describe_model
+List sm_describe_model(List model_spec, List grid_spec, List initial_spec, int individuals, SEXP cashflows_spec, List outputs_spec, int batch_size, std::string device_mode, SEXP horizons, bool has_custom_prob);
+RcppExport SEXP _smkov_sm_describe_model(SEXP model_specSEXP, SEXP grid_specSEXP, SEXP initial_specSEXP, SEXP individualsSEXP, SEXP cashflows_specSEXP, SEXP outputs_specSEXP, SEXP batch_sizeSEXP, SEXP device_modeSEXP, SEXP horizonsSEXP, SEXP has_custom_probSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< List >::type model_spec(model_specSEXP);
+    Rcpp::traits::input_parameter< List >::type grid_spec(grid_specSEXP);
+    Rcpp::traits::input_parameter< List >::type initial_spec(initial_specSEXP);
+    Rcpp::traits::input_parameter< int >::type individuals(individualsSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type cashflows_spec(cashflows_specSEXP);
+    Rcpp::traits::input_parameter< List >::type outputs_spec(outputs_specSEXP);
+    Rcpp::traits::input_parameter< int >::type batch_size(batch_sizeSEXP);
+    Rcpp::traits::input_parameter< std::string >::type device_mode(device_modeSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type horizons(horizonsSEXP);
+    Rcpp::traits::input_parameter< bool >::type has_custom_prob(has_custom_probSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_describe_model(model_spec, grid_spec, initial_spec, individuals, cashflows_spec, outputs_spec, batch_size, device_mode, horizons, has_custom_prob));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_solve_model
+List sm_solve_model(List model_spec, List grid_spec, List initial_spec, int individuals, SEXP cashflows_spec, List outputs_spec, int threads, int batch_size, std::string device_mode, std::string cache_dir, SEXP horizons, SEXP aggregation, SEXP prepared_ptr, SEXP on_record_fn, bool group_rows);
+RcppExport SEXP _smkov_sm_solve_model(SEXP model_specSEXP, SEXP grid_specSEXP, SEXP initial_specSEXP, SEXP individualsSEXP, SEXP cashflows_specSEXP, SEXP outputs_specSEXP, SEXP threadsSEXP, SEXP batch_sizeSEXP, SEXP device_modeSEXP, SEXP cache_dirSEXP, SEXP horizonsSEXP, SEXP aggregationSEXP, SEXP prepared_ptrSEXP, SEXP on_record_fnSEXP, SEXP group_rowsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    Rcpp::traits::input_parameter< List >::type model_spec(model_specSEXP);
+    Rcpp::traits::input_parameter< List >::type grid_spec(grid_specSEXP);
+    Rcpp::traits::input_parameter< List >::type initial_spec(initial_specSEXP);
+    Rcpp::traits::input_parameter< int >::type individuals(individualsSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type cashflows_spec(cashflows_specSEXP);
+    Rcpp::traits::input_parameter< List >::type outputs_spec(outputs_specSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    Rcpp::traits::input_parameter< int >::type batch_size(batch_sizeSEXP);
+    Rcpp::traits::input_parameter< std::string >::type device_mode(device_modeSEXP);
+    Rcpp::traits::input_parameter< std::string >::type cache_dir(cache_dirSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type horizons(horizonsSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type aggregation(aggregationSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type prepared_ptr(prepared_ptrSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type on_record_fn(on_record_fnSEXP);
+    Rcpp::traits::input_parameter< bool >::type group_rows(group_rowsSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_solve_model(model_spec, grid_spec, initial_spec, individuals, cashflows_spec, outputs_spec, threads, batch_size, device_mode, cache_dir, horizons, aggregation, prepared_ptr, on_record_fn, group_rows));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_gpu_devices
+DataFrame sm_gpu_devices();
+RcppExport SEXP _smkov_sm_gpu_devices() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    rcpp_result_gen = Rcpp::wrap(sm_gpu_devices());
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_cpu_isa
+std::string sm_cpu_isa();
+RcppExport SEXP _smkov_sm_cpu_isa() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    rcpp_result_gen = Rcpp::wrap(sm_cpu_isa());
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_gpu_probe_device
+List sm_gpu_probe_device(int index);
+RcppExport SEXP _smkov_sm_gpu_probe_device(SEXP indexSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< int >::type index(indexSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_gpu_probe_device(index));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_load_gpu_probes
+List sm_load_gpu_probes(const std::string& path);
+RcppExport SEXP _smkov_sm_load_gpu_probes(SEXP pathSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< const std::string& >::type path(pathSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_load_gpu_probes(path));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_save_gpu_probe
+bool sm_save_gpu_probe(const std::string& path, const std::string& fingerprint, bool ok, const std::string& reason, double at);
+RcppExport SEXP _smkov_sm_save_gpu_probe(SEXP pathSEXP, SEXP fingerprintSEXP, SEXP okSEXP, SEXP reasonSEXP, SEXP atSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< const std::string& >::type path(pathSEXP);
+    Rcpp::traits::input_parameter< const std::string& >::type fingerprint(fingerprintSEXP);
+    Rcpp::traits::input_parameter< bool >::type ok(okSEXP);
+    Rcpp::traits::input_parameter< const std::string& >::type reason(reasonSEXP);
+    Rcpp::traits::input_parameter< double >::type at(atSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_save_gpu_probe(path, fingerprint, ok, reason, at));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_gpu_block_device
+void sm_gpu_block_device(std::string fingerprint, std::string reason);
+RcppExport SEXP _smkov_sm_gpu_block_device(SEXP fingerprintSEXP, SEXP reasonSEXP) {
+BEGIN_RCPP
+    Rcpp::traits::input_parameter< std::string >::type fingerprint(fingerprintSEXP);
+    Rcpp::traits::input_parameter< std::string >::type reason(reasonSEXP);
+    sm_gpu_block_device(fingerprint, reason);
+    return R_NilValue;
+END_RCPP
+}
+// sm_gpu_clear_blocked
+void sm_gpu_clear_blocked();
+RcppExport SEXP _smkov_sm_gpu_clear_blocked() {
+BEGIN_RCPP
+    sm_gpu_clear_blocked();
+    return R_NilValue;
+END_RCPP
+}
+// sm_gpu_set_cache_dir
+void sm_gpu_set_cache_dir(std::string dir);
+RcppExport SEXP _smkov_sm_gpu_set_cache_dir(SEXP dirSEXP) {
+BEGIN_RCPP
+    Rcpp::traits::input_parameter< std::string >::type dir(dirSEXP);
+    sm_gpu_set_cache_dir(dir);
+    return R_NilValue;
+END_RCPP
+}
+// sm_gpu_clear_programs
+void sm_gpu_clear_programs();
+RcppExport SEXP _smkov_sm_gpu_clear_programs() {
+BEGIN_RCPP
+    sm_gpu_clear_programs();
+    return R_NilValue;
+END_RCPP
+}
+// sm_gpu_cache_revision
+double sm_gpu_cache_revision();
+RcppExport SEXP _smkov_sm_gpu_cache_revision() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    rcpp_result_gen = Rcpp::wrap(sm_gpu_cache_revision());
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_machine_fingerprint
+std::string sm_machine_fingerprint(int openmp_procs);
+RcppExport SEXP _smkov_sm_machine_fingerprint(SEXP openmp_procsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< int >::type openmp_procs(openmp_procsSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_machine_fingerprint(openmp_procs));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_gpu_cache_load
+double sm_gpu_cache_load(const std::string& path, const std::string& machine);
+RcppExport SEXP _smkov_sm_gpu_cache_load(SEXP pathSEXP, SEXP machineSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< const std::string& >::type path(pathSEXP);
+    Rcpp::traits::input_parameter< const std::string& >::type machine(machineSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_gpu_cache_load(path, machine));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_gpu_cache_save
+double sm_gpu_cache_save(const std::string& path, const std::string& machine);
+RcppExport SEXP _smkov_sm_gpu_cache_save(SEXP pathSEXP, SEXP machineSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< const std::string& >::type path(pathSEXP);
+    Rcpp::traits::input_parameter< const std::string& >::type machine(machineSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_gpu_cache_save(path, machine));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_gpu_last_report
+List sm_gpu_last_report();
+RcppExport SEXP _smkov_sm_gpu_last_report() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    rcpp_result_gen = Rcpp::wrap(sm_gpu_last_report());
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_gpu_reset_cache
+void sm_gpu_reset_cache();
+RcppExport SEXP _smkov_sm_gpu_reset_cache() {
+BEGIN_RCPP
+    sm_gpu_reset_cache();
+    return R_NilValue;
+END_RCPP
+}
+// sm_gpu_register_xgboost
+void sm_gpu_register_xgboost(SEXP fn_ptr);
+RcppExport SEXP _smkov_sm_gpu_register_xgboost(SEXP fn_ptrSEXP) {
+BEGIN_RCPP
+    Rcpp::traits::input_parameter< SEXP >::type fn_ptr(fn_ptrSEXP);
+    sm_gpu_register_xgboost(fn_ptr);
+    return R_NilValue;
+END_RCPP
+}
+// sm_all_finite
+bool sm_all_finite(SEXP x, int threads);
+RcppExport SEXP _smkov_sm_all_finite(SEXP xSEXP, SEXP threadsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< SEXP >::type x(xSEXP);
+    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_all_finite(x, threads));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_openmp_procs
+int sm_openmp_procs();
+RcppExport SEXP _smkov_sm_openmp_procs() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    rcpp_result_gen = Rcpp::wrap(sm_openmp_procs());
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_openmp_threads
+int sm_openmp_threads();
+RcppExport SEXP _smkov_sm_openmp_threads() {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    rcpp_result_gen = Rcpp::wrap(sm_openmp_threads());
+    return rcpp_result_gen;
+END_RCPP
+}
 // sm_r_ast_fits
 bool sm_r_ast_fits(SEXP expression);
 RcppExport SEXP _smkov_sm_r_ast_fits(SEXP expressionSEXP) {
@@ -2031,17 +1255,6 @@ BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::traits::input_parameter< SEXP >::type expression(expressionSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_r_ast_fits(expression));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_structure_walk
-SEXP sm_structure_walk(SEXP a, SEXP b);
-RcppExport SEXP _smkov_sm_structure_walk(SEXP aSEXP, SEXP bSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< SEXP >::type a(aSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type b(bSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_structure_walk(a, b));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -2053,6 +1266,29 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< NumericVector >::type actual(actualSEXP);
     Rcpp::traits::input_parameter< NumericVector >::type reference(referenceSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_table_compare(actual, reference));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_table_sample_grid
+List sm_table_sample_grid(IntegerVector axis_sizes, int max_points);
+RcppExport SEXP _smkov_sm_table_sample_grid(SEXP axis_sizesSEXP, SEXP max_pointsSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< IntegerVector >::type axis_sizes(axis_sizesSEXP);
+    Rcpp::traits::input_parameter< int >::type max_points(max_pointsSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_table_sample_grid(axis_sizes, max_points));
+    return rcpp_result_gen;
+END_RCPP
+}
+// sm_table_check_deterministic
+int sm_table_check_deterministic(NumericVector first, NumericVector second, double rel_tol);
+RcppExport SEXP _smkov_sm_table_check_deterministic(SEXP firstSEXP, SEXP secondSEXP, SEXP rel_tolSEXP) {
+BEGIN_RCPP
+    Rcpp::RObject rcpp_result_gen;
+    Rcpp::traits::input_parameter< NumericVector >::type first(firstSEXP);
+    Rcpp::traits::input_parameter< NumericVector >::type second(secondSEXP);
+    Rcpp::traits::input_parameter< double >::type rel_tol(rel_tolSEXP);
+    rcpp_result_gen = Rcpp::wrap(sm_table_check_deterministic(first, second, rel_tol));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -2132,143 +1368,6 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type n_pts(n_ptsSEXP);
     Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
     rcpp_result_gen = Rcpp::wrap(sm_table_eval(par, group_id, t_val, d_val, t_off, n_pts, threads));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_table_tabulate_grouped
-NumericVector sm_table_tabulate_grouped(List tco, List dco, NumericVector group_x, NumericVector par, int nb, int nn, int nk, int threads, SEXP k_map);
-RcppExport SEXP _smkov_sm_table_tabulate_grouped(SEXP tcoSEXP, SEXP dcoSEXP, SEXP group_xSEXP, SEXP parSEXP, SEXP nbSEXP, SEXP nnSEXP, SEXP nkSEXP, SEXP threadsSEXP, SEXP k_mapSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< List >::type tco(tcoSEXP);
-    Rcpp::traits::input_parameter< List >::type dco(dcoSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type group_x(group_xSEXP);
-    Rcpp::traits::input_parameter< NumericVector >::type par(parSEXP);
-    Rcpp::traits::input_parameter< int >::type nb(nbSEXP);
-    Rcpp::traits::input_parameter< int >::type nn(nnSEXP);
-    Rcpp::traits::input_parameter< int >::type nk(nkSEXP);
-    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type k_map(k_mapSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_table_tabulate_grouped(tco, dco, group_x, par, nb, nn, nk, threads, k_map));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_thread_session
-SEXP sm_thread_session();
-RcppExport SEXP _smkov_sm_thread_session() {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    rcpp_result_gen = Rcpp::wrap(sm_thread_session());
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_thread_choice
-int sm_thread_choice(SEXP handle, SEXP key);
-RcppExport SEXP _smkov_sm_thread_choice(SEXP handleSEXP, SEXP keySEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< SEXP >::type handle(handleSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type key(keySEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_thread_choice(handle, key));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_thread_start
-int sm_thread_start(SEXP handle, SEXP key, int budget, double saved);
-RcppExport SEXP _smkov_sm_thread_start(SEXP handleSEXP, SEXP keySEXP, SEXP budgetSEXP, SEXP savedSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< SEXP >::type handle(handleSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type key(keySEXP);
-    Rcpp::traits::input_parameter< int >::type budget(budgetSEXP);
-    Rcpp::traits::input_parameter< double >::type saved(savedSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_thread_start(handle, key, budget, saved));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_thread_record
-SEXP sm_thread_record(SEXP handle, SEXP key, int used, double seconds);
-RcppExport SEXP _smkov_sm_thread_record(SEXP handleSEXP, SEXP keySEXP, SEXP usedSEXP, SEXP secondsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< SEXP >::type handle(handleSEXP);
-    Rcpp::traits::input_parameter< SEXP >::type key(keySEXP);
-    Rcpp::traits::input_parameter< int >::type used(usedSEXP);
-    Rcpp::traits::input_parameter< double >::type seconds(secondsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_thread_record(handle, key, used, seconds));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_machine_fingerprint
-std::string sm_machine_fingerprint(int openmp_procs);
-RcppExport SEXP _smkov_sm_machine_fingerprint(SEXP openmp_procsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< int >::type openmp_procs(openmp_procsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_machine_fingerprint(openmp_procs));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_load_thread_calibrations
-Rcpp::List sm_load_thread_calibrations(std::string path, std::string machine);
-RcppExport SEXP _smkov_sm_load_thread_calibrations(SEXP pathSEXP, SEXP machineSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type path(pathSEXP);
-    Rcpp::traits::input_parameter< std::string >::type machine(machineSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_load_thread_calibrations(path, machine));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_save_thread_calibration
-bool sm_save_thread_calibration(std::string path, std::string machine, std::string hash, int best, Rcpp::IntegerVector cand, Rcpp::NumericVector times, double at);
-RcppExport SEXP _smkov_sm_save_thread_calibration(SEXP pathSEXP, SEXP machineSEXP, SEXP hashSEXP, SEXP bestSEXP, SEXP candSEXP, SEXP timesSEXP, SEXP atSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type path(pathSEXP);
-    Rcpp::traits::input_parameter< std::string >::type machine(machineSEXP);
-    Rcpp::traits::input_parameter< std::string >::type hash(hashSEXP);
-    Rcpp::traits::input_parameter< int >::type best(bestSEXP);
-    Rcpp::traits::input_parameter< Rcpp::IntegerVector >::type cand(candSEXP);
-    Rcpp::traits::input_parameter< Rcpp::NumericVector >::type times(timesSEXP);
-    Rcpp::traits::input_parameter< double >::type at(atSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_save_thread_calibration(path, machine, hash, best, cand, times, at));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_load_gpu_probes
-Rcpp::List sm_load_gpu_probes(std::string path);
-RcppExport SEXP _smkov_sm_load_gpu_probes(SEXP pathSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type path(pathSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_load_gpu_probes(path));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_thread_calibration_key
-std::string sm_thread_calibration_key(std::string structure, double individuals, int threads);
-RcppExport SEXP _smkov_sm_thread_calibration_key(SEXP structureSEXP, SEXP individualsSEXP, SEXP threadsSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type structure(structureSEXP);
-    Rcpp::traits::input_parameter< double >::type individuals(individualsSEXP);
-    Rcpp::traits::input_parameter< int >::type threads(threadsSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_thread_calibration_key(structure, individuals, threads));
-    return rcpp_result_gen;
-END_RCPP
-}
-// sm_save_gpu_probe
-bool sm_save_gpu_probe(std::string path, std::string fingerprint, bool ok, std::string reason, double at);
-RcppExport SEXP _smkov_sm_save_gpu_probe(SEXP pathSEXP, SEXP fingerprintSEXP, SEXP okSEXP, SEXP reasonSEXP, SEXP atSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::traits::input_parameter< std::string >::type path(pathSEXP);
-    Rcpp::traits::input_parameter< std::string >::type fingerprint(fingerprintSEXP);
-    Rcpp::traits::input_parameter< bool >::type ok(okSEXP);
-    Rcpp::traits::input_parameter< std::string >::type reason(reasonSEXP);
-    Rcpp::traits::input_parameter< double >::type at(atSEXP);
-    rcpp_result_gen = Rcpp::wrap(sm_save_gpu_probe(path, fingerprint, ok, reason, at));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -2373,21 +1472,9 @@ END_RCPP
 }
 
 static const R_CallMethodDef CallEntries[] = {
-    {"_smkov_sm_rep_each", (DL_FUNC) &_smkov_sm_rep_each, 4},
-    {"_smkov_sm_rep_times", (DL_FUNC) &_smkov_sm_rep_times, 2},
-    {"_smkov_sm_numeric_uninit", (DL_FUNC) &_smkov_sm_numeric_uninit, 1},
-    {"_smkov_sm_block_store", (DL_FUNC) &_smkov_sm_block_store, 3},
-    {"_smkov_sm_build_active_map", (DL_FUNC) &_smkov_sm_build_active_map, 5},
-    {"_smkov_sm_gather_active_3d", (DL_FUNC) &_smkov_sm_gather_active_3d, 10},
-    {"_smkov_sm_scatter_active_3d", (DL_FUNC) &_smkov_sm_scatter_active_3d, 8},
-    {"_smkov_sm_factor", (DL_FUNC) &_smkov_sm_factor, 3},
-    {"_smkov_sm_builtin_kernel", (DL_FUNC) &_smkov_sm_builtin_kernel, 1},
     {"_smkov_sm_math", (DL_FUNC) &_smkov_sm_math, 2},
-    {"_smkov_sm_ir_table", (DL_FUNC) &_smkov_sm_ir_table, 6},
-    {"_smkov_sm_ir_grid", (DL_FUNC) &_smkov_sm_ir_grid, 10},
     {"_smkov_sm_address", (DL_FUNC) &_smkov_sm_address, 1},
     {"_smkov_sm_ptr_valid", (DL_FUNC) &_smkov_sm_ptr_valid, 1},
-    {"_smkov_sm_kernel_abi", (DL_FUNC) &_smkov_sm_kernel_abi, 0},
     {"_smkov_sm_cpu_flags", (DL_FUNC) &_smkov_sm_cpu_flags, 0},
     {"_smkov_sm_glm_fit_defaults", (DL_FUNC) &_smkov_sm_glm_fit_defaults, 0},
     {"_smkov_sm_glm_block_kinds", (DL_FUNC) &_smkov_sm_glm_block_kinds, 0},
@@ -2410,146 +1497,91 @@ static const R_CallMethodDef CallEntries[] = {
     {"_smkov_sm_ir_split", (DL_FUNC) &_smkov_sm_ir_split, 3},
     {"_smkov_sm_ir_table_roots", (DL_FUNC) &_smkov_sm_ir_table_roots, 3},
     {"_smkov_sm_ir_stage_roots", (DL_FUNC) &_smkov_sm_ir_stage_roots, 3},
-    {"_smkov_sm_ir_recompute", (DL_FUNC) &_smkov_sm_ir_recompute, 3},
     {"_smkov_sm_ir_size", (DL_FUNC) &_smkov_sm_ir_size, 2},
-    {"_smkov_sm_ir_cpp", (DL_FUNC) &_smkov_sm_ir_cpp, 7},
-    {"_smkov_sm_ir_lower", (DL_FUNC) &_smkov_sm_ir_lower, 6},
-    {"_smkov_sm_ir_table_program", (DL_FUNC) &_smkov_sm_ir_table_program, 3},
-    {"_smkov_sm_ir_duration_arrivals", (DL_FUNC) &_smkov_sm_ir_duration_arrivals, 2},
-    {"_smkov_sm_ir_compile", (DL_FUNC) &_smkov_sm_ir_compile, 7},
+    {"_smkov_sm_ir_lower", (DL_FUNC) &_smkov_sm_ir_lower, 5},
     {"_smkov_sm_ir_jit_cache_clear", (DL_FUNC) &_smkov_sm_ir_jit_cache_clear, 0},
     {"_smkov_sm_ir_recompute_text", (DL_FUNC) &_smkov_sm_ir_recompute_text, 1},
     {"_smkov_sm_engine_constants", (DL_FUNC) &_smkov_sm_engine_constants, 0},
-    {"_smkov_sm_ir_recompute_by_caller", (DL_FUNC) &_smkov_sm_ir_recompute_by_caller, 1},
-    {"_smkov_sm_run", (DL_FUNC) &_smkov_sm_run, 5},
-    {"_smkov_sm_run_whole", (DL_FUNC) &_smkov_sm_run_whole, 4},
-    {"_smkov_sm_gpu_devices", (DL_FUNC) &_smkov_sm_gpu_devices, 0},
-    {"_smkov_sm_cpu_isa", (DL_FUNC) &_smkov_sm_cpu_isa, 0},
-    {"_smkov_sm_gpu_probe_device", (DL_FUNC) &_smkov_sm_gpu_probe_device, 1},
-    {"_smkov_sm_gpu_block_device", (DL_FUNC) &_smkov_sm_gpu_block_device, 2},
-    {"_smkov_sm_gpu_clear_blocked", (DL_FUNC) &_smkov_sm_gpu_clear_blocked, 0},
-    {"_smkov_sm_gpu_set_cache_dir", (DL_FUNC) &_smkov_sm_gpu_set_cache_dir, 1},
-    {"_smkov_sm_gpu_clear_programs", (DL_FUNC) &_smkov_sm_gpu_clear_programs, 0},
-    {"_smkov_sm_gpu_cache_revision", (DL_FUNC) &_smkov_sm_gpu_cache_revision, 0},
-    {"_smkov_sm_gpu_cache_load", (DL_FUNC) &_smkov_sm_gpu_cache_load, 2},
-    {"_smkov_sm_gpu_cache_save", (DL_FUNC) &_smkov_sm_gpu_cache_save, 2},
-    {"_smkov_sm_gpu_last_report", (DL_FUNC) &_smkov_sm_gpu_last_report, 0},
-    {"_smkov_sm_gpu_reset_cache", (DL_FUNC) &_smkov_sm_gpu_reset_cache, 0},
-    {"_smkov_sm_gpu_has_fp64", (DL_FUNC) &_smkov_sm_gpu_has_fp64, 0},
-    {"_smkov_sm_gpu_register_ir", (DL_FUNC) &_smkov_sm_gpu_register_ir, 10},
-    {"_smkov_sm_gpu_register_xgboost", (DL_FUNC) &_smkov_sm_gpu_register_xgboost, 1},
-    {"_smkov_sm_kernel_counts", (DL_FUNC) &_smkov_sm_kernel_counts, 1},
-    {"_smkov_sm_kernel_lanes", (DL_FUNC) &_smkov_sm_kernel_lanes, 1},
-    {"_smkov_sm_shared_states", (DL_FUNC) &_smkov_sm_shared_states, 1},
-    {"_smkov_sm_structure", (DL_FUNC) &_smkov_sm_structure, 1},
-    {"_smkov_sm_records", (DL_FUNC) &_smkov_sm_records, 4},
-    {"_smkov_sm_streams", (DL_FUNC) &_smkov_sm_streams, 3},
-    {"_smkov_sm_all_finite", (DL_FUNC) &_smkov_sm_all_finite, 2},
-    {"_smkov_sm_probability", (DL_FUNC) &_smkov_sm_probability, 2},
-    {"_smkov_sm_take_cashflows", (DL_FUNC) &_smkov_sm_take_cashflows, 2},
-    {"_smkov_sm_openmp_procs", (DL_FUNC) &_smkov_sm_openmp_procs, 0},
-    {"_smkov_sm_openmp_threads", (DL_FUNC) &_smkov_sm_openmp_threads, 0},
-    {"_smkov_sm_fused_outlined", (DL_FUNC) &_smkov_sm_fused_outlined, 1},
-    {"_smkov_sm_batch", (DL_FUNC) &_smkov_sm_batch, 6},
-    {"_smkov_sm_batch_place", (DL_FUNC) &_smkov_sm_batch_place, 3},
-    {"_smkov_sm_answer_graph", (DL_FUNC) &_smkov_sm_answer_graph, 9},
-    {"_smkov_sm_answers", (DL_FUNC) &_smkov_sm_answers, 1},
-    {"_smkov_sm_answer_inputs", (DL_FUNC) &_smkov_sm_answer_inputs, 6},
-    {"_smkov_sm_answer", (DL_FUNC) &_smkov_sm_answer, 9},
-    {"_smkov_sm_create_batch_answered", (DL_FUNC) &_smkov_sm_create_batch_answered, 3},
-    {"_smkov_sm_prepare_cpp", (DL_FUNC) &_smkov_sm_prepare_cpp, 7},
-    {"_smkov_sm_solve_prepared", (DL_FUNC) &_smkov_sm_solve_prepared, 12},
     {"_smkov_sm_build_module_artifact", (DL_FUNC) &_smkov_sm_build_module_artifact, 12},
-    {"_smkov_sm_retained_module_count", (DL_FUNC) &_smkov_sm_retained_module_count, 1},
     {"_smkov_sm_load_runtime_symbols", (DL_FUNC) &_smkov_sm_load_runtime_symbols, 2},
     {"_smkov_sm_header_dependencies", (DL_FUNC) &_smkov_sm_header_dependencies, 2},
     {"_smkov_sm_header_fingerprint", (DL_FUNC) &_smkov_sm_header_fingerprint, 2},
-    {"_smkov_sm_cpp_identifiers", (DL_FUNC) &_smkov_sm_cpp_identifiers, 1},
-    {"_smkov_sm_cpp_split", (DL_FUNC) &_smkov_sm_cpp_split, 2},
+    {"_smkov_sm_validate_cpp_names", (DL_FUNC) &_smkov_sm_validate_cpp_names, 2},
+    {"_smkov_sm_cpp_code_axes", (DL_FUNC) &_smkov_sm_cpp_code_axes, 2},
+    {"_smkov_sm_cpp_split", (DL_FUNC) &_smkov_sm_cpp_split, 3},
     {"_smkov_sm_emit_native_module", (DL_FUNC) &_smkov_sm_emit_native_module, 2},
     {"_smkov_sm_emit_precompiled_native_module", (DL_FUNC) &_smkov_sm_emit_precompiled_native_module, 4},
-    {"_smkov_sm_emit_fused_module", (DL_FUNC) &_smkov_sm_emit_fused_module, 3},
     {"_smkov_sm_md5_lines", (DL_FUNC) &_smkov_sm_md5_lines, 1},
     {"_smkov_sm_compiler_errors", (DL_FUNC) &_smkov_sm_compiler_errors, 1},
     {"_smkov_sm_toolchain_missing", (DL_FUNC) &_smkov_sm_toolchain_missing, 1},
-    {"_smkov_sm_compiler_oom", (DL_FUNC) &_smkov_sm_compiler_oom, 1},
-    {"_smkov_sm_is_reserved_cpp_name", (DL_FUNC) &_smkov_sm_is_reserved_cpp_name, 1},
     {"_smkov_sm_unknown_flag_warning", (DL_FUNC) &_smkov_sm_unknown_flag_warning, 1},
     {"_smkov_sm_resolve_compile_flags", (DL_FUNC) &_smkov_sm_resolve_compile_flags, 3},
     {"_smkov_sm_header_scope_roots", (DL_FUNC) &_smkov_sm_header_scope_roots, 1},
     {"_smkov_sm_classify_direct_build", (DL_FUNC) &_smkov_sm_classify_direct_build, 2},
-    {"_smkov_sm_bg_kernel_poll", (DL_FUNC) &_smkov_sm_bg_kernel_poll, 1},
-    {"_smkov_sm_bg_kernel_submit", (DL_FUNC) &_smkov_sm_bg_kernel_submit, 13},
-    {"_smkov_sm_bg_kernel_wait", (DL_FUNC) &_smkov_sm_bg_kernel_wait, 2},
-    {"_smkov_sm_bg_kernel_list", (DL_FUNC) &_smkov_sm_bg_kernel_list, 0},
-    {"_smkov_sm_kernel_solve_time", (DL_FUNC) &_smkov_sm_kernel_solve_time, 2},
-    {"_smkov_sm_kernel_due", (DL_FUNC) &_smkov_sm_kernel_due, 1},
-    {"_smkov_sm_kernel_seconds", (DL_FUNC) &_smkov_sm_kernel_seconds, 0},
     {"_smkov_sm_cpp_base_flags", (DL_FUNC) &_smkov_sm_cpp_base_flags, 0},
     {"_smkov_sm_normalise_masses", (DL_FUNC) &_smkov_sm_normalise_masses, 1},
     {"_smkov_sm_resolve_record_every", (DL_FUNC) &_smkov_sm_resolve_record_every, 2},
     {"_smkov_sm_resolve_horizons", (DL_FUNC) &_smkov_sm_resolve_horizons, 3},
     {"_smkov_sm_grid", (DL_FUNC) &_smkov_sm_grid, 9},
-    {"_smkov_sm_record_mask", (DL_FUNC) &_smkov_sm_record_mask, 2},
     {"_smkov_sm_recording_intervals", (DL_FUNC) &_smkov_sm_recording_intervals, 2},
-    {"_smkov_sm_record_values", (DL_FUNC) &_smkov_sm_record_values, 6},
     {"_smkov_sm_reachable", (DL_FUNC) &_smkov_sm_reachable, 4},
     {"_smkov_sm_reduce", (DL_FUNC) &_smkov_sm_reduce, 4},
-    {"_smkov_sm_classify_initial_groups", (DL_FUNC) &_smkov_sm_classify_initial_groups, 7},
     {"_smkov_sm_indexed_initial_mass", (DL_FUNC) &_smkov_sm_indexed_initial_mass, 2},
     {"_smkov_sm_state_space", (DL_FUNC) &_smkov_sm_state_space, 3},
-    {"_smkov_sm_plan_model", (DL_FUNC) &_smkov_sm_plan_model, 7},
-    {"_smkov_sm_aggregate_groups", (DL_FUNC) &_smkov_sm_aggregate_groups, 7},
     {"_smkov_sm_sum_individuals", (DL_FUNC) &_smkov_sm_sum_individuals, 3},
     {"_smkov_sm_concat_individuals", (DL_FUNC) &_smkov_sm_concat_individuals, 2},
     {"_smkov_sm_view_frame_keys", (DL_FUNC) &_smkov_sm_view_frame_keys, 3},
-    {"_smkov_sm_portfolio_max_kr", (DL_FUNC) &_smkov_sm_portfolio_max_kr, 3},
-    {"_smkov_sm_assemble_portfolio_prob", (DL_FUNC) &_smkov_sm_assemble_portfolio_prob, 10},
-    {"_smkov_sm_assemble_portfolio_cf", (DL_FUNC) &_smkov_sm_assemble_portfolio_cf, 5},
-    {"_smkov_sm_portfolio_plan", (DL_FUNC) &_smkov_sm_portfolio_plan, 9},
     {"_smkov_sm_plugin_abi", (DL_FUNC) &_smkov_sm_plugin_abi, 0},
-    {"_smkov_sm_ir_control", (DL_FUNC) &_smkov_sm_ir_control, 3},
     {"_smkov_sm_ptr_info", (DL_FUNC) &_smkov_sm_ptr_info, 1},
     {"_smkov_sm_ptr_names", (DL_FUNC) &_smkov_sm_ptr_names, 1},
-    {"_smkov_sm_native_probe", (DL_FUNC) &_smkov_sm_native_probe, 7},
     {"_smkov_sm_split_mismatch", (DL_FUNC) &_smkov_sm_split_mismatch, 5},
-    {"_smkov_sm_native_rows_identical", (DL_FUNC) &_smkov_sm_native_rows_identical, 3},
-    {"_smkov_sm_native_append_row_index", (DL_FUNC) &_smkov_sm_native_append_row_index, 3},
-    {"_smkov_sm_native_par_gpu_meta", (DL_FUNC) &_smkov_sm_native_par_gpu_meta, 3},
-    {"_smkov_sm_staged_budget", (DL_FUNC) &_smkov_sm_staged_budget, 7},
-    {"_smkov_sm_staged_parity", (DL_FUNC) &_smkov_sm_staged_parity, 12},
-    {"_smkov_sm_native_probe_schedule", (DL_FUNC) &_smkov_sm_native_probe_schedule, 12},
     {"_smkov_sm_native_pack_block", (DL_FUNC) &_smkov_sm_native_pack_block, 6},
     {"_smkov_sm_test_pointer", (DL_FUNC) &_smkov_sm_test_pointer, 6},
-    {"_smkov_sm_native_table", (DL_FUNC) &_smkov_sm_native_table, 12},
     {"_smkov_sm_simd_available", (DL_FUNC) &_smkov_sm_simd_available, 0},
     {"_smkov_sm_prob_recordings", (DL_FUNC) &_smkov_sm_prob_recordings, 3},
     {"_smkov_sm_prob_frame", (DL_FUNC) &_smkov_sm_prob_frame, 15},
     {"_smkov_sm_state_frame", (DL_FUNC) &_smkov_sm_state_frame, 13},
-    {"_smkov_sm_rate_file_limit", (DL_FUNC) &_smkov_sm_rate_file_limit, 0},
+    {"_smkov_sm_is_json_file", (DL_FUNC) &_smkov_sm_is_json_file, 1},
+    {"_smkov_sm_write_rate_file", (DL_FUNC) &_smkov_sm_write_rate_file, 2},
     {"_smkov_sm_encode_rate", (DL_FUNC) &_smkov_sm_encode_rate, 3},
     {"_smkov_sm_encode_rate_network", (DL_FUNC) &_smkov_sm_encode_rate_network, 7},
-    {"_smkov_sm_decode_rate", (DL_FUNC) &_smkov_sm_decode_rate, 1},
+    {"_smkov_sm_read_rate_file", (DL_FUNC) &_smkov_sm_read_rate_file, 1},
     {"_smkov_sm_report_classify", (DL_FUNC) &_smkov_sm_report_classify, 2},
+    {"_smkov_sm_ir_function", (DL_FUNC) &_smkov_sm_ir_function, 6},
+    {"_smkov_sm_ir_function_info", (DL_FUNC) &_smkov_sm_ir_function_info, 7},
+    {"_smkov_sm_ir_function_eval", (DL_FUNC) &_smkov_sm_ir_function_eval, 5},
+    {"_smkov_sm_plan_active", (DL_FUNC) &_smkov_sm_plan_active, 7},
+    {"_smkov_sm_prepare_projection", (DL_FUNC) &_smkov_sm_prepare_projection, 8},
+    {"_smkov_sm_describe_model", (DL_FUNC) &_smkov_sm_describe_model, 10},
+    {"_smkov_sm_solve_model", (DL_FUNC) &_smkov_sm_solve_model, 15},
+    {"_smkov_sm_gpu_devices", (DL_FUNC) &_smkov_sm_gpu_devices, 0},
+    {"_smkov_sm_cpu_isa", (DL_FUNC) &_smkov_sm_cpu_isa, 0},
+    {"_smkov_sm_gpu_probe_device", (DL_FUNC) &_smkov_sm_gpu_probe_device, 1},
+    {"_smkov_sm_load_gpu_probes", (DL_FUNC) &_smkov_sm_load_gpu_probes, 1},
+    {"_smkov_sm_save_gpu_probe", (DL_FUNC) &_smkov_sm_save_gpu_probe, 5},
+    {"_smkov_sm_gpu_block_device", (DL_FUNC) &_smkov_sm_gpu_block_device, 2},
+    {"_smkov_sm_gpu_clear_blocked", (DL_FUNC) &_smkov_sm_gpu_clear_blocked, 0},
+    {"_smkov_sm_gpu_set_cache_dir", (DL_FUNC) &_smkov_sm_gpu_set_cache_dir, 1},
+    {"_smkov_sm_gpu_clear_programs", (DL_FUNC) &_smkov_sm_gpu_clear_programs, 0},
+    {"_smkov_sm_gpu_cache_revision", (DL_FUNC) &_smkov_sm_gpu_cache_revision, 0},
+    {"_smkov_sm_machine_fingerprint", (DL_FUNC) &_smkov_sm_machine_fingerprint, 1},
+    {"_smkov_sm_gpu_cache_load", (DL_FUNC) &_smkov_sm_gpu_cache_load, 2},
+    {"_smkov_sm_gpu_cache_save", (DL_FUNC) &_smkov_sm_gpu_cache_save, 2},
+    {"_smkov_sm_gpu_last_report", (DL_FUNC) &_smkov_sm_gpu_last_report, 0},
+    {"_smkov_sm_gpu_reset_cache", (DL_FUNC) &_smkov_sm_gpu_reset_cache, 0},
+    {"_smkov_sm_gpu_register_xgboost", (DL_FUNC) &_smkov_sm_gpu_register_xgboost, 1},
+    {"_smkov_sm_all_finite", (DL_FUNC) &_smkov_sm_all_finite, 2},
+    {"_smkov_sm_openmp_procs", (DL_FUNC) &_smkov_sm_openmp_procs, 0},
+    {"_smkov_sm_openmp_threads", (DL_FUNC) &_smkov_sm_openmp_threads, 0},
     {"_smkov_sm_r_ast_fits", (DL_FUNC) &_smkov_sm_r_ast_fits, 1},
-    {"_smkov_sm_structure_walk", (DL_FUNC) &_smkov_sm_structure_walk, 2},
     {"_smkov_sm_table_compare", (DL_FUNC) &_smkov_sm_table_compare, 2},
+    {"_smkov_sm_table_sample_grid", (DL_FUNC) &_smkov_sm_table_sample_grid, 2},
+    {"_smkov_sm_table_check_deterministic", (DL_FUNC) &_smkov_sm_table_check_deterministic, 3},
     {"_smkov_sm_table_pack_rows", (DL_FUNC) &_smkov_sm_table_pack_rows, 19},
     {"_smkov_sm_table_pointers", (DL_FUNC) &_smkov_sm_table_pointers, 0},
     {"_smkov_sm_table_group_rows", (DL_FUNC) &_smkov_sm_table_group_rows, 3},
     {"_smkov_sm_table_match_groups", (DL_FUNC) &_smkov_sm_table_match_groups, 5},
     {"_smkov_sm_table_eval", (DL_FUNC) &_smkov_sm_table_eval, 7},
-    {"_smkov_sm_table_tabulate_grouped", (DL_FUNC) &_smkov_sm_table_tabulate_grouped, 9},
-    {"_smkov_sm_thread_session", (DL_FUNC) &_smkov_sm_thread_session, 0},
-    {"_smkov_sm_thread_choice", (DL_FUNC) &_smkov_sm_thread_choice, 2},
-    {"_smkov_sm_thread_start", (DL_FUNC) &_smkov_sm_thread_start, 4},
-    {"_smkov_sm_thread_record", (DL_FUNC) &_smkov_sm_thread_record, 4},
-    {"_smkov_sm_machine_fingerprint", (DL_FUNC) &_smkov_sm_machine_fingerprint, 1},
-    {"_smkov_sm_load_thread_calibrations", (DL_FUNC) &_smkov_sm_load_thread_calibrations, 2},
-    {"_smkov_sm_save_thread_calibration", (DL_FUNC) &_smkov_sm_save_thread_calibration, 7},
-    {"_smkov_sm_load_gpu_probes", (DL_FUNC) &_smkov_sm_load_gpu_probes, 1},
-    {"_smkov_sm_thread_calibration_key", (DL_FUNC) &_smkov_sm_thread_calibration_key, 3},
-    {"_smkov_sm_save_gpu_probe", (DL_FUNC) &_smkov_sm_save_gpu_probe, 5},
     {"_smkov_sm_view_window", (DL_FUNC) &_smkov_sm_view_window, 4},
     {"_smkov_sm_view_frame_slice", (DL_FUNC) &_smkov_sm_view_frame_slice, 10},
     {"_smkov_sm_cashflow_frame", (DL_FUNC) &_smkov_sm_cashflow_frame, 14},

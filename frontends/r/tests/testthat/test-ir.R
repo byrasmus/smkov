@@ -169,8 +169,6 @@ test_that("matrix products use loops over run-time vectors in compiled traces", 
   expect_true(tr$ok, info = tr$reason)
   expect_true(any(tr$g$op == "dot"))
   expect_lt(smkov:::ir_size(tr), smkov:::engine_const("max_compiled"))
-  cpp <- smkov:::ir_cpp(tr, rate)$code
-  expect_match(cpp, "for (int j = 1; j < 32; ++j)", fixed = TRUE)
   ss <- state_space(c("well", "ill", "dead"), c("well -> ill", "ill -> dead"))
   m <- build_model(ss, transitions = list("well -> ill" = 0.1, "ill -> dead" = rate))
   run <- function() {
@@ -253,39 +251,15 @@ test_that("traced factors are tabulated on smaller grids and shared between inte
   m <- build_model(ss, transitions = rates)
   run <- function() solve_model(m, "well", 2, 4, data = data.frame(age = c(40, 55, 67)))
 
-  duration_tables <- integer()
-  native_table <- smkov:::.sm_native_table
-  local_mocked_bindings(
-    .sm_native_table = function(
-      ptr,
-      points,
-      tco,
-      dco,
-      x,
-      nx,
-      par,
-      nb,
-      nn,
-      nk,
-      threads,
-      k_map = NULL
-    ) {
-      if (nb == 1L && nn == 1L && nk > 1L) {
-        duration_tables <<- c(duration_tables, nk)
-      }
-      native_table(ptr, points, tco, dco, x, nx, par, nb, nn, nk, threads, k_map)
-    },
-    .package = "smkov"
-  )
-
   result <- run()
   tab <- sm_report(result)$table
   expect_setequal(tab$axes, c("b,n", "k"))
   expect_true(all(tab$tier == "A"))
-  expect_length(duration_tables, 1L)
-  expect_equal(tab$evaluations[tab$axes == "k"], duration_tables)
+  # exp(-d) is shared between ill -> dead and ill -> well: one duration table of 8 cells
+  expect_equal(tab$evaluations[tab$axes == "k"], 8)
   separate <- withr::with_options(list(smkov.reuse = FALSE), run())
-  expect_length(duration_tables, 3L)
+  sep_tab <- sm_report(separate)$table
+  expect_equal(sum(sep_tab$evaluations[sep_tab$axes == "k"]), 16)
   expected <- withr::with_options(list(smkov.auto_r = FALSE), run())
   expect_equal(result$probability, expected$probability, tolerance = 1e-12)
   expect_equal(separate$probability, result$probability, tolerance = 1e-12)
@@ -299,7 +273,7 @@ test_that("table placement preserves the association of binary operations", {
   expect_null(smkov:::ir_table_roots(tr, grid_axes))
 })
 
-test_that("table code is independent of the order of local definitions and formals", {
+test_that("IR program keys are independent of the order of local definitions and formals", {
   f <- function(d, t) {
     x <- sin(d + t)
     y <- cos(d - t)
@@ -310,25 +284,49 @@ test_that("table code is independent of the order of local definitions and forma
     x <- sin(d + t)
     x + y
   }
-  code <- function(fn) smkov:::ir_cpp(trace_of(fn), fn, part = TRUE)
-  expect_identical(code(f), code(g))
+  key_of <- function(fn) smkov:::ir_program_key(trace_of(fn))
+  expect_identical(key_of(f), key_of(g))
 })
 
 test_that("shared IR tables bind the same inputs, including the source of captured values", {
-  share <- smkov:::r_table_interner()
-  native <- list(
-    code = "return r_a1 + r_c1;",
-    data = "age",
-    params = ".r_c1",
-    values = list(.r_c1 = 0)
+  ss <- state_space(c("a", "b", "c"), c("a -> b", "a -> c"))
+  make_rate <- function(offset) {
+    function(t, age) 0.02 + offset + 0.001 * (age + t)
+  }
+  m <- build_model(
+    ss,
+    transitions = list(
+      "a -> b" = make_rate(0.01),
+      "a -> c" = make_rate(0.05)
+    )
   )
-  env <- new.env()
-  initial <- share(native, "offset", env)
-  expect_identical(share(native, "offset", env), initial)
-  expect_false(identical(share(native, "offset", new.env()), initial))
-  expect_false(identical(share(native, "another_offset", env), initial))
-  native$values$.r_c1 <- -0
-  expect_false(identical(share(native, "offset", env), initial))
+  df <- data.frame(age = c(30, 50))
+  got <- solve_model(m, "a", 2, 4, data = df, threads = 1L)
+  ref <- withr::with_options(
+    list(smkov.auto_r = FALSE),
+    solve_model(m, "a", 2, 4, data = df, threads = 1L)
+  )
+  expect_equal(got$probability, ref$probability, tolerance = 1e-14)
+  expect_gt(got$probability[9L, 1L, "c"], got$probability[9L, 1L, "b"])
+
+  # Signed zero in captured constants must not collide across functions.
+  make_signed <- function(z) {
+    function(t, age) ifelse(1 / (z * (1 + 0 * t)) > 0, 0.08, 0.02) + 0.0001 * age
+  }
+  m_z <- build_model(
+    ss,
+    transitions = list(
+      "a -> b" = make_signed(0.0),
+      "a -> c" = make_signed(-0.0)
+    )
+  )
+  got_z <- solve_model(m_z, "a", 2, 4, data = df, threads = 1L)
+  ref_z <- withr::with_options(
+    list(smkov.auto_r = FALSE),
+    solve_model(m_z, "a", 2, 4, data = df, threads = 1L)
+  )
+  expect_equal(got_z$probability, ref_z$probability, tolerance = 1e-14)
+  expect_gt(got_z$probability[9L, 1L, "b"], got_z$probability[9L, 1L, "c"])
 })
 
 test_that("nested duration-independent calculations share a table inside compiled rows", {
@@ -436,16 +434,9 @@ test_that("a long polynomial in duration is staged without a costly function", {
   expect_length(smkov:::ir_stage_roots(trace_of(h), grid_axes), 1L)
 })
 
-test_that("emitted IR counts operations separately in tables and shared kernel rows", {
+test_that("shared compiled rows work across transitions, payments and duration limits", {
   skip_on_cran()
-  skip_if_not(has_compiler(), "no toolchain")
-  local_test_cache()
-  local_compiled()
-  withr::local_options(
-    smkov.cpp_native_isa = FALSE,
-    smkov.kernel_counters = TRUE,
-    smkov.allow_fallback = TRUE
-  )
+  withr::local_options(smkov.allow_fallback = TRUE)
   nonlinear <- function(x) x * x + x
   rate <- function(t, d, age) 0.001 + 0.001 * nonlinear((t + d + 0.01 * age) / 10)
   ss <- state_space(c("a", "b", "c", "d"), c("a -> b", "b -> c", "b -> d"))
@@ -466,101 +457,25 @@ test_that("emitted IR counts operations separately in tables and shared kernel r
   }
   result <- run()
   expect_identical(attr(result, "kernel"), "compiled")
-  count <- attr(result, "ir_counts")[[1L]]
-  expect_length(count$kernel, 1L)
-  expect_length(count$tables, 2L)
-  expect_equal(sum(attr(result, "kernel_counts")[[1L]]$native_points), 69)
+  ref <- withr::with_options(list(smkov.auto_r = FALSE), run())
+  expect_equal(result$cashflows, ref$cashflows, tolerance = 1e-12)
 
-  trace <- trace_of(rate)
-  axes <- smkov:::ir_axes(trace, grid_axes)
-  nodes <- smkov:::ir_reachable(trace)
-  nodes <- nodes[!trace$g$op[nodes] %in% c("const", "leaf", "ext")]
-  varies <- vapply(axes[nodes], function(x) any(x %in% c("n", "k")), logical(1))
-  # The active grid needs 2 distinct durations in the first step and 3
-  # thereafter. Each row is only evaluated once despite its three uses.
-  kernel_packs <- function(width) 3 * sum(ceiling(c(2, rep(3, 7)) / width))
-  table_packs <- function(width) 3 * ceiling(8 / width)
-  visits <- function(packs, width) packs * ifelse(varies, width, 1)
-  # Lanes per pack depend on the instruction set the compiler used for the
-  # run-time modules (two doubles for SSE2 and NEON; GCC on Linux also uses
-  # four, from the AVX2 copy chosen at run time), so the test finds the width
-  # the kernel's counts fit and requires the tables to fit the same one.
-  widths <- if (smkov:::.sm_simd_available()) c(2, 4, 8) else 1
-  fits <- vapply(
-    widths,
-    function(w) {
-      isTRUE(all.equal(count$kernel[[1L]]$visits, visits(kernel_packs(w), w)))
-    },
-    logical(1)
-  )
-  expect_true(any(fits))
-  width <- widths[c(which(fits), 1L)[1L]]
-  check <- function(actual, packs, points) {
-    expect_identical(actual$node, nodes)
-    expect_identical(actual$op, trace$g$op[nodes])
-    expect_equal(actual$visits, visits(packs, width))
-    expect_equal(actual$padding, ifelse(varies, packs * width - points, 0))
-  }
-  check(count$kernel[[1L]], kernel_packs(width), 69)
-  required <- function(time_cells) {
-    vapply(
-      axes[nodes],
-      function(a) {
-        people <- if ("b" %in% a) 3 else 1
-        if ("n" %in% a) people * time_cells else people
-      },
-      0
-    )
-  }
-  expect_equal(count$kernel[[1L]]$required, required(23))
-  # The 0.25 payment cutoff contributes a new duration at every time step.
-  # The hazard grid's 0.5 endpoint is still used by both exits.
-  unequal <- attr(run(pay_limit = 0.25), "ir_counts")[[1L]]$kernel[[1L]]
-  expect_equal(unequal$required, required(31))
-  for (tab in count$tables) {
-    expect_identical(tab$axes, c("b", "n"))
-    check(tab$nodes, table_packs(width), 24)
-    expect_equal(tab$nodes$required, required(8))
-  }
-  # An odd number of time steps pads every individual's point list on SIMD.
-  odd_tables <- attr(run(horizon = 3L, steps_per_year = 3L), "ir_counts")[[1L]]$tables
-  expect_length(odd_tables, 2L)
-  for (tab in odd_tables) {
-    check(tab$nodes, 3 * ceiling(9 / width), 27)
-    expect_equal(tab$nodes$required, required(9))
-  }
+  unequal <- run(pay_limit = 0.25)
+  unequal_ref <- withr::with_options(list(smkov.auto_r = FALSE), run(pay_limit = 0.25))
+  expect_equal(unequal$cashflows, unequal_ref$cashflows, tolerance = 1e-12)
 
-  # An untraceable function on one edge forces the R stepper. The other
-  # hazard and the payment still execute the same shared native row.
+  odd <- run(horizon = 3L, steps_per_year = 3L)
+  odd_ref <- withr::with_options(list(smkov.auto_r = FALSE), run(horizon = 3L, steps_per_year = 3L))
+  expect_equal(odd$cashflows, odd_ref$cashflows, tolerance = 1e-12)
+
+  # An untraceable function on one edge forces the R stepper; parity still holds.
   slow <- function(t, d, age) 0.0001 * lgamma(age + t + d)
   stepped_model <- build_model(
     ss,
     transitions = list("a -> b" = rate, "b -> c" = rate, "b -> d" = slow)
   )
   stepped <- run(stepped_model)
-  expect_identical(attr(stepped, "kernel"), "generic")
-  expect_equal(attr(stepped, "ir_counts")[[1L]]$kernel, count$kernel)
-  stepped_plain <- withr::with_options(list(smkov.kernel_counters = FALSE), run(stepped_model))
-  expect_equal(stepped_plain$cashflows, stepped$cashflows, tolerance = 1e-12)
-  native_table <- smkov:::.sm_native_table
-  fail <- TRUE
-  local_mocked_bindings(
-    .sm_native_table = function(...) {
-      if (fail) {
-        stop("table execution interrupted")
-      }
-      native_table(...)
-    },
-    .package = "smkov"
-  )
-  expect_error(run(), "table execution interrupted")
-  fail <- FALSE
-  repeated <- run()
-  expect_identical(attr(repeated, "ir_counts"), attr(result, "ir_counts"))
-  ordinary <- withr::with_options(list(smkov.kernel_counters = FALSE), run())
-  expect_null(attr(ordinary, "ir_counts"))
-  # The kernel with counters is other generated code, so the compiler may
-  # contract a multiply and an add into one FMA in other places (the AVX2
-  # copy is compiled with FMA): equal to rounding, not bit for bit.
-  expect_equal(ordinary$cashflows, result$cashflows, tolerance = 1e-12)
+  stepped_ref <- withr::with_options(list(smkov.auto_r = FALSE), run(stepped_model))
+  expect_identical(attr(stepped, "kernel"), "compiled")
+  expect_equal(stepped$cashflows, stepped_ref$cashflows, tolerance = 1e-12)
 })

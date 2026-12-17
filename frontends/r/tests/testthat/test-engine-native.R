@@ -408,7 +408,7 @@ test_that("a function evaluated in R at every step is pointed out once, by name"
   # (on the generic kernel: a kernel compiled for the model may say once that
   # compiling took more than 2 s, which is not what this test is about)
   withr::with_options(
-    list(smkov.kernel = "generic"),
+    list(),
     expect_message(fast <- solve_model(split, "healthy", 1, 4, data = portfolio), NA)
   )
   # ... and gives the same numbers (1e-12: a product of tables instead of one expression)

@@ -1831,14 +1831,14 @@ int main() {
     const auto rep_tab = smkov::gpu::execute_whole(
         s_tab, o_auto,
         [&](int th) {
-          smkov::solve_whole(s_tab, th, nullptr, [] {});
+          smkov::solve_whole(s_tab, th, [] {});
           return 0.1;
         },
         [] {});
     const auto rep_row = smkov::gpu::execute_whole(
         s_row, o_auto,
         [&](int th) {
-          smkov::solve_whole(s_row, th, nullptr, [] {});
+          smkov::solve_whole(s_row, th, [] {});
           return 0.1;
         },
         [] {});

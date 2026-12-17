@@ -12,11 +12,13 @@
 #include <smkov/ir/lowering.h>
 #include <smkov/ir/r_ops.h>
 #include <smkov/jit/jit.h>
-#include <smkov/table/tabulate.h>
+#include <smkov/module/ir_cache.h>
+#include <smkov/table/table.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -91,9 +93,7 @@ void check_r_division() {
   for (const Case& c : cases) {
     const bool lost = c.a == 1e17;  // R warns that the remainder has no digits left
     bool ok = same(sm_r_ops::intdiv<double>(c.a, c.b), c.intdiv) &&
-              same(smkov::table::detail::TableIntDiv()(c.a, c.b), c.intdiv) &&
-              (lost || (same(sm_r_ops::mod<double>(c.a, c.b), c.mod) &&
-                        same(smkov::table::detail::TableMod()(c.a, c.b), c.mod)));
+              (lost || same(sm_r_ops::mod<double>(c.a, c.b), c.mod));
 #if SM_HAVE_SIMD
     using Pack = smkov::simd::pack<2>;
     double mod[2];
@@ -141,45 +141,6 @@ int main() {
 
   const auto roots = ir::table_roots(g, out, grid);
   check(roots.size() == 1 && roots[0].size() == 2, "cut into two smaller tables");
-
-  const ir::Cpp rc = ir::to_cpp(tr, out, {"t", "d", "age"});
-  check(contains(rc.code, "const treal v13 = log1p(t);") && contains(rc.code, "return v14;"),
-        "C++ source");
-  check(rc.uses_t && rc.uses_d && rc.used.size() == 1 && rc.used[0].first == "age",
-        "inputs of the source");
-
-  // Shared-left dot layers tile 4 outputs per loop; mixed-axis dots split
-  // duration-free terms into scalar/treal hoistable expressions.
-  {
-    ir::Trace dtr;
-    ir::Graph& dg = dtr.g;
-    const int dt = dg.add("leaf", {}, none, "t");
-    const int dd = dg.add("leaf", {}, none, "d");
-    const int dage = dg.add("leaf", {}, none, "age");
-    std::vector<int> h1;
-    for (int o = 0; o < 8; ++o) {
-      const int w0 = dg.add("leaf", {}, none, ("w1[" + std::to_string(3 * o + 1) + "]").c_str());
-      const int w1 = dg.add("leaf", {}, none, ("w1[" + std::to_string(3 * o + 2) + "]").c_str());
-      const int w2 = dg.add("leaf", {}, none, ("w1[" + std::to_string(3 * o + 3) + "]").c_str());
-      const int dot1 = dg.add("dot", {dage, dt, dd, w0, w1, w2});
-      h1.push_back(dg.add("tanh", {dot1}));
-    }
-    std::vector<int> h2;
-    for (int o = 0; o < 4; ++o) {
-      std::vector<int> args = h1;
-      for (int j = 0; j < 8; ++j) {
-        args.push_back(
-            dg.add("leaf", {}, none, ("w2[" + std::to_string(o * 8 + j + 1) + "]").c_str()));
-      }
-      h2.push_back(dg.add("tanh", {dg.add("dot", args)}));
-    }
-    const int dout = dg.add("sum", h2);
-    dtr.out = {dout};
-    const ir::Cpp drc = ir::to_cpp(dtr, dout, {"t", "d", "age", "w1", "w2"});
-    check(contains(drc.code, "_s ="), "mixed-axis dot splits duration-free terms");
-    check(contains(drc.code, "const auto sm_lv ="),
-          "shared-left dot layer tiles outputs into shared loop");
-  }
 
   const ir::Lowered lw = ir::lower(tr, {"t", "d", "age"}, {"age"});
   check(lw.ok && lw.has_tables && lw.tables[0].size() == 3,
@@ -267,16 +228,6 @@ int main() {
   check_r_division();
   check_split_in_full_graph();
 
-  // Negating -0.0 must parenthesize the literal so C++ never sees (--0.0).
-  {
-    ir::Trace tr0;
-    const int nz = tr0.g.add("const", {}, -0.0);
-    const int neg = tr0.g.add("neg", {nz});
-    tr0.out = {neg};
-    const ir::Cpp rc0 = ir::to_cpp(tr0, neg, {});
-    check(!contains(rc0.code, "--0"), "-0.0 negation avoids C++ decrement syntax");
-  }
-
   // Out-of-range node ids are rejected rather than indexing out of bounds.
   {
     ir::Graph bad;
@@ -288,59 +239,6 @@ int main() {
       threw = true;
     }
     check(threw, "out-of-range node id throws");
-  }
-
-  // Table program lowers and evaluates ifelse, ^, floor, not, &, | and n-ary pmin.
-  {
-    ir::Graph tg;
-    const int td = tg.add("leaf", {}, none, "d");
-    const int two = tg.add("const", {}, 2.0);
-    const int one = tg.add("const", {}, 1.0);
-    const int p2 = tg.add("^", {td, two});
-    const int fl = tg.add("floor", {td});
-    const int cond = tg.add("&", {tg.add("not", {tg.add("<", {td, one})}),
-                                  tg.add("|", {tg.add(">", {td, two}), tg.add("==", {fl, one})})});
-    const int sel = tg.add("ifelse", {cond, p2, fl});
-    const int capped = tg.add("pmin", {sel, tg.add("const", {}, 10.0), tg.add("const", {}, 5.0)});
-    const ir::TableProgram tp = ir::table_program(tg, capped, {"d"});
-    check(tp.ok, "table_program supports ifelse, ^, floor, !, &, |, n-ary pmin");
-    if (tp.ok) {
-      std::vector<double> xs{0.5, 1.5, 3.0};
-      smkov::table::IrInput in{xs.data(), xs.size(), smkov::table::IR_COLS};
-      std::vector<double> out_v(xs.size(), 0.0);
-      smkov::table::IrTable tbl(tp.op.data(), tp.x.data(), tp.y.data(),
-                                static_cast<int>(tp.op.size()), tp.literals.data(), &in, 1,
-                                static_cast<int>(xs.size()));
-      tbl.run<false>(out_v.data());
-      check(std::fabs(out_v[0] - 0.0) < 1e-12 && std::fabs(out_v[1] - 2.25) < 1e-12 &&
-                std::fabs(out_v[2] - 5.0) < 1e-12,
-            "IrTable evaluates ifelse, ^, floor, !, &, |, n-ary pmin");
-    }
-  }
-
-  {
-    ir::Graph large_table;
-    const int duration = large_table.add("leaf", {}, none, "d");
-    int result = duration;
-    for (int i = 1; i < smkov::table::kIrMaxNodes; ++i) {
-      result = large_table.add("neg", {result});
-    }
-    const auto at_capacity = ir::table_program(large_table, result, {"d"});
-    check(at_capacity.ok && at_capacity.op.size() == smkov::table::kIrMaxNodes,
-          "table lowering accepts a program at the interpreter capacity");
-    if (at_capacity.ok) {
-      const double input = 2.0;
-      const smkov::table::IrInput column{&input, 1, smkov::table::IR_COLS};
-      const int instructions = static_cast<int>(at_capacity.op.size());
-      smkov::table::IrTable table(at_capacity.op.data(), at_capacity.x.data(), at_capacity.y.data(),
-                                  instructions, at_capacity.literals.data(), &column, 1, 1);
-      double output;
-      table.run<false>(&output);
-      check(output == -2.0, "table interpreter evaluates a program at capacity");
-    }
-    const int too_large = large_table.add("neg", {result});
-    check(!ir::table_program(large_table, too_large, {"d"}).ok,
-          "table lowering declines a program beyond the interpreter capacity");
   }
 
   // In-process IR JIT and portable SIMD bytecode evaluator agree with closed
@@ -862,37 +760,6 @@ int main() {
         }
       }
     }
-    // (f) Uniform-condition ifelse keeps branch-exclusive ops inside lazy if/else
-    // blocks while hoisting shared subexpressions once before the branch.
-    {
-      ir::Graph bg;
-      const int bt = bg.add("leaf", {}, none, "t");
-      const int bd = bg.add("leaf", {}, none, "d");
-      const int bflag = bg.add("leaf", {}, none, "flag");
-      const int z = bg.add("+", {bt, bd});
-      const int cond = bg.add(">", {bflag, bg.add("const", {}, 0.0)});
-      const int yes_op = bg.add("log1p", {z});
-      const int yes = bg.add("+", {yes_op, yes_op});
-      const int no = bg.add("exp", {z});
-      const int bout = bg.add("ifelse", {cond, yes, no});
-      ir::Trace btr{bg, {bout}, {}};
-      const ir::Cpp bc = ir::to_cpp(btr, bout, {"t", "d", "flag"});
-      check(bc.conditional, "uniform ifelse with exclusive branch ops sets conditional");
-      const std::size_t pos_z = bc.code.find(" + d)");
-      const std::size_t pos_if = bc.code.find("if (");
-      const std::size_t pos_else = bc.code.find("} else {");
-      const std::size_t pos_log1p = bc.code.find("log1p(");
-      const std::size_t pos_exp = bc.code.find("exp(");
-      check(pos_z != std::string::npos && pos_if != std::string::npos &&
-                pos_else != std::string::npos && pos_log1p != std::string::npos &&
-                pos_exp != std::string::npos,
-            "lazy uniform ifelse emits if/else and branch ops");
-      check(pos_z < pos_if && pos_if < pos_log1p && pos_log1p < pos_else && pos_else < pos_exp,
-            "shared z precedes if, log1p stays in then-branch, exp stays in else-branch");
-      check(bc.code.find("log1p(", pos_log1p + 1) == std::string::npos,
-            "branch-local CSE keeps single log1p inside then-branch");
-    }
-
     // (g) Signed zero preservation across fastmath, JIT, and portable bytecode.
     // A wrong sign turns 1 / ceiling(0) into -Inf.
     {
@@ -948,53 +815,6 @@ int main() {
                 "polynomial preserves source subtraction when both powers overflow");
         }
       }
-    }
-
-    // (h) to_cpp() emits sm_r_ops three-valued NaN helpers for comparisons,
-    // logical ops, inline ifelse, and lazy uniform if/else.
-    {
-      ir::Graph ng;
-      const int nd = ng.add("leaf", {}, none, "d");
-      const int nflag = ng.add("leaf", {}, none, "flag");
-      const int gt = ng.add(">", {nd, ng.add("const", {}, 0.0)});
-      const int lnot = ng.add("not", {gt});
-      const int land = ng.add("&", {gt, ng.add("const", {}, 1.0)});
-      const int lor = ng.add("|", {lnot, ng.add("const", {}, 0.0)});
-      const int vec_if = ng.add("ifelse", {land, lor, ng.add("const", {}, 2.0)});
-      const int scal_cond = ng.add(">", {nflag, ng.add("const", {}, 0.0)});
-      const int scal_if = ng.add("ifelse", {scal_cond, ng.add("const", {}, 1.0), vec_if});
-      ir::Trace ntr{ng, {scal_if}, {}};
-      const ir::Cpp nc = ir::to_cpp(ntr, scal_if, {"d", "flag"});
-      check(nc.code.find("sm_r_ops::compared<") != std::string::npos,
-            "to_cpp emits sm_r_ops::compared for comparisons");
-      check(nc.code.find("sm_r_ops::logical_not<") != std::string::npos,
-            "to_cpp emits sm_r_ops::logical_not for !");
-      check(nc.code.find("sm_r_ops::logical_and<") != std::string::npos,
-            "to_cpp emits sm_r_ops::logical_and for &");
-      check(nc.code.find("sm_r_ops::logical_or<") != std::string::npos,
-            "to_cpp emits sm_r_ops::logical_or for |");
-      check(nc.code.find("sm_r_ops::ifelse<") != std::string::npos,
-            "to_cpp emits sm_r_ops::ifelse for vector ifelse");
-      check(nc.code.find("std::isnan(") != std::string::npos &&
-                nc.code.find("sm_r_ops::missing<") != std::string::npos,
-            "to_cpp emits NaN guard for scalar-condition ifelse");
-      check(nc.code.find("indicator(") == std::string::npos,
-            "to_cpp does not emit raw NaN-dropping indicator()");
-
-      ir::Graph lg;
-      const int lt = lg.add("leaf", {}, none, "t");
-      const int ld = lg.add("leaf", {}, none, "d");
-      const int lf = lg.add("leaf", {}, none, "flag");
-      const int lcond = lg.add(">", {lf, lg.add("const", {}, 0.0)});
-      const int lyes = lg.add("log1p", {ld});
-      const int lno = lg.add("exp", {lt});
-      const int lout = lg.add("ifelse", {lcond, lyes, lno});
-      ir::Trace ltr{lg, {lout}, {}};
-      const ir::Cpp lc = ir::to_cpp(ltr, lout, {"t", "d", "flag"});
-      check(lc.conditional && lc.code.find("if (std::isnan(") != std::string::npos &&
-                lc.code.find("sm_r_ops::missing<") != std::string::npos &&
-                lc.code.find("} else if (") != std::string::npos,
-            "to_cpp lazy uniform ifelse checks std::isnan before branching");
     }
 
     // (i) Scalar pow(double, double) matches SIMD pow_impl bit-for-bit across
@@ -1392,11 +1212,7 @@ int main() {
                     "NaN-last returns the end of the runtime table on both execution paths");
             }
           }
-          // Verify C++ and OpenCL C emission include runtime lengths and flags.
-          const ir::Trace ftr{fg, {fi}, {}};
-          const ir::Cpp fcpp = ir::to_cpp(ftr, fi, {"d", "knots"});
-          check(fcpp.code.find("sm_find_interval(r_a2_, d, r_a2_len_, ") != std::string::npos,
-                "to_cpp emits sm_find_interval with runtime length");
+          // Verify OpenCL C emission includes runtime lengths and flags.
           smkov::gpu::GpuIrBinding gb;
           gb.graph = fg;
           gb.out = fi;
@@ -1427,6 +1243,202 @@ int main() {
           check(!sr.roots.empty() &&
                     std::find(sr.roots.begin(), sr.roots.end(), val) != sr.roots.end(),
                 "stage_roots stages (b, k) table-lookup + find_interval subexpression");
+        }
+
+        // 4. Multi-exp (b, k) subexpressions stage automatically while a single exp stays inline.
+        {
+          ir::Graph eg;
+          const int et = eg.add("leaf", {}, none, "t");
+          const int ed = eg.add("leaf", {}, none, "d");
+          const int ew = eg.add("leaf", {}, none, "wage");
+          const std::map<std::string, ir::Axes> lax{{"t", {"n"}}, {"d", {"k"}}, {"wage", {"b"}}};
+
+          // Single exp in duration stays inline (score 1).
+          const int single =
+              eg.add("*", {eg.add("exp", {eg.add("neg", {ed})}), eg.add("+", {ew, et})});
+          check(ir::stage_roots(eg, single, lax).roots.empty(),
+                "single exp(d) stays inline");
+
+          // Four-term exponential fraction (check_reuse.R) stages on (b, k).
+          const double coef[4][2] = {{0.4, -0.5}, {0.3, -0.2}, {0.2, 0.1}, {0.1, 0.3}};
+          int frac = -1;
+          for (const auto& c : coef) {
+            const int e = eg.add("exp", {eg.add("*", {eg.add("const", {}, c[1]), ed})});
+            const int denom = eg.add("+", {eg.add("const", {}, 1.0), eg.add("*", {ew, e})});
+            const int part = eg.add("/", {eg.add("const", {}, c[0]), denom});
+            frac = frac < 0 ? part : eg.add("+", {frac, part});
+          }
+          const int pay = eg.add("pmax", {eg.add("const", {}, 0.0),
+                                          eg.add("*", {eg.add("-", {ew, et}), frac})});
+          const ir::StageRoots sr = ir::stage_roots(eg, pay, lax);
+          check(!sr.roots.empty() &&
+                    std::find(sr.roots.begin(), sr.roots.end(), frac) != sr.roots.end(),
+                "multi-exp (b, k) fraction stages automatically");
+        }
+
+        // 5. Slot-canonical key text ignores user leaf names at identical slots, but distinguishes
+        //    swapped slots, slot counts, element offsets, -0 vs +0, and 1-ULP constants.
+        {
+          auto make_graph = [&](const char* xname, const char* pname, double cval) {
+            ir::Graph g;
+            const int d = g.add("leaf", {}, none, "d");
+            const int x = g.add("leaf", {}, none, xname);
+            const int p = g.add("leaf", {}, none, pname);
+            const int out = g.add("+", {g.add("*", {x, g.add("exp", {g.add("*", {g.add("const", {}, cval), d})})}), p});
+            return std::make_pair(g, out);
+          };
+          auto a = make_graph("wage", "rate[1]", 0.4);
+          auto b = make_graph("salary", "coef[1]", 0.4);
+          auto c_ulp = make_graph("salary", "coef[1]", std::nextafter(0.4, 1.0));
+          auto c_idx = make_graph("salary", "coef[2]", 0.4);
+          auto z_pos = make_graph("wage", "rate[1]", 0.0);
+          auto z_neg = make_graph("wage", "rate[1]", -0.0);
+
+          const std::string ka = ir::canonical_key_text(a.first, {a.second}, {"wage"}, {"rate"});
+          const std::string kb = ir::canonical_key_text(b.first, {b.second}, {"salary"}, {"coef"});
+          const std::string k_swap =
+              ir::canonical_key_text(b.first, {b.second}, {"unused", "salary"}, {"coef"});
+          const std::string k_n =
+              ir::canonical_key_text(b.first, {b.second}, {"salary", "unused"}, {"coef"});
+          const std::string k_ulp =
+              ir::canonical_key_text(c_ulp.first, {c_ulp.second}, {"salary"}, {"coef"});
+          const std::string k_idx =
+              ir::canonical_key_text(c_idx.first, {c_idx.second}, {"salary"}, {"coef"});
+          const std::string k_zp =
+              ir::canonical_key_text(z_pos.first, {z_pos.second}, {"wage"}, {"rate"});
+          const std::string k_zn =
+              ir::canonical_key_text(z_neg.first, {z_neg.second}, {"wage"}, {"rate"});
+
+          check(ka == kb, "renamed leaves at same slots produce identical canonical key");
+          check(ka != k_swap, "different data column slot produces distinct canonical key");
+          check(ka != k_n, "different data slot count produces distinct canonical key");
+          check(ka != k_ulp, "1-ULP constant difference produces distinct canonical key");
+          check(ka != k_idx, "different parameter element index produces distinct canonical key");
+          check(k_zp != k_zn, "signed zero produces distinct canonical key");
+        }
+
+        // 6. Entry-time (t - d) axis classification and negative counterexamples.
+        {
+          ir::Graph eg;
+          const int et = eg.add("leaf", {}, none, "t");
+          const int ed = eg.add("leaf", {}, none, "d");
+          const int eoff = eg.add("leaf", {}, none, "offset");
+          const int etbl = eg.add("table", {}, none, "demand");
+          const std::map<std::string, ir::Axes> lax{
+              {"t", {"n"}}, {"d", {"k"}}, {"offset", {"b"}}};
+
+          const int td = eg.add("-", {et, ed});
+          const int clamped = eg.add("pmax", {eg.add("const", {}, 0.0), td});
+          const int idx = eg.add("+", {eoff, eg.add("*", {eg.add("const", {}, 4.0), clamped})});
+          const int prior = eg.add("sm_interp", {idx, etbl});
+          const int warranty = eg.add(
+              "/", {eg.add("const", {}, 1.0),
+                    eg.add("+", {eg.add("const", {}, 1.0),
+                                 eg.add("exp", {eg.add("*", {eg.add("const", {}, 0.18), td})})})});
+          // Mixed consumers: read t or d independently -> NOT entry-time.
+          const int mixed_add = eg.add("+", {et, ed});
+          const int mixed_sin = eg.add("sin", {eg.add("+", {et, eg.add("*", {eg.add("const", {}, 2.0), ed})})});
+          const int guarded = eg.add("ifelse", {eg.add("<", {ed, eg.add("const", {}, 1.0)}), prior, eg.add("const", {}, 0.0)});
+          const int entry_prod = eg.add("*", {prior, warranty});
+          const int out = eg.add("+", {entry_prod, eg.add("+", {mixed_sin, guarded})});
+
+          const auto masks = ir::axis_masks(eg, lax);
+          check((masks[td] & ir::kAxisEntry) != 0 && (masks[td] & (ir::kAxisN | ir::kAxisK)) == 0,
+                "t - d is classified as entry-time");
+          check((masks[prior] & ir::kAxisEntry) != 0 && (masks[prior] & ir::kAxisB) != 0,
+                "demand(offset + 4 * pmax(0, t - d)) is classified as (b, entry)");
+          check((masks[warranty] & ir::kAxisEntry) != 0 && (masks[warranty] & ir::kAxisB) == 0,
+                "warranty(t - d) is classified as pure entry-time");
+          check((masks[entry_prod] & ir::kAxisEntry) != 0 && (masks[entry_prod] & ir::kAxisB) != 0,
+                "product of two entry-time nodes stays entry-time");
+          check((masks[mixed_add] & ir::kAxisEntry) == 0 && (masks[mixed_sin] & ir::kAxisEntry) == 0,
+                "t + d and sin(t + 2*d) are NOT entry-time");
+          check((masks[guarded] & ir::kAxisEntry) == 0,
+                "duration-guarded branch reading d is NOT entry-time");
+
+          const auto ecuts = ir::entry_time_cuts(eg, {out}, lax);
+          check(std::find(ecuts.begin(), ecuts.end(), prior) != ecuts.end() &&
+                    std::find(ecuts.begin(), ecuts.end(), entry_prod) != ecuts.end() &&
+                    std::find(ecuts.begin(), ecuts.end(), mixed_sin) == ecuts.end(),
+                "entry_time_cuts selects maximal entry-time boundaries and excludes mixed sin(t + 2*d)");
+        }
+
+        // 7. Unified ir_compile_cache_key with StageConfig & grid_tiles uses canonical cut positions.
+        {
+          ir::Graph g1;
+          const int t1 = g1.add("leaf", {}, none, "t");
+          const int d1 = g1.add("leaf", {}, none, "d");
+          const int x1 = g1.add("leaf", {}, none, "wage");
+          const int cut1 = g1.add("exp", {g1.add("*", {x1, d1})});
+          const int out1 = g1.add("+", {t1, cut1});
+
+          // Same semantics, different leaf name AND extra dead node shifting raw cut ID.
+          ir::Graph g2;
+          (void)g2.add("const", {}, 123.0);
+          const int x2 = g2.add("leaf", {}, none, "salary");
+          const int d2 = g2.add("leaf", {}, none, "d");
+          const int t2 = g2.add("leaf", {}, none, "t");
+          const int cut2 = g2.add("exp", {g2.add("*", {x2, d2})});
+          const int out2 = g2.add("+", {t2, cut2});
+          check(cut1 != cut2, "raw cut ids differ across constructions");
+
+          ir::StageConfig st1;
+          st1.active = true;
+          st1.stage_par_start = 1;
+          st1.b_data_col = 1;
+          st1.cuts = {cut1};
+          st1.cut_varies_d = {1};
+
+          ir::StageConfig st2 = st1;
+          st2.cuts = {cut2};
+
+          const std::string k1 =
+              smkov::runtime::ir_compile_cache_key(g1, out1, {"wage"}, {"p"}, true, st1, 0);
+          const std::string k2 =
+              smkov::runtime::ir_compile_cache_key(g2, out2, {"salary"}, {"q"}, true, st2, 0);
+          check(k1 == k2, "staged cache key ignores leaf names and raw cut node ids");
+
+          ir::StageConfig st_scalar = st2;
+          st_scalar.cut_varies_d = {0};
+          const std::string k_scalar =
+              smkov::runtime::ir_compile_cache_key(g2, out2, {"salary"}, {"q"}, true, st_scalar, 0);
+          const std::string k_tiles =
+              smkov::runtime::ir_compile_cache_key(g2, out2, {"salary"}, {"q"}, true, st2, 4);
+          check(k1 != k_scalar, "staged cache key distinguishes varies_d flag");
+          check(k1 != k_tiles, "staged cache key distinguishes grid_tiles");
+        }
+
+        // 8. EntryMask::kEntryRow skips points_fn / x_batch_fn while matching kEntryAll row output.
+        {
+          ir::Graph eg;
+          const int et = eg.add("leaf", {}, none, "t");
+          const int ed = eg.add("leaf", {}, none, "d");
+          const int ex = eg.add("leaf", {}, none, "age");
+          const int eout = eg.add("+", {eg.add("exp", {eg.add("*", {eg.add("const", {}, -0.1), ed})}),
+                                        eg.add("*", {ex, et})});
+          auto all = smkov::jit::CompiledIr::build(eg, eout, {"age"}, {}, true,
+                                                   smkov::jit::StageConfig{}, smkov::jit::kEntryAll);
+          auto row_only = smkov::jit::CompiledIr::build(
+              eg, eout, {"age"}, {}, true, smkov::jit::StageConfig{}, smkov::jit::kEntryRow);
+          check(all && all->ok() && row_only && row_only->ok(),
+                "kEntryAll and kEntryRow both compile");
+          if (all->is_jit() && row_only->is_jit()) {
+            check(row_only->points_fn() == nullptr && row_only->x_batch_fn() == nullptr,
+                  "kEntryRow omits points_fn and x_batch_fn on JIT");
+            check(row_only->code_bytes() < all->code_bytes(),
+                  "kEntryRow emits strictly fewer machine-code bytes than kEntryAll");
+          }
+          const auto par_all = make_par({}, all->is_jit() ? nullptr : &all->bytecode());
+          const auto par_row = make_par({}, row_only->is_jit() ? nullptr : &row_only->bytecode());
+          const double dv[5] = {0.0, 0.5, 1.0, 2.0, 4.0};
+          const double xv = 35.0;
+          double out_all[5], out_row[5];
+          all->row_fn()(1.5, dv, 5, &xv, par_all.data(), out_all);
+          row_only->row_fn()(1.5, dv, 5, &xv, par_row.data(), out_row);
+          for (int k = 0; k < 5; ++k) {
+            check(std::memcmp(&out_all[k], &out_row[k], sizeof(double)) == 0,
+                  "kEntryRow produces bit-identical row results to kEntryAll");
+          }
         }
       }
     }

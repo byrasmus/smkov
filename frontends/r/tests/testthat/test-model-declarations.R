@@ -21,7 +21,7 @@ test_that("constants that the solver cannot use are rejected when declared", {
 })
 
 test_that("a multi-output intensity gives exactly one output per transition", {
-  old <- options(smkov.kernel = "generic")
+  old <- options()
   on.exit(options(old), add = TRUE)
   ss <- state_space(c("a", "b", "c"), c("a -> b", "a -> c", "b -> c"))
   # Columns follow ss_targets(); a surplus column means the order was misread.

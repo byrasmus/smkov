@@ -11,7 +11,6 @@
 #ifndef SMKOV_IR_EMIT_OPENCL_H
 #define SMKOV_IR_EMIT_OPENCL_H
 
-#include <smkov/cpu/plugin.h>
 #include <smkov/ir/lowering.h>
 #include <smkov/ir/opt.h>
 
@@ -151,104 +150,12 @@ inline std::string cl_real_lit(double v) {
 namespace smkov {
 namespace gpu {
 
-// Describes how a registered sm_row_fn maps its IR graph leaves to the
-// solver's covariate row x[b * nx + col] and parameter array par[off].
-struct GpuIrBinding {
-  smkov::ir::Graph graph;
-  int out = 0;
-  std::map<std::string, int> data_col;     // leaf name -> column in x
-  std::map<std::string, int> par_off;      // leaf/ext base name -> offset in par
-  std::map<std::string, int> par_len_map;  // leaf/ext base name -> runtime length in par
-  std::size_t par_len = 0;                 // optional override when par_len > 0
-  smkov::ir::StageConfig stage;
-  int par_head_base = 0;  // of a staged function: 0 in compiled modules, 1 in bytecode
-};
-
-// Registry key: (fn, par) distinguishes shared stateless entry points such as
-// smkov::jit::ir_row_eval, while (fn, nullptr) keys unique compiled pointers.
-using IrKey = std::pair<sm_row_fn, const double*>;
-
-// Thread-safe registry associating host sm_row_fn pointers (and optionally
-// their parameter buffer pointers for shared bytecode evaluators) with their
-// IR graph so the GPU code generator can inline 3-axis functions directly in
-// OpenCL C.
-class IrRegistry {
- public:
-  void register_fn(sm_row_fn fn, GpuIrBinding binding, const double* par = nullptr) {
-    if (fn == nullptr)
-      return;
-    std::lock_guard<std::mutex> lock(mu_);
-    if (par != nullptr) {
-      const IrKey key{fn, par};
-      if (par_map_.find(key) == par_map_.end()) {
-        par_fifo_.push_back(key);
-        if (par_fifo_.size() > kMaxParEntries) {
-          par_map_.erase(par_fifo_.front());
-          par_fifo_.pop_front();
-        }
-      }
-      par_map_[key] = std::move(binding);
-    } else {
-      map_[fn] = std::move(binding);
-    }
-  }
-
-  bool find(sm_row_fn fn, GpuIrBinding& out, const double* par = nullptr) const {
-    if (fn == nullptr)
-      return false;
-    std::lock_guard<std::mutex> lock(mu_);
-    if (par != nullptr) {
-      auto pit = par_map_.find(IrKey{fn, par});
-      if (pit != par_map_.end()) {
-        out = pit->second;
-        return true;
-      }
-    }
-    auto it = map_.find(fn);
-    if (it == map_.end())
-      return false;
-    out = it->second;
-    return true;
-  }
-
-  IrKey resolve_key(sm_row_fn fn, const double* par = nullptr) const {
-    if (fn == nullptr)
-      return IrKey{nullptr, nullptr};
-    std::lock_guard<std::mutex> lock(mu_);
-    if (par != nullptr && par_map_.find(IrKey{fn, par}) != par_map_.end()) {
-      return IrKey{fn, par};
-    }
-    return IrKey{fn, nullptr};
-  }
-
-  bool contains(sm_row_fn fn, const double* par = nullptr) const {
-    if (fn == nullptr)
-      return false;
-    std::lock_guard<std::mutex> lock(mu_);
-    if (par != nullptr && par_map_.find(IrKey{fn, par}) != par_map_.end())
-      return true;
-    return map_.find(fn) != map_.end();
-  }
-
-  void clear() {
-    std::lock_guard<std::mutex> lock(mu_);
-    map_.clear();
-    par_map_.clear();
-    par_fifo_.clear();
-  }
-
- private:
-  static constexpr std::size_t kMaxParEntries = 1024;
-  mutable std::mutex mu_;
-  std::unordered_map<sm_row_fn, GpuIrBinding> map_;
-  std::map<IrKey, GpuIrBinding> par_map_;
-  std::deque<IrKey> par_fifo_;
-};
-
-inline IrRegistry& global_ir_registry() {
-  static IrRegistry reg;
-  return reg;
-}
+// Backend-neutral IR binding and registry now live in smkov::ir (ir/opt.h).
+// Aliases preserve existing gpu:: callers during migration.
+using GpuIrBinding = smkov::ir::IrBinding;
+using IrKey = smkov::ir::IrKey;
+using IrRegistry = smkov::ir::IrRegistry;
+using smkov::ir::global_ir_registry;
 
 namespace detail {
 
@@ -295,8 +202,18 @@ inline bool emit_opencl_ir_impl(const GpuIrBinding& b, const std::vector<int>& o
 
   auto var = [](int id) { return "v" + std::to_string(id); };
 
+  auto find_par = [](const std::map<std::string, int>& m, const std::string& name, bool is_ext) {
+    if (is_ext) {
+      const auto it = m.find("ext:" + name);
+      if (it != m.end())
+        return it;
+    }
+    return m.find(name);
+  };
+
   auto resolve_leaf_or_ext = [&](int id, std::string& expr_out) -> bool {
     const std::string& nm = g.name[id];
+    const bool is_ext = (g.op[id] == "ext");
     if (g.op[id] == "leaf") {
       if (nm == "t") {
         expr_out = staged
@@ -322,12 +239,12 @@ inline bool emit_opencl_ir_impl(const GpuIrBinding& b, const std::vector<int>& o
     const bool idxed = smkov::ir::has_index(nm);
     const std::string base = idxed ? smkov::ir::leaf_base(nm) : nm;
     const int elem = idxed ? (smkov::ir::leaf_index(nm) - 1) : 0;
-    const auto po = b.par_off.find(base);
+    const auto po = find_par(b.par_off, base, is_ext);
     if (po != b.par_off.end()) {
       expr_out = "par[" + std::to_string(po->second + elem) + "]";
       return true;
     }
-    const auto po_full = b.par_off.find(nm);
+    const auto po_full = find_par(b.par_off, nm, is_ext);
     if (po_full != b.par_off.end()) {
       expr_out = "par[" + std::to_string(po_full->second) + "]";
       return true;
@@ -338,7 +255,7 @@ inline bool emit_opencl_ir_impl(const GpuIrBinding& b, const std::vector<int>& o
 
   std::vector<char> ready(g.size(), 0), emitted_dot(g.size(), 0);
   auto resolve_span = [&](const smkov::ir::VectorSpan& sp, int& off_out) -> bool {
-    const auto po = b.par_off.find(sp.name);
+    const auto po = find_par(b.par_off, sp.name, sp.op == "ext");
     if (po == b.par_off.end())
       return false;
     off_out = po->second + sp.offset;
@@ -374,7 +291,8 @@ inline bool emit_opencl_ir_impl(const GpuIrBinding& b, const std::vector<int>& o
     if (op == "sm_table_len" && a.size() == 1 &&
         (g.op[a[0]] == "table" || g.op[a[0]] == "ext_table")) {
       const std::string& tname = g.name[a[0]];
-      const auto pl = b.par_len_map.find(tname);
+      const bool is_ext_tab = (g.op[a[0]] == "ext_table");
+      const auto pl = find_par(b.par_len_map, tname, is_ext_tab);
       if (pl == b.par_len_map.end()) {
         err = "unbound table parameter length '" + tname + "'";
         return false;
@@ -403,8 +321,9 @@ inline bool emit_opencl_ir_impl(const GpuIrBinding& b, const std::vector<int>& o
       };
       if (is_ref) {
         const std::string& tname = g.name[a[1]];
-        const auto po = b.par_off.find(tname);
-        const auto pl = b.par_len_map.find(tname);
+        const bool is_ext_tab = (g.op[a[1]] == "ext_table");
+        const auto po = find_par(b.par_off, tname, is_ext_tab);
+        const auto pl = find_par(b.par_len_map, tname, is_ext_tab);
         if (po == b.par_off.end() || pl == b.par_len_map.end()) {
           err = "unbound table parameter '" + tname + "'";
           return false;
@@ -414,7 +333,7 @@ inline bool emit_opencl_ir_impl(const GpuIrBinding& b, const std::vector<int>& o
         std::vector<int> tail(a.begin() + 1, a.end());
         const smkov::ir::VectorSpan sp = smkov::ir::vector_span(g, tail);
         if (sp.found) {
-          const auto po = b.par_off.find(sp.name);
+          const auto po = find_par(b.par_off, sp.name, sp.op == "ext");
           if (po == b.par_off.end()) {
             err = "unbound vector parameter '" + sp.name + "'";
             return false;

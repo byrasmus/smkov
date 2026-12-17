@@ -41,7 +41,8 @@ void check_row_major() {
       {7},           {1, 5},         {15, 3},       {16, 3},
       {17, 3},       {33, 2, 5},     {4, 3, 2, 5},  {17, 1, 1},
       {1, 1, 9},     {121, 1200, 3}, {2, 70000, 2}, {700, 10, 5, 8},
-      {16, 4096, 2}, {17, 4096, 2},  {3, 0, 2},     {}};
+      {5, 50000},    {16, 4096, 2},  {17, 4096, 2}, {3, 0, 2},
+      {}};
   for (const auto& shape : shapes) {
     std::size_t count = 1;
     for (const int size : shape) {
@@ -80,12 +81,24 @@ void check_zeros() {
       check(zeros.size() == count, "size of the zeros");
       check(std::all_of(zeros.begin(), zeros.end(), [](double value) { return value == 0.0; }),
             "a value that is not zero");
+      const std::vector<double> filled = smkov::threading::make_filled(count, 3.5, threads);
+      check(filled.size() == count, "size of make_filled");
+      check(std::all_of(filled.begin(), filled.end(), [](double value) { return value == 3.5; }),
+            "a value that is not 3.5");
       const smkov::threading::ZeroedBuffer zbuf(count, threads);
       check(zbuf.size() == count, "size of ZeroedBuffer");
       check(std::all_of(zbuf.begin(), zbuf.end(), [](double value) { return value == 0.0; }),
             "ZeroedBuffer value is not zero");
     }
   }
+  smkov::threading::ZeroedBuffer src(16, 1);
+  smkov::threading::ZeroedBuffer dst(std::move(src));
+  check(src.size() == 0 && src.data() == nullptr && src.empty(), "moved-from ZeroedBuffer empty");
+  check(dst.size() == 16 && dst.data() != nullptr, "moved-to ZeroedBuffer owns data");
+  smkov::threading::ZeroedBuffer assigned;
+  assigned = std::move(dst);
+  check(dst.size() == 0 && dst.data() == nullptr && dst.empty(), "move-assigned-from empty");
+  check(assigned.size() == 16 && assigned.data() != nullptr, "move-assigned-to owns data");
 }
 
 }  // namespace

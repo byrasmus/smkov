@@ -46,7 +46,6 @@ baseline hazard estimated on the scale of the model's hazard ratios.
 }
 \examples{
 local({
-  old <- options(smkov.kernel = "generic")  # no compiling (see ?solve_model)
   file <- system.file("examples", "xgboost-cox.json", package = "smkov")
   hazard <- sm_xgboost(file, baseline = 0.02)
   ss <- state_space(c("healthy", "dead"), "healthy -> dead")
@@ -54,7 +53,6 @@ local({
   result <- solve_model(model, "healthy", horizon = 2, steps_per_unit = 12,
                         data = data.frame(age = c(45, 65)), record_interval = 1)
   result$probability[, , "healthy"]
-  options(old)
 })
 }
 \seealso{

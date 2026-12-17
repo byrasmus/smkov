@@ -36,7 +36,6 @@ def test_individual_horizons_keep_partial_cashflows_and_mask_late_probabilities(
         cashflows=cashflows,
         cashflow_views={"stream": cf.Total(), "total": cf.Total(terminal=True)},
         device="cpu",
-        kernel="generic",
         threads=1,
     )
     expected = np.array(
@@ -96,7 +95,6 @@ def test_aggregate_solves_weighted_policies_through_their_own_horizons():
         aggregate=True,
         portfolio_weights=weights,
         device="cpu",
-        kernel="generic",
         threads=1,
     )
     times = np.arange(4)[:, None]
@@ -129,7 +127,6 @@ def test_jit_aggregate_accepts_changing_weights():
             aggregate=True,
             portfolio_weights=weights,
             device="cpu",
-            kernel="generic",
             threads=1,
         ).probability
 
@@ -152,7 +149,6 @@ def test_aggregate_validates_weights(weights):
             aggregate=True,
             portfolio_weights=weights,
             device="cpu",
-            kernel="generic",
             threads=1,
         )
 
@@ -171,7 +167,6 @@ def test_static_individual_horizons_work_with_jitted_covariates(same_result):
             rate=rate,
             threads=1,
             device="cpu",
-            kernel="generic",
         )
 
     rates = jnp.array([0.1, 0.2])
@@ -1083,7 +1078,6 @@ def test_jit_row_major_transpose_releases_gil_and_matches_eager(same_result):
             initial_duration=duration,
             probability=prob.Full(),
             engine="smkov",
-            kernel="generic",
             device="cpu",
             age=age,
         )
@@ -1096,7 +1090,6 @@ def test_jit_row_major_transpose_releases_gil_and_matches_eager(same_result):
         initial_duration=DURATION,
         probability=prob.Full(),
         engine="smkov",
-        kernel="generic",
         device="cpu",
         age=AGE,
     )
@@ -1119,3 +1112,37 @@ def test_jit_row_major_transpose_releases_gil_and_matches_eager(same_result):
         worker.join()
     same_result(actual, eager)
     assert ticks > 0
+
+
+def test_shared_multi_exp_policy_duration_subexpression_matches_jact(same_result):
+    def payment_fraction(d, wage):
+        return (
+            0.4 / (1.0 + wage[:, None] * jnp.exp(-0.5 * d))
+            + 0.3 / (1.0 + wage[:, None] * jnp.exp(-0.2 * d))
+            + 0.2 / (1.0 + wage[:, None] * jnp.exp(0.1 * d))
+            + 0.1 / (1.0 + wage[:, None] * jnp.exp(0.3 * d))
+        )
+
+    space = jact.StateSpace(["a", "b"], [("a", "b"), ("b", "a")])
+    model = space.build(transitions={("a", "b"): lambda t, d, **_: 0.08, ("b", "a"): lambda t, d, **_: 0.04})
+    cashflows = space.cashflows(
+        {
+            "benefit": cf.StateRate(
+                {"b": lambda t, d, *, wage, **_: jnp.maximum(0.0, (wage[:, None] - t) * payment_fraction(d, wage))}
+            ),
+            "reserve": cf.StateRate(
+                {"b": lambda t, d, *, wage, **_: 0.25 * payment_fraction(d, wage) * jnp.exp(-0.02 * t)}
+            ),
+        }
+    )
+    wages = np.array([1.2, 2.5, 0.8, 3.1])
+    options = {
+        "cashflows": cashflows,
+        "cashflow_views": {"benefit": cf.Raw("benefit"), "reserve": cf.Raw("reserve")},
+        "probability": None,
+        "wage": wages,
+    }
+    fast = smkov.solve(model, "a", 3, 12, engine="smkov", **options)
+    with jax.enable_x64(True):
+        ref = jact.solve(model, "a", 3, 12, **options)
+    same_result(fast, ref)

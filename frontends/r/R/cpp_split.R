@@ -22,8 +22,8 @@
 # The terms of the sum of products `code` is, or NULL when it stays whole:
 # list(term), a term list(part), a part list(text = ) or list(value = ).
 # Implemented in the shared C++ engine (smkov/runtime/cpp_split.h).
-cpp_split <- function(code, data) {
-  .sm_cpp_split(as.character(code)[1L], as.character(data))
+cpp_split <- function(code, data, params = character()) {
+  .sm_cpp_split(as.character(code)[1L], as.character(data), as.character(params))
 }
 
 # The spec of the parts of the sm_cpp() function `whole`, or NULL when it is
@@ -58,7 +58,7 @@ cpp_split_spec <- function(whole, par, simd, verbose) {
 }
 
 cpp_split_build <- function(whole, par, simd, verbose) {
-  parts <- cpp_split(whole$code, whole$data)
+  parts <- cpp_split(whole$code, whole$data, par$names)
   if (is.null(parts)) {
     return(NULL)
   }
@@ -66,13 +66,13 @@ cpp_split_build <- function(whole, par, simd, verbose) {
     if (!is.null(part$value)) {
       return(part)
     }
-    ids <- .sm_cpp_identifiers(part$text)
-    used <- par$names %in% ids | paste0(par$names, "_") %in% ids
+    p_idx <- match(part$params, par$names)
     nat <- cpp_native(
       part$text,
-      whole$data[whole$data %in% ids],
-      list(names = par$names[used], lengths = par$lengths[used]),
-      whole$includes
+      part$data,
+      list(names = part$params, lengths = par$lengths[p_idx]),
+      whole$includes,
+      axes = part$axes
     )
     mod <- native_module(nat, simd, verbose = verbose)
     nat$scalar_fallback <- is.na(simd) && !isTRUE(mod$simd) && .sm_simd_available()

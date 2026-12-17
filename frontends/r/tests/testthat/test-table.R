@@ -415,7 +415,7 @@ test_that("sm_table in solve_model matches plain-R approxfun oracle across all C
     out
   }
 
-  old <- options(smkov.kernel = "generic", smkov.auto_r = FALSE, smkov.hints = FALSE)
+  old <- options(smkov.auto_r = FALSE, smkov.hints = FALSE)
   on.exit(options(old), add = TRUE)
 
   m_ref <- build_model(
@@ -465,8 +465,7 @@ test_that("sm_table in solve_model matches plain-R approxfun oracle across all C
   expect_equal(res_gen$cashflows$pv, res_ref$cashflows$pv, tolerance = 1e-12)
 
   # Fused kernel parity (uses built-in or compiled fused kernel)
-  old_fused <- options(smkov.kernel = "auto")
-  local_compiled()
+  old_fused <- options()
   res_fused <- solve_model(
     m_tbl,
     "healthy",

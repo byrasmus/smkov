@@ -144,10 +144,10 @@ def test_a_model_of_time_and_duration_runs_in_the_engine(tmp_path, same_result, 
     same_result(result, solve(rate, jact.solve))
 
     direct = forest.intensity(baseline=0.25)
-    exact = solve(direct, engine="smkov", device="cpu", kernel="generic")
+    exact = solve(direct, engine="smkov", device="cpu")
     same_result(exact, solve(direct, jact.solve))
     try:
-        gpu = solve(direct, engine="smkov", device="gpu", gpu_fallback=False, kernel="generic")
+        gpu = solve(direct, engine="smkov", device="gpu", gpu_fallback=False)
     except ValueError as error:
         if "GPU execution unavailable" not in str(error):
             raise
@@ -300,7 +300,6 @@ def test_sequential_same_shape_models_do_not_reuse_stale_cache(tmp_path, same_re
                 age=age,
                 engine="smkov",
                 device="cpu",
-                kernel="generic",
                 threads=threads,
             )
             same_result(result, expected)

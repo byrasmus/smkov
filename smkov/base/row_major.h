@@ -28,7 +28,10 @@ inline void to_row_major(const double* in, const std::vector<int>& dimensions, d
     return;
   }
   if (dimensions.size() < 2) {
-    std::copy_n(in, count, out);
+    const int team = threading::memory_team(threads, count);
+    threading::for_static(team, count, [&](int, std::size_t beg, std::size_t end) {
+      std::copy_n(in + beg, end - beg, out + beg);
+    });
     return;
   }
   // The last axes form one run per (row, column). Its elements are `offsets` columns apart.
@@ -49,21 +52,44 @@ inline void to_row_major(const double* in, const std::vector<int>& dimensions, d
     stride *= size;
   }
   const std::size_t run = offsets.size();
-  // Rows of a tile are neighbours in `in`, so a tile reads whole cache lines.
-  constexpr std::size_t kTile = 16;
-  const std::size_t tiles = (rows + kTile - 1) / kTile;
+  const std::size_t row_stride = columns * run;
+  // 2D cache-tiled transpose: 8 rows = 1 cache line in `in`, and tiling over
+  // both rows and columns keeps L1/TLB pressure bounded while scaling across
+  // threads even when `rows` is small (e.g. 5-15 recording times x 50k people).
+  constexpr std::size_t kRowTile = 8;
+  constexpr std::size_t kColTile = 16;
+  const std::size_t row_tiles = (rows + kRowTile - 1) / kRowTile;
+  const std::size_t col_tiles = (columns + kColTile - 1) / kColTile;
+  const std::size_t total_tiles = row_tiles * col_tiles;
   const int team = threading::memory_team(threads, count);
-  threading::for_static(team, tiles, [&](int, std::size_t first, std::size_t last) {
+  threading::for_static(team, total_tiles, [&](int, std::size_t first, std::size_t last) {
     for (std::size_t tile = first; tile < last; ++tile) {
-      const std::size_t begin = tile * kTile;
-      const std::size_t end = std::min(rows, begin + kTile);
-      for (std::size_t column = 0; column < columns; ++column) {
-        const double* from = in + column * rows;
-        double* to = out + column * run;
-        for (std::size_t i = 0; i < run; ++i) {
-          const double* source = from + offsets[i];
-          for (std::size_t row = begin; row < end; ++row) {
-            to[row * columns * run + i] = source[row];
+      const std::size_t r0 = (tile / col_tiles) * kRowTile;
+      const std::size_t r1 = std::min(rows, r0 + kRowTile);
+      const std::size_t c0 = (tile % col_tiles) * kColTile;
+      const std::size_t c1 = std::min(columns, c0 + kColTile);
+      if (run == 1u) {
+        double buf[kRowTile][kColTile];
+        const std::size_t nr = r1 - r0;
+        const std::size_t nc = c1 - c0;
+        for (std::size_t lc = 0; lc < nc; ++lc) {
+          const double* src = in + (c0 + lc) * rows + r0;
+          for (std::size_t lr = 0; lr < nr; ++lr) {
+            buf[lr][lc] = src[lr];
+          }
+        }
+        for (std::size_t lr = 0; lr < nr; ++lr) {
+          std::copy_n(buf[lr], nc, out + (r0 + lr) * columns + c0);
+        }
+      } else {
+        for (std::size_t column = c0; column < c1; ++column) {
+          const double* from = in + column * rows;
+          double* to = out + column * run;
+          for (std::size_t i = 0; i < run; ++i) {
+            const double* source = from + offsets[i];
+            for (std::size_t row = r0; row < r1; ++row) {
+              to[row * row_stride + i] = source[row];
+            }
           }
         }
       }

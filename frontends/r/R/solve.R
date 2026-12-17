@@ -122,16 +122,10 @@
 #' [intensity_from_model()], [sm_predict()], and custom `probability` callbacks
 #' remain allowed. See [sm_r()].
 #' @section Compiled kernels:
-#' Under the default `options(smkov.kernel = "auto")`, built-in and disk-cached
-#' fused kernels load immediately while unseen model structures (states,
-#' transitions, cashflows, views and factor shapes — never data values, horizon,
-#' or portfolio size) compile on a background thread so [sm_prepare()] and the
-#' first `solve_model()` return immediately with the generic kernel and upgrade
-#' automatically once ready. Call [sm_kernels()] with `wait = TRUE` to wait for
-#' background compilations before timing warm solves, and [sm_report()] to see
-#' which kernel ran. Set `options(smkov.kernel = "generic")` to switch
-#' compilation off. Results match
-#' the generic kernel up to last-digit rounding.
+#' Every solve runs on the compiled solver kernel, built in-process for the
+#' model structure (states, transitions, cashflows, views and factor shapes —
+#' never data values, horizon, or portfolio size) and cached across calls.
+#' Call [sm_report()] to inspect execution details.
 #' @section Devices:
 #' By default `device = "auto"` picks between the multi-core CPU solver and any
 #' detected strict IEEE-754 float64 OpenCL GPU, learning from measured timings
@@ -140,10 +134,7 @@
 #' CPU and warns once per session for that reason. Set `device = "cpu"` or
 #' `options(smkov.device = "cpu")` to stay on the CPU. See [sm_devices()].
 #' @examples
-#' # Solved in R without compiling, so the example needs no C++ toolchain. By
-#' # default solve_model() compiles the functions and the model once (a few
-#' # seconds) and reuses the compiled code in later calls and sessions.
-#' old <- options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+#' old <- options(smkov.auto_r = FALSE)
 #' ss <- state_space(c("healthy", "disabled", "dead"),
 #'                   c("healthy -> disabled", "healthy -> dead",
 #'                     "disabled -> healthy", "disabled -> dead"))
@@ -261,79 +252,29 @@ solve_model <- function(
     probability <- selection$probability
     views <- selection$views
   }
-  clock <- new_clock()
-  check_aggregate_args(aggregate, weights, id, probability)
-  batch_size <- as_int_param(batch_size, "`batch_size`")
-  if (is.factor(initial)) {
-    # Before the planner choice, so a factor takes the same path as its labels.
-    initial <- as.character(initial)
-  }
-  device <- check_device(device)
-  fused_outline_option() # validated before anything can fall back
-  threads <- resolve_threads(threads)
-  delayedAssign(
-    "portfolio_inputs",
-    portfolio_normalize_inputs(model, initial, initial_duration, data, horizon)
+  bridge_solve(
+    model = model,
+    initial = initial,
+    horizon = horizon,
+    steps_per_unit = steps_per_unit,
+    data = data,
+    params = params,
+    initial_duration = initial_duration,
+    probability = probability,
+    cashflows = cashflows,
+    views = views,
+    record_interval = record_interval,
+    derived = derived,
+    duration_limits = duration_limits,
+    batch_size = batch_size,
+    threads = threads,
+    id = id,
+    device = device,
+    aggregate = aggregate,
+    weights = weights,
+    selection = selection,
+    clock = new_clock()
   )
-  if (should_use_portfolio_planner(initial, horizon, probability, portfolio_inputs)) {
-    if (!isTRUE(getOption("smkov.kernel_counters", FALSE))) {
-      device_prepare(device)
-    }
-    return(solve_portfolio(
-      model = model,
-      norm = portfolio_inputs,
-      horizon = horizon,
-      steps_per_unit = steps_per_unit,
-      params = params,
-      probability = probability,
-      cashflows = cashflows,
-      views = views,
-      record_interval = record_interval,
-      derived = derived,
-      duration_limits = duration_limits,
-      batch_size = batch_size,
-      threads = threads,
-      id = id,
-      device = device,
-      aggregate = aggregate,
-      weights = weights,
-      selection = selection,
-      clock = clock
-    ))
-  }
-  st <- solve_settings(horizon, steps_per_unit, record_interval, duration_limits)
-  plan <- prepare_plan(
-    model,
-    initial,
-    horizon,
-    steps_per_unit,
-    data,
-    params,
-    initial_duration,
-    probability,
-    cashflows,
-    views,
-    st,
-    derived,
-    batch_size
-  )
-  if (is.null(record_interval) && !aggregate) {
-    hint_large_output(plan)
-  }
-  frame <- if (!is.null(selection)) {
-    prob_frame_context(selection, plan$init, plan$grid, aggregate, plan$states, plan$n, id)
-  }
-  view_filters <- if (!is.null(selection)) {
-    view_frame_context(selection, plan$grid, aggregate, plan$n, id)
-  }
-  agg_info <- NULL
-  if (aggregate) {
-    agg <- aggregate_plan(plan, weights)
-    plan <- agg$plan
-    agg_info <- agg$info
-  }
-  out <- execute_plan(plan, clock, device, threads, batch_size, id, agg_info)
-  attach_outputs(out, selection, frame, view_filters)
 }
 
 # `aggregate` sums the individuals before the solve, so nothing that names one
@@ -354,62 +295,6 @@ check_aggregate_args <- function(aggregate, weights, id, probability) {
       sm_abort("`aggregate = TRUE` is not supported with a custom `probability` function.")
     }
   }
-}
-
-# Solve a bound plan in batches and assemble the result, with the report and the
-# counters its options ask for. `agg_info` (aggregate_plan()) sums the result
-# over the individuals; `post_horizon_na` allows the missing probabilities after
-# an individual's own horizon.
-execute_plan <- function(
-  plan,
-  clock,
-  device,
-  threads,
-  batch_size,
-  id = NULL,
-  agg_info = NULL,
-  post_horizon_na = FALSE
-) {
-  strict <- isTRUE(getOption("smkov.strict", FALSE))
-  plan$clock <- clock
-  plan$device <- device
-  plan$count_kernel <- isTRUE(getOption("smkov.kernel_counters", FALSE))
-  plan$report <- if (strict || isTRUE(getOption("smkov.report", FALSE))) {
-    report_new()
-  }
-  if (!plan$count_kernel) {
-    device_prepare(device)
-  }
-  batches <- batch_rows(plan$n, batch_predict_limit(plan, batch_size))
-  clock$lap("plan")
-
-  parts <- lapply(batches, run_batch, plan = plan, threads = threads)
-  out <- assemble_result(plan, parts, id, post_horizon_na)
-  if (!is.null(agg_info)) {
-    out <- aggregate_result(out, agg_info)
-  }
-  clock$lap("assemble")
-  if (clock$on) {
-    attr(out, "timing") <- clock$report()
-  }
-  layout <- if (attr(out, "kernel") %in% c("compiled", "mixed")) {
-    fused_layout(plan$S)
-  }
-  attr(out, "report") <- report_finish(
-    plan$report,
-    attr(out, "kernel"),
-    layout,
-    device = attr(out, "device"),
-    device_name = attr(out, "device_name")
-  )
-  if (plan$count_kernel) {
-    attr(out, "kernel_counts") <- lapply(parts, `[[`, "kernel_counts")
-    attr(out, "ir_counts") <- lapply(parts, `[[`, "ir_counts")
-  }
-  if (strict) {
-    report_require_optimal(out)
-  }
-  out
 }
 
 select_outputs <- function(outputs, cashflows, explicit_legacy) {

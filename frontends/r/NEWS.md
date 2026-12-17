@@ -1,13 +1,29 @@
 # smkov (development version)
 
+- `solve_model()` now always runs one unified compiled CPU solver with in-process JIT
+  expression evaluation (or OpenCL GPU when requested/selected) without spawning an
+  external C++ compiler for model structures. The `generic` kernel mode,
+  `options(smkov.kernel = ...)`, and `sm_kernels()` have been removed; `sm_cpp()`,
+  `sm_native()`, and `sm_precompile()` continue to support explicit user C++ functions.
+- Cold IR compilation, deferred small-table batching, row-group preparation,
+  covariate packing, portfolio classification/planning/scattering, equivalence-class
+  aggregation, probability state-frame summation, and GLM column centering/scaling
+  now run in parallel across `threads` with bit-identical results across thread counts,
+  and Poisson log-offset GLM row compression computes its reference deviance in a single pass.
+- With `options(smkov.report = TRUE)`, a solve with more than one batch now sends a
+  message after every batch: individuals done, time of the batch (tabulate and solve),
+  time elapsed, an estimate of the time left and the kernel that ran.
+  `sm_report(res)$actions` and the messages say what you can do, for example when a
+  kernel failed to compile. `sm_report(res)$batches` keeps the same figures, and for a portfolio
+  `sm_report()$kernel` now covers all batches, not only the first.
 - CPU solves can reuse the last value of a rate or payment when its expression
   proves that longer durations give the same value. Functions with different
   captured scalars can share packed lookup tables and precomputed grids.
   Within a batch, states with the same starting durations share their grid.
   Long tables on a common grid evaluate repeated data rows once.
-- A compiled CPU kernel is no longer slower than the generic one for models without cycles,
-  with 192 to 383 steps and at least four people whose intensities differ. Both now use the
-  FFT solver, up to 3.9 times as fast in the measured models.
+- Models without cycles, with 192 to 383 steps and at least four people whose intensities
+  differ now use the FFT solver in the unified compiled CPU engine, up to 3.9 times as fast
+  in the measured models.
 - Workstation and laptop GPUs such as the Quadro P1000 and the RTX A1000 are no longer taken
   for datacenter GPUs when the device is chosen automatically.
 - Fixed wrong results without a message:

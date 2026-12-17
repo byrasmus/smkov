@@ -6,7 +6,6 @@ test_that("unused declared inputs do not force stepwise evaluation", {
   skip_on_cran()
   skip_if_not(has_compiler(), "no C++ toolchain")
   local_test_cache()
-  local_compiled()
   withr::local_options(
     smkov.auto_r = TRUE,
     smkov.report = TRUE,
@@ -25,7 +24,7 @@ test_that("unused declared inputs do not force stepwise evaluation", {
   expect_identical(actual$probability, expected$probability)
   expect_error(run(model, data.frame(other = 1:3)), "unknown argument 'x'", fixed = TRUE)
   fallback <- withr::with_options(list(smkov.auto_r = FALSE), run(model, data))
-  expect_identical(attr(fallback, "kernel"), "generic")
+  expect_identical(attr(fallback, "kernel"), "compiled")
   expect_equal(fallback$probability, expected$probability, tolerance = 1e-12)
   # A replacement can inspect its caller's arguments. The earlier proof no
   # longer applies once this function stops calling the base primitive.
@@ -295,8 +294,7 @@ test_that("a product of derived fields with different inputs is split onto their
   withr::local_options(
     smkov.auto_r = TRUE,
     smkov.report = TRUE,
-    smkov.hints = FALSE,
-    smkov.kernel = "generic"
+    smkov.hints = FALSE
   )
   ss <- state_space(c("a", "b", "dead"), c("a -> b", "b -> a", "a -> dead", "b -> dead"))
   fields <- list(
@@ -326,7 +324,7 @@ test_that("a product of derived fields with different inputs is split onto their
 })
 
 test_that("plain multi-axis R functions lower directly to core IR without string translation", {
-  withr::local_options(smkov.auto_r = TRUE, smkov.hints = FALSE, smkov.kernel = "generic")
+  withr::local_options(smkov.auto_r = TRUE, smkov.hints = FALSE)
   calls <- 0L
   r_translate0 <- smkov:::r_translate
   local_mocked_bindings(

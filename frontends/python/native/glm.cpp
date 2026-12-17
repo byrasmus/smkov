@@ -144,10 +144,7 @@ glm::FitOptions read_options(PyObject* object) {
 smkov::gpu::GlmGpuOptions read_device(PyObject* object) {
   const TupleView parts(object);
   smkov::gpu::GlmGpuOptions options;
-  const std::string mode = to_string(parts[0]);
-  options.mode = mode == "cpu"   ? smkov::gpu::GlmDeviceMode::kCpu
-                 : mode == "gpu" ? smkov::gpu::GlmDeviceMode::kGpu
-                                 : smkov::gpu::GlmDeviceMode::kAuto;
+  options.mode = smkov::gpu::parse_glm_device_mode(to_string(parts[0]));
   if (!is_none(parts[1])) {
     options.device_index = to_int(parts[1]);
   }

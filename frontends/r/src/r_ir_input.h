@@ -57,20 +57,6 @@ inline smkov::ir::Graph ir_graph_from_r(const Rcpp::List& graph) {
   return result;
 }
 
-inline smkov::ir::StageConfig ir_stage_from_r(const Rcpp::List& stage) {
-  smkov::ir::StageConfig out;
-  out.active = true;
-  out.stage_par_start = Rcpp::as<int>(stage["stage_par_start"]);
-  out.b_data_col = Rcpp::as<int>(stage["b_data_col"]);
-  out.cuts = ir_ids_from_r(Rcpp::as<Rcpp::IntegerVector>(stage["cuts"]));
-  const auto duration = Rcpp::as<Rcpp::LogicalVector>(stage["cut_varies_d"]);
-  out.cut_varies_d.resize(static_cast<std::size_t>(duration.size()));
-  for (R_xlen_t i = 0; i < duration.size(); ++i) {
-    out.cut_varies_d[static_cast<std::size_t>(i)] = duration[i] == TRUE ? 1 : 0;
-  }
-  return out;
-}
-
 }  // namespace smkov_r
 
 #endif  // SMKOV_R_IR_INPUT_H

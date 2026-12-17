@@ -113,7 +113,7 @@ test_that("the Makevars.win lines add the AVX2 flags only when the compiler targ
 })
 
 test_that("a solve that compiles nothing has nothing to precompile, and writes nothing", {
-  withr::local_options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+  withr::local_options(smkov.auto_r = FALSE)
   dir <- file.path(withr::local_tempdir(), "nothing")
   model <- model_id()
   expect_error(
@@ -133,19 +133,16 @@ test_that("a package's table is used only if it was compiled against these heade
   withr::defer(e$hinted <- old)
   reg <- list(
     seen = character(),
-    native = list(keys = character(), values = list()),
-    kernel = list(keys = character(), values = list())
+    native = list(keys = character(), values = list())
   )
   ptr <- smkov:::.sm_test_pointer(0L, smkov:::.sm_plugin_abi(), 0L, 0L, TRUE)
-  table <- function(headers = smkov:::headers_hash("compiled")) {
+  table <- function(headers = smkov:::headers_hash("native")) {
     list(
-      format = 1L,
+      format = 2L,
       headers = headers,
       plugin_abi = smkov:::.sm_plugin_abi(),
-      kernel_abi = smkov:::.sm_kernel_abi(),
       dispatch = TRUE,
-      native = list(key = "abc", simd = TRUE, row = list(ptr), points = list(ptr)),
-      kernel = list(key = character(), solve = list(), work = list(), check = list())
+      native = list(key = "abc", simd = TRUE, row = list(ptr), points = list(ptr))
     )
   }
   good <- smkov:::precompiled_add(reg, "goodpkg", new.env(), function() table())
@@ -157,7 +154,7 @@ test_that("a package's table is used only if it was compiled against these heade
   )
   expect_length(stale$native$keys, 0L)
   expect_message(
-    bad <- smkov:::precompiled_add(reg, "badpkg", new.env(), function() list(format = 2L)),
+    bad <- smkov:::precompiled_add(reg, "badpkg", new.env(), function() list(format = 99L)),
     "cannot read"
   )
   expect_length(bad$native$keys, 0L)
@@ -204,15 +201,13 @@ test_that("a package built with sm_precompile() solves without compiling anythin
     ),
     model_file
   )
-  local_compiled()
   withr::local_options(smkov.cpp_cache = file.path(work, "cache"))
   e <- new.env()
   sys.source(model_file, envir = e)
   pkg <- file.path(work, "precomptest")
   expect_message(files <- sm_precompile(pkg, e$run()), "Install the package")
   base <- basename(files)
-  expect_true(any(grepl("^sm_pre_k[0-9a-f]+\\.cpp$", base))) # the kernel
-  expect_gte(sum(grepl("^sm_pre_[0-9a-f]+\\.cpp$", base)), 4L) # sm_cpp() whole and parts, R parts
+  expect_gte(sum(grepl("^sm_pre_[0-9a-f]+\\.cpp$", base)), 3L) # sm_cpp() whole and split parts
   expect_true(file.exists(file.path(pkg, "R", "RcppExports.R")))
   expected <- e$run()
 
@@ -258,10 +253,7 @@ test_that("a package built with sm_precompile() solves without compiling anythin
         "  builds <<- builds + 1L",
         "  list(ok = FALSE, log = 'no compiler here')",
         "}, 'smkov')",
-        sprintf("options(smkov.kernel = 'auto', smkov.cpp_cache = %s)", deparse(empty)),
-        "wk <- smkov:::whole_kernel",
-        "waiting <- function(ptr, counters = FALSE, wait = FALSE) wk(ptr, counters, wait = TRUE)",
-        "assignInNamespace('whole_kernel', waiting, 'smkov')",
+        sprintf("options(smkov.cpp_cache = %s)", deparse(empty)),
         "loadNamespace('precomptest')",
         sprintf("sys.source(%s, envir = environment())", deparse(model_file)),
         "res <- run()",
@@ -273,7 +265,7 @@ test_that("a package built with sm_precompile() solves without compiling anythin
         "env <- smkov:::.sm_env",
         "pkg_envs <- lapply(env$precompiled$native$values, function(v) v$pkg$env)",
         "saveRDS(list(res = res, again = again, builds = builds,",
-        "             kernels = sum(!vapply(env$fused$values, isFALSE, TRUE)),",
+        "             kernel = attr(res, 'kernel', exact = TRUE),",
         "             native = length(env$precompiled$native$keys),",
         "             fresh = all(vapply(pkg_envs, identical, TRUE, asNamespace('precomptest')))),",
         sprintf("        %s)", deparse(result))
@@ -289,12 +281,12 @@ test_that("a package built with sm_precompile() solves without compiling anythin
     expect_true(file.exists(result), info = paste(log, collapse = "\n"))
     got <- readRDS(result)
     expect_identical(got$builds, 0L) # nothing was compiled
-    expect_identical(got$kernels, 1L) # and the compiled kernel was used
+    expect_identical(got$kernel, "compiled")
     # Hardware calibration and the toolchain probe may be stored there; no
     # module source or shared library may be.
     built <- list.files(empty, recursive = TRUE)
     expect_false(any(grepl(paste0("([.]cpp|", .Platform$dynlib.ext, ")$"), built)))
-    expect_gte(got$native, 4L)
+    expect_gte(got$native, 3L)
     expect_true(got$fresh) # after the reload, only the new DLL's code
     for (r in list(got$res, got$again)) {
       expect_equal(r$probability, expected$probability, tolerance = 1e-12)

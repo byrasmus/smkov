@@ -1,7 +1,6 @@
 // Rows that several functions share: a row group gives the numbers of its rows evaluated one by
-// one, and is evaluated once per individual and step, in the generic and the fused kernel.
+// one, and is evaluated once per individual and step by the unified solver.
 
-#include <smkov/cpu/fused.h>
 #include <smkov/cpu/solver.h>
 
 #include <atomic>
@@ -145,35 +144,6 @@ struct Model {
   }
 };
 
-// The fused kernel of Model: the same structure with and without the group, which the kernel
-// reads at run time.
-using namespace smkov::fused;
-struct FusedModel
-    : model<1, 1, 1, 1, 0,
-            list<state<0, 1, 1, 0,
-                       list<exit_<0, 1, expr<term<nat<0, -1, 1, 1>>>, expr<term<tab<1, 0>>>>>>,
-                 state<1, 0, 1, 0, list<exit_<1, 0, expr<term<nat<2, -1, 1, 1>>>, expr<>>>>>,
-            list<task<0, 1, -1, expr<term<nat<3, -1, 1, 1>>>, expr<>, expr<term<tab<4, 0>>>, expr<>,
-                      expr<>>>,
-            list<att<0, 0, expr<>>>,
-            list<view<0, 0, expr<>, expr<>, src<0>>, view<1, 0, expr<>, expr<>, src<0>>>> {};
-using FusedKernel = kernel<FusedModel>;
-
-std::atomic<long> fused_solves{0};
-
-smkov::KernelEntry fused_entry() {
-  smkov::KernelEntry result;
-  result.lanes = [] { return FusedKernel::kLanes; };
-  result.work = [](const sm_kernel_io* io) { return sizeof(double) * FusedKernel::workspace(io); };
-  result.check = [](const sm_kernel_io* io) { return io->abi == SM_KERNEL_ABI ? 0 : 1; };
-  result.solve = [](const sm_kernel_io* io, const int* members, int count, int, void* workspace) {
-    ++fused_solves;
-    FusedKernel::solve(io, members, count, static_cast<double*>(workspace));
-    return 0;
-  };
-  return result;
-}
-
 template <class V>
 bool same_bits(const V& a, const V& b) {
   return a.size() == b.size() &&
@@ -185,9 +155,9 @@ int check(bool track_active, int threads) {
   Model together(true, track_active, threads);
   smkov::Solver one_by_one(apart.spec);
   smkov::Solver grouped(together.spec);
-  smkov::solve_whole(one_by_one, threads, nullptr, [] {});
+  smkov::solve_whole(one_by_one, threads, [] {});
   group_calls = 0;
-  smkov::solve_whole(grouped, threads, nullptr, [] {});
+  smkov::solve_whole(grouped, threads, [] {});
   int failures = 0;
   if (!same_bits(one_by_one.rec[0], grouped.rec[0]) ||
       !same_bits(one_by_one.stream_rec, grouped.stream_rec)) {
@@ -204,83 +174,26 @@ int check(bool track_active, int threads) {
   return failures;
 }
 
-template <class V>
-bool close(const V& a, const V& b) {
-  if (a.size() != b.size()) {
-    return false;
-  }
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    if (!(std::fabs(a[i] - b[i]) <= 1e-12 * (1.0 + std::fabs(b[i])))) {
-      return false;
-    }
-  }
-  return true;
-}
+// Track-active support skips cells that hold zero density: with zero point rate
+// leaving state 0, track_active evaluates far fewer row cells than full-grid.
+int check_support() {
+  Model m_tracked(false, true, 1);
+  m_tracked.point_rate = 0.0;
+  smkov::Solver s_tracked(m_tracked.spec);
+  row_points = 0;
+  smkov::solve_whole(s_tracked, 1, [] {});
+  const long pts_tracked = row_points;
 
-// The fused kernel reads the group too: the same numbers as its rows one by one (bit for bit)
-// and as the generic kernel (to rounding), with one group call per individual and step.
-int check_fused(bool track_active, int threads) {
-  Model apart(false, track_active, threads);
-  Model together(true, track_active, threads);
-  smkov::Solver generic(apart.spec);
-  smkov::Solver one_by_one(apart.spec);
-  smkov::Solver grouped(together.spec);
-  const smkov::KernelEntry entry = fused_entry();
-  smkov::solve_whole(generic, threads, nullptr, [] {});
-  smkov::solve_whole(one_by_one, threads, &entry, [] {});
-  group_calls = 0;
-  fused_solves = 0;
-  smkov::solve_whole(grouped, threads, &entry, [] {});
-  int failures = 0;
-  if (fused_solves == 0) {
-    std::printf("FAIL: the fused kernel did not run (track_active %d, threads %d)\n", track_active,
-                threads);
-    ++failures;
-  }
-  if (!same_bits(one_by_one.rec[0], grouped.rec[0]) ||
-      !same_bits(one_by_one.stream_rec, grouped.stream_rec)) {
-    std::printf("FAIL: fused grouped rows differ (track_active %d, threads %d)\n", track_active,
-                threads);
-    ++failures;
-  }
-  if (!close(grouped.rec[0], generic.rec[0]) || !close(grouped.stream_rec, generic.stream_rec)) {
-    std::printf("FAIL: fused and generic kernels differ (track_active %d, threads %d)\n",
-                track_active, threads);
-    ++failures;
-  }
-  const long expected = static_cast<long>(kIndividuals) * kSteps;
-  if (group_calls != expected) {
-    std::printf("FAIL: the fused group ran %ld times, not once per individual and step (%ld)\n",
-                group_calls.load(), expected);
-    ++failures;
-  }
-  return failures;
-}
+  Model m_full(false, false, 1);
+  m_full.point_rate = 0.0;
+  smkov::Solver s_full(m_full.spec);
+  row_points = 0;
+  smkov::solve_whole(s_full, 1, [] {});
+  const long pts_full = row_points;
 
-// Both kernels evaluate rows only over cells that can hold density: while no mass has left
-// the point mass, the fused kernel must not evaluate a whole row per step (it did, and so ran
-// slower than the generic kernel on expensive rows).
-[[maybe_unused]] int check_support(double point_rate) {
-  long points[2] = {0, 0};
-  const smkov::KernelEntry entry = fused_entry();
-  for (const bool fused : {false, true}) {
-    Model model(false, true, 1);
-    model.point_rate = point_rate;
-    smkov::Solver solver(model.spec);
-    row_points = 0;
-    fused_solves = 0;
-    smkov::solve_whole(solver, 1, fused ? &entry : nullptr, [] {});
-    if (fused && fused_solves == 0) {
-      std::printf("FAIL: the fused kernel did not run (point rate %g)\n", point_rate);
-      return 1;
-    }
-    points[fused] = row_points;
-  }
-  if (points[1] > points[0]) {
-    std::printf(
-        "FAIL: the fused kernel evaluated %ld row cells, the generic kernel %ld "
-        "(point rate %g)\n",
-        points[1], points[0], point_rate);
+  if (pts_tracked >= pts_full) {
+    std::printf("FAIL: track_active evaluated %ld row cells vs %ld full-grid at rate 0\n",
+                pts_tracked, pts_full);
     return 1;
   }
   return 0;
@@ -293,15 +206,9 @@ int main() {
   for (const bool track_active : {true, false}) {
     for (const int threads : {1, 2}) {
       failures += check(track_active, threads);
-      failures += check_fused(track_active, threads);
     }
   }
-#ifndef SMKOV_COUNTERS
-  // A counting build visits every cell on purpose, so it does not track the support.
-  for (const double point_rate : {0.0, 0.05}) {
-    failures += check_support(point_rate);
-  }
-#endif
+  failures += check_support();
   if (failures == 0) {
     std::printf("row_groups: ok\n");
   }

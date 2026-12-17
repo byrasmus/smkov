@@ -13,7 +13,7 @@ knitr::opts_chunk$set(collapse = TRUE, comment = "#>")
 # nothing and writes no cache, and chunks that compile C++ are shown, not run.
 compile <- identical(Sys.getenv("SMKOV_VIGNETTE_COMPILE"), "true")
 if (!compile) {
-  options(smkov.kernel = "generic", smkov.auto_r = FALSE, smkov.hints = FALSE)
+  options(smkov.auto_r = FALSE, smkov.hints = FALSE)
 }
 options(smkov.threads = 2)
 ```
@@ -71,8 +71,8 @@ sm_r(function(d) max(d, 1)) # max() combines values; pmax() is meant
 `?sm_r` lists what can be lowered: arithmetic, comparisons, `ifelse()`,
 `pmin()`, `pmax()`, the usual elementary functions, local variables, and
 elements of vector parameters such as `w[3]`. It runs in-process without a C++
-toolchain; only `options(smkov.ir_jit = "off")` or `sm_precompile()` invokes
-the external C++ compiler.
+toolchain (x86-64 AVX2+FMA JIT with portable SIMD bytecode fallback); only
+`sm_cpp()` or `sm_precompile()` invokes the external C++ compiler.
 
 Ordinary R functions also support automatic tracing of `poly()` with raw
 powers or fitted coefficients, one-dimensional `approx()`, and

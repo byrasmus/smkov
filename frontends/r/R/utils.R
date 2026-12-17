@@ -93,104 +93,12 @@ resolve_threads <- function(threads) {
   as_int_param(threads, "`threads`")
 }
 
-# Share the CPU calibration for a compiled kernel, portfolio-size bucket, and
-# thread budget. The native session stores measurements and choices only.
-thread_key <- function(ptr, individuals, threads) {
-  .sm_thread_calibration_key(.sm_structure(ptr), as.numeric(individuals), as.integer(threads))
-}
-
-thread_session <- function() {
-  if (is.null(.sm_env$threads)) {
-    .sm_env$threads <- .sm_thread_session()
-  }
-  .sm_env$threads
-}
-
-thread_choice <- function(key, threads) {
-  session <- thread_session()
-  choice <- .sm_thread_choice(session, key)
-  if (choice == 0L) {
-    return(thread_entry(session, key, threads))
-  }
-  choice
-}
-
-thread_entry <- function(session, key, threads) {
-  saved <- thread_saved()[[thread_hash(key)]]
-  best <- if (is.list(saved) && is_scalar_number(saved$best)) {
-    saved$best
-  } else {
-    0
-  }
-  .sm_thread_start(session, key, threads, best)
-}
-
-# The native engine returns timings once, when the choice is ready to save.
-thread_record <- function(key, threads, used, seconds) {
-  session <- thread_session()
-  choice <- .sm_thread_record(session, key, used, seconds)
-  if (identical(choice, FALSE)) {
-    thread_entry(session, key, threads)
-    choice <- .sm_thread_record(session, key, used, seconds)
-  }
-  if (!is.null(choice)) {
-    thread_save(choice, thread_hash(key))
-  }
-  invisible()
-}
-
-# ---- the choice kept across sessions ------------------------------------------
-# When a key's fastest count is found, it is written to `threads.tsv` in the
-# compile cache via the shared C++ calibration store. The file holds only
-# thread counts and times, never a number from a solve. It is tied to the
-# machine (`thread_machine()`) and each entry to the installed headers, so a
-# new CPU, another core count or another version of smkov measures again. A
-# file that cannot be read or written is ignored: the count is then measured in
-# the session, as before, and a solve never fails because of it.
-thread_file <- function() file.path(cpp_cache_dir(), "threads.tsv")
-
 thread_machine <- function() {
   if (!is.null(.sm_env$thread_machine)) {
     return(.sm_env$thread_machine)
   }
   .sm_env$thread_machine <- .sm_machine_fingerprint(as.integer(.sm_openmp_procs()))
   .sm_env$thread_machine
-}
-
-# The saved entries by hash, or an empty list when the file is missing,
-# unreadable or written on another machine.
-thread_saved <- function() {
-  tryCatch(
-    .sm_load_thread_calibrations(thread_file(), thread_machine()),
-    error = function(e) list()
-  )
-}
-
-# The file's name for `key`: the structure in a key can be long, and the
-# headers say which kernel code was measured.
-thread_hash <- function(key) {
-  tryCatch(source_hash(paste(key, headers_hash("solver"), sep = "|")), error = function(e) {
-    NA_character_
-  })
-}
-
-thread_save <- function(choice, hash) {
-  if (is.na(hash)) {
-    return(invisible())
-  }
-  try(
-    .sm_save_thread_calibration(
-      thread_file(),
-      thread_machine(),
-      as.character(hash)[1L],
-      as.integer(choice$best)[1L],
-      as.integer(choice$cand),
-      as.numeric(choice$times),
-      as.numeric(Sys.time())
-    ),
-    silent = TRUE
-  )
-  invisible()
 }
 
 # Reuse of identical computations within one solve_model() call (tables shared
@@ -232,18 +140,6 @@ sm_hint <- function(key, ...) {
 #' @export
 sm_threads_available <- function() .sm_openmp_threads()
 
-# Rows of the user's `data` that a portfolio bucket or an aggregate group's
-# representatives come from, kept on the subset so input errors can name the
-# user's row (data_origin_rows()). Nothing else reads the attribute.
-with_data_rows <- function(data, origin, rows) {
-  attr(data, "sm_rows") <- if (is.null(origin)) {
-    rows
-  } else {
-    origin[rows]
-  }
-  data
-}
-
 # The user's rows for `rows` of `data`; NULL when they are the same (`full`).
 data_origin_rows <- function(data, rows, full = FALSE) {
   origin <- attr(data, "sm_rows", exact = TRUE)
@@ -281,7 +177,7 @@ check_id <- function(id) {
 }
 
 # Add an entry to a session cache, which keeps the `limit` newest.
-cache_append <- function(name, entry, limit = 64L) {
+cache_append <- function(name, entry, limit = 512L) {
   assign(name, c(utils::tail(.sm_env[[name]], limit - 1L), list(entry)), envir = .sm_env)
   invisible()
 }

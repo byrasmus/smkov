@@ -140,35 +140,14 @@ sm_glm <- function(
   }
   env <- environment(formula) %||% parent.frame()
 
-  # Evaluate weights, subset, and offset in `data` (matching stats::glm NSE).
-  w_expr <- substitute(weights)
-  w_val <- if (!is.null(w_expr)) {
-    eval(w_expr, envir = data, enclos = parent.frame())
-  } else {
-    NULL
-  }
-  sub_expr <- substitute(subset)
-  sub_val <- if (!is.null(sub_expr)) {
-    eval(sub_expr, envir = data, enclos = parent.frame())
-  } else {
-    NULL
-  }
-  off_expr <- substitute(offset)
-  off_val <- if (!is.null(off_expr)) {
-    eval(off_expr, envir = data, enclos = parent.frame())
-  } else {
-    NULL
-  }
-  eta_val <- if (!is.null(cl$etastart)) {
-    eval(cl$etastart, envir = data, enclos = parent.frame())
-  } else {
-    NULL
-  }
-  mu_val <- if (!is.null(cl$mustart)) {
-    eval(cl$mustart, envir = data, enclos = parent.frame())
-  } else {
-    NULL
-  }
+  # Evaluate weights, subset, offset, and starts in `data` (matching stats::glm NSE).
+  caller <- parent.frame()
+  eval_in <- function(ex) if (!is.null(ex)) eval(ex, envir = data, enclos = caller)
+  w_val <- eval_in(substitute(weights))
+  sub_val <- eval_in(substitute(subset))
+  off_val <- eval_in(substitute(offset))
+  eta_val <- eval_in(cl$etastart)
+  mu_val <- eval_in(cl$mustart)
 
   fam_parsed <- glm_parse_family(family)
   ctrl <- glm_normalize_control(control, ...)

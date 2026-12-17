@@ -26,6 +26,15 @@ namespace detail {
 constexpr double kCallbackTableBytes = 64.0 * 1024 * 1024;
 
 inline bool callback_on_every_axis(const Function& function) {
+  if (function.terms) {
+    for (const auto& term : *function.terms) {
+      for (const Function& part : term) {
+        if (callback_on_every_axis(part))
+          return true;
+      }
+    }
+    return false;
+  }
   return function.evaluate_block && (function.axes & Function::all) == Function::all;
 }
 
@@ -58,13 +67,14 @@ inline void check_individuals(const SolveRequest& request) {
   }
 }
 
-inline void describe_projection(Problem& problem) {
+inline void describe_projection(Problem& problem, bool allow_empty_outputs = false) {
   const Model& model = problem.model;
   const SolveRequest& request = problem.request;
   const Cashflows& cashflows = problem.cashflows;
-  if (request.outputs.empty())
+  if (!allow_empty_outputs && request.outputs.empty() && !problem.execution.on_record)
     fail("Request at least one output.");
-  check_initial(request.initial, request.individuals, !request.aggregation);
+  check_initial(request.initial, request.individuals,
+                !request.aggregation && request.check_unit_mass);
   Description& description = problem.description;
   description.ss = model.state_space();
   for (const auto& start : request.initial)
@@ -91,7 +101,7 @@ inline void describe_projection(Problem& problem) {
       problem.views.push_back(&v);
     }
   }
-  description.record = problem.probability >= 0;
+  description.record = problem.probability >= 0 || static_cast<bool>(problem.execution.on_record);
 }
 
 }  // namespace detail
@@ -124,6 +134,25 @@ inline ProjectionPlan prepare_projection(const Model& model, const SolveRequest&
 
 namespace detail {
 
+inline std::vector<BucketDescription> describe_buckets(const StateSpace& space,
+                                                       const Division& division) {
+  std::vector<BucketDescription> out;
+  out.reserve(division.plan.buckets.size());
+  for (const auto& bucket : division.plan.buckets) {
+    BucketDescription bd;
+    bd.individuals = static_cast<int>(bucket.indices.size());
+    bd.min_steps = bucket.n_steps_min;
+    bd.max_steps = bucket.n_steps_max;
+    bd.uniform_horizon = bucket.uniform_horizon;
+    const auto& grp = division.groups.groups[static_cast<std::size_t>(bucket.initial_group)];
+    for (int state : grp.states) {
+      bd.initial_states.push_back(space.states[static_cast<std::size_t>(state)]);
+    }
+    out.push_back(std::move(bd));
+  }
+  return out;
+}
+
 inline Result solve_projection(const Model& model, const SolveRequest& request,
                                const Cashflows& cashflows, const Execution& execution,
                                const ProjectionPlan* prepared) {
@@ -149,10 +178,12 @@ inline Result solve_projection(const Model& model, const SolveRequest& request,
     everybody.grid.steps = *std::max_element(steps.begin(), steps.end());
     everybody.grid.allow_partial_record = true;
   }
+  const bool has_horizons = !steps.empty();
   limited.batch_size =
       detail::callback_batch_size(model, cashflows, everybody.grid, execution.batch_size);
-  if (!request.aggregation && steps.empty() && request.individuals <= limited.batch_size &&
-      (request.initial.size() < 2 || request.individuals < 2))
+  if (!request.aggregation && !has_horizons && request.individuals <= limited.batch_size &&
+      (request.initial.size() < 2 || request.individuals < 2 ||
+       static_cast<bool>(execution.on_record)))
     return detail::solve_people(problem, everybody);
   const Planned local = problem.prepared ? Planned{} : plan_model(problem.description);
   const Planned& planned = problem.prepared ? *problem.prepared : local;
@@ -163,12 +194,123 @@ inline Result solve_projection(const Model& model, const SolveRequest& request,
   }
   const auto division = detail::divide(problem, everybody, grid.N, std::move(steps));
   const auto& buckets = division.plan.buckets;
-  if (buckets.size() == 1 && buckets[0].uniform_horizon && grid.N % grid.record_every == 0)
-    return detail::solve_people(problem, everybody);
-  return detail::solve_division(problem, planned, everybody, division);
+  Result out =
+      (buckets.size() == 1 && buckets[0].uniform_horizon && grid.N % grid.record_every == 0)
+          ? detail::solve_people(problem, everybody)
+          : detail::solve_division(problem, planned, everybody, division);
+  if (has_horizons || division.groups.can_prune) {
+    out.buckets = describe_buckets(problem.description.ss, division);
+  }
+  return out;
 }
 
 }  // namespace detail
+
+inline SolveDescription describe(const Model& model, const SolveRequest& request,
+                                 const Cashflows& cashflows = {},
+                                 const Execution& execution = {}) {
+  detail::check_individuals(request);
+  if (execution.threads < 1) {
+    fail("`threads` must be at least 1 (got %d).", execution.threads);
+  }
+  if (execution.batch_size < 1) {
+    fail("`batch_size` must be at least 1 (got %d).", execution.batch_size);
+  }
+  detail::Problem problem{model, request, cashflows, execution, {}, {}};
+  detail::describe_projection(problem, true);
+
+  detail::People everybody{nullptr, request.individuals, request.initial, request.grid, {}};
+  std::vector<int> steps;
+  if (!request.horizons.empty()) {
+    steps = plan::resolve_horizons(request.horizons.data(), request.horizons.size(),
+                                   request.grid.steps_per_unit,
+                                   static_cast<std::size_t>(request.individuals));
+    everybody.grid.steps = *std::max_element(steps.begin(), steps.end());
+    everybody.grid.allow_partial_record = true;
+  }
+  const plan::Grid grid = plan::describe_grid(everybody.grid);
+  const Planned planned = plan_model(problem.description);
+  const StateSpace& space = problem.description.ss;
+
+  SolveDescription out;
+  out.individuals = request.individuals;
+  out.steps = grid.N;
+  out.steps_per_unit = everybody.grid.steps_per_unit;
+  out.record_every = grid.record_every;
+  out.intervals = plan::recording_intervals(grid.N, grid.record_every);
+  out.duration_cells = grid.Kr;
+  out.has_tail = grid.has_tail;
+  out.times.resize(static_cast<std::size_t>(out.intervals) + 1u);
+  for (int i = 0; i <= out.intervals; ++i) {
+    out.times[static_cast<std::size_t>(i)] =
+        static_cast<double>(i) * static_cast<double>(grid.record_every) * grid.h;
+  }
+
+  for (int state : planned.states) {
+    out.states.push_back(space.states[static_cast<std::size_t>(state)]);
+  }
+  for (int hp : planned.has_point) {
+    out.point_states += hp != 0 ? 1 : 0;
+  }
+
+  const bool check_portfolio =
+      !steps.empty() ||
+      (!execution.on_record && request.initial.size() >= 2 && request.individuals >= 2);
+  if (check_portfolio) {
+    const auto division = detail::divide(problem, everybody, grid.N, steps);
+    if (!steps.empty() || division.groups.can_prune) {
+      out.states.clear();
+      out.states.reserve(division.groups.all_states.size());
+      out.point_states = 0;
+      for (int state : division.groups.all_states) {
+        const std::string& nm = space.states[static_cast<std::size_t>(state)];
+        out.states.push_back(nm);
+        for (const auto& start : request.initial) {
+          if (start.state == nm) {
+            ++out.point_states;
+            break;
+          }
+        }
+      }
+      out.batches = static_cast<int>(division.plan.buckets.size());
+      out.buckets = detail::describe_buckets(space, division);
+    } else {
+      out.batches = (request.individuals + execution.batch_size - 1) / execution.batch_size;
+    }
+  } else {
+    out.batches = (request.individuals + execution.batch_size - 1) / execution.batch_size;
+  }
+
+  const double out_individuals = static_cast<double>(request.aggregation ? 1 : request.individuals);
+  const double times_count = static_cast<double>(out.intervals) + 1.0;
+  std::size_t view_index = 0;
+  out.outputs.reserve(request.outputs.size());
+  for (const Output& output : request.outputs) {
+    if (const auto* p = std::get_if<ProbabilityOutput>(&output)) {
+      OutputDescription od;
+      od.name = p->name;
+      od.is_probability = true;
+      od.probability_type = p->type;
+      const int mask = plan::record_mask(p->type, grid.probability.set);
+      const double cells = plan::record_values(
+          mask, times_count, out_individuals, static_cast<int>(out.states.size()), out.point_states,
+          grid.Kr);
+      od.bytes = 8.0 * cells;
+      out.outputs.push_back(std::move(od));
+    } else {
+      const PlannedView& view = planned.views[view_index++];
+      OutputDescription od;
+      od.name = view.name;
+      od.is_probability = false;
+      od.terminal = view.terminal;
+      od.leaves = view.leaves;
+      const double rows = view.terminal ? 1.0 : static_cast<double>(out.intervals);
+      od.bytes = 8.0 * static_cast<double>(view.leaves.size()) * rows * out_individuals;
+      out.outputs.push_back(std::move(od));
+    }
+  }
+  return out;
+}
 
 inline Result solve(const Model& model, const SolveRequest& request,
                     const Cashflows& cashflows = {}, const Execution& execution = {}) {

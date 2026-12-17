@@ -1,6 +1,5 @@
 expect_integrated_hazard <- function(cases, kernel, device = "cpu", reported_device = device) {
   withr::local_seed(7281)
-  local_kernel(kernel)
   ss <- state_space(c("alive", "dead"), "alive -> dead")
   model <- build_model(ss, list("alive -> dead" = function(rate, d) rate * (1 + d / 4)))
   payments <- cashflows(
@@ -104,14 +103,7 @@ expect_integrated_hazard <- function(cases, kernel, device = "cpu", reported_dev
 
 test_that("mixed-horizon policies and aggregates agree with an integrated hazard", {
   cases <- data.frame(people = c(1L, 3L, 5L, 19L), every = c(1L, 4L, 2L, 4L))
-  expect_integrated_hazard(cases, "generic")
-})
-
-test_that("compiled mixed-horizon policies and aggregates agree with an integrated hazard", {
-  skip_on_cran()
-  skip_if_not(has_toolchain(), "no C++ toolchain")
-  local_test_cache()
-  expect_integrated_hazard(data.frame(people = 19L, every = 4L), "compiled")
+  expect_integrated_hazard(cases, "compiled")
 })
 
 test_that("OpenCL mixed-horizon policies and aggregates agree with an integrated hazard", {
@@ -119,7 +111,7 @@ test_that("OpenCL mixed-horizon policies and aggregates agree with an integrated
   withr::local_options(smkov.gpu_fallback = FALSE)
   expect_integrated_hazard(
     data.frame(people = 19L, every = 4L),
-    "generic",
+    "compiled",
     device = "gpu:1d",
     reported_device = "gpu-1d"
   )

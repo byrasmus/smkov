@@ -1,5 +1,5 @@
 test_that("aggregate = TRUE matches full weighted portfolio totals across outputs", {
-  old <- options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+  old <- options(smkov.auto_r = FALSE)
   on.exit(options(old), add = TRUE)
 
   ss <- state_space(
@@ -129,7 +129,7 @@ test_that("aggregate = TRUE matches full weighted portfolio totals across output
 })
 
 test_that("aggregate = TRUE validates arguments cleanly", {
-  old <- options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+  old <- options(smkov.auto_r = FALSE)
   on.exit(options(old), add = TRUE)
   ss <- state_space(c("alive", "dead"), "alive -> dead")
   m <- build_model(ss, transitions = list("alive -> dead" = 0.05))
@@ -186,7 +186,6 @@ test_that("aggregate preserves signed zeros in covariates read by payment functi
 })
 
 test_that("aggregate = TRUE keeps people with different starting durations apart", {
-  withr::local_options(smkov.kernel = "generic")
   ss <- state_space(c("ill", "dead"), "ill -> dead")
   model <- build_model(ss, list("ill -> dead" = function(d, age) 0.01 * age * exp(-d)))
   people <- data.frame(age = c(50, 50, 50, 50, 70))

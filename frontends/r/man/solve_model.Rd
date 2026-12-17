@@ -183,16 +183,10 @@ remain allowed. See \code{\link[=sm_r]{sm_r()}}.
 
 \section{Compiled kernels}{
 
-Under the default \code{options(smkov.kernel = "auto")}, built-in and disk-cached
-fused kernels load immediately while unseen model structures (states,
-transitions, cashflows, views and factor shapes — never data values, horizon,
-or portfolio size) compile on a background thread so \code{\link[=sm_prepare]{sm_prepare()}} and the
-first \code{solve_model()} return immediately with the generic kernel and upgrade
-automatically once ready. Call \code{\link[=sm_kernels]{sm_kernels()}} with \code{wait = TRUE} to wait for
-background compilations before timing warm solves, and \code{\link[=sm_report]{sm_report()}} to see
-which kernel ran. Set \code{options(smkov.kernel = "generic")} to switch
-compilation off. Results match
-the generic kernel up to last-digit rounding.
+Every solve runs on the compiled solver kernel, built in-process for the
+model structure (states, transitions, cashflows, views and factor shapes —
+never data values, horizon, or portfolio size) and cached across calls.
+Call \code{\link[=sm_report]{sm_report()}} to inspect execution details.
 }
 
 \section{Devices}{
@@ -206,10 +200,7 @@ CPU and warns once per session for that reason. Set \code{device = "cpu"} or
 }
 
 \examples{
-# Solved in R without compiling, so the example needs no C++ toolchain. By
-# default solve_model() compiles the functions and the model once (a few
-# seconds) and reuses the compiled code in later calls and sessions.
-old <- options(smkov.kernel = "generic", smkov.auto_r = FALSE)
+old <- options(smkov.auto_r = FALSE)
 ss <- state_space(c("healthy", "disabled", "dead"),
                   c("healthy -> disabled", "healthy -> dead",
                     "disabled -> healthy", "disabled -> dead"))

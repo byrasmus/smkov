@@ -93,7 +93,8 @@ inline GroupPlan group_keyed_individuals(int B, const NumericColumn* num_cols, i
                                          const double* weights, int weights_len,
                                          const double* const* init_mass, const int* init_mass_len,
                                          const double* const* init_dur, const int* init_dur_len,
-                                         int n_states, const int* positions = nullptr) {
+                                         int n_states, const int* positions = nullptr,
+                                         int threads = 1) {
   if (B < 1)
     fail("aggregate: number of individuals must be at least 1");
   if (weights != nullptr && weights_len != 1 && weights_len != B) {
@@ -154,36 +155,90 @@ inline GroupPlan group_keyed_individuals(int B, const NumericColumn* num_cols, i
   out.group_count.reserve(static_cast<std::size_t>(B));
   out.group_weight.reserve(static_cast<std::size_t>(B));
 
+  std::vector<std::uint64_t> hashes;
+  std::vector<unsigned char> nan_flags;
+  const bool parallel_hash = (threads > 1 && B >= 8192);
+  if (parallel_hash) {
+    hashes.resize(static_cast<std::size_t>(B));
+    nan_flags.resize(static_cast<std::size_t>(B), 0);
+    std::atomic<bool> bad_weight{false};
+    const int hteam = std::min(threads, std::max(1, B / 2048));
+    threading::for_static(hteam, B, [&](int, int beg, int end) {
+      for (int b = beg; b < end; ++b) {
+        const double wb = weights == nullptr ? 1.0 : (weights_len == 1 ? weights[0] : weights[b]);
+        if (!std::isfinite(wb) || wb < 0.0) {
+          bad_weight.store(true, std::memory_order_relaxed);
+          continue;
+        }
+        bool has_nan = false;
+        std::uint64_t h = 0x517cc1b727220a95ULL;
+        for (int c = 0; c < n_int; ++c) {
+          h = detail::hash_combine(
+              h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(int_cols[c][b])));
+        }
+        for (int c = 0; c < n_num; ++c) {
+          const double v = num_cols[c][b];
+          if (std::isnan(v)) {
+            has_nan = true;
+            break;
+          }
+          h = detail::hash_combine(h, detail::double_bits(v));
+        }
+        if (!has_nan) {
+          for (int c = 0; c < n_dkey; ++c) {
+            const double v = dur_keys[c][b];
+            if (std::isnan(v)) {
+              has_nan = true;
+              break;
+            }
+            h = detail::hash_combine(h, detail::double_bits(v));
+          }
+        }
+        hashes[static_cast<std::size_t>(b)] = h;
+        nan_flags[static_cast<std::size_t>(b)] = has_nan ? 1 : 0;
+      }
+    });
+    if (bad_weight.load(std::memory_order_relaxed)) {
+      fail("aggregate: `weights` must contain finite non-negative numbers");
+    }
+  }
+
   double total_w = 0.0;
   for (int b = 0; b < B; ++b) {
     const double wb = weights == nullptr ? 1.0 : (weights_len == 1 ? weights[0] : weights[b]);
-    if (!std::isfinite(wb) || wb < 0.0) {
+    if (!parallel_hash && (!std::isfinite(wb) || wb < 0.0)) {
       fail("aggregate: `weights` must contain finite non-negative numbers");
     }
     total_w += wb;
 
     bool has_nan = false;
-    std::uint64_t h = 0x517cc1b727220a95ULL;
-    for (int c = 0; c < n_int; ++c) {
-      h = detail::hash_combine(
-          h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(int_cols[c][b])));
-    }
-    for (int c = 0; c < n_num; ++c) {
-      const double v = num_cols[c][b];
-      if (std::isnan(v)) {
-        has_nan = true;
-        break;
+    std::uint64_t h = 0;
+    if (parallel_hash) {
+      h = hashes[static_cast<std::size_t>(b)];
+      has_nan = nan_flags[static_cast<std::size_t>(b)] != 0;
+    } else {
+      h = 0x517cc1b727220a95ULL;
+      for (int c = 0; c < n_int; ++c) {
+        h = detail::hash_combine(
+            h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(int_cols[c][b])));
       }
-      h = detail::hash_combine(h, detail::double_bits(v));
-    }
-    if (!has_nan) {
-      for (int c = 0; c < n_dkey; ++c) {
-        const double v = dur_keys[c][b];
+      for (int c = 0; c < n_num; ++c) {
+        const double v = num_cols[c][b];
         if (std::isnan(v)) {
           has_nan = true;
           break;
         }
         h = detail::hash_combine(h, detail::double_bits(v));
+      }
+      if (!has_nan) {
+        for (int c = 0; c < n_dkey; ++c) {
+          const double v = dur_keys[c][b];
+          if (std::isnan(v)) {
+            has_nan = true;
+            break;
+          }
+          h = detail::hash_combine(h, detail::double_bits(v));
+        }
       }
     }
 
@@ -222,28 +277,40 @@ inline GroupPlan group_keyed_individuals(int B, const NumericColumn* num_cols, i
   const int G = out.n_groups;
   out.agg_mass.resize(static_cast<std::size_t>(n_states));
   out.agg_dur.resize(static_cast<std::size_t>(n_states));
-  for (int s = 0; s < n_states; ++s) {
-    out.agg_mass[s].assign(static_cast<std::size_t>(G), 0.0);
-    if (positions == nullptr) {
-      if (init_mass_len[s] == 1) {
-        const double m0 = init_mass[s][0];
-        for (int g = 0; g < G; ++g)
-          out.agg_mass[s][g] = m0 * out.group_weight[g];
-      } else {
-        for (int b = 0; b < B; ++b) {
-          const double wb = weights == nullptr ? 1.0 : (weights_len == 1 ? weights[0] : weights[b]);
-          out.agg_mass[s][out.group_of[b]] += wb * init_mass[s][b];
+  const int steam =
+      (threads > 1 && positions == nullptr && n_states >= 2 && B >= 4096)
+          ? std::min(threads, n_states)
+          : 1;
+  const int gteam = (steam == 1) ? threading::memory_team(threads, static_cast<std::size_t>(G)) : 1;
+  threading::for_static(steam, n_states, [&](int, int s_beg, int s_end) {
+    for (int s = s_beg; s < s_end; ++s) {
+      out.agg_mass[s].assign(static_cast<std::size_t>(G), 0.0);
+      if (positions == nullptr) {
+        if (init_mass_len[s] == 1) {
+          const double m0 = init_mass[s][0];
+          threading::for_static(gteam, G, [&](int, int g_beg, int g_end) {
+            for (int g = g_beg; g < g_end; ++g)
+              out.agg_mass[s][g] = m0 * out.group_weight[g];
+          });
+        } else {
+          for (int b = 0; b < B; ++b) {
+            const double wb =
+                weights == nullptr ? 1.0 : (weights_len == 1 ? weights[0] : weights[b]);
+            out.agg_mass[s][out.group_of[b]] += wb * init_mass[s][b];
+          }
         }
       }
+      if (init_dur_len[s] == 1) {
+        out.agg_dur[s].assign(1, init_dur[s][0]);
+      } else {
+        out.agg_dur[s].resize(static_cast<std::size_t>(G));
+        threading::for_static(gteam, G, [&](int, int g_beg, int g_end) {
+          for (int g = g_beg; g < g_end; ++g)
+            out.agg_dur[s][g] = init_dur[s][out.rep[g]];
+        });
+      }
     }
-    if (init_dur_len[s] == 1) {
-      out.agg_dur[s].assign(1, init_dur[s][0]);
-    } else {
-      out.agg_dur[s].resize(static_cast<std::size_t>(G));
-      for (int g = 0; g < G; ++g)
-        out.agg_dur[s][g] = init_dur[s][out.rep[g]];
-    }
-  }
+  });
   if (positions != nullptr) {
     for (int b = 0; b < B; ++b) {
       const double weight = weights == nullptr ? 1.0 : weights[weights_len == 1 ? 0 : b];

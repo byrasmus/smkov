@@ -16,7 +16,6 @@
 #include <smkov/ir/lowering.h>
 #include <smkov/model/model.h>
 #include <smkov/model/plan.h>
-#include <smkov/module/background_compiler.h>
 #include <smkov/module/calibration.h>
 #include <smkov/module/compiled_module_cache.h>
 #include <smkov/module/compiler_diagnostics.h>
@@ -25,11 +24,10 @@
 #include <smkov/module/module_artifacts.h>
 #include <smkov/module/module_runtime.h>
 #include <smkov/module/module_source.h>
-#include <smkov/module/thread_calibration.h>
-#include <smkov/solve/answer.h>
 #include <smkov/solve/batch.h>
 #include <smkov/solve/native_block.h>
-#include <smkov/table/tabulate.h>
+#include <smkov/solve/solve.h>
+#include <smkov/table/table.h>
 #include <smkov/xgboost/codegen.h>
 
 #include <algorithm>
@@ -46,7 +44,10 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
+
+#include "../shared_work.h"
 
 namespace {
 
@@ -196,135 +197,6 @@ void check_long_error_message() {
   check(message == "start " + log + " end", "a long message keeps its end");
 }
 
-void check_group_thread_calibration() {
-  using smkov::threading::GroupThreadCalibration;
-  using smkov::threading::GroupThreadCalibrations;
-
-  // Flat timings within the 1.5x pruning threshold explore every candidate twice.
-  {
-    GroupThreadCalibration calibration(12);
-    const int expected[] = {12, 6, 4, 3, 2, 1};
-    check(!calibration.record(12, std::numeric_limits<double>::infinity()),
-          "thread calibration ignores non-finite observations");
-    for (int round = 0; round < 2; ++round) {
-      for (int threads : expected) {
-        check(calibration.choice() == threads,
-              "thread calibration tries every close candidate twice");
-        const double time = (threads == 4 ? 0.008 : 0.01) + round * 0.02;
-        const bool ready = calibration.record(threads, time);
-        check(ready == (round == 1 && threads == 1),
-              "thread calibration is saved once, when ready");
-      }
-    }
-    check(calibration.choice() == 4 && !calibration.record(6, 0.0),
-          "thread calibration keeps the candidate with the best minimum time");
-  }
-
-  // Linear scaling (12 threads fastest): 6 threads is >1.5x slower and stops
-  // descending exploration immediately, finishing after 3 calls {12, 6, 12}.
-  {
-    GroupThreadCalibration linear(12);
-    std::vector<int> seq;
-    bool ready = false;
-    for (int i = 0; i < 12 && !ready; ++i) {
-      const int c = linear.choice();
-      seq.push_back(c);
-      ready = linear.record(c, 0.012 / static_cast<double>(c));
-    }
-    check(ready && seq == std::vector<int>({12, 6, 12}) && linear.choice() == 12,
-          "linear-scaling calibration prunes smaller thread counts early");
-  }
-
-  // Overhead-dominated (1 thread fastest): descends to 1 and prunes slow high
-  // thread counts from their second sample.
-  {
-    GroupThreadCalibration small(12);
-    int calls = 0;
-    bool ready = false;
-    while (!ready && calls < 12) {
-      const int c = small.choice();
-      ready = small.record(c, 0.001 + 0.001 * static_cast<double>(c));
-      ++calls;
-    }
-    check(ready && calls < 12 && small.choice() == 1,
-          "overhead-dominated calibration still selects 1 thread with fewer trials");
-  }
-
-  // High-core-count budget keeps candidates in strictly descending order.
-  {
-    GroupThreadCalibration wide(24);
-    bool descending = wide.size() >= 7;
-    for (std::size_t i = 1; i < wide.size(); ++i) {
-      descending = descending && (wide.trial(i - 1).threads > wide.trial(i).threads);
-    }
-    check(descending, "high-budget thread candidates are sorted strictly descending");
-  }
-
-  check(GroupThreadCalibration(12, 6).choice() == 6 && GroupThreadCalibration(12, 5).choice() == 12,
-        "a saved thread count is used only when it is a candidate for that budget");
-
-  GroupThreadCalibrations entries;
-  for (std::size_t index = 0; index <= GroupThreadCalibrations::kCapacity; ++index) {
-    entries.start(std::to_string(index), 1, 0);
-  }
-  check(entries.find("0") == nullptr && entries.find("1") != nullptr,
-        "the bounded calibration registry evicts the oldest workload");
-
-  std::vector<int> used;
-  for (int run = 0; run < 13; ++run) {
-    const double seconds = smkov::threading::run_calibrated("calibrated run", 12, [&](int threads) {
-      used.push_back(threads);
-      return threads == 3 ? 0.001 : 0.01;
-    });
-    check(seconds == (used.back() == 3 ? 0.001 : 0.01), "a calibrated run returns its time");
-  }
-  check(used.front() == 12 && used.back() == 3,
-        "calibrated runs start with every thread and settle on the fastest number");
-
-  // Persistent threads.tsv round-trip across two independent session registries
-  // (simulating two fresh processes) plus unwritable path safety.
-  {
-    const std::filesystem::path dir =
-        std::filesystem::temp_directory_path() /
-        ("smkov_tcal_persist_" + std::to_string(smkov::runtime::detail::cs_pid()));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
-    const std::string tpath = (dir / "threads.tsv").string();
-
-    GroupThreadCalibrations proc1;
-    std::mutex m1;
-    for (int i = 0; i < 12; ++i) {
-      smkov::threading::run_calibrated_in(proc1, m1, "persist_key", 12, tpath, [](int t) {
-        return t == 4 ? 0.004 : 0.005 + 0.0005 * std::abs(t - 4);
-      });
-    }
-    check(std::filesystem::exists(dir / "threads.tsv"),
-          "run_calibrated_in persists completed calibration to threads.tsv");
-
-    GroupThreadCalibrations proc2;
-    std::mutex m2;
-    std::vector<int> proc2_used;
-    for (int i = 0; i < 3; ++i) {
-      smkov::threading::run_calibrated_in(proc2, m2, "persist_key", 12, tpath, [&](int t) {
-        proc2_used.push_back(t);
-        return 0.01;
-      });
-    }
-    check(proc2_used == std::vector<int>({4, 4, 4}),
-          "fresh process performs zero exploratory thread trials when threads.tsv matches");
-
-    // Unwritable file path (path inside a regular file) degrades cleanly.
-    const std::string bad_path = (dir / "threads.tsv" / "nested.tsv").string();
-    GroupThreadCalibrations proc3;
-    std::mutex m3;
-    const double s = smkov::threading::run_calibrated_in(proc3, m3, "bad_dir_key", 4, bad_path,
-                                                         [](int) { return 0.01; });
-    check(close(s, 0.01), "unwritable calibration path does not fail solves");
-    std::filesystem::remove_all(dir, ec);
-  }
-}
-
 void check_compiled_module_eviction() {
   const double missing = std::numeric_limits<double>::quiet_NaN();
   const double sizes[] = {400, 400, 300, 400, missing};
@@ -424,9 +296,13 @@ void check_factor_layout() {
         "sparse and reordered axes keep the caller's storage order");
   check(smkov::plan::factor_strides(1, {0, 1, 2}, 3, {2, 3, 4}) == std::array<long, 3>{0, 0, 0},
         "a scalar broadcasts over all axes");
-  check(throws([] { smkov::plan::factor_strides(23, {0, 1, 2}, 3, {2, 3, 4}); }),
+  check(throws([] {
+          smkov::plan::factor_strides(23, {0, 1, 2}, 3, {2, 3, 4});
+        }),
         "a factor with insufficient storage is rejected");
-  check(throws([] { smkov::plan::factor_strides(25, {0, 1, 2}, 3, {2, 3, 4}); }),
+  check(throws([] {
+          smkov::plan::factor_strides(25, {0, 1, 2}, 3, {2, 3, 4});
+        }),
         "a factor with values outside its axes is rejected");
 }
 
@@ -552,72 +428,6 @@ void graph() {
         "empty weighted view keeps everything");
   check(plan::group_by({1, 0, 1}, 2)[1] == std::vector<int>({0, 2}), "group_by");
   check(plan::select_in({1, 0, 2}, {0, 1, 1}) == std::vector<int>({0, 2}), "select_in");
-}
-
-void ir_table() {
-  namespace table = smkov::table;
-  // exp(x) * 2 + (x < 1)
-  const int op[] = {table::IR_INPUT, table::IR_LITERAL, table::IR_MATH + table::MATH_EXP,
-                    table::IR_MUL,   table::IR_LITERAL, table::IR_LT,
-                    table::IR_ADD};
-  const int x[] = {0, 0, 0, 2, 0, 0, 3};
-  const int y[] = {0, 0, 0, 1, 0, 4, 5};
-  const double lit[] = {0, 2, 0, 0, 1, 0, 0};
-  const double xs[] = {0.0, 0.5, 2.0};
-  const table::IrInput in{xs, 3};
-  const table::IrTable t(op, x, y, 7, lit, &in, 1, 3);
-  std::vector<double> out(t.length()), visits(7), padding(7);
-  check(t.run<true>(out.data(), visits.data(), padding.data()), "IR table runs");
-  check(
-      close(out[0], 3) && close(out[1], 2 * std::exp(0.5) + 1) && close(out[2], 2 * std::exp(2.0)),
-      "IR values");
-  check(visits[6] == 3, "IR counts");
-  const double nan = std::nan("");
-  const table::IrInput missing{&nan, 1};
-  const table::IrTable u(op, x, y, 7, lit, &missing, 1, 3);
-  check(u.uniform(), "uniform IR table");
-  std::vector<double> one(1);
-  check(!u.run<false>(one.data()), "a missing value rejects the table");
-
-  // exp(c) * 2 + (r < 1) on a table of 2 rows x 3 columns: exp() runs once
-  // per column, the comparison once per row, the sum at every point
-  const int x2[] = {0, 0, 0, 2, 1, 0, 4, 3};
-  const int y2[] = {0, 0, 0, 1, 0, 0, 5, 6};
-  const int op2[] = {table::IR_INPUT, table::IR_LITERAL, table::IR_MATH + table::MATH_EXP,
-                     table::IR_MUL,   table::IR_INPUT,   table::IR_LITERAL,
-                     table::IR_LT,    table::IR_ADD};
-  const double lit2[] = {0, 2, 0, 0, 0, 1, 0, 0};
-  const double rs[] = {0.5, 1.5};
-  const table::IrInput grid_in[] = {{xs, 3, table::IR_COLS}, {rs, 2, table::IR_ROWS}};
-  const table::IrTable g(op2, x2, y2, 8, lit2, grid_in, 2, 2, 3);
-  std::vector<double> cells(g.length()), gv(8), gp(8);
-  check(g.length() == 6 && g.run<true>(cells.data(), gv.data(), gp.data()),
-        "two-axis IR table runs");
-  bool same = true;
-  for (int r = 0; r < 2; ++r) {
-    for (int c = 0; c < 3; ++c)
-      same = same && cells[r * 3 + c] == 2 * std::exp(xs[c]) + (rs[r] < 1);
-  }
-  check(same, "two-axis IR values");
-  check(gv[2] - gp[2] == 3 && gv[6] == 2 && gv[7] == 6, "each node on its own axes");
-  // a long row in parts and short rows several at a time give the same values
-  for (int cols : {1, 5, 191, 193, 500}) {
-    std::vector<double> c_in(cols), r_in{0.25, 0.5, 2};
-    for (int c = 0; c < cols; ++c)
-      c_in[c] = 0.01 * c;
-    const table::IrInput in3[] = {{c_in.data(), c_in.size(), table::IR_COLS},
-                                  {r_in.data(), 3, table::IR_ROWS}};
-    const table::IrTable h(op2, x2, y2, 8, lit2, in3, 2, 3, cols);
-    std::vector<double> got(h.length());
-    bool ok = h.run<false>(got.data());
-    for (int r = 0; r < 3; ++r) {
-      std::vector<double> e(cols);
-      table::vector_math(c_in.data(), e.data(), cols, table::MATH_EXP);
-      for (int c = 0; c < cols; ++c)
-        ok = ok && got[r * cols + c] == e[c] * 2 + (r_in[r] < 1);
-    }
-    check(ok, "two-axis IR blocks");
-  }
 }
 
 void row(double t, const double* d, int n, const double* x, const double* par, double* out) {
@@ -795,7 +605,7 @@ void batch() {
   o.rec_mask = 1;
   const smkov::ModelSpec spec = b.assemble({h}, {p, p}, o);
   smkov::Solver s(spec);
-  smkov::solve_whole(s, 1, nullptr, [] {});
+  smkov::solve_whole(s, 1, [] {});
   const std::vector<double>& occ = smkov::recorded(s, 0);
   // (time, individual, state): alive at time 2 is exp(-0.2) for both
   check(close(occ[4], std::exp(-0.2)) && close(occ[9], std::exp(-0.2)), "solved through a batch");
@@ -1003,123 +813,6 @@ void simd_and_math() {
     }
   }
 
-  // IrTable SIMD paths for IR_MIN, IR_MAX, IR_FLOOR, IR_CEIL, IR_TRUNC, IR_POW
-  namespace tb = smkov::table;
-  const int n = 13;
-  std::vector<double> x(n), y(n), out(n);
-  for (int i = 0; i < n; ++i) {
-    x[i] = 0.75 + 0.37 * i;
-    y[i] = 2.5 - 0.21 * i;
-  }
-  const tb::IrInput in_xy[2] = {{x.data(), static_cast<std::size_t>(n), -1},
-                                {y.data(), static_cast<std::size_t>(n), -1}};
-  auto run_bin = [&](int op_code, auto ref_fn) {
-    const int op[3] = {tb::IR_INPUT, tb::IR_INPUT, op_code};
-    const int ix[3] = {0, 1, 0};
-    const int iy[3] = {0, 0, 1};
-    const double lit[3] = {0.0, 0.0, 0.0};
-    tb::IrTable prog(op, ix, iy, 3, lit, in_xy, 2, n);
-    check(prog.run<false>(out.data()), "ir binary eval ok");
-    for (int i = 0; i < n; ++i)
-      check(close(out[i], ref_fn(x[i], y[i])), "ir binary value");
-  };
-  run_bin(tb::IR_MIN, [](double a, double b) { return std::fmin(a, b); });
-  run_bin(tb::IR_MAX, [](double a, double b) { return std::fmax(a, b); });
-  run_bin(tb::IR_POW, [](double a, double b) { return std::pow(a, b); });
-  // Constant exponents in IR_POW (0, 1, 2, -1, -2, 0.5)
-  for (double ex : {0.0, 1.0, 2.0, -1.0, -2.0, 0.5}) {
-    const int op[3] = {tb::IR_INPUT, tb::IR_LITERAL, tb::IR_POW};
-    const int ix[3] = {0, 0, 0};
-    const int iy[3] = {0, 0, 1};
-    const double lit[3] = {0.0, ex, 0.0};
-    const tb::IrInput in_x[1] = {{x.data(), static_cast<std::size_t>(n), -1}};
-    tb::IrTable prog(op, ix, iy, 3, lit, in_x, 1, n);
-    check(prog.run<false>(out.data()), "ir pow const eval ok");
-    for (int i = 0; i < n; ++i)
-      check(close(out[i], std::pow(x[i], ex)), "ir pow const value");
-  }
-  // Unary floor/ceil/trunc
-  auto run_un = [&](int op_code, auto ref_fn) {
-    const int op[2] = {tb::IR_INPUT, op_code};
-    const int ix[2] = {0, 0};
-    const int iy[2] = {0, 0};
-    const double lit[2] = {0.0, 0.0};
-    const tb::IrInput in_x[1] = {{x.data(), static_cast<std::size_t>(n), -1}};
-    tb::IrTable prog(op, ix, iy, 2, lit, in_x, 1, n);
-    check(prog.run<false>(out.data()), "ir unary eval ok");
-    for (int i = 0; i < n; ++i)
-      check(out[i] == ref_fn(x[i]), "ir unary value");
-  };
-  run_un(tb::IR_FLOOR, [](double v) { return std::floor(v); });
-  run_un(tb::IR_CEIL, [](double v) { return std::ceil(v); });
-  run_un(tb::IR_TRUNC, [](double v) { return std::trunc(v); });
-
-  // Comparisons, R three-valued logic, ifelse and peephole-fused FMA/FMS/FNMA
-  {
-    const int op[] = {tb::IR_INPUT,  tb::IR_INPUT, tb::IR_GE,  tb::IR_LITERAL, tb::IR_LITERAL,
-                      tb::IR_IFELSE, tb::IR_MUL,   tb::IR_ADD, tb::IR_SUB};
-    const int ix[] = {0, 1, 0, 0, 0, 2, 0, 6, 5};
-    const int iy[] = {0, 0, 1, 0, 0, 3, 1, 5, 6};
-    const double lit[] = {0, 0, 0, 10.0, 20.0, 4.0, 0, 0, 0};
-    // Node 6 (x*y) is used twice (by 7 and 8), so test single-use FMA/FMS/FNMA cleanly below
-    tb::IrTable p_if(op, ix, iy, 6, lit, in_xy, 2, n);
-    check(p_if.run<false>(out.data()), "ir ifelse eval ok");
-    for (int i = 0; i < n; ++i)
-      check(out[i] == (x[i] >= y[i] ? 10.0 : 20.0), "ir ifelse value");
-
-    // FMA: x * y + 3.5; FMS: x * y - 3.5; FNMA: 3.5 - x * y (single-use IR_MUL -> fused)
-    const int op_fma[] = {tb::IR_INPUT, tb::IR_INPUT, tb::IR_MUL, tb::IR_LITERAL, tb::IR_ADD};
-    const int ix_fma[] = {0, 1, 0, 0, 2};
-    const int iy_fma[] = {0, 0, 1, 0, 3};
-    const double lit_fma[] = {0, 0, 0, 3.5, 0};
-    tb::IrTable p_fma(op_fma, ix_fma, iy_fma, 5, lit_fma, in_xy, 2, n);
-    std::vector<double> out_cnt(n);
-    double visits[5] = {};
-    double pad[5] = {};
-    check(p_fma.run<false>(out.data()) && p_fma.run<true>(out_cnt.data(), visits, pad),
-          "ir fma ok");
-    for (int i = 0; i < n; ++i) {
-      check(close(out[i], x[i] * y[i] + 3.5) && close(out[i], out_cnt[i]),
-            "ir fma matches unfused");
-    }
-
-    const int op_fms[] = {tb::IR_INPUT, tb::IR_INPUT, tb::IR_MUL, tb::IR_LITERAL, tb::IR_SUB};
-    tb::IrTable p_fms(op_fms, ix_fma, iy_fma, 5, lit_fma, in_xy, 2, n);
-    check(p_fms.run<false>(out.data()), "ir fms ok");
-    for (int i = 0; i < n; ++i)
-      check(close(out[i], x[i] * y[i] - 3.5), "ir fms value");
-
-    const int ix_fnma[] = {0, 1, 0, 0, 3};
-    const int iy_fnma[] = {0, 0, 1, 0, 2};
-    tb::IrTable p_fnma(op_fms, ix_fnma, iy_fnma, 5, lit_fma, in_xy, 2, n);
-    check(p_fnma.run<false>(out.data()), "ir fnma ok");
-    for (int i = 0; i < n; ++i)
-      check(close(out[i], 3.5 - x[i] * y[i]), "ir fnma value");
-
-    // R three-valued logic: 0 & NaN == 0, 1 | NaN == 1
-    const double la[6] = {0.0, 1.0, std::numeric_limits<double>::quiet_NaN(), 0.0, 2.0, 0.0};
-    const double lb[6] = {std::numeric_limits<double>::quiet_NaN(), 2.0, 0.0, 0.0, 0.0, 1.0};
-    const tb::IrInput in_l[2] = {{la, 6, -1}, {lb, 6, -1}};
-    const int op_and[3] = {tb::IR_INPUT, tb::IR_INPUT, tb::IR_AND};
-    const int ix_l[3] = {0, 1, 0};
-    const int iy_l[3] = {0, 0, 1};
-    const double lit_l[3] = {0, 0, 0};
-    std::vector<double> ol(6);
-    tb::IrTable p_and(op_and, ix_l, iy_l, 3, lit_l, in_l, 2, 6);
-    check(p_and.run<false>(ol.data()), "ir and 0 & NaN is finite 0");
-    check(ol[0] == 0.0 && ol[1] == 1.0 && ol[2] == 0.0 && ol[3] == 0.0 && ol[4] == 0.0 &&
-              ol[5] == 0.0,
-          "ir and R three-valued");
-    const double oa[4] = {1.0, std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0};
-    const double ob[4] = {std::numeric_limits<double>::quiet_NaN(), 3.0, 0.0, 1.0};
-    const tb::IrInput in_o[2] = {{oa, 4, -1}, {ob, 4, -1}};
-    const int op_or[3] = {tb::IR_INPUT, tb::IR_INPUT, tb::IR_OR};
-    std::vector<double> oo(4);
-    tb::IrTable p_or(op_or, ix_l, iy_l, 3, lit_l, in_o, 2, 4);
-    check(p_or.run<false>(oo.data()), "ir or 1 | NaN is finite 1");
-    check(oo[0] == 1.0 && oo[1] == 1.0 && oo[2] == 0.0 && oo[3] == 1.0, "ir or R three-valued");
-  }
-
   // Parallel primitives: static, dynamic, and nested re-entrancy safety
   {
     const int m = 257;
@@ -1242,9 +935,9 @@ void simd_and_math() {
     spec.views = {{tab1(disc, 0, 1, 0), tab1(disc, 0, 1, 0), true, {{0, 1, 2, 3}}},
                   {tab1(disc, 0, 1, 0), tab1(disc, 0, 1, 0), false, {{0, 1}}}};
     smkov::Solver s_fft(spec), s_ref(spec);
-    check(smkov::fft_volterra::eligible(s_fft, false),
+    check(smkov::fft_volterra::eligible(s_fft),
           "fft_volterra eligible on cyclic tail model");
-    smkov::solve_whole(s_fft, 2, nullptr, [] {});
+    smkov::solve_whole(s_fft, 2, [] {});
     s_ref.ensure_generic(1);
     for (int b = 0; b < B; ++b)
       s_ref.solve_one(b, 0);
@@ -1349,20 +1042,16 @@ void simd_and_math() {
 
       smkov::Solver s_fft(spec), s_ref(spec);
       if (N < 192) {
-        check(!smkov::fft_volterra::eligible(s_fft, false),
+        check(!smkov::fft_volterra::eligible(s_fft),
               "fft_volterra ineligible below N=192 threshold");
         return;
       }
-      check(smkov::fft_volterra::eligible(s_fft, false), label);
-      // Below 384 steps a compiled kernel is the faster one, except for an acyclic model
-      // of several people with hazards of their own.
-      check(smkov::fft_volterra::eligible(s_fft, true) == (!cyclic && !identical && B >= 4),
-            "fft_volterra replaces a compiled kernel only where it is faster");
+      check(smkov::fft_volterra::eligible(s_fft), label);
       if (identical) {
         check(smkov::fft_volterra::outputs_identical_across_individuals(s_fft),
               "outputs_identical_across_individuals true for identical B=4 batch");
       }
-      smkov::solve_whole(s_fft, threads, nullptr, [] {});
+      smkov::solve_whole(s_fft, threads, [] {});
       s_ref.ensure_generic(1);
       for (int b = 0; b < B; ++b)
         s_ref.solve_one(b, 0);
@@ -1522,6 +1211,32 @@ void check_cpp_expression_splitter() {
   const auto ids = rt::cpp_identifiers("std::exp(-d) * age + w_[1]");
   check(ids == std::vector<std::string>({"std::exp", "d", "age", "w_"}),
         "cpp_identifiers preserves qualified names and parameter identifiers");
+  check(rt::is_valid_cpp_identifier("age_1") && !rt::is_valid_cpp_identifier("1age") &&
+            !rt::is_valid_cpp_identifier("a.b") && !rt::is_valid_cpp_identifier(""),
+        "is_valid_cpp_identifier checks ASCII identifier rules");
+  check(rt::cpp_code_axes("/* t d */ \"age\" + d", {"age"}) == 2u,
+        "cpp_code_axes ignores comments and string literals");
+  check(rt::cpp_code_axes("age + t", {"age"}) == 5u,
+        "cpp_code_axes combines individual and time bits");
+  rt::validate_cpp_names({"age"}, {"rate"});
+  bool bad_caught = false;
+  try {
+    rt::validate_cpp_names({"age"}, {"age"});
+  } catch (const smkov::error&) {
+    bad_caught = true;
+  }
+  check(bad_caught, "validate_cpp_names rejects duplicate names");
+  const auto bound = rt::split_cpp_parts("w_[0] * exp(0.08 * (age + t)) * (1 + r * exp(-d))",
+                                         {"age", "unused"}, {"w", "r", "z"});
+  check(bound.has_value() && bound->size() == 1 && (*bound)[0].size() == 2,
+        "split_cpp_parts splits into 2 bound factors");
+  check((*bound)[0][0].data == std::vector<std::string>({"age"}) &&
+            (*bound)[0][0].params == std::vector<std::string>({"w"}) &&
+            (*bound)[0][0].axes == 5u,
+        "split_cpp_parts binds data, underscore-array params, and axes for factor 1");
+  check((*bound)[0][1].data.empty() && (*bound)[0][1].params == std::vector<std::string>({"r"}) &&
+            (*bound)[0][1].axes == 2u,
+        "split_cpp_parts binds duration factor cleanly");
 }
 
 void check_module_source_and_calibration_store() {
@@ -1552,11 +1267,6 @@ void check_module_source_and_calibration_store() {
             pre_src.find("void sm_n1_row_avx2(") != std::string::npos &&
             pre_src.find("void sm_n1_points_avx2(") != std::string::npos,
         "emit_precompiled_native_module emits baseline and AVX2 entry points");
-
-  const std::string fused_src =
-      rt::emit_fused_module("sm_demo", "-mavx2", "abcdef0123456789abcdef0123456789");
-  check(fused_src.find("SM_FUSED_KERNEL(\"sm_demo\", sm_demo)") != std::string::npos,
-        "emit_fused_module emits fused kernel wrapper");
 
   const std::string fp = rt::machine_fingerprint(4);
   check(fp.find("|4") != std::string::npos, "machine_fingerprint includes processor count");
@@ -1631,40 +1341,6 @@ void check_module_source_and_calibration_store() {
         "pruning keeps loaded modules and files that are not modules");
   prune();
   check(std::filesystem::exists(newest), "a module cache below its limit is left alone");
-
-  const std::string tpath = (dir / "threads.tsv").string();
-  rt::ThreadCalibrationRecord trec;
-  trec.hash = "h1";
-  trec.best = 4;
-  trec.candidates = {12, 4, 1};
-  trec.times = {0.008, 0.004, 0.009};
-  trec.at = 100.0;
-  check(rt::save_thread_calibration(tpath, fp, trec), "save_thread_calibration writes atomically");
-  const auto tloaded = rt::load_thread_calibrations(tpath, fp);
-  check(tloaded.size() == 1 && tloaded[0].hash == "h1" && tloaded[0].best == 4 &&
-            tloaded[0].candidates == std::vector<int>({12, 4, 1}) && tloaded[0].times.size() == 3 &&
-            close(tloaded[0].times[1], 0.004),
-        "load_thread_calibrations round-trips records on matching machine");
-  check(rt::load_thread_calibrations(tpath, "other-machine").empty(),
-        "load_thread_calibrations ignores records from another machine");
-
-  // Out-of-range and leading-whitespace integers must be rejected uniformly
-  // across LP64 and LLP64 platforms.
-  {
-    const std::string bad_int_path = (dir / "bad_ints.tsv").string();
-    std::ofstream out(bad_int_path, std::ios::binary);
-    out << "smkov-cal-v1\tthreads\t" << rt::detail::cs_escape(fp) << "\n"
-        << "ok\t4\t12,4\t0.01,0.004\t100\n"
-        << "wrap64\t4294967297\t12\t0.01\t100\n"
-        << "over32\t2147483648\t12\t0.01\t100\n"
-        << "under32\t-2147483649\t12\t0.01\t100\n"
-        << "padded\t 4\t12\t0.01\t100\n"
-        << "badcand\t4\t4294967297\t0.01\t100\n";
-    out.close();
-    const auto parsed = rt::load_thread_calibrations(bad_int_path, fp);
-    check(parsed.size() == 1 && parsed[0].hash == "ok" && parsed[0].best == 4,
-          "load_thread_calibrations rejects out-of-range and whitespace-padded integers");
-  }
 
   const std::string dpath = (dir / "devices.tsv").string();
   std::vector<rt::DeviceCalibrationRecord> old_devs;
@@ -1904,18 +1580,7 @@ void check_extracted_core_services() {
                                               par.data(), time_s, 2, dur_s, dur_s, 2, 2),
           "probe_staged_parity accepts matching functions");
 
-    // Table probe helpers, horizon resolution, GPU mode parsing, and single-pass XGBoost build.
-    check(smkov::table::probe_values_agree(1.0, 1.0 + 5e-13) &&
-              !smkov::table::probe_values_agree(1.0, 1.0 + 1e-10),
-          "probe_values_agree tolerance");
-    int blocks_seen = 0;
-    const bool blocks_ok =
-        smkov::table::check_table_blocks(5, 4, 2, [&](std::size_t, const int*, int count) {
-          ++blocks_seen;
-          return count == 3;
-        });
-    check(blocks_ok && blocks_seen == 3, "check_table_blocks covers all row blocks");
-
+    // Horizon resolution, GPU mode parsing, and single-pass XGBoost build.
     const double h_vec[3] = {1.0, 2.5, 3.0};
     const auto steps = smkov::plan::resolve_horizons(h_vec, 3, 4, 3);
     check(steps.size() == 3 && steps[0] == 4 && steps[1] == 10 && steps[2] == 12,
@@ -2123,134 +1788,6 @@ void check_module_runtime() {
   }
 }
 
-void check_answers_batch_ownership_and_leaf_lru() {
-  // (a) LeafTableCache LRU retains a hot entry across kMaxEntries + 10 cold inserts.
-  {
-    smkov::answer::detail::LeafTableCache cache;
-    const double hot_val = 42.0;
-    const std::vector<smkov::table::IrInput> hot_in = {{&hot_val, 1u, smkov::table::IR_UNIFORM}};
-    smkov::answer::detail::LeafCacheKey hot_key;
-    check(smkov::answer::detail::LeafTableCache::make_key(0, 0, 1, 1, hot_in, hot_key),
-          "LeafTableCache::make_key succeeds for hot scalar");
-    std::shared_ptr<double[]> hot_buf(new double[1]{3.14});
-    cache.put(hot_key, hot_buf, 1u);
-
-    for (std::size_t i = 0; i < smkov::answer::detail::LeafTableCache::kMaxEntries + 10u; ++i) {
-      const double cold_val = static_cast<double>(i + 100);
-      const std::vector<smkov::table::IrInput> cold_in = {
-          {&cold_val, 1u, smkov::table::IR_UNIFORM}};
-      smkov::answer::detail::LeafCacheKey cold_key;
-      smkov::answer::detail::LeafTableCache::make_key(1, 0, 1, 1, cold_in, cold_key);
-      std::shared_ptr<double[]> cold_buf(new double[1]{cold_val});
-      cache.put(cold_key, cold_buf, 1u);
-      // Periodically touch the hot entry so LRU keeps it resident.
-      if (i % 16u == 0u) {
-        std::shared_ptr<double[]> got;
-        std::size_t got_len = 0;
-        check(cache.find(hot_key, got, got_len) && got_len == 1u && got[0] == 3.14,
-              "LeafTableCache hot entry remains resident on touch");
-      }
-    }
-    std::shared_ptr<double[]> final_hot;
-    std::size_t final_len = 0;
-    check(cache.find(hot_key, final_hot, final_len) && final_len == 1u && final_hot[0] == 3.14,
-          "LeafTableCache LRU preserves hot invariant leaf after >kMaxEntries churn");
-  }
-
-  // (b) Answers splits solve-scoped (global == true) vs batch-scoped ownership so
-  //     repeated begin_batch() frees previous batch tables without invalidating global tables.
-  {
-    smkov::answer::Graph g;
-    smkov::answer::Leaf l_global;
-    l_global.kind = smkov::answer::Leaf::TABLE;
-    l_global.uid = 1.0;
-    l_global.t = true;
-    l_global.b = false;
-    l_global.exp = true;
-    smkov::answer::Leaf l_batch;
-    l_batch.kind = smkov::answer::Leaf::TABLE;
-    l_batch.uid = 2.0;
-    l_batch.t = false;
-    l_batch.b = true;
-    l_batch.exp = true;
-    g.leaves = {l_global, l_batch};
-    g.roots = {{{0}}, {{1}}};
-
-    smkov::plan::GridInput gin;
-    gin.horizon = 2;
-    gin.steps_per_unit = 4;
-    const smkov::plan::Grid grid = smkov::plan::make_grid(gin);
-    smkov::batch::Model bmodel;
-    bmodel.states.resize(2);
-    bmodel.states[0].has_point = true;
-    bmodel.states[0].exit_target = {1};
-    bmodel.states[0].mass = {1.0};
-    bmodel.states[0].d0 = {0.0};
-    bmodel.states[1].incoming = true;
-
-    struct CountingHost : smkov::answer::Host {
-      std::vector<std::vector<double>> solve_storage;
-      std::vector<std::vector<double>> batch_storage;
-      int global_calls = 0;
-      int batch_calls = 0;
-      double cur_val = 0.0;
-      bool table(int leaf, int, const std::vector<std::string>&, const double*& v, std::size_t& len,
-                 bool global) override {
-        if (global) {
-          ++global_calls;
-          solve_storage.push_back({0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8});
-          v = solve_storage.back().data();
-          len = solve_storage.back().size();
-        } else {
-          ++batch_calls;
-          batch_storage.push_back({cur_val, cur_val + 0.1, cur_val + 0.2, cur_val + 0.3});
-          v = batch_storage.back().data();
-          len = batch_storage.back().size();
-        }
-        (void)leaf;
-        return true;
-      }
-      smkov::FactorSpec factor(int, int, int) override {
-        return {};
-      }
-      bool ready(int) override {
-        return false;
-      }
-      bool check(int, const std::vector<smkov::table::IrInput>&, const double*, std::size_t, int,
-                 int, int) override {
-        return false;
-      }
-      void reject(int, int) override {}
-    };
-
-    smkov::answer::Answers ans(g);
-    CountingHost host;
-    const double* first_global_ptr = nullptr;
-    for (int batch_i = 0; batch_i < 25; ++batch_i) {
-      smkov::batch::Batch b(grid, bmodel, 4, true);
-      b.place_events({});
-      host.batch_storage.clear();
-      host.cur_val = 0.05 * static_cast<double>(batch_i);
-      ans.begin_batch(b, true, nullptr);
-      const smkov::ExprSpec eg = ans.answer(0, 0, -1, host);
-      const smkov::ExprSpec eb = ans.answer(1, 0, -1, host);
-      const double* gptr = eg.terms.at(0).at(0).v;
-      const double* bptr = eb.terms.at(0).at(0).v;
-      if (batch_i == 0) {
-        first_global_ptr = gptr;
-      }
-      check(gptr == first_global_ptr && close(gptr[0], std::exp(0.1)),
-            "global solve-scoped table survives across batches without re-evaluation or UAF");
-      check(close(bptr[0], std::exp(host.cur_val)),
-            "batch-scoped exp table matches current batch value");
-      check(ans.solve_owned_count() == 1u && ans.batch_owned_count() == 1u,
-            "Answers keeps O(1) batch_owned_ and solve_owned_ across 25 batches");
-    }
-    check(host.global_calls == 1 && host.batch_calls == 25,
-          "global table evaluated once while batch tables evaluate per batch");
-  }
-}
-
 void check_bounded_lru_single_flight_and_recovery() {
   namespace rt = smkov::runtime;
 
@@ -2451,56 +1988,450 @@ void check_bounded_lru_single_flight_and_recovery() {
   }
 }
 
-void check_background_compiler() {
-  namespace rt = smkov::runtime;
-  rt::BackgroundKernelCompiler bg;
-  const auto unknown = bg.poll("missing_key");
-  check(unknown.state == rt::BgCompileState::kMissing, "bg compiler poll missing");
+// Counts the points at which a solve evaluates its payment rows. The solver calls a row or a
+// group of rows through a function pointer, so each is replaced by one that counts first.
+class RowCounter {
+ public:
+  static constexpr int kMaxRows = 64;
 
-  // Submit a job with a deliberately nonexistent compiler binary to verify
-  // non-blocking enqueue, background failure capture, wait, list, and forget.
-  std::error_code ec;
-  const auto dir = std::filesystem::temp_directory_path(ec) / "smkov_bg_compiler_test";
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  rt::BgCompileJob job;
-  job.key = "test_missing_cxx";
-  job.structure = "S2";
-  job.source = "int f() { return 1; }\n";
-  job.flags = "-O2";
-  job.cfg.cache_dir = dir;
-  job.cfg.module_ext = ".dll";
-  job.cfg.plugin_abi = 1;
-  job.cfg.cache_limit_bytes = 1024 * 1024;
-  job.cfg.compiler_file = "__smkov_nonexistent_compiler_binary__";
-  job.cxx_bin = "__smkov_nonexistent_compiler_binary__";
-  job.cxx_prefix_args = {"-shared"};
-
-  const auto sub = bg.submit(job);
-  check(sub.state == rt::BgCompileState::kCompiling || sub.state == rt::BgCompileState::kFailed,
-        "bg compiler submit state");
-  check(bg.wait("test_missing_cxx", 10000), "bg compiler wait finishes");
-  const auto done = bg.poll("test_missing_cxx");
-  check(done.state == rt::BgCompileState::kFailed, "bg compiler captures missing toolchain");
-  const auto all = bg.list();
-  check(all.size() == 1 && all[0].key == "test_missing_cxx", "bg compiler list");
-  bg.forget("test_missing_cxx");
-  check(bg.poll("test_missing_cxx").state == rt::BgCompileState::kMissing, "bg compiler forget");
-
-  // Jobs that still wait in the queue at shutdown do not stay "compiling" for ever.
-  for (int i = 0; i < 20; ++i) {
-    job.key = "queued_" + std::to_string(i);
-    bg.submit(job);
+  void attach(smkov::Solver& solver) {
+    used_rows_ = used_groups_ = 0;
+    points_ = 0;
+    widest_.clear();
+    rows_ = groups_ = machine_code_ = 0;
+    for (auto& group : solver.groups) {
+      check(used_groups_ < kMaxRows, "room to count every row group");
+      group_fn_[used_groups_] = group.fn;
+      outputs_[used_groups_] = group.outputs;
+      machine_code_ += group.fn != &smkov::jit::ir_multi_row_eval;
+      group.fn = group_trampolines()[used_groups_++];
+      ++groups_;
+    }
+    for (auto& task : solver.tasks) {
+      for (auto& term : task.grid.terms) {
+        for (auto& factor : term) {
+          if (factor.fn == nullptr || factor.group >= 0) {
+            continue;
+          }
+          check(used_rows_ < kMaxRows, "room to count every row");
+          row_fn_[used_rows_] = factor.fn;
+          machine_code_ += factor.fn != &smkov::jit::ir_row_eval;
+          factor.fn = row_trampolines()[used_rows_++];
+          ++rows_;
+        }
+      }
+    }
   }
-  bg.shutdown();
-  check(bg.wait("", 1000), "bg compiler shutdown finishes the queued jobs");
-  std::filesystem::remove_all(dir, ec);
+
+  long points() const {
+    return points_;
+  }
+  int rows() const {
+    return rows_;
+  }
+  int groups() const {
+    return groups_;
+  }
+  // Rows and groups that run as machine code, not as bytecode.
+  int machine_code() const {
+    return machine_code_;
+  }
+  // The durations that the widest call at each time asked for, summed over time.
+  long cells() const {
+    long total = 0;
+    for (const auto& at : widest_) {
+      total += at.second;
+    }
+    return total;
+  }
+
+ private:
+  static void count(double t, int n, int outputs) {
+    points_ += static_cast<long>(n) * outputs;
+    int& widest = widest_[t];
+    widest = std::max(widest, n);
+  }
+
+  template <int I>
+  static void row(double t, const double* d, int n, const double* x, const double* par,
+                  double* out) {
+    count(t, n, 1);
+    row_fn_[I](t, d, n, x, par, out);
+  }
+
+  template <int I>
+  static void group(double t, const double* d, int n, const double* x, const double* par,
+                    double* out, int stride) {
+    count(t, n, outputs_[I]);
+    group_fn_[I](t, d, n, x, par, out, stride);
+  }
+
+  template <int... I>
+  static const sm_kernel_row_fn* make_rows(std::integer_sequence<int, I...>) {
+    static const sm_kernel_row_fn functions[] = {&row<I>...};
+    return functions;
+  }
+  template <int... I>
+  static const sm_kernel_multi_row_fn* make_groups(std::integer_sequence<int, I...>) {
+    static const sm_kernel_multi_row_fn functions[] = {&group<I>...};
+    return functions;
+  }
+  static const sm_kernel_row_fn* row_trampolines() {
+    return make_rows(std::make_integer_sequence<int, kMaxRows>{});
+  }
+  static const sm_kernel_multi_row_fn* group_trampolines() {
+    return make_groups(std::make_integer_sequence<int, kMaxRows>{});
+  }
+
+  inline static sm_kernel_row_fn row_fn_[kMaxRows] = {};
+  inline static sm_kernel_multi_row_fn group_fn_[kMaxRows] = {};
+  inline static int outputs_[kMaxRows] = {};
+  inline static int used_rows_ = 0;
+  inline static int used_groups_ = 0;
+  inline static long points_ = 0;
+  inline static std::map<double, int> widest_;
+  int rows_ = 0;
+  int groups_ = 0;
+  int machine_code_ = 0;
+};
+
+int ir_leaf(smkov::ir::Graph& graph, const char* name) {
+  return graph.add("leaf", {}, smkov::ir::missing_value(), name);
+}
+
+int ir_constant(smkov::ir::Graph& graph, double value) {
+  return graph.add("const", {}, value);
+}
+
+enum class Source { Callback, Graph, Bytecode };
+
+// The payment in state s of shared_work.h, as a C++ callback or as a graph.
+smkov::model::Function payment_in_state(const shared_work::Portfolio& p, int s, Source source) {
+  using smkov::model::Function;
+  if (source == Source::Callback) {
+    return Function(
+        [&p, s](double t, double d, int i) { return shared_work::payment(p, i, s, t, d); });
+  }
+  smkov::ir::Graph g;
+  const int t = ir_leaf(g, "t");
+  const int d = ir_leaf(g, "d");
+  const int start = g.add("*", {g.add("-", {ir_constant(g, 1.0), t}), ir_leaf(g, "start")});
+  const int price = g.add("+", {start, g.add("*", {t, ir_leaf(g, "end")})});
+  const int decay = g.add("exp", {g.add("*", {g.add("neg", {ir_leaf(g, "rate")}), d})});
+  const int left = g.add("-", {g.add("*", {price, decay}), ir_leaf(g, "deductible")});
+  const int out = g.add("*", {ir_leaf(g, "amount"), g.add("pmax", {ir_constant(g, 0.0), left})});
+  return Function::from_ir(
+      std::move(g), out, {"start", "end", "deductible", "amount"},
+      {p.curve_start.data(), p.curve_end.data(), p.deductible.data(), p.amount.data()},
+      shared_work::kPolicies, {"rate"}, {{p.rate[s]}}, source == Source::Graph);
+}
+
+smkov::model::Function discount_weight(const shared_work::Portfolio& p, Source source) {
+  using smkov::model::Function;
+  if (source == Source::Callback) {
+    return Function([&p](double t, double, int i) { return shared_work::discount(p, i, t); },
+                    Function::time | Function::individual);
+  }
+  smkov::ir::Graph g;
+  const int force = g.add("*", {ir_constant(g, -0.02), ir_leaf(g, "valuation")});
+  const int discount = g.add("exp", {g.add("*", {force, ir_leaf(g, "t")})});
+  const int out = g.add("*", {discount, ir_leaf(g, "factor")});
+  return Function::from_ir(std::move(g), out, {"valuation", "factor"},
+                           {p.valuation.data(), p.factor.data()}, shared_work::kPolicies, {}, {},
+                           source == Source::Graph);
+}
+
+struct PortfolioRun {
+  smkov::model::Result result;
+  RowCounter work;
+};
+
+// Every state passes its mass to the next one around a ring, at a rate of the policy's own.
+PortfolioRun solve_ring(const shared_work::Portfolio& p, Source source, int views,
+                        const std::vector<double>& start_duration = {0.0}) {
+  namespace model = smkov::model;
+  std::vector<std::string> states;
+  for (int s = 0; s < shared_work::kStates; ++s) {
+    states.push_back("state" + std::to_string(s));
+  }
+  std::vector<model::Transition> edges;
+  std::map<model::Transition, model::Function> rates;
+  for (int s = 0; s < shared_work::kStates; ++s) {
+    const model::Transition edge{states[s], states[(s + 1) % shared_work::kStates]};
+    edges.push_back(edge);
+    rates.emplace(edge,
+                  model::Function([s](double, double, int i) { return 0.2 + 0.01 * s + 0.001 * i; },
+                                  model::Function::individual));
+  }
+  model::Cashflows cashflows;
+  model::CashflowComponent care{"care", model::STATE_RATE, {}};
+  model::SolveRequest request;
+  for (int s = 0; s < shared_work::kStates; ++s) {
+    model::CashflowPayment payment;
+    payment.where = states[s];
+    payment.amount = payment_in_state(p, s, source);
+    care.payments.push_back(std::move(payment));
+    request.initial.push_back({states[s], {1.0 / shared_work::kStates}, start_duration});
+  }
+  cashflows.components = {care};
+  request.individuals = shared_work::kPolicies;
+  request.grid.steps_per_unit = request.grid.record_every = 12;
+  request.grid.horizon = 2;
+  request.outputs = {model::CashflowOutput{"by_state", model::VIEW_BY_STATE, {}, false}};
+  for (int v = 0; v < views; ++v) {
+    request.outputs.push_back(
+        model::CashflowOutput{"value" + std::to_string(v),
+                              model::VIEW_TOTAL,
+                              {},
+                              true,
+                              v == 2 ? model::Function(1.0) : discount_weight(p, source)});
+  }
+  PortfolioRun run;
+  model::Execution execution(1);
+  execution.device = [&](smkov::Solver& solver, const auto&, const auto& cpu) {
+    run.work.attach(solver);
+    cpu(1);
+  };
+  run.result = model::solve(model::Model(states, edges, rates), request, cashflows, execution);
+  return run;
+}
+
+double worst_relative(const smkov::model::OutputResult& a, const smkov::model::OutputResult& b) {
+  double worst = 0.0;
+  if (a.arrays.size() != b.arrays.size()) {
+    return std::numeric_limits<double>::infinity();
+  }
+  for (std::size_t j = 0; j < a.arrays.size(); ++j) {
+    const auto& x = a.arrays[j].values;
+    const auto& y = b.arrays[j].values;
+    if (x.size() != y.size()) {
+      return std::numeric_limits<double>::infinity();
+    }
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const double gap = std::fabs(x[i] - y[i]) / std::fmax(1e-300, std::fabs(y[i]));
+      if (!(x[i] == y[i]) && !(gap <= worst)) {
+        worst = gap;
+      }
+    }
+  }
+  return worst;
+}
+
+// A solve of 120 policies in 15 states evaluates the payment expressions at least once per
+// different input and at most once per policy, state, time and duration.
+void check_shared_portfolio_work() {
+  const struct {
+    const char* name;
+    shared_work::Portfolio portfolio;
+  } cases[] = {{"overlapping", shared_work::overlapping_portfolio()},
+               {"flat first curve", shared_work::flat_first_curve_portfolio()},
+               {"distinct", shared_work::distinct_portfolio()},
+               {"identical", shared_work::identical_portfolio()}};
+  for (const auto& item : cases) {
+    const auto& p = item.portfolio;
+    const PortfolioRun reference = solve_ring(p, Source::Callback, 3);
+    const auto& by_state = reference.result.at("by_state").arrays;  // an array per state
+    const auto& whole = reference.result.at("value2").arrays.at(0).values;
+    std::vector<double> sums(shared_work::kPolicies);
+    for (const auto& state : by_state) {
+      check(state.values.size() == 2 * sums.size(), "one value per year and policy");
+      for (std::size_t j = 0; j < state.values.size(); ++j) {
+        sums.at(j / 2) += state.values[j];
+      }
+    }
+    check(by_state.size() == static_cast<std::size_t>(shared_work::kStates) &&
+              whole.size() == sums.size(),
+          "a view per state and one total per policy");
+    for (std::size_t i = 0; i < sums.size(); ++i) {
+      check(std::fabs(sums[i] - whole.at(i)) <= 1e-12 * std::fabs(whole.at(i)),
+            "the views of single states add up to the view of all states");
+    }
+    for (const Source source : {Source::Graph, Source::Bytecode}) {
+      const PortfolioRun run = solve_ring(p, source, 3);
+      for (const char* name : {"by_state", "value0", "value1", "value2"}) {
+        check(worst_relative(run.result.at(name), reference.result.at(name)) <= 1e-12,
+              "shared payment expressions give the numbers of one callback per point");
+      }
+      check(worst_relative(run.result.at("value1"), run.result.at("value0")) == 0.0,
+            "a repeated view has the same values");
+      check(worst_relative(run.result.at("value2"), run.result.at("value0")) > 1e-3,
+            "a view with another weight has values of its own");
+      const auto need = shared_work::needed(p, 1);
+      const long cells = run.work.cells();
+      const long least = static_cast<long>(need.bases) * cells;
+      const long direct = static_cast<long>(need.masses) * cells;
+      const long points = run.work.points();
+      std::printf("%s, %s: %d groups, %d rows alone, %ld points of at least %ld, direct %ld\n",
+                  item.name, source == Source::Graph ? "graph" : "bytecode", run.work.groups(),
+                  run.work.rows(), points, least, direct);
+      check(run.work.groups() + run.work.rows() > 0 && points >= least && points <= direct,
+            "possible number of payment evaluations");
+      const bool compiled = source == Source::Graph && smkov::jit::jit_available();
+      check(
+          run.work.machine_code() == (compiled ? run.work.groups() + run.work.rows() : 0),
+          "the payments ran as machine code where the platform has it, and as bytecode when asked");
+      check(solve_ring(p, source, 1).work.points() == points,
+            "more views of the same payments evaluate no payment again");
+    }
+  }
+}
+
+// Policies that start at different durations have payments of their own.
+void check_portfolio_start_durations() {
+  const auto p = shared_work::overlapping_portfolio();
+  std::vector<double> start(shared_work::kPolicies);
+  for (int i = 0; i < shared_work::kPolicies; ++i) {
+    start[i] = 0.01 * i;
+  }
+  const auto want = solve_ring(p, Source::Callback, 1, start).result;
+  const auto got = solve_ring(p, Source::Graph, 1, start).result;
+  check(worst_relative(got.at("by_state"), want.at("by_state")) <= 1e-12 &&
+            worst_relative(got.at("value0"), want.at("value0")) <= 1e-12,
+        "policies that start at different durations keep their own payments");
+}
+
+// Four policies on one curve. The second is paid other amounts, the third has another rate
+// and the last is a copy of the first. `row_number` lets the rate read the row as well.
+struct FourPolicies {
+  std::vector<double> risk{0.10, 0.10, 0.25, 0.10};
+  std::vector<double> amount{100.0, 250.0, 100.0, 100.0};
+  std::vector<double> weight{1.0, 2.0, 3.0, 4.0};
+  std::vector<double> horizon{2.0, 2.0, 2.0, 2.0};
+
+  FourPolicies select(const std::vector<int>& rows) const {
+    FourPolicies out;
+    for (auto column : {&FourPolicies::risk, &FourPolicies::amount, &FourPolicies::weight,
+                        &FourPolicies::horizon}) {
+      (out.*column).clear();
+      for (const int i : rows) {
+        (out.*column).push_back((this->*column)[i]);
+      }
+    }
+    return out;
+  }
+
+  smkov::model::Result solve(bool aggregate, bool row_number = false) const {
+    namespace model = smkov::model;
+    const int count = static_cast<int>(risk.size());
+    smkov::ir::Graph rate;
+    const int fade =
+        rate.add("exp", {rate.add("*", {ir_constant(rate, -0.5), ir_leaf(rate, "d")})});
+    const int trend = rate.add(
+        "+", {ir_constant(rate, 1.0), rate.add("*", {ir_constant(rate, 0.1), ir_leaf(rate, "t")})});
+    const int hazard = rate.add("*", {ir_leaf(rate, "risk"), rate.add("+", {trend, fade})});
+    smkov::ir::Graph paid;
+    const int curve = paid.add("+", {ir_constant(paid, 1.0),
+                                     paid.add("*", {ir_constant(paid, 0.03), ir_leaf(paid, "t")})});
+    const int benefit = paid.add("*", {ir_leaf(paid, "amount"), curve});
+    const model::Transition onset{"well", "ill"};
+    const model::Transition recovery{"ill", "well"};
+    const auto by_row = model::Function([](double, double, int i) { return 0.1 + 0.2 * i; },
+                                        model::Function::individual);
+    const model::Model disability(
+        {"well", "ill"}, {onset, recovery},
+        {{onset, model::Function::from_ir(std::move(rate), hazard, {"risk"}, {risk.data()}, count)},
+         {recovery, row_number ? by_row : model::Function(0.4)}});
+    model::CashflowPayment payment;
+    payment.where = std::string("ill");
+    payment.amount =
+        model::Function::from_ir(std::move(paid), benefit, {"amount"}, {amount.data()}, count);
+    model::SolveRequest request;
+    request.individuals = count;
+    request.grid.steps_per_unit = request.grid.record_every = 12;
+    request.grid.horizon = 2;
+    if (std::any_of(horizon.begin(), horizon.end(), [](double at) { return at != 2.0; })) {
+      request.horizons = horizon;
+    }
+    request.initial = {{"well"}};
+    request.outputs = {model::CashflowOutput{"stream", model::VIEW_TOTAL, {}, false},
+                       model::CashflowOutput{"total", model::VIEW_TOTAL, {}, true}};
+    if (aggregate) {
+      request.aggregation = model::Aggregation{weight};
+    }
+    return model::solve(disability, request, {{{"benefit", model::STATE_RATE, {payment}}}, {}},
+                        model::Execution(1));
+  }
+};
+
+void check_four_policies() {
+  const FourPolicies base;
+  const auto total_of = [](const smkov::model::Result& result) {
+    return result.at("total").arrays.at(0).values;
+  };
+  const auto agrees = [&](const FourPolicies& policies, int groups, const char* what) {
+    const std::vector<double> together = total_of(policies.solve(false));
+    check(together.size() == policies.risk.size(), "one total per policy");
+    double weighted = 0.0;
+    for (std::size_t i = 0; i < policies.risk.size(); ++i) {
+      const auto alone = total_of(policies.select({static_cast<int>(i)}).solve(false));
+      check(std::fabs(together[i] - alone.at(0)) <= 1e-13 * std::fabs(alone[0]), what);
+      weighted += policies.weight[i] * alone[0];
+    }
+    const auto sum = policies.solve(true);
+    check(sum.aggregation && sum.aggregation->groups == groups, what);
+    check(std::fabs(total_of(sum).at(0) - weighted) <= 1e-13 * std::fabs(weighted), what);
+    return together;
+  };
+  const auto in_order = agrees(base, 3, "a copy joins its original, and no other policy does");
+  check(in_order[0] == in_order[3] && in_order[0] != in_order[1] && in_order[0] != in_order[2],
+        "the amount and the rate each change the total");
+  const std::vector<int> order{2, 3, 1, 0};
+  const auto mixed = agrees(base.select(order), 3, "the order of the policies changes no answer");
+  for (std::size_t i = 0; i < order.size(); ++i) {
+    check(mixed[i] == in_order[order[i]], "each answer follows its policy");
+  }
+  FourPolicies shorter = base;
+  shorter.horizon[3] = 1.0;
+  const auto cut = agrees(shorter, 4, "a copy with a shorter horizon is a policy of its own");
+  check(cut[3] < cut[0], "a shorter horizon pays less");
+  FourPolicies close = base;
+  close.risk[3] = std::nextafter(close.risk[0], 1.0);
+  agrees(close, 4, "policies whose rates differ in the last bit are not joined");
+  const auto by_row = base.solve(true, true);
+  const auto each = total_of(base.solve(false, true));
+  double weighted = 0.0;
+  for (std::size_t i = 0; i < each.size(); ++i) {
+    weighted += base.weight[i] * each[i];
+  }
+  check(each[0] != each[3] && by_row.aggregation && by_row.aggregation->groups == 4 &&
+            std::fabs(total_of(by_row).at(0) - weighted) <= 1e-13 * weighted,
+        "a rate that reads the row number keeps every policy apart");
+}
+
+// One step from 0 to 1 pays 2 over the step and 3 at its start. A weight of 1 + t is read at
+// 0.5 for the first and at 0 for the second: 2 * 1.5 + 3 * 1 = 6.
+void check_weights_at_two_times() {
+  namespace model = smkov::model;
+  const model::Transition death{"alive", "dead"};
+  const model::Model alive({"alive", "dead"}, {death}, {{death, 0.0}});
+  model::CashflowPayment income;
+  income.where = std::string("alive");
+  income.amount = 2.0;
+  model::CashflowPayment bonus = income;
+  bonus.amount = 3.0;
+  bonus.event = {0.0};
+  const model::Cashflows cashflows{
+      {{"income", model::STATE_RATE, {income}}, {"bonus", model::SCHEDULED_EVENT, {bonus}}}, {}};
+  const model::Function weight([](double t, double, int) { return 1.0 + t; },
+                               model::Function::time);
+  model::SolveRequest request;
+  request.grid.horizon = 1;
+  request.grid.steps_per_unit = request.grid.record_every = 1;
+  request.initial = {{"alive"}};
+  model::CashflowOutput difference{
+      "difference", model::VIEW_GROUP, {"income", "bonus"}, true, weight};
+  difference.coeffs = {1.0, -1.0};
+  request.outputs = {model::CashflowOutput{"both", model::VIEW_TOTAL, {}, true, weight},
+                     model::CashflowOutput{"plain", model::VIEW_TOTAL, {}, true}, difference};
+  const auto result = model::solve(alive, request, cashflows, model::Execution(1));
+  const auto value = [&](const char* name) { return result.at(name).arrays.at(0).values.at(0); };
+  check(close(value("both"), 6.0), "a rate and an event read the weight at their own times");
+  check(close(value("plain"), 5.0), "an unweighted view of the same payments");
+  check(close(value("difference"), 0.0), "a negative coefficient subtracts the event");
 }
 
 int main() {
-  check_background_compiler();
   check_bounded_lru_single_flight_and_recovery();
-  check_answers_batch_ownership_and_leaf_lru();
   check_module_runtime();
   check_extracted_core_services();
   check_boundary_arithmetic();
@@ -2509,7 +2440,6 @@ int main() {
   check_opencl_device_selection();
   check_device_calibration_revision();
   check_long_error_message();
-  check_group_thread_calibration();
   check_compiled_module_eviction();
   check_module_header_dependencies();
   check_module_compile_flags();
@@ -2523,10 +2453,13 @@ int main() {
   grid();
   events();
   graph();
-  ir_table();
   tabulate();
   forest();
   simd_and_math();
+  check_weights_at_two_times();
+  check_four_policies();
+  check_portfolio_start_durations();
+  check_shared_portfolio_work();
   if (failures == 0)
     std::printf("all planning checks passed\n");
   return failures == 0 ? 0 : 1;

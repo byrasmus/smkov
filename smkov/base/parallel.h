@@ -459,9 +459,9 @@ constexpr bool kTouchReservedMemory = true;
 constexpr bool kTouchReservedMemory = true;
 #endif
 
-// A vector of n zeros. The threads are the first to touch the pages of a large one, because the
-// page faults of fresh memory cost more than writing the zeros.
-inline std::vector<double> make_zeros(std::size_t n, int threads) {
+// A vector of n copies of `value`. Threads touch pages in parallel first so OS
+// page faults amortize across cores, and `resize(n, value)` fills in one pass.
+inline std::vector<double> make_filled(std::size_t n, double value, int threads) {
   std::vector<double> values;
   values.reserve(n);
   const int team = kTouchReservedMemory ? memory_team(threads, n) : 1;
@@ -473,8 +473,14 @@ inline std::vector<double> make_zeros(std::size_t n, int threads) {
         ::new (static_cast<void*>(memory + page * kPage)) double(0.0);
     });
   }
-  values.resize(n);
+  values.resize(n, value);
   return values;
+}
+
+// A vector of n zeros. The threads are the first to touch the pages of a large one, because the
+// page faults of fresh memory cost more than writing the zeros.
+inline std::vector<double> make_zeros(std::size_t n, int threads) {
+  return make_filled(n, 0.0, threads);
 }
 
 // Contiguous zero-initialized double buffer that faults and zeroes pages in a
@@ -485,19 +491,26 @@ class ZeroedBuffer {
   ZeroedBuffer(std::size_t n, int threads) {
     reset_zero(n, threads);
   }
-  ZeroedBuffer(ZeroedBuffer&&) noexcept = default;
-  ZeroedBuffer& operator=(ZeroedBuffer&&) noexcept = default;
+  ZeroedBuffer(ZeroedBuffer&& other) noexcept
+      : data_(std::move(other.data_)), size_(std::exchange(other.size_, 0)) {}
+  ZeroedBuffer& operator=(ZeroedBuffer&& other) noexcept {
+    if (this != &other) {
+      data_ = std::move(other.data_);
+      size_ = std::exchange(other.size_, 0);
+    }
+    return *this;
+  }
   ZeroedBuffer(const ZeroedBuffer&) = delete;
   ZeroedBuffer& operator=(const ZeroedBuffer&) = delete;
 
   void reset_zero(std::size_t n, int threads) {
-    size_ = n;
     if (n == 0) {
       data_.reset();
+      size_ = 0;
       return;
     }
-    data_.reset(new double[n]);
-    double* const ptr = data_.get();
+    std::unique_ptr<double[]> fresh(new double[n]);
+    double* const ptr = fresh.get();
     const int team = memory_team(threads, n);
     if (team > 1) {
       for_static(team, n, [ptr](int, std::size_t beg, std::size_t end) {
@@ -506,6 +519,8 @@ class ZeroedBuffer {
     } else {
       std::fill_n(ptr, n, 0.0);
     }
+    data_ = std::move(fresh);
+    size_ = n;
   }
 
   double* data() noexcept {

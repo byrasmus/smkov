@@ -88,7 +88,6 @@ a model point stands for). For probabilities the sum is the expected
 number of individuals in each state, in a column \code{expected}.
 }
 \examples{
-old <- options(smkov.kernel = "generic")  # no compiling (see ?solve_model)
 ss <- state_space(c("alive", "dead"), "alive -> dead")
 m <- build_model(ss, transitions = list("alive -> dead" = 0.1))
 cf <- cashflows(ss, pension = cf_state_rate(alive = 1000),
@@ -101,7 +100,6 @@ res <- solve_model(m, "alive", horizon = 3, steps_per_unit = 12, record_interval
 as.data.frame(res, time = 3, state = "dead")       # selected probabilities
 as.data.frame(res, what = "cashflows", view = "yearly", from = 1, to = 3)
 as.data.frame(res, what = "cashflows", view = "pv", weights = c(10, 25))
-options(old)
 }
 \seealso{
 \code{\link[=summary.sm_result]{summary.sm_result()}} for portfolio totals at a glance.

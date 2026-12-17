@@ -128,7 +128,6 @@ double-precision arrays.
 \examples{
 prob_state()
 
-old <- options(smkov.kernel = "generic")  # no compiling (see ?solve_model)
 ss <- state_space(c("alive", "dead"), "alive -> dead")
 m <- build_model(ss, transitions = list("alive -> dead" = 0.1))
 res <- solve_model(m, "alive", horizon = 2, steps_per_unit = 2, record_interval = 1,
@@ -140,5 +139,4 @@ res <- solve_model(m, "alive", horizon = 2, steps_per_unit = 2, record_interval 
   threads = 1,
   outputs = list(full = prob_full(as_df = TRUE, time = 2, duration = c(0, 1), state = "dead")))
 res$outputs$full
-options(old)
 }

@@ -109,25 +109,6 @@ as_spec <- function(
 # R function part of a combinator or of sm_r() also gets its axis table, as a
 # plain function weight does in r_auto(). Without one, the part runs in R.
 spec_axis_tables <- function(spec) {
-  if (!ir_axis_enabled() || !auto_r_enabled()) {
-    return(spec)
-  }
-  spec$terms <- lapply(spec$terms, function(term) {
-    lapply(term, function(leaf) {
-      fn <- leaf$fn
-      if (
-        is.function(fn) &&
-          is.null(leaf$axis_ir) &&
-          is.null(leaf$native) &&
-          is.null(leaf$batch_predict) &&
-          is.null(leaf$output) &&
-          !isTRUE(attr(fn, "sm_fitted_model", exact = TRUE))
-      ) {
-        leaf$axis_ir <- r_auto_cached(fn, axis = TRUE, axis_tables = TRUE)$axis_ir
-      }
-      leaf
-    })
-  })
   spec
 }
 

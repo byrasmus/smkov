@@ -44,7 +44,7 @@ fresh_solve <- function(ages, bump, level) {
       ages = ages,
       bump = bump,
       level = level,
-      options = options()[c("smkov.kernel", "smkov.threads", "smkov.cpp_cache")]
+      options = options()[c("smkov.threads", "smkov.cpp_cache")]
     ),
     inputs
   )
@@ -87,11 +87,9 @@ test_that("a number read from the environment is run-time data: no new kernel", 
   m <- runtime_model()
   ages <- seq(35, 60, length.out = 9)
   first <- runtime_solve(m, ages, 0.001)
-  kernels <- length(smkov:::.sm_env$fused$values)
   files <- length(list.files(getOption("smkov.cpp_cache", tempdir()), recursive = TRUE))
   level <- 1.5 # the intensity reads `level` from its environment
   second <- runtime_solve(m, ages, 0.001)
-  expect_identical(length(smkov:::.sm_env$fused$values), kernels)
   expect_identical(
     length(list.files(getOption("smkov.cpp_cache", tempdir()), recursive = TRUE)),
     files
@@ -103,7 +101,7 @@ test_that("a number read from the environment is run-time data: no new kernel", 
 cache_race_worker <- function(config, worker) {
   .libPaths(config$libraries)
   library(smkov)
-  options(smkov.cpp_cache = config$cache, smkov.hints = FALSE, smkov.kernel = "generic")
+  options(smkov.cpp_cache = config$cache, smkov.hints = FALSE)
   # Wait after the cache miss so both workers enter the build for the same module.
   synchronize <- function() {
     if (worker == 3L) {

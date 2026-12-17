@@ -43,7 +43,6 @@ def solve():
         cashflows=cashflows,
         cashflow_views=views,
         age=np.array([30.0, 50.0]),
-        kernel="generic",
     )
 
 

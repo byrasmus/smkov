@@ -12,7 +12,6 @@ The Python API groups projection, fitting and diagnostics by topic. The model co
 | [GLM terms](terms.md) | [`Factor`][smkov.Factor], [`Bins`][smkov.Bins], [`Spline`][smkov.Spline] |
 | [Rate tables](tables.md) | [`tabulate()`][smkov.tabulate], [`RateTable`][smkov.RateTable], [`TableCheck`][smkov.TableCheck] |
 | [Fitted rates](rates.md) | [`export_rate()`][smkov.export_rate], [`export_torch_rate()`][smkov.export_torch_rate], [`read_rate()`][smkov.read_rate], [`read_xgboost()`][smkov.read_xgboost], [`FittedRate`][smkov.FittedRate], [`XGBoostModel`][smkov.XGBoostModel], [`Predictor`][smkov.Predictor] |
-| [Compiled kernels](kernels.md) | [`kernels()`][smkov.kernels], [`KernelStatus`][smkov.KernelStatus] |
 | [Agent skill](agents.md) | [`agent_skill()`][smkov.agent_skill], [`setup_skill()`][smkov.setup_skill] |
 | [Errors and warnings](errors.md) | [`FallbackWarning`][smkov.FallbackWarning], [`UnsupportedFunctionError`][smkov.UnsupportedFunctionError], [`KernelError`][smkov.KernelError] |
 

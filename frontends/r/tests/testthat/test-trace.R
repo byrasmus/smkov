@@ -350,6 +350,16 @@ test_that("pnorm, plnorm, qexp, qweibull, inverse hyperbolics and round trace ac
     params = list()
   )
   expect_true(smkov:::trace_check(tr_r, pts_r, 8L))
+  # Stable plogis at extreme negative/positive eta (matches stats::plogis without exp overflow)
+  f_logit <- function(t, d) plogis(t) + plogis(d, lower.tail = FALSE)
+  tr_l <- smkov:::trace_function(f_logit, list(t = "t", d = "d"))
+  expect_true(tr_l$ok)
+  pts_l <- list(
+    t = c(-800, -50, -1e-6, 0, 1e-6, 50, 800),
+    d = c(800, 50, 1e-6, 0, -1e-6, -50, -800),
+    params = list()
+  )
+  expect_true(smkov:::trace_check(tr_l, pts_l, 7L))
   # End-to-end solve parity across JIT and bytecode modes (zero R callbacks)
   ss <- state_space(c("a", "b"), "a -> b")
   m <- build_model(
@@ -366,12 +376,12 @@ test_that("pnorm, plnorm, qexp, qweibull, inverse hyperbolics and round trace ac
   )
   df <- data.frame(age = c(35, 50, 65))
   ref <- withr::with_options(
-    list(smkov.auto_r = FALSE, smkov.kernel = "generic"),
+    list(smkov.auto_r = FALSE),
     solve_model(m, "a", 3, 6, data = df, threads = 1L)
   )
   for (mode in c("jit", "interpret")) {
     got <- withr::with_options(
-      list(smkov.auto_r = TRUE, smkov.ir_jit = mode, smkov.kernel = "generic"),
+      list(smkov.auto_r = TRUE, smkov.ir_jit = mode),
       solve_model(m, "a", 3, 6, data = df, threads = 1L)
     )
     expect_equal(got$probability, ref$probability, tolerance = 1e-12)
@@ -379,7 +389,7 @@ test_that("pnorm, plnorm, qexp, qweibull, inverse hyperbolics and round trace ac
 })
 
 test_that("a trace with the opposite infinity or another vector mode is refused", {
-  check <- function(got, want) trace_check_values(got, want, 1e-12)
+  check <- function(got, want) smkov:::trace_check_values(got, want, 1e-12)
   expect_true(check(c(Inf, 1), c(Inf, 1)))
   expect_false(check(c(-Inf, 1), c(Inf, 1)))
 

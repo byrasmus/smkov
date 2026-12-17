@@ -12,6 +12,7 @@
 // the keys are written.
 
 #include <smkov/base/error.h>
+#include <smkov/base/parallel.h>
 #include <smkov/model/plan.h>
 
 #include <cmath>
@@ -199,7 +200,7 @@ inline void fill_selected_streamed_keys(IntervalWindow win, const double* times,
 inline void copy_selected_streamed_leaf(const double* src, std::size_t total_intervals,
                                         IntervalWindow win, std::size_t total_individuals,
                                         const std::size_t* ind_sel, std::size_t ind_sel_count,
-                                        double* dst) {
+                                        double* dst, int threads = threading::max_threads()) {
   detail::check_individuals(ind_sel, ind_sel_count, total_individuals);
   const std::size_t r_count = win.count();
   const bool all_b = ind_sel_count == 0;
@@ -208,24 +209,30 @@ inline void copy_selected_streamed_leaf(const double* src, std::size_t total_int
     return;
   if (src == nullptr || dst == nullptr)
     fail("internal: copying a streamed leaf needs source and destination buffers");
-  for (std::size_t ib = 0; ib < n_b; ++ib) {
-    const std::size_t b = all_b ? ib : ind_sel[ib];
-    std::memcpy(dst + ib * r_count, src + win.begin + total_intervals * b,
-                r_count * sizeof(double));
-  }
+  const int team = threading::memory_team(threads, n_b * r_count);
+  threading::for_static(team, n_b, [&](int, std::size_t b_beg, std::size_t b_end) {
+    for (std::size_t ib = b_beg; ib < b_end; ++ib) {
+      const std::size_t b = all_b ? ib : ind_sel[ib];
+      std::memcpy(dst + ib * r_count, src + win.begin + total_intervals * b,
+                  r_count * sizeof(double));
+    }
+  });
 }
 
 // Copy selected entries of a cumulated length-`total_individuals` leaf.
 inline void copy_selected_cumulated_leaf(const double* src, std::size_t total_individuals,
                                          const std::size_t* ind_sel, std::size_t ind_sel_count,
-                                         double* dst) {
+                                         double* dst, int threads = threading::max_threads()) {
   detail::check_individuals(ind_sel, ind_sel_count, total_individuals);
   if (ind_sel_count == 0)
     return;
   if (src == nullptr || dst == nullptr)
     fail("internal: copying a cumulated leaf needs source and destination buffers");
-  for (std::size_t ib = 0; ib < ind_sel_count; ++ib)
-    dst[ib] = src[ind_sel[ib]];
+  const int team = threading::memory_team(threads, ind_sel_count);
+  threading::for_static(team, ind_sel_count, [&](int, std::size_t beg, std::size_t end) {
+    for (std::size_t ib = beg; ib < end; ++ib)
+      dst[ib] = src[ind_sel[ib]];
+  });
 }
 
 // Parameters for extracting a long cashflow table across one or more leaves.

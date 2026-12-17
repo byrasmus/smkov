@@ -6,12 +6,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <locale>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace smkov::ir {
@@ -203,6 +208,74 @@ inline Trace decode_rate(std::string_view bytes) {
   }
   compact.out = {remap[ids.back()]};
   return compact;
+}
+
+// True when the first non-whitespace byte of `bytes` is `{` (e.g. XGBoost JSON).
+inline bool is_json_prefix(std::string_view bytes) {
+  for (char ch : bytes) {
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+      continue;
+    }
+    return ch == '{';
+  }
+  return false;
+}
+
+// Peek up to 64 bytes from `path` to detect whether it holds JSON (e.g. XGBoost).
+inline bool is_json_file(const std::filesystem::path& path) {
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream) {
+    fail("Cannot open rate file '%s'.", path.u8string().c_str());
+  }
+  char prefix[64];
+  stream.read(prefix, sizeof(prefix));
+  return is_json_prefix({prefix, static_cast<std::size_t>(stream.gcount())});
+}
+
+// Read a bounded rate file from disk and decode it.
+inline Trace read_rate_file(const std::filesystem::path& path) {
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream) {
+    fail("Cannot open rate file '%s'.", path.u8string().c_str());
+  }
+  std::string bytes(static_cast<std::size_t>(kRateFileMaxBytes) + 1u, '\0');
+  stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  bytes.resize(static_cast<std::size_t>(stream.gcount()));
+  return decode_rate(bytes);
+}
+
+// Atomically write a rate file (write temp sibling, then rename into place).
+inline void write_rate_file(const std::filesystem::path& path, std::string_view bytes) {
+  static std::atomic<unsigned int> sequence{0};
+  const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+  const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto temp = parent / (".smkov-rate-" + std::to_string(tick) + "-" +
+                              std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
+  std::error_code ec;
+  try {
+    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      fail("Cannot replace rate file '%s'. Check that the destination is writable.",
+           path.u8string().c_str());
+    }
+    if (!bytes.empty()) {
+      out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    out.close();
+    if (!out) {
+      fail("Cannot replace rate file '%s'. Check that the destination is writable.",
+           path.u8string().c_str());
+    }
+    std::filesystem::rename(temp, path, ec);
+    if (ec) {
+      std::filesystem::remove(temp, ec);
+      fail("Cannot replace rate file '%s'. Check that the destination is writable.",
+           path.u8string().c_str());
+    }
+  } catch (...) {
+    std::filesystem::remove(temp, ec);
+    throw;
+  }
 }
 
 }  // namespace smkov::ir

@@ -31,6 +31,30 @@ inline bool use_avx2_dispatch() {
 #endif
 }
 
+// Define runtime AVX2+FMA / native SIMD dispatch wrapper `name` forwarding to `impl<W>`.
+#if SM_HAVE_SIMD && SM_X86_DISPATCH
+#define SM_GLM_DISPATCH_FN(ret, name, impl, params, args)                        \
+  SM_FLATTEN inline ret name##_base params {                                     \
+    return impl<SM_NATIVE_WIDTH> args;                                           \
+  }                                                                              \
+  __attribute__((target("avx2,fma"), flatten)) inline ret name##_avx2 params {   \
+    return impl<4> args;                                                         \
+  }                                                                              \
+  inline ret name params {                                                       \
+    return use_avx2_dispatch() ? name##_avx2 args : name##_base args;            \
+  }
+#elif SM_HAVE_SIMD
+#define SM_GLM_DISPATCH_FN(ret, name, impl, params, args) \
+  SM_FLATTEN inline ret name params {                     \
+    return impl<SM_NATIVE_WIDTH> args;                    \
+  }
+#else
+#define SM_GLM_DISPATCH_FN(ret, name, impl, params, args) \
+  inline ret name params {                                \
+    return impl<1> args;                                  \
+  }
+#endif
+
 }  // namespace detail
 
 // Compute exact range (min, max) and R type-7 quantiles for finite vector x[0..n).
@@ -287,24 +311,18 @@ inline void eval_bs_basis(const double* x, std::size_t n, const double* aknots, 
     double b[detail::kMaxSplineOrd];
     for (std::size_t i = beg; i < end; ++i) {
       const double xi = x[i];
+      auto eval_extrap = [&](double dx, const double* poly) {
+        for (int c = 0; c < ncol_out; ++c) {
+          double acc = poly[static_cast<std::size_t>(ord - 1) * ncol_out + c];
+          for (int d = ord - 2; d >= 0; --d)
+            acc = acc * dx + poly[static_cast<std::size_t>(d) * ncol_out + c];
+          out[static_cast<std::size_t>(c) * n + i] = acc;
+        }
+      };
       if (xi < b_lo && poly_l != nullptr) {
-        const double dx = xi - piv_l;
-        for (int c = 0; c < ncol_out; ++c) {
-          double acc = poly_l[static_cast<std::size_t>(ord - 1) * ncol_out + c];
-          for (int d = ord - 2; d >= 0; --d) {
-            acc = acc * dx + poly_l[static_cast<std::size_t>(d) * ncol_out + c];
-          }
-          out[static_cast<std::size_t>(c) * n + i] = acc;
-        }
+        eval_extrap(xi - piv_l, poly_l);
       } else if (xi > b_hi && poly_r != nullptr) {
-        const double dx = xi - piv_r;
-        for (int c = 0; c < ncol_out; ++c) {
-          double acc = poly_r[static_cast<std::size_t>(ord - 1) * ncol_out + c];
-          for (int d = ord - 2; d >= 0; --d) {
-            acc = acc * dx + poly_r[static_cast<std::size_t>(d) * ncol_out + c];
-          }
-          out[static_cast<std::size_t>(c) * n + i] = acc;
-        }
+        eval_extrap(xi - piv_r, poly_r);
       } else {
         const int col0 = detail::eval_deboor(aknots, m, ord, xi, b);
         const int shift = include_intercept ? 0 : 1;
@@ -453,40 +471,16 @@ SM_INLINE void eval_log_range(const double* __restrict__ x, std::size_t beg, std
   }
 }
 
-#if SM_HAVE_SIMD
-SM_FLATTEN inline void eval_log_base(const double* x, std::size_t beg, std::size_t end,
-                                     double* out) {
-  eval_log_range<SM_NATIVE_WIDTH>(x, beg, end, out);
-}
-#if SM_X86_DISPATCH
-__attribute__((target("avx2,fma"), flatten)) inline void eval_log_avx2(const double* x,
-                                                                       std::size_t beg,
-                                                                       std::size_t end,
-                                                                       double* out) {
-  eval_log_range<4>(x, beg, end, out);
-}
-#endif
-#else
-inline void eval_log_base(const double* x, std::size_t beg, std::size_t end, double* out) {
-  eval_log_range<1>(x, beg, end, out);
-}
-#endif
+SM_GLM_DISPATCH_FN(void, eval_log_dispatch, eval_log_range,
+                   (const double* x, std::size_t beg, std::size_t end, double* out),
+                   (x, beg, end, out))
 
 }  // namespace detail
 
 inline void eval_log_vec(const double* x, std::size_t n, int threads, double* out) {
   const int team = std::max(1, std::min(threads, n < 32768 ? 1 : static_cast<int>(n / 16384)));
-  const bool avx2 = detail::use_avx2_dispatch();
   smkov::threading::for_static(team, n, [&](int, std::size_t beg, std::size_t end) {
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-    if (avx2) {
-      detail::eval_log_avx2(x, beg, end, out);
-      return;
-    }
-#else
-    (void)avx2;
-#endif
-    detail::eval_log_base(x, beg, end, out);
+    detail::eval_log_dispatch(x, beg, end, out);
   });
 }
 

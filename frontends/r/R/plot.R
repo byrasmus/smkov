@@ -20,7 +20,6 @@
 #' @return The plotted values, invisibly: a matrix with one column per state
 #'   (or component) and one row per time (or interval end).
 #' @examples
-#' old <- options(smkov.kernel = "generic")  # no compiling (see ?solve_model)
 #' ss <- state_space(c("alive", "dead"), "alive -> dead")
 #' m <- build_model(ss, transitions = list("alive -> dead" = 0.1))
 #' cf <- cashflows(ss, pension = cf_state_rate(alive = 1000))
@@ -28,7 +27,6 @@
 #'                    data = data.frame(age = c(60, 70)), cashflows = cf, threads = 1)
 #' plot(res)                                   # expected number in each state
 #' plot(res, what = "cashflows")               # pension paid per year
-#' options(old)
 #' @export
 plot.sm_result <- function(x, what = NULL, view = NULL, individual = NULL, weights = NULL, ...) {
   n <- result_size(x)

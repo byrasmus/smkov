@@ -64,13 +64,11 @@
 #' the solve with an error, as for [sm_cpp()].
 #'
 #' @section Compilation:
-#' By default, `sm_r()` compiles in-process from the expression IR (cached in
-#' memory for the session) and needs no external C++ toolchain. When
-#' `options(smkov.ir_jit = "off")` or [sm_precompile()] is used, the engine
-#' emits C++ from the IR on demand and compiles a disk-cached module with the
-#' C++ toolchain (Rtools on Windows). An `sm_r()` function can be used wherever
-#' an intensity or a payment can, also inside [sm_product()] and [sm_sum()],
-#' but not inside [sm_loglinear()] (write `exp()` in the function).
+#' `sm_r()` compiles in-process from the expression IR (cached in memory for
+#' the session) and needs no external C++ toolchain. An `sm_r()` function can
+#' be used wherever an intensity or a payment can, also inside [sm_product()]
+#' and [sm_sum()], but not inside [sm_loglinear()] (write `exp()` in the
+#' function).
 #'
 #' @section Plain R functions:
 #' An intensity, payment or weight given as a plain R function is treated the

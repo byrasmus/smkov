@@ -610,25 +610,12 @@ inline bool verify_exact_collinearity(const DesignMatrix& dm, const PivotedCholR
 
   // Phase 2: full parallel SIMD check across all rows.
   const int team = std::max(1, std::min(threads, n < 32768 ? 1 : static_cast<int>(n / 16384)));
-  const bool avx2 = use_avx2_dispatch();
   std::vector<double> t_res(static_cast<std::size_t>(team) * static_cast<std::size_t>(m), 0.0);
   std::vector<double> t_col(static_cast<std::size_t>(team) * static_cast<std::size_t>(m), 0.0);
 
   auto eval_eta_blk = [&](const EtaPlan& ep, const double* cv, std::size_t pos, int cnt,
                           double* dst) {
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-    if (avx2) {
-      compute_eta_avx2(dm, ep, cv, nullptr, pos, cnt, dst);
-    } else {
-      compute_eta_base(dm, ep, cv, nullptr, pos, cnt, dst);
-    }
-#elif SM_HAVE_SIMD
-    (void)avx2;
-    compute_eta_base(dm, ep, cv, nullptr, pos, cnt, dst);
-#else
-    (void)avx2;
-    compute_eta_planned<1>(dm, ep, cv, nullptr, pos, cnt, dst);
-#endif
+    compute_eta_dispatch(dm, ep, cv, nullptr, pos, cnt, dst);
   };
 
 #if defined(_OPENMP)
@@ -763,6 +750,70 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
     return true;
   };
 
+  auto try_dqrdc2_exact = [&](PivotedCholResult& cur_chol) -> bool {
+    if (cur_chol.had_nonfinite || cur_chol.rank >= cur_chol.n_nonzero_cols ||
+        cur_chol.min_eq_pivot < 1e-10 || cur_chol.max_rejected_eq_pivot > 1e-14 ||
+        (centred_active && dm_solve.intercept_col != 0)) {
+      return false;
+    }
+    PivotedCholResult dq = dqrdc2_cholesky(h_mat.data(), p, opt.rank_tol);
+    if (dq.had_nonfinite || dq.rank != cur_chol.rank || dq.min_eq_pivot < 1e-10 ||
+        dq.max_rejected_eq_pivot > 1e-14 || !is_dq_exact_collinear(dq)) {
+      return false;
+    }
+    cur_chol = std::move(dq);
+    used_dqrdc2_chol = true;
+    return true;
+  };
+  auto eval_candidate_obj = [&](const double* cand, double& dev_out, double& obj_out,
+                                bool& valid_out) -> bool {
+    double try_raw_dev = 0.0;
+    valid_out = true;
+    if (!dev_pass(cand, try_raw_dev, valid_out)) {
+      return false;
+    }
+    if (valid_out && std::isfinite(try_raw_dev)) {
+      dev_out = try_raw_dev + dev_const;
+      const double try_pen = has_penalty ? compute_penalty_value(cand, l1_pen, l2_pen, p) : 0.0;
+      obj_out = 0.5 * dev_out + try_pen;
+    } else {
+      valid_out = false;
+    }
+    return true;
+  };
+  auto backtrack_step = [&](const std::vector<int>* fixed_zero, double cur_obj, bool track_boundary,
+                            double& step_scale_out, double& next_dev_out, double& next_obj_out,
+                            bool& accepted_out) -> bool {
+    step_scale_out = 1.0;
+    accepted_out = false;
+    for (int sh = 0; sh < 25; ++sh) {
+      for (int j = 0; j < p; ++j) {
+        const auto ju = static_cast<std::size_t>(j);
+        beta_try[ju] = (fixed_zero != nullptr && (*fixed_zero)[ju])
+                           ? 0.0
+                           : (beta[ju] + step_scale_out * delta[ju]);
+      }
+      double try_dev = 0.0;
+      double try_obj = 0.0;
+      bool try_valid = true;
+      if (!eval_candidate_obj(beta_try.data(), try_dev, try_obj, try_valid)) {
+        return false;
+      }
+      if (try_valid &&
+          (!std::isfinite(cur_obj) || try_obj <= cur_obj + 1e-10 * (1.0 + std::fabs(cur_obj)))) {
+        next_dev_out = try_dev;
+        next_obj_out = try_obj;
+        accepted_out = true;
+        break;
+      }
+      if (!try_valid && track_boundary) {
+        boundary = true;
+      }
+      step_scale_out *= 0.5;
+    }
+    return true;
+  };
+
   // Special exact 1-step shortcut for unpenalised Gaussian + identity link.
   const bool linear_gaussian =
       (spec.family == FamilyKind::kGaussian && spec.link == LinkKind::kIdentity && !has_l1);
@@ -881,19 +932,8 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
           out.needs_full_scale_retry = true;
           return true;
         }
-        bool skip_tsqr = false;
+        bool skip_tsqr = try_dqrdc2_exact(chol);
         bool iter_refined = false;
-        if (!chol.had_nonfinite && chol.rank < chol.n_nonzero_cols && chol.min_eq_pivot >= 1e-10 &&
-            chol.max_rejected_eq_pivot <= 1e-14 &&
-            (!centred_active || dm_solve.intercept_col == 0)) {
-          PivotedCholResult dq = dqrdc2_cholesky(h_mat.data(), p, opt.rank_tol);
-          if (!dq.had_nonfinite && dq.rank == chol.rank && dq.min_eq_pivot >= 1e-10 &&
-              dq.max_rejected_eq_pivot <= 1e-14 && is_dq_exact_collinear(dq)) {
-            chol = std::move(dq);
-            used_dqrdc2_chol = true;
-            skip_tsqr = true;
-          }
-        }
         if (!skip_tsqr && !linear_gaussian && !chol.had_nonfinite && tsqr_eligible &&
             should_trigger_tsqr(chol, p)) {
           PivotedCholResult ref_chol;
@@ -1098,33 +1138,9 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
     double next_obj = std::numeric_limits<double>::infinity();
     bool accepted = false;
     bool used_fallback_step = used_damped_step;
-
-    for (int sh = 0; sh < 25; ++sh) {
-      for (int j = 0; j < p; ++j) {
-        beta_try[static_cast<std::size_t>(j)] =
-            beta[static_cast<std::size_t>(j)] + step_scale * delta[static_cast<std::size_t>(j)];
-      }
-      double try_raw_dev = 0.0;
-      bool try_valid = true;
-      if (!dev_pass(beta_try.data(), try_raw_dev, try_valid)) {
-        return false;
-      }
-      if (try_valid && std::isfinite(try_raw_dev)) {
-        const double try_dev = try_raw_dev + dev_const;
-        const double try_pen =
-            has_penalty ? compute_penalty_value(beta_try.data(), l1_pen, l2_pen, p) : 0.0;
-        const double try_obj = 0.5 * try_dev + try_pen;
-        if (!std::isfinite(obj) || try_obj <= obj + 1e-10 * (1.0 + std::fabs(obj))) {
-          next_dev = try_dev;
-          next_obj = try_obj;
-          accepted = true;
-          break;
-        }
-      }
-      if (!try_valid || !std::isfinite(try_raw_dev)) {
-        boundary = true;
-      }
-      step_scale *= 0.5;
+    if (!backtrack_step(nullptr, obj, /*track_boundary=*/true, step_scale, next_dev, next_obj,
+                        accepted)) {
+      return false;
     }
 
     // If iteration 1 from mustart failed to produce a valid iterate (common on
@@ -1296,17 +1312,7 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
         }
       }
       chol = pivoted_cholesky(h_mat.data(), p, opt.rank_tol);
-      bool final_skip_tsqr = false;
-      if (!chol.had_nonfinite && chol.rank < chol.n_nonzero_cols && chol.min_eq_pivot >= 1e-10 &&
-          chol.max_rejected_eq_pivot <= 1e-14 && (!centred_active || dm_solve.intercept_col == 0)) {
-        PivotedCholResult dq = dqrdc2_cholesky(h_mat.data(), p, opt.rank_tol);
-        if (!dq.had_nonfinite && dq.rank == chol.rank && dq.min_eq_pivot >= 1e-10 &&
-            dq.max_rejected_eq_pivot <= 1e-14 && is_dq_exact_collinear(dq)) {
-          chol = std::move(dq);
-          used_dqrdc2_chol = true;
-          final_skip_tsqr = true;
-        }
-      }
+      const bool final_skip_tsqr = try_dqrdc2_exact(chol);
       if (!final_skip_tsqr && tsqr_eligible &&
           (used_iter_refinement || should_trigger_tsqr(chol, p))) {
         run_tsqr_step(beta.data(), false, nullptr, final_raw_dev, final_valid);
@@ -1485,33 +1491,9 @@ inline bool run_irls_driver(const DesignMatrix& dm_solve, const double* y_act, c
         bool p_accepted = false;
         double p_next_dev = pol_dev;
         double p_next_obj = pol_obj;
-        for (int sh = 0; sh < 25; ++sh) {
-          for (int j = 0; j < p; ++j) {
-            beta_try[static_cast<std::size_t>(j)] =
-                fixed_zero[static_cast<std::size_t>(j)]
-                    ? 0.0
-                    : (beta[static_cast<std::size_t>(j)] +
-                       p_scale * delta[static_cast<std::size_t>(j)]);
-          }
-          double try_raw_dev = 0.0;
-          bool try_valid = true;
-          if (!dev_pass(beta_try.data(), try_raw_dev, try_valid)) {
-            return false;
-          }
-          if (try_valid && std::isfinite(try_raw_dev)) {
-            const double try_dev = try_raw_dev + dev_const;
-            const double try_pen =
-                has_penalty ? compute_penalty_value(beta_try.data(), l1_pen, l2_pen, p) : 0.0;
-            const double try_obj = 0.5 * try_dev + try_pen;
-            if (!std::isfinite(pol_obj) ||
-                try_obj <= pol_obj + 1e-10 * (1.0 + std::fabs(pol_obj))) {
-              p_next_dev = try_dev;
-              p_next_obj = try_obj;
-              p_accepted = true;
-              break;
-            }
-          }
-          p_scale *= 0.5;
+        if (!backtrack_step(&fixed_zero, pol_obj, /*track_boundary=*/false, p_scale, p_next_dev,
+                            p_next_obj, p_accepted)) {
+          return false;
         }
         if (!p_accepted) {
           break;
@@ -1755,7 +1737,6 @@ inline void compute_post_fit_stats(const DesignMatrix& dm_orig, const double* y_
   const double gamma_lgamma = gamma_inv_disp > 0.0 ? std::lgamma(gamma_inv_disp) : 0.0;
   const double nb_lgamma_th =
       spec.family == FamilyKind::kNegBinomial ? std::lgamma(spec.theta) : 0.0;
-  const bool avx2 = use_avx2_dispatch();
 
   smkov::threading::for_static(post_team, n, [&](int tid, std::size_t beg, std::size_t end) {
     double l_pearson = 0.0;
@@ -1767,19 +1748,7 @@ inline void compute_post_fit_stats(const DesignMatrix& dm_orig, const double* y_
     std::vector<double> eta_blk(kBlockRows);
     for (std::size_t pos = beg; pos < end; pos += kBlockRows) {
       const int cnt = static_cast<int>(std::min<std::size_t>(kBlockRows, end - pos));
-#if SM_HAVE_SIMD && SM_X86_DISPATCH
-      if (avx2) {
-        compute_eta_avx2(dm_orig, ep, beta_clean.data(), off_orig, pos, cnt, eta_blk.data());
-      } else {
-        compute_eta_base(dm_orig, ep, beta_clean.data(), off_orig, pos, cnt, eta_blk.data());
-      }
-#elif SM_HAVE_SIMD
-      (void)avx2;
-      compute_eta_base(dm_orig, ep, beta_clean.data(), off_orig, pos, cnt, eta_blk.data());
-#else
-      (void)avx2;
-      compute_eta_planned<1>(dm_orig, ep, beta_clean.data(), off_orig, pos, cnt, eta_blk.data());
-#endif
+      compute_eta_dispatch(dm_orig, ep, beta_clean.data(), off_orig, pos, cnt, eta_blk.data());
       for (int i = 0; i < cnt; ++i) {
         const std::size_t row = pos + static_cast<std::size_t>(i);
         const double e = eta_blk[static_cast<std::size_t>(i)];
@@ -1957,102 +1926,54 @@ inline FitResult finish_fit(IrlsDriverState&& state, const PreparedFitRows& rows
   return res;
 }
 
-// Core IRLS loop for a fixed FamilySpec (called once for standard GLMs, or
-// repeated in an outer loop when negative binomial theta is estimated).
-inline FitResult fit_glm_fixed_family(const PreparedFitRows& rows, const FamilySpec& spec,
-                                      const FitOptions& opt, double dev_const) {
+// Shared centring, full-scale retry, IRLS driver invocation, and post-fit summary
+// used by both CPU (fit_glm_fixed_family) and OpenCL GPU (run_glm_opencl).
+template <class AttemptFn>
+inline bool run_centred_irls_fit(const PreparedFitRows& rows, const FamilySpec& spec,
+                                 const FitOptions& opt, double dev_const,
+                                 bool allow_default_init_eta, AttemptFn&& attempt_fn,
+                                 FitResult& res_out) {
   const auto& active = rows.active;
   const auto& dm_active = active.design;
-  const double* y_act = active.response;
-  const double* pw_act = active.weights;
-  const double* off_act = active.offset;
   const bool intercept_penalised = is_intercept_penalised(dm_active, opt);
 
   CentredDesignData centred;
-  bool centred_active =
-      maybe_centre_dense_columns(dm_active, pw_act, intercept_penalised, centred, false);
+  bool centred_active = maybe_centre_dense_columns(dm_active, active.weights, intercept_penalised,
+                                                   centred, false, opt.threads);
 
   IrlsDriverState state;
   bool used_full_scale_retry = false;
+  bool design_changed = true;
 
   for (int attempt = 0; attempt < 2; ++attempt) {
     const DesignMatrix& dm_solve = centred_active ? centred.design : dm_active;
-    const ContrastOneHotBridge bridge = ContrastOneHotBridge::build(dm_solve);
-    const DesignMatrix& dm_sweep = bridge.active ? bridge.dm_oh : dm_solve;
-    const int p_sweep = dm_sweep.n_cols;
-    const std::size_t n_act = dm_solve.n_rows;
-    const BlockPlan plan = build_block_plan(dm_sweep);
-
-    const int req_threads = std::max(1, opt.threads);
-    const int max_useful =
-        n_act < 4096 ? 1 : static_cast<int>(std::max<std::size_t>(1, n_act / 2048));
-    const int team = std::max(1, std::min(req_threads, max_useful));
-
-    std::vector<ThreadWorkspace> workspaces(static_cast<std::size_t>(team));
-    for (int t = 0; t < team; ++t) {
-      workspaces[static_cast<std::size_t>(t)].init(p_sweep, plan);
-    }
-    std::vector<double> beta_oh_buf;
-    std::vector<double> h_oh_buf;
-    std::vector<double> g_oh_buf;
-    std::vector<double> bridge_tmp;
-    if (bridge.active) {
-      beta_oh_buf.resize(static_cast<std::size_t>(p_sweep));
-      h_oh_buf.resize(static_cast<std::size_t>(p_sweep) * static_cast<std::size_t>(p_sweep));
-      g_oh_buf.resize(static_cast<std::size_t>(p_sweep));
-    }
-
     std::vector<double> init_beta;
     std::vector<double> init_eta;
     bool use_init_eta_first = false;
-    init_beta_and_eta(dm_solve, y_act, pw_act, spec, opt, rows.compressed, centred.has_shifts,
-                      centred.has_shifts ? &centred.col_shifts : nullptr,
+    init_beta_and_eta(dm_solve, active.response, active.weights, spec, opt, rows.compressed,
+                      centred.has_shifts, centred.has_shifts ? &centred.col_shifts : nullptr,
                       centred.has_scales ? &centred.col_scales : nullptr, init_beta, init_eta,
-                      use_init_eta_first, false);
-
-    auto cpu_irls_pass = [&](const double* cur_beta, bool use_init, double* h_out, double* g_out,
-                             double& raw_dev_out, bool& valid_out) -> bool {
-      const double* eta_override = (use_init && !init_eta.empty()) ? init_eta.data() : nullptr;
-      const bool use_default_init = use_init && init_eta.empty();
-      if (bridge.active) {
-        bridge.forward_vec(cur_beta, beta_oh_buf.data());
-        run_irls_pass(dm_sweep, plan, spec, beta_oh_buf.data(), eta_override, use_default_init,
-                      y_act, pw_act, off_act, team, workspaces, h_oh_buf.data(), g_oh_buf.data(),
-                      raw_dev_out, valid_out);
-        bridge.adjoint_vec(g_oh_buf.data(), g_out);
-        bridge.transform_gram(h_oh_buf.data(), h_out, bridge_tmp);
-      } else {
-        run_irls_pass(dm_solve, plan, spec, cur_beta, eta_override, use_default_init, y_act, pw_act,
-                      off_act, team, workspaces, h_out, g_out, raw_dev_out, valid_out);
-      }
-      return true;
-    };
-    auto cpu_dev_pass = [&](const double* try_beta, double& raw_dev_out, bool& valid_out) -> bool {
-      if (bridge.active) {
-        bridge.forward_vec(try_beta, beta_oh_buf.data());
-        raw_dev_out = run_deviance_pass(dm_sweep, spec, beta_oh_buf.data(), y_act, pw_act, off_act,
-                                        team, workspaces, valid_out);
-      } else {
-        raw_dev_out = run_deviance_pass(dm_solve, spec, try_beta, y_act, pw_act, off_act, team,
-                                        workspaces, valid_out);
-      }
-      return true;
-    };
+                      use_init_eta_first, allow_default_init_eta);
 
     state = IrlsDriverState{};
-    run_irls_driver(dm_solve, y_act, pw_act, off_act, spec, opt, dev_const, rows.weight_sum,
-                    centred.has_shifts, centred.has_shifts ? &centred.col_shifts : nullptr,
-                    centred.has_scales ? &centred.col_scales : nullptr, init_beta,
-                    init_eta.empty() ? nullptr : init_eta.data(), use_init_eta_first, cpu_irls_pass,
-                    cpu_dev_pass, state, /*allow_full_scale_retry=*/(attempt == 0));
-
+    auto invoke_driver = [&](auto&& irls_pass, auto&& dev_pass) -> bool {
+      return run_irls_driver(dm_solve, active.response, active.weights, active.offset, spec, opt,
+                             dev_const, rows.weight_sum, centred.has_shifts,
+                             centred.has_shifts ? &centred.col_shifts : nullptr,
+                             centred.has_scales ? &centred.col_scales : nullptr, init_beta,
+                             init_eta.empty() ? nullptr : init_eta.data(), use_init_eta_first,
+                             irls_pass, dev_pass, state, /*allow_full_scale_retry=*/(attempt == 0));
+    };
+    if (!attempt_fn(dm_solve, init_eta, use_init_eta_first, design_changed, invoke_driver)) {
+      return false;
+    }
     if (!state.needs_full_scale_retry || attempt > 0) {
       break;
     }
-
     CentredDesignData centred_full;
-    const bool active_full =
-        maybe_centre_dense_columns(dm_active, pw_act, intercept_penalised, centred_full, true);
+    const bool active_full = maybe_centre_dense_columns(
+        dm_active, active.weights, intercept_penalised, centred_full, true, opt.threads);
+    design_changed = centred_full.has_scales;
     if (centred_full.has_scales) {
       centred = std::move(centred_full);
       centred_active = active_full;
@@ -2060,8 +1981,81 @@ inline FitResult fit_glm_fixed_family(const PreparedFitRows& rows, const FamilyS
     }
   }
   state.used_full_scale_retry = used_full_scale_retry;
+  res_out = finish_fit(std::move(state), rows, spec, opt);
+  return true;
+}
 
-  return finish_fit(std::move(state), rows, spec, opt);
+// Core IRLS loop for a fixed FamilySpec (called once for standard GLMs, or
+// repeated in an outer loop when negative binomial theta is estimated).
+inline FitResult fit_glm_fixed_family(const PreparedFitRows& rows, const FamilySpec& spec,
+                                      const FitOptions& opt, double dev_const) {
+  const auto& active = rows.active;
+  const double* y_act = active.response;
+  const double* pw_act = active.weights;
+  const double* off_act = active.offset;
+  FitResult res;
+  run_centred_irls_fit(
+      rows, spec, opt, dev_const, /*allow_default_init_eta=*/false,
+      [&](const DesignMatrix& dm_solve, const std::vector<double>& init_eta, bool, bool,
+          auto&& invoke_driver) -> bool {
+        const ContrastOneHotBridge bridge = ContrastOneHotBridge::build(dm_solve);
+        const DesignMatrix& dm_sweep = bridge.active ? bridge.dm_oh : dm_solve;
+        const int p_sweep = dm_sweep.n_cols;
+        const std::size_t n_act = dm_solve.n_rows;
+        const BlockPlan plan = build_block_plan(dm_sweep);
+
+        const int req_threads = std::max(1, opt.threads);
+        const int max_useful =
+            n_act < 4096 ? 1 : static_cast<int>(std::max<std::size_t>(1, n_act / 2048));
+        const int team = std::max(1, std::min(req_threads, max_useful));
+
+        std::vector<ThreadWorkspace> workspaces(static_cast<std::size_t>(team));
+        for (int t = 0; t < team; ++t) {
+          workspaces[static_cast<std::size_t>(t)].init(p_sweep, plan);
+        }
+        std::vector<double> beta_oh_buf;
+        std::vector<double> h_oh_buf;
+        std::vector<double> g_oh_buf;
+        std::vector<double> bridge_tmp;
+        if (bridge.active) {
+          beta_oh_buf.resize(static_cast<std::size_t>(p_sweep));
+          h_oh_buf.resize(static_cast<std::size_t>(p_sweep) * static_cast<std::size_t>(p_sweep));
+          g_oh_buf.resize(static_cast<std::size_t>(p_sweep));
+        }
+
+        auto cpu_irls_pass = [&](const double* cur_beta, bool use_init, double* h_out,
+                                 double* g_out, double& raw_dev_out, bool& valid_out) -> bool {
+          const double* eta_override = (use_init && !init_eta.empty()) ? init_eta.data() : nullptr;
+          const bool use_default_init = use_init && init_eta.empty();
+          if (bridge.active) {
+            bridge.forward_vec(cur_beta, beta_oh_buf.data());
+            run_irls_pass(dm_sweep, plan, spec, beta_oh_buf.data(), eta_override, use_default_init,
+                          y_act, pw_act, off_act, team, workspaces, h_oh_buf.data(),
+                          g_oh_buf.data(), raw_dev_out, valid_out);
+            bridge.adjoint_vec(g_oh_buf.data(), g_out);
+            bridge.transform_gram(h_oh_buf.data(), h_out, bridge_tmp);
+          } else {
+            run_irls_pass(dm_solve, plan, spec, cur_beta, eta_override, use_default_init, y_act,
+                          pw_act, off_act, team, workspaces, h_out, g_out, raw_dev_out, valid_out);
+          }
+          return true;
+        };
+        auto cpu_dev_pass = [&](const double* try_beta, double& raw_dev_out,
+                                bool& valid_out) -> bool {
+          if (bridge.active) {
+            bridge.forward_vec(try_beta, beta_oh_buf.data());
+            raw_dev_out = run_deviance_pass(dm_sweep, spec, beta_oh_buf.data(), y_act, pw_act,
+                                            off_act, team, workspaces, valid_out);
+          } else {
+            raw_dev_out = run_deviance_pass(dm_solve, spec, try_beta, y_act, pw_act, off_act, team,
+                                            workspaces, valid_out);
+          }
+          return true;
+        };
+        return invoke_driver(cpu_irls_pass, cpu_dev_pass);
+      },
+      res);
+  return res;
 }
 
 // Both backends index coefficient and penalty vectors by design column.

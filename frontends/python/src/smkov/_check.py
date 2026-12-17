@@ -14,16 +14,8 @@ from jact.cashflows import CashflowDeclaration, CashflowView
 from jact.probability import StateProbability
 
 from ._devices import SolveDevice
-from ._execution import result_structure
-from ._program import Program, lower_solve
-from ._program_cache import cached_program, inputs_key
-from ._solve import (
-    _concrete_field_value,
-    _individuals,
-    _is_traced,
-    checked_settings,
-    concrete_start,
-)
+from ._execution import describe_program, result_structure
+from ._solve import _is_traced, checked_settings, concrete_program
 
 # The engine returns float64 arrays, whatever the precision of JAX.
 _BYTES_PER_VALUE = np.dtype(np.float64).itemsize
@@ -118,7 +110,6 @@ def check(
     derived: jact.typing.Derived | None = None,
     threads: int | None = None,
     engine: str = "smkov",
-    kernel: str = "auto",
     device: str = "auto",
     gpu_device: int | None = None,
     gpu_precision: str = "float64",
@@ -143,7 +134,7 @@ def check(
         As in ``smkov.solve()``.
     cashflow_views, record_every, intensity_duration_limit, payment_duration_limit
         As in ``smkov.solve()``.
-    probability_duration_limit, derived, threads, kernel, device, gpu_device
+    probability_duration_limit, derived, threads, device, gpu_device
         As in ``smkov.solve()``.
     engine
         Checked as in ``smkov.solve()``. The check describes the native solve, so a function
@@ -200,35 +191,38 @@ def check(
         cashflow_views,
         derived,
         threads,
-        kernel,
         backend,
         aggregate,
         portfolio_weights,
         inputs,
     )
-    grid, horizons, _, threads, backend, fields = settings
+    grid, horizons, weights = settings.grid, settings.horizons, settings.weights
     if _is_traced((inputs, initial, initial_duration, portfolio_weights)):
         raise ValueError("smkov.check() needs concrete inputs. Call it outside jax.jit.")
     with jax.enable_x64(True), jax.ensure_compile_time_eval():
-        states = tuple(model.state_space.states)
-        distribution, start = concrete_start(states, initial, initial_duration)
-        values = {name: _concrete_field_value(value, name) for name, value in inputs.items()}
-        distribution.validate_for_model(states)
-        initial_states = tuple(distribution.active_initial_states(states))
-        individuals = _individuals(start, values, horizons)
-        static = (probability, cashflows, cashflow_views, grid, threads, kernel, backend)
-
-        def lower() -> Program:
-            return lower_solve(model, initial_states, values, individuals, fields, *static)[0]
-
-        known = (initial_states, individuals, fields.nodes, *static)
-        program = cached_program(model, inputs_key(values), known, lower)
+        program, arrays, _, _ = concrete_program(
+            model,
+            initial,
+            initial_duration,
+            settings,
+            probability,
+            cashflows,
+            cashflow_views,
+            inputs,
+            use_cache=True,
+        )
+        n_ind, reachable, steps, _, _, times, _ = describe_program(
+            program,
+            arrays,
+            horizons=horizons,
+            portfolio_weights=weights,
+        )
         structure = result_structure(program, np.float64, aggregate=aggregate)
     return SolveCheck(
-        individuals=program.individuals,
-        states=program.reachable,
-        steps=grid.steps,
-        times=grid.recorded_times,
+        individuals=n_ind,
+        states=reachable,
+        steps=steps,
+        times=times,
         duration_limits={
             "intensity": grid.intensity_limit,
             "payment": grid.payment_limit,

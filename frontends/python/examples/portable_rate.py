@@ -122,7 +122,6 @@ def project(file, reference, device):
             record_every=1,
             threads=1,
             engine="smkov",
-            kernel="generic",
             device=device,
             gpu_fallback=False,
         )

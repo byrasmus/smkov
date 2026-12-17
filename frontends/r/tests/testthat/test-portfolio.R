@@ -41,45 +41,22 @@ test_that("vector horizons match per-policy solves through their partial final i
   init_dur <- c(0, 0.5, 0, 1.25, 0, 0)
   ids <- paste0("P", seq_len(nrow(df)))
 
-  res_gen <- withr::with_options(
-    list(smkov.kernel = "generic"),
-    solve_model(
-      m,
-      initial = init_st,
-      initial_duration = init_dur,
-      horizon = horizons,
-      steps_per_unit = 12,
-      record_interval = 1,
-      data = df,
-      cashflows = cf,
-      views = views,
-      id = ids,
-      threads = 2,
-      device = "cpu"
-    )
-  )
-  res_fus <- with_compiled(
-    solve_model(
-      m,
-      initial = init_st,
-      initial_duration = init_dur,
-      horizon = horizons,
-      steps_per_unit = 12,
-      record_interval = 1,
-      data = df,
-      cashflows = cf,
-      views = views,
-      id = ids,
-      threads = 2,
-      device = "cpu"
-    )
+  res_gen <- solve_model(
+    m,
+    initial = init_st,
+    initial_duration = init_dur,
+    horizon = horizons,
+    steps_per_unit = 12,
+    record_interval = 1,
+    data = df,
+    cashflows = cf,
+    views = views,
+    id = ids,
+    threads = 2,
+    device = "cpu"
   )
 
-  # Exact parity between generic and fused kernels
-  expect_identical(attr(res_fus, "kernel"), "compiled")
-  expect_identical(attr(res_gen, "kernel"), "generic")
-  expect_equal(res_fus$probability, res_gen$probability, tolerance = 1e-12)
-  expect_equal(res_fus$cashflows, res_gen$cashflows, tolerance = 1e-12)
+  expect_identical(attr(res_gen, "kernel"), "compiled")
   expect_identical(res_gen$times, c(0, 1, 2, 3, 4))
   expect_equal(res_gen$horizons, horizons)
   expect_true(is.data.frame(attr(res_gen, "portfolio_plan")))
@@ -88,21 +65,18 @@ test_that("vector horizons match per-policy solves through their partial final i
   for (i in seq_len(nrow(df))) {
     n_i <- as.integer(round(horizons[i] * 12))
     h_ceil <- ceiling(horizons[i])
-    ref_full <- withr::with_options(
-      list(smkov.kernel = "generic"),
-      solve_model(
-        m,
-        initial = init_st[i],
-        initial_duration = init_dur[i],
-        horizon = h_ceil,
-        steps_per_unit = 12,
-        record_interval = 1 / 12,
-        data = df[i, , drop = FALSE],
-        cashflows = cf,
-        views = list(step = view_raw(), step_pv = view_total(weight = sm_discount(0.03))),
-        threads = 1,
-        device = "cpu"
-      )
+    ref_full <- solve_model(
+      m,
+      initial = init_st[i],
+      initial_duration = init_dur[i],
+      horizon = h_ceil,
+      steps_per_unit = 12,
+      record_interval = 1 / 12,
+      data = df[i, , drop = FALSE],
+      cashflows = cf,
+      views = list(step = view_raw(), step_pv = view_total(weight = sm_discount(0.03))),
+      threads = 1,
+      device = "cpu"
     )
     expect_stored(ref_full, "portfolio", paste0("policy_", i))
     # Probabilities match through the horizon. Later entries are NA_real_.
@@ -161,7 +135,7 @@ test_that("vector horizons match per-policy solves through their partial final i
 })
 
 test_that("heterogeneous initial states prune states and preserve each probability output", {
-  withr::local_options(smkov.hints = FALSE, smkov.kernel = "generic")
+  withr::local_options(smkov.hints = FALSE)
   # Acyclic illness-death: disabled cannot reach healthy (reachability pruning triggers!)
   ss <- state_space(
     c("healthy", "disabled", "dead"),
@@ -223,13 +197,13 @@ test_that("heterogeneous initial states prune states and preserve each probabili
 })
 
 test_that("solve and preflight normalize portfolio inputs once", {
-  withr::local_options(smkov.hints = FALSE, smkov.kernel = "generic")
+  withr::local_options(smkov.hints = FALSE)
   ss <- state_space(c("healthy", "dead"), "healthy -> dead")
   model <- build_model(ss, transitions = list("healthy -> dead" = 0.1))
-  normalize <- smkov:::portfolio_normalize_inputs
+  normalize <- smkov:::normalize_solve_data
   calls <- 0L
   local_mocked_bindings(
-    portfolio_normalize_inputs = function(...) {
+    normalize_solve_data = function(...) {
       calls <<- calls + 1L
       normalize(...)
     },
@@ -239,13 +213,13 @@ test_that("solve and preflight normalize portfolio inputs once", {
   for (run in list(solve_model, sm_check)) {
     calls <- 0L
     run(model, "healthy", 2, 4, threads = 1, device = "cpu")
-    expect_identical(calls, 0L)
-
-    run(model, "healthy", c(1, 2), 4, threads = 1, device = "cpu")
     expect_identical(calls, 1L)
 
-    run(model, c("healthy", "dead"), 2, 4, threads = 1, device = "cpu")
+    run(model, "healthy", c(1, 2), 4, threads = 1, device = "cpu")
     expect_identical(calls, 2L)
+
+    run(model, c("healthy", "dead"), 2, 4, threads = 1, device = "cpu")
+    expect_identical(calls, 3L)
   }
 })
 
@@ -369,7 +343,7 @@ test_that("horizon buckets retain aggregation, preflight and OpenCL parity", {
 
   # Long-horizon acyclic parity (N >= 64 with mixed fractional horizons, generic vs fused)
   res_coh_gen <- withr::with_options(
-    list(smkov.kernel = "generic"),
+    list(),
     solve_model(
       m,
       initial = "healthy",
@@ -383,19 +357,17 @@ test_that("horizon buckets retain aggregation, preflight and OpenCL parity", {
       device = "cpu"
     )
   )
-  res_coh_fus <- with_compiled(
-    solve_model(
-      m,
-      initial = "healthy",
-      horizon = c(1.5, 4, 5.25, 6),
-      steps_per_unit = 12,
-      record_interval = 1,
-      data = data.frame(age = c(35, 45, 50, 55)),
-      cashflows = cf,
-      views = list(yearly = view_raw(), pv = view_pv(0.03)),
-      threads = 2,
-      device = "cpu"
-    )
+  res_coh_fus <- solve_model(
+    m,
+    initial = "healthy",
+    horizon = c(1.5, 4, 5.25, 6),
+    steps_per_unit = 12,
+    record_interval = 1,
+    data = data.frame(age = c(35, 45, 50, 55)),
+    cashflows = cf,
+    views = list(yearly = view_raw(), pv = view_pv(0.03)),
+    threads = 2,
+    device = "cpu"
   )
   expect_equal(res_coh_gen$probability, res_coh_fus$probability, tolerance = 1e-12)
   expect_equal(res_coh_gen$cashflows, res_coh_fus$cashflows, tolerance = 1e-12)
@@ -547,7 +519,6 @@ test_that("preflight with sparse recordings does not allocate full step grids", 
 })
 
 test_that("preflight sizes built-in probability arrays and nested outputs", {
-  withr::local_options(smkov.kernel = "generic")
   ss <- state_space(c("alive", "dead"), "alive -> dead")
   model <- build_model(ss, list("alive -> dead" = 0.1))
   probabilities <- list(

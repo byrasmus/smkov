@@ -130,7 +130,7 @@ test_that("dynamic 1D/2D array indexing and base::/stats:: qualified calls compi
   df <- data.frame(age = seq(35, 65, length.out = 12))
   pr <- list(q_par = q_vec, rates = rate_table, coef = c(0.02, 0.01, -0.005, 0.002, 0.001))
   ref <- withr::with_options(
-    list(smkov.auto_r = FALSE, smkov.kernel = "generic"),
+    list(smkov.auto_r = FALSE),
     solve_model(m, "active", 2, 6, data = df, params = pr, threads = 1L)
   )
   for (mode in c("jit", "interpret")) {
@@ -138,7 +138,6 @@ test_that("dynamic 1D/2D array indexing and base::/stats:: qualified calls compi
       list(
         smkov.auto_r = TRUE,
         smkov.ir_jit = mode,
-        smkov.kernel = "generic",
         smkov.report = TRUE
       ),
       solve_model(m, "active", 2, 6, data = df, params = pr, threads = 2L)
@@ -151,11 +150,11 @@ test_that("dynamic 1D/2D array indexing and base::/stats:: qualified calls compi
   pr2 <- pr
   pr2$rates <- matrix(seq(0.02, 0.20, length.out = 12), 4L, 3L)
   ref2 <- withr::with_options(
-    list(smkov.auto_r = FALSE, smkov.kernel = "generic"),
+    list(smkov.auto_r = FALSE),
     solve_model(m, "active", 2, 6, data = df, params = pr2, threads = 1L)
   )
   got2 <- withr::with_options(
-    list(smkov.auto_r = TRUE, smkov.kernel = "generic"),
+    list(smkov.auto_r = TRUE),
     solve_model(m, "active", 2, 6, data = df, params = pr2, threads = 2L)
   )
   expect_equal(got2$probability, ref2$probability, tolerance = 1e-12)
@@ -168,7 +167,7 @@ test_that("dynamic 1D/2D array indexing and base::/stats:: qualified calls compi
   # Live OpenCL FP64 parity for dynamic indexing and polynomial evaluation.
   if (has_fp64_test_gpu()) {
     gpu <- withr::with_options(
-      list(smkov.device = "gpu:1d", smkov.gpu_fallback = FALSE, smkov.kernel = "generic"),
+      list(smkov.device = "gpu:1d", smkov.gpu_fallback = FALSE),
       solve_model(m, "active", 2, 6, data = df, params = pr, threads = 1L)
     )
     expect_equal(gpu$probability, ref$probability, tolerance = 1e-12)
@@ -227,7 +226,7 @@ test_that("%% and %/% with huge and infinite divisors are R's in a solve", {
   )
   data <- data.frame(x = c(0.5, 1, 2), none = 0)
   run <- function(..., tier = "A") {
-    withr::local_options(list(smkov.kernel = "generic", smkov.report = TRUE, ...))
+    withr::local_options(list(smkov.report = TRUE, ...))
     result <- solve_model(model, "a", 2, 6, data = data, threads = 1L)
     expect_identical(unique(sm_report(result)$table$tier), tier)
     result$probability

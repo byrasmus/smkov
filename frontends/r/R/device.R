@@ -10,18 +10,6 @@
 
 .sm_device_choices <- c("auto", "cpu", "gpu", "gpu:1d", "gpu:2d", "gpu:cohort")
 
-.sm_gpu_enabled <- function() {
-  if (.sm_gpu_has_fp64()) {
-    return(TRUE)
-  }
-  prec <- getOption("smkov.gpu_precision", "float64")
-  if (!identical(prec, "float32")) {
-    return(FALSE)
-  }
-  devs <- tryCatch(.sm_gpu_devices(), error = function(e) NULL)
-  is.data.frame(devs) && nrow(devs) > 0L
-}
-
 check_device <- function(device) {
   if (is.null(device)) {
     device <- getOption("smkov.device", "auto")

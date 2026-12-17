@@ -40,7 +40,7 @@ def _solve_both(rate, same_result):
     model, options = _projection(rate)
     expected = jact.solve(model, **options)
     native = smkov.solve(
-        model, engine="smkov", device="cpu", kernel="generic", threads=1, **options
+        model, engine="smkov", device="cpu", threads=1, **options
     )
     same_result(native, expected)
 
@@ -138,7 +138,7 @@ def test_imported_spline_uses_opencl_when_available(python_glm, same_result):
 
 def _compare_gpu(rate, same_result):
     model, options = _projection(rate)
-    opts = dict(engine="smkov", kernel="generic", threads=1, **options)
+    opts = dict(engine="smkov", threads=1, **options)
     try:
         gpu = smkov.solve(model, device="gpu", gpu_fallback=False, **opts)
     except ValueError as error:

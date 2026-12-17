@@ -234,7 +234,7 @@ test_that("multi-output exits and groups lower through IR to Tier A and GPU", {
 
 test_that("GPU interprets multiple functions, stages 3-axis IR, and reports fallback", {
   skip_if_not(has_fp64_test_gpu(), "no usable float64 OpenCL GPU")
-  withr::local_options(smkov.hints = FALSE, smkov.report = TRUE, smkov.kernel = "generic")
+  withr::local_options(smkov.hints = FALSE, smkov.report = TRUE)
 
   ss <- state_space(
     c("healthy", "disabled", "dead"),
@@ -332,7 +332,6 @@ test_that("OpenCL preserves partial cashflows with a recording interval at the i
 test_that("OpenCL layouts match CPU with duration tail compression and events", {
   skip_if_not(has_fp64_test_gpu(), "no usable float64 OpenCL GPU")
   withr::local_options(
-    smkov.kernel = "generic",
     smkov.gpu_fallback = FALSE,
     smkov.gpu_max_chunk = 6L,
     smkov.hints = FALSE
@@ -486,7 +485,7 @@ test_that("overlapping table columns match the CPU on the GPU layouts", {
 
 test_that("GPU matches CPU on new IR distributions, hyperbolics, round, and initial_duration", {
   skip_if_not(has_fp64_test_gpu(), "no usable float64 OpenCL GPU")
-  withr::local_options(smkov.hints = FALSE, smkov.gpu_fallback = FALSE, smkov.kernel = "generic")
+  withr::local_options(smkov.hints = FALSE, smkov.gpu_fallback = FALSE)
 
   ss <- state_space(
     c("active", "disabled", "dead"),
@@ -584,4 +583,21 @@ test_that("GPU propagates NaN exit hazards to STATE_RATE cashflows matching CPU"
     gpu_neg <- run_case(m_neg, dev)
     expect_equal(gpu_neg$cashflows, cpu_neg$cashflows, tolerance = 1e-12, info = dev)
   }
+})
+
+test_that("GPU lowers captured indexed environment vectors (ext leaves) matching CPU", {
+  skip_on_cran()
+  skip_if_not(has_fp64_test_gpu(), "no usable float64 OpenCL GPU")
+  withr::local_options(smkov.gpu_fallback = FALSE, smkov.hints = FALSE)
+
+  ss <- state_space(c("a", "b"), "a -> b")
+  coeffs <- c(0.03, 0.015)
+  rate <- function(t, d, age) coeffs[1L] + coeffs[2L] * exp(-0.5 * d) + 0.0005 * (age + t)
+  m <- build_model(ss, list("a -> b" = rate))
+  df <- data.frame(age = c(30, 50, 70))
+
+  cpu <- solve_model(m, "a", 2, 4, data = df, device = "cpu", threads = 1L)
+  gpu <- solve_model(m, "a", 2, 4, data = df, device = "gpu:1d", threads = 1L)
+  expect_identical(attr(gpu, "device"), "gpu-1d")
+  expect_equal(gpu$probability, cpu$probability, tolerance = 1e-12)
 })
