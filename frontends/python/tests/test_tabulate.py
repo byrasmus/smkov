@@ -275,3 +275,50 @@ def test_values_must_match_the_grid_and_be_finite():
         smkov.RateTable({"x": [1.0, 2.0]}, np.array([1.0, np.inf]))
     with pytest.raises(ValueError, match="male"):
         smkov.RateTable({"s": ["female"]}, np.zeros(1)).encode("s", ["male"])
+
+
+def test_rate_table_missing_group_fallback():
+    pl = pytest.importorskip("polars")
+    table = smkov.RateTable(
+        {"age": [20.0, 60.0], "sex": ["female", "male"]},
+        np.array([[0.01, 0.02], [0.05, 0.06]]),
+        extrapolate="error",
+        missing=0.03,
+    )
+    codes = table.encode("sex", ["female", "unknown", "male"])
+    np.testing.assert_array_equal(codes, np.array([0, -1, 1], dtype=np.int32))
+
+    # Unknown factor returns `missing` even if numeric axis is outside knots;
+    # known factor outside knots still fails under extrapolate="error".
+    preds = table.predict(
+        pl.DataFrame({"age": [40.0, 200.0, 60.0], "sex": ["female", "unknown", "male"]})
+    )
+    np.testing.assert_allclose(preds, [0.03, 0.03, 0.06], rtol=1e-12)
+    with pytest.raises(ValueError, match="non-finite prediction"):
+        table.predict(pl.DataFrame({"age": [200.0], "sex": ["female"]}))
+
+    # Runs identically in native smkov.solve() and JACT reference.
+    space = jact.StateSpace(["alive", "dead"], [("alive", "dead")])
+    rate = table.intensity(lambda t, d, *, age, sex: {"age": age[:, None] + t, "sex": sex[:, None]})
+    model = space.build(transitions={("alive", "dead"): rate})
+    age = np.array([20.0, 40.0, 20.0])
+    sex = table.encode("sex", ["female", "unknown", "male"])
+    got = smkov.solve(model, "alive", 2, 4, age=age, sex=sex, threads=1)
+    ref = jact.solve(model, "alive", 2, 4, age=age, sex=sex)
+    np.testing.assert_allclose(got.probability, ref.probability, rtol=1e-12, atol=1e-12)
+
+    # tabulate(..., missing=...) forwards the fallback and rejects non-finite/bool values.
+    tab = smkov.tabulate(
+        lambda f: np.where(f["sex"] == "male", 0.04, 0.02) + 0.001 * f["age"],
+        {"age": [20.0, 40.0], "sex": ["female", "male"]},
+        missing=0.0,
+    )
+    assert tab.missing == 0.0
+    np.testing.assert_allclose(
+        tab.predict(pl.DataFrame({"age": [30.0, 30.0], "sex": ["female", "other"]})),
+        [0.05, 0.0],
+        rtol=1e-12,
+    )
+    for bad in (True, float("nan"), float("inf"), "0"):
+        with pytest.raises(ValueError, match="missing must be a finite number or None"):
+            smkov.RateTable({"s": ["a"]}, np.zeros(1), missing=bad)  # type: ignore[arg-type]

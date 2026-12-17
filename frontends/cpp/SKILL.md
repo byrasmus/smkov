@@ -15,6 +15,8 @@ description: Use the native smkov C++17 API to fit transition rates, prepare and
   current rates and inputs. `result.report.prepared_plan` indicates plan reuse. Cold IR
   compilation, deferred table batching, row-group preparation, portfolio planning/scattering,
   aggregation, and GLM column centering/scaling parallelize automatically across `Execution::threads`.
+  Set `Execution::on_progress` to receive a `ProgressEvent` after each solved batch (also stored
+  in `result.report.batches`).
 - Set `SolveRequest::horizons` to one projection length per person. Lengths span
   whole grid steps. Probabilities after each horizon are `NaN`, and cashflow
   totals stop at the person's horizon.

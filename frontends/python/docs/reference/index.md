@@ -7,7 +7,7 @@ The Python API groups projection, fitting and diagnostics by topic. The model co
 | Topic | Names |
 |---|---|
 | [Solving](solving.md) | [`read_state_space()`][smkov.read_state_space], [`solve()`][smkov.solve], [`prepare()`][smkov.prepare], [`PreparedProjection`][smkov.PreparedProjection], [`devices()`][smkov.devices], [`available_threads()`][smkov.available_threads], [`Device`][smkov.Device] |
-| [Results](results.md) | [`check()`][smkov.check], [`to_frame()`][smkov.to_frame], [`report()`][smkov.report], [`SolveCheck`][smkov.SolveCheck], [`OutputSize`][smkov.OutputSize], [`SolveReport`][smkov.SolveReport], [`FunctionReport`][smkov.FunctionReport] |
+| [Results](results.md) | [`check()`][smkov.check], [`to_frame()`][smkov.to_frame], [`report()`][smkov.report], [`SolveCheck`][smkov.SolveCheck], [`OutputSize`][smkov.OutputSize], [`SolveReport`][smkov.SolveReport], [`ProgressEvent`][smkov.ProgressEvent], [`FunctionReport`][smkov.FunctionReport] |
 | [GLMs](glm.md) | [`glm()`][smkov.glm], [`GLMFit`][smkov.GLMFit] |
 | [GLM terms](terms.md) | [`Factor`][smkov.Factor], [`Bins`][smkov.Bins], [`Spline`][smkov.Spline] |
 | [Rate tables](tables.md) | [`tabulate()`][smkov.tabulate], [`RateTable`][smkov.RateTable], [`TableCheck`][smkov.TableCheck] |

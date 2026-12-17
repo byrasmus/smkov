@@ -458,6 +458,20 @@ struct RowFunction {
   int par_head_base = 0;  // of a staged function: 0 in compiled modules, 1 in bytecode
 };
 
+// Summary of one solved batch/bucket, passed to `Execution::on_progress` and
+// retained in `ExecutionReport::batches`.
+struct ProgressEvent {
+  int batch = 0;           // 1-based batch index
+  int total_batches = 0;
+  int individuals_done = 0;
+  int individuals_total = 0;
+  double batch_seconds = 0.0;
+  double elapsed_seconds = 0.0;
+  double eta_seconds = 0.0;
+  std::string kernel;
+  std::string device;
+};
+
 // Summary of how a solve executed (device, kernel, fallback, and shared row groups).
 struct ExecutionReport {
   std::string kernel = "compiled";  // "compiled", "gpu", or "mixed"
@@ -468,6 +482,7 @@ struct ExecutionReport {
   int chunks = 1;
   int row_groups = 0;  // number of shared IR row groups formed (CPU or GPU)
   bool prepared_plan = false;
+  std::vector<ProgressEvent> batches;
 };
 
 // Runs solve_whole() with a number of threads and returns the milliseconds it took.
@@ -488,6 +503,8 @@ struct Execution {
   // and the subset of individual indices in this batch (or nullptr for all individuals).
   // Forces step-by-step CPU execution with density maintained.
   std::function<void(int r, const Solver&, const std::vector<int>* rows)> on_record;
+  // Optional callback invoked on the calling thread after each solved batch/bucket completes.
+  std::function<void(const ProgressEvent&)> on_progress;
   // Base index used when reporting an individual in error messages (0 for C++/Python/C, 1 for R).
   int index_base = 0;
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import threading
 import warnings
 import weakref
@@ -39,6 +40,46 @@ EVENT_TOLERANCE = {4: math.sqrt(np.finfo(np.float32).eps), 8: math.sqrt(np.finfo
 
 
 @dataclass(frozen=True)
+class ProgressEvent:
+    """Progress after one solved batch of a projection.
+
+    Passed to a ``progress`` callback in ``smkov.solve()`` or ``PreparedProjection.solve()``,
+    and recorded in ``SolveReport.batches``.
+    """
+
+    batch: int
+    total_batches: int
+    individuals_done: int
+    individuals_total: int
+    batch_seconds: float
+    elapsed_seconds: float
+    eta_seconds: float
+    kernel: str
+    device: str
+
+    def __str__(self) -> str:
+        return (
+            f"batch {self.batch}/{self.total_batches}: "
+            f"{self.individuals_done}/{self.individuals_total} individuals, "
+            f"{self.batch_seconds:.3f}s (elapsed {self.elapsed_seconds:.3f}s, "
+            f"eta {self.eta_seconds:.3f}s) [{self.kernel}/{self.device}]"
+        )
+
+
+def normalize_progress(
+    progress: Callable[[ProgressEvent], Any] | bool | None,
+) -> Callable[[ProgressEvent], Any] | None:
+    """Validate and normalise ``progress=`` to a callback or ``None``."""
+    if progress is None or progress is False:
+        return None
+    if progress is True:
+        return lambda event: print(event, file=sys.stderr, flush=True)
+    if callable(progress):
+        return progress
+    raise TypeError(f"progress must be a boolean or a callable, got {type(progress).__name__}.")
+
+
+@dataclass(frozen=True)
 class SolveReport:
     """How a native solve ran, from ``smkov.report()``.
 
@@ -62,6 +103,8 @@ class SolveReport:
         which the solver evaluated together; 0 when there were none.
     prepared_plan
         Whether at least one solve bucket used the plan made by ``smkov.prepare()``.
+    batches
+        One ``ProgressEvent`` per solved batch in execution order.
     functions
         How each intensity, payment and weight that is not a number was evaluated, in the
         order of the transitions, the cashflows and the views.
@@ -75,6 +118,7 @@ class SolveReport:
     chunks: int
     row_groups: int
     prepared_plan: bool = False
+    batches: tuple[ProgressEvent, ...] = field(default=(), compare=False)
     _program: Program | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     @cached_property
@@ -197,11 +241,14 @@ def run_program(
     portfolio_weights: Any = None,
     row_major: bool = False,
     prepared_plan: Any = None,
+    progress: Callable[[ProgressEvent], Any] | bool | None = None,
 ) -> jact.ModelResult[Any]:
     """Solve with numbers. The result holds float64 NumPy arrays.
 
     They are the engine's own arrays in Fortran order, or copies in C order if `row_major`.
     """
+    progress_cb = normalize_progress(progress)
+    native_progress = None if progress_cb is None else (lambda *ev: progress_cb(ProgressEvent(*ev)))
     if portfolio_weights is None:
         masses, totals = _unit_masses(program, arrays.masses)
     else:
@@ -218,6 +265,7 @@ def run_program(
         horizons,
         portfolio_weights,
         prepared_plan,
+        native_progress,
     )
     states, outputs, gpu_failure, raw_report = _core.solve(*arguments)
     if gpu_failure is not None:
@@ -229,9 +277,10 @@ def run_program(
     collected = _collect(program, states, outputs, totals, "C" if row_major else "F")
     grid = program.grid
     shared = np.array([grid.steps / grid.steps_per_unit])
+    batch_events = tuple(ProgressEvent(*row) for row in raw_report[8])
     _remember(
         collected,
-        SolveReport(*raw_report, _program=program),
+        SolveReport(*raw_report[:8], batches=batch_events, _program=program),
         ResultGrid(
             grid.recorded_times,
             shared if horizons is None else horizons,

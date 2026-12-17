@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -12,7 +12,7 @@ from jact.cashflows import CashflowDeclaration, CashflowView
 from jact.probability import StateProbability
 
 from ._devices import SolveDevice
-from ._execution import prepare_program, run_program
+from ._execution import ProgressEvent, prepare_program, run_program
 from ._jact import FieldGraph, check_positive_integer
 from ._program import EventSource, Program
 from ._program_cache import inputs_key
@@ -45,6 +45,7 @@ class PreparedProjection:
         initial: Any = None,
         initial_duration: Any = 0.0,
         portfolio_weights: Any = None,
+        progress: Callable[[ProgressEvent], Any] | bool = False,
         **inputs: Any,
     ) -> jact.ModelResult[Any]:
         """Project fresh inputs with the prepared names, shapes, types and starting states.
@@ -87,6 +88,7 @@ class PreparedProjection:
                 _arrays(start, values, self._fields, self._events),
                 portfolio_weights=_portfolio_weights(self._aggregate, portfolio_weights),
                 prepared_plan=self._plan,
+                progress=progress,
             )
 
 

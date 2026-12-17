@@ -131,12 +131,23 @@ def solve(
     horizons: Any,
     portfolio_weights: Any,
     plan: Any = None,
+    progress: Callable[..., Any] | None = None,
     /,
 ) -> tuple[
     Any,
     Any,
     str | None,
-    tuple[str, str, str, str, str, int, int, bool],
+    tuple[
+        str,
+        str,
+        str,
+        str,
+        str,
+        int,
+        int,
+        bool,
+        tuple[tuple[int, int, int, int, float, float, float, str, str], ...],
+    ],
 ]: ...
 def describe(*arguments: Any) -> tuple[
     int, tuple[str, ...], int, int, int, Any, tuple[Any, ...]

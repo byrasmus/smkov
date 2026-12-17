@@ -361,10 +361,16 @@ Ref result_to_python(PreparedResult result, Ref gpu_failure) {
                                [&](std::size_t i) { return array_to_python(arrays[i]); });
            }));
   const auto& rep = result.report;
-  Ref exec_report(Py_BuildValue("(sssssiiO)", rep.kernel.c_str(), rep.device.c_str(),
+  Ref batches = make_tuple(rep.batches.size(), [&](std::size_t i) {
+    const auto& ev = rep.batches[i];
+    return Ref(Py_BuildValue("(iiiidddss)", ev.batch, ev.total_batches, ev.individuals_done,
+                             ev.individuals_total, ev.batch_seconds, ev.elapsed_seconds,
+                             ev.eta_seconds, ev.kernel.c_str(), ev.device.c_str()));
+  });
+  Ref exec_report(Py_BuildValue("(sssssiiOO)", rep.kernel.c_str(), rep.device.c_str(),
                                 rep.device_name.c_str(), rep.precision.c_str(),
                                 rep.fallback_reason.c_str(), rep.chunks, rep.row_groups,
-                                rep.prepared_plan ? Py_True : Py_False));
+                                rep.prepared_plan ? Py_True : Py_False, batches.get()));
   set_item(out.get(), 3, std::move(exec_report));
   return out;
 }
@@ -467,6 +473,14 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
         throw PythonError{};
     }
 
+    PyObject* progress_cb = nullptr;
+    if (parts.size() > 13 && !is_none(parts[13])) {
+      if (!PyCallable_Check(parts[13])) {
+        smkov::fail("progress must be a boolean or a callable.");
+      }
+      progress_cb = parts[13];
+    }
+
     model::Execution execution(to_int(parts[6]));
     const smkov::gpu::SolveOptions device = read_device(parts[7]);
     const std::string program_directory = to_string(parts[8]);
@@ -478,6 +492,18 @@ PyObject* solve(PyObject*, PyObject* args) noexcept {
     try {
       AllowThreads unlocked;
       execution.interrupt = [&unlocked] { unlocked.check_signals(); };
+      if (progress_cb != nullptr) {
+        execution.on_progress = [&unlocked, progress_cb](const model::ProgressEvent& ev) {
+          unlocked.with_gil([&] {
+            Ref call_args(Py_BuildValue("(iiiidddss)", ev.batch, ev.total_batches,
+                                        ev.individuals_done, ev.individuals_total, ev.batch_seconds,
+                                        ev.elapsed_seconds, ev.eta_seconds, ev.kernel.c_str(),
+                                        ev.device.c_str()));
+            Ref ret(PyObject_CallObject(progress_cb, call_args.get()));
+            (void)ret;
+          });
+        };
+      }
       if (device.preference != smkov::gpu::DevicePreference::Cpu) {
         smkov::gpu::use_device(execution, device, report, program_directory);
         execution.device = [&, on_device = execution.device](auto& solver, const auto& rows,

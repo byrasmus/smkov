@@ -69,7 +69,8 @@ description: Use smkov from Python to fit transition rates, project JACT models,
   read `table.check` (raise with `tolerance=`). For a Polars DataFrame of held-out
   rows, use `table.predict(points)` and `table.compare(model, points=points)`.
   Set `method={"duration": "step"}` or `extrapolate={"age": "zero"}` to give one
-  numeric axis its own setting. Pass
+  numeric axis its own setting, and `missing=0.0` for a numeric fallback on unseen
+  factor levels. Pass
   `table.intensity(lambda t, d, *, age, sex: {"age": age[:, None] + t, "sex": sex[:, None]})`
   with `sex=table.encode("sex", values)` as solve input. For exact predictions without a
   grid, pass `smkov.Predictor(model).intensity(lambda t, d, *, age: np.column_stack([age + t, d]))`;
@@ -91,8 +92,11 @@ description: Use smkov from Python to fit transition rates, project JACT models,
   `smkov.to_frame(result)` or `smkov.to_frame(result, "cashflows", weights=policies)`;
   pass `time=`, `state=`, `person=`, `view=`, `component=`, `start=` and `end=` to
   select rows. Record `probability=prob.Full()` and use `duration=` to select probabilities
-  by time since entry. `smkov.report(result)` tells which kernel and device ran, and its
-  `functions` how each intensity, payment and weight was evaluated and over which axes.
+  by time since entry. Pass `progress=True` or a `progress=callback` (receiving
+  `smkov.ProgressEvent`) to `smkov.solve()` or `prepared.solve()` for per-batch
+  progress; `smkov.report(result)` tells which kernel and device ran, its `batches`
+  per-batch summaries, and its `functions` how each intensity, payment and weight was
+  evaluated and over which axes.
 - Use `smkov.devices()` to list the CPU and OpenCL GPUs and inspect each device's
   precision support and driver diagnostics. `smkov.available_threads()` is the default
   number of CPU threads of a solve.

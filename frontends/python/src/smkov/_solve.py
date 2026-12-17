@@ -20,7 +20,7 @@ from jact.probability import StateProbability
 
 from . import _core, _jact
 from ._devices import SolveDevice
-from ._execution import result_structure, run_program
+from ._execution import ProgressEvent, normalize_progress, result_structure, run_program
 from ._interpreter import UnsupportedFunctionError
 from ._program import (
     PROBABILITY_TYPES,
@@ -68,6 +68,7 @@ def solve(
     gpu_fallback: bool = True,
     aggregate: bool = False,
     portfolio_weights: float | Sequence[float] | np.ndarray | jax.Array | None = None,
+    progress: Callable[[ProgressEvent], Any] | bool = False,
     **inputs: Any,
 ) -> jact.ModelResult[Any]:
     """Solve a JACT model on the native smkov engine.
@@ -145,6 +146,10 @@ def solve(
     portfolio_weights
         With ``aggregate=True``, a finite nonnegative weight or an array with one weight per
         person. The default assigns unit weights.
+    progress
+        Batch progress reporting for concrete solves: ``False`` (default) disables it, ``True``
+        prints a summary line to stderr after each solved batch, or pass a callable receiving a
+        ``ProgressEvent`` after each batch.
     **inputs
         Solve inputs, passed by name to the functions that declare them. Arrays have one
         value per person along their first axis; scalars and ``smkov.Table`` values are
@@ -188,6 +193,7 @@ def solve(
     """
     if engine not in ("auto", "smkov"):
         raise ValueError(f"engine must be 'auto' or 'smkov', got {engine!r}.")
+    progress_cb = normalize_progress(progress)
     settings = checked_settings(
         model,
         horizon,
@@ -248,6 +254,7 @@ def solve(
                             _arrays(start, values, fields, events),
                             horizons=horizons,
                             portfolio_weights=weights,
+                            progress=progress_cb,
                         )
             else:
                 program = lower()

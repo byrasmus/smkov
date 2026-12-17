@@ -181,10 +181,22 @@ inline Result solve_projection(const Model& model, const SolveRequest& request,
   const bool has_horizons = !steps.empty();
   limited.batch_size =
       detail::callback_batch_size(model, cashflows, everybody.grid, execution.batch_size);
+  auto run_single_batch = [&]() -> Result {
+    const double t0 = smkov::detail::wall_time();
+    Result out = detail::solve_people(problem, everybody);
+    const double dt = smkov::detail::wall_time() - t0;
+    ProgressEvent ev{1,  1,  everybody.count,  everybody.count, dt,
+                     dt, 0.0, out.report.kernel, out.report.device};
+    out.report.batches.push_back(ev);
+    if (problem.execution.on_progress) {
+      problem.execution.on_progress(ev);
+    }
+    return out;
+  };
   if (!request.aggregation && !has_horizons && request.individuals <= limited.batch_size &&
       (request.initial.size() < 2 || request.individuals < 2 ||
        static_cast<bool>(execution.on_record)))
-    return detail::solve_people(problem, everybody);
+    return run_single_batch();
   const Planned local = problem.prepared ? Planned{} : plan_model(problem.description);
   const Planned& planned = problem.prepared ? *problem.prepared : local;
   const plan::Grid grid = plan::describe_grid(everybody.grid);
@@ -196,7 +208,7 @@ inline Result solve_projection(const Model& model, const SolveRequest& request,
   const auto& buckets = division.plan.buckets;
   Result out =
       (buckets.size() == 1 && buckets[0].uniform_horizon && grid.N % grid.record_every == 0)
-          ? detail::solve_people(problem, everybody)
+          ? run_single_batch()
           : detail::solve_division(problem, planned, everybody, division);
   if (has_horizons || division.groups.can_prune) {
     out.buckets = describe_buckets(problem.description.ss, division);

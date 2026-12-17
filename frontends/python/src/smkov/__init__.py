@@ -5,7 +5,7 @@ from importlib.metadata import PackageNotFoundError, version
 from ._agents import agent_skill, setup_skill
 from ._check import OutputSize, SolveCheck, check
 from ._devices import Device, available_threads, devices
-from ._execution import FunctionReport, SolveReport, report
+from ._execution import FunctionReport, ProgressEvent, SolveReport, report
 from ._frame import to_frame
 from ._glm import GLMFit, glm
 from ._interpreter import UnsupportedFunctionError
@@ -40,6 +40,7 @@ __all__ = [
     "OutputSize",
     "Predictor",
     "PreparedProjection",
+    "ProgressEvent",
     "RateTable",
     "SolveCheck",
     "SolveReport",

@@ -492,9 +492,17 @@ inline Result solve_division(const Problem& problem, const Planned& whole, const
 
   ParBlockStore shared_pars;
   bool have_report = false;
+  const double start_time = smkov::detail::wall_time();
+  const int total_batches = static_cast<int>(division.plan.solve_order.size());
+  const int total_individuals = everybody.count;
+  int batch_idx = 0;
+  int individuals_done = 0;
+  std::vector<ProgressEvent> batch_events;
+  batch_events.reserve(static_cast<std::size_t>(total_batches));
   for_each_bucket_in_order(
       problem.description.ss, everybody, division, problem.execution.threads,
       [&](const portfolio::Bucket& bucket, const People& people) {
+        const double t0 = smkov::detail::wall_time();
         const Result part = solve_people(problem, people, &shared_pars);
         if (!have_report) {
           out.report = part.report;
@@ -564,7 +572,23 @@ inline Result solve_division(const Problem& problem, const Planned& whole, const
             }
           }
         }
+        const double t1 = smkov::detail::wall_time();
+        individuals_done += static_cast<int>(bucket.indices.size());
+        const double elapsed = t1 - start_time;
+        const double eta = (individuals_done > 0 && individuals_done < total_individuals)
+                               ? elapsed *
+                                     static_cast<double>(total_individuals - individuals_done) /
+                                     static_cast<double>(individuals_done)
+                               : 0.0;
+        ProgressEvent ev{++batch_idx,      total_batches, individuals_done, total_individuals,
+                         t1 - t0,          elapsed,       eta,              part.report.kernel,
+                         part.report.device};
+        batch_events.push_back(ev);
+        if (problem.execution.on_progress) {
+          problem.execution.on_progress(ev);
+        }
       });
+  out.report.batches = std::move(batch_events);
   if constexpr (Sum) {
     for (const auto& output : out.outputs) {
       for (const auto& array : output.arrays) {

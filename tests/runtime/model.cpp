@@ -1130,6 +1130,22 @@ int main() {
     check(pt1 == pt4 && ps1 == ps4 &&
               std::memcmp(pv1.data(), pv4.data(), port_n * sizeof(double)) == 0,
           "fill_portfolio_state_frame is bit-identical across 1 vs 4 threads");
+
+    // Batch progress callback and ExecutionReport::batches on multi-bucket solve.
+    std::vector<model::ProgressEvent> events;
+    model::Execution prog_exec(2);
+    prog_exec.batch_size = 64;
+    prog_exec.on_progress = [&](const model::ProgressEvent& ev) { events.push_back(ev); };
+    auto cp = build_case();
+    const auto rp = model::solve(cp.first, mt_req, cp.second, prog_exec);
+    check(events.size() >= 2 && events.size() == rp.report.batches.size(),
+          "on_progress fires once per solved bucket and matches report.batches");
+    check(events.front().batch == 1 &&
+              events.back().batch == static_cast<int>(events.size()) &&
+              events.back().total_batches == static_cast<int>(events.size()) &&
+              events.back().individuals_done == nb && events.back().individuals_total == nb &&
+              events.back().eta_seconds == 0.0 && !events.back().kernel.empty(),
+          "ProgressEvent counts and timing invariants hold");
   }
   std::puts("Checked survival, named portfolio outputs and interruption.");
 }

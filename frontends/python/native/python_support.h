@@ -197,6 +197,19 @@ class AllowThreads {
     }
   }
 
+  // Temporarily re-acquires the GIL on the calling thread to run a Python callback.
+  template <class F>
+  void with_gil(F&& fn) {
+    PyEval_RestoreThread(state_);
+    try {
+      fn();
+    } catch (...) {
+      state_ = PyEval_SaveThread();
+      throw;
+    }
+    state_ = PyEval_SaveThread();
+  }
+
  private:
   PyThreadState* state_;
 };

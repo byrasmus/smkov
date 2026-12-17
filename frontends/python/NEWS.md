@@ -2,6 +2,12 @@
 
 First release of the Python package.
 
+- `smkov.solve()` and `PreparedProjection.solve()` accept `progress=True` (prints per-batch
+  progress to stderr) or a `progress=callback` receiving a `smkov.ProgressEvent` after each
+  solved batch; `smkov.report(result).batches` retains the per-batch summaries.
+- `smkov.RateTable` and `smkov.tabulate()` accept `missing=` (a finite numeric fallback
+  returned for unseen factor levels or invalid group codes across `encode()`, `predict()`,
+  `intensity()`, and native solves).
 - `smkov.solve()` now always runs one unified compiled CPU solver with in-process JIT
   expression evaluation (or OpenCL GPU when requested/selected) without background C++
   model compilation. The `kernel=` option, `smkov.kernels()`, and `smkov.KernelStatus`
