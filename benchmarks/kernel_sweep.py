@@ -1,11 +1,8 @@
-"""Paired timing of the generic and the compiled kernel over generated models.
+"""Paired timing and parity sweep of the unified compiled CPU solver over generated models.
 
-The default kernel switches to the compiled kernel as soon as it is ready, so the compiled
-kernel must never be slower (AGENTS.md). This script generates JACT models that vary the
-state space, the rates, payments and events, the duration limits, the grid, the number of
-people and threads, solves each with both kernels in alternating order and lists every
-model where the compiled kernel loses beyond the noise. It also checks that both kernels
-give the same numbers.
+Generates JACT models that vary the state space, rates, payments, events, duration limits,
+grid, people and thread counts, verifies that the unified compiled CPU solver runs without
+fallback and gives identical numbers across thread counts, and records cold and warm timings.
 
 Usage with the smkov build under test installed:
 
@@ -310,12 +307,12 @@ def build(spec: dict):
 
 
 def solver(spec: dict):
-    """A function kernel -> complete native solve result for `spec`."""
+    """A function threads -> complete native solve result for `spec`."""
     model, initial, cashflows, views, inputs = build(spec)
     limits = {f"{k}_duration_limit": v for k, v in spec["limits"].items()}
     extra = {} if spec["probability"] else {"probability": None}
 
-    def run(kernel: str):
+    def run(threads: int | None = None):
         return smkov.solve(
             model,
             initial,
@@ -323,8 +320,7 @@ def solver(spec: dict):
             spec["spu"],
             cashflows=cashflows,
             cashflow_views=views,
-            threads=spec["threads"],
-            kernel=kernel,
+            threads=spec["threads"] if threads is None else threads,
             device="cpu",
             engine="smkov",
             **limits,
@@ -358,12 +354,12 @@ def largest_difference(actual, expected) -> float:
         error = np.abs(x - y) / (PARITY_ATOL + PARITY_RTOL * np.abs(y))
         if np.any(error > 1):
             index = np.unravel_index(error.argmax(), error.shape)
-            raise ValueError(f"{label}{index}: compiled {x[index]:.17g}, generic {y[index]:.17g}")
+            raise ValueError(f"{label}{index}: actual {x[index]:.17g}, reference {y[index]:.17g}")
         worst = max(worst, float(error.max(initial=0)))
     return worst
 
 
-def check_path(result, expected: str) -> None:
+def check_path(result, expected: str = "compiled") -> None:
     report = smkov.report(result)
     if report is None:
         raise RuntimeError(f"{expected} solve has no native execution report")
@@ -373,32 +369,27 @@ def check_path(result, expected: str) -> None:
         or report.precision != "float64"
         or report.fallback_reason
     ):
-        pending = [
-            f"{status.state}: {status.reason or status.structure}"
-            for status in smkov.kernels()
-            if status.state != "ready"
-        ]
-        raise RuntimeError(
-            f"expected {expected} on CPU in float64, got {report}; kernels: {pending}"
-        )
+        raise RuntimeError(f"expected {expected} on CPU in float64, got {report}")
 
 
-def paired(run, budget: float, least: int = 5) -> tuple[list, list]:
-    """Alternating timings of both kernels, at least `least` each, about `budget` s."""
-    generic, compiled = [], []
+def paired(
+    run, budget: float, least: int = 5, threads_pair: tuple[int, int] = (1, 4)
+) -> tuple[list, list]:
+    """Alternating timings of single-thread and multi-thread compiled solves."""
+    single, multi = [], []
     start = time.perf_counter()
-    order = (("generic", "generic", generic), ("auto", "compiled", compiled))
-    while len(generic) < least or time.perf_counter() - start < budget:
-        for kernel, expected, into in order:
+    order = ((threads_pair[0], single), (threads_pair[1], multi))
+    while len(single) < least or time.perf_counter() - start < budget:
+        for threads, into in order:
             begin = time.perf_counter()
-            result = jax.block_until_ready(run(kernel))
+            result = jax.block_until_ready(run(threads))
             seconds = time.perf_counter() - begin
-            check_path(result, expected)
+            check_path(result, "compiled")
             into.append(seconds)
         order = order[::-1]
-        if len(generic) >= 200:
+        if len(single) >= 200:
             break
-    return generic, compiled
+    return single, multi
 
 
 def measure(spec: dict, budget: float) -> dict:
@@ -408,22 +399,15 @@ def measure(spec: dict, budget: float) -> dict:
         try:
             run = solver(spec)
             begin = time.perf_counter()
-            generic = jax.block_until_ready(run("generic"))
-            out["first_generic_ms"] = 1e3 * (time.perf_counter() - begin)
-            check_path(generic, "generic")
-            out["reachable_states"] = len(generic.states)
-            begin = time.perf_counter()
-            smkov._kernels.COMPILE_AFTER = 0.0
-            compiled = jax.block_until_ready(run("auto"))
-            rep = smkov.report(compiled)
-            if rep is None or rep.kernel != "compiled":
-                smkov.kernels(wait=True, timeout=600)
-                compiled = jax.block_until_ready(run("auto"))
-            out["ready_s"] = time.perf_counter() - begin
-            check_path(compiled, "compiled")
+            reference = jax.block_until_ready(run(1))
+            out["first_ms"] = 1e3 * (time.perf_counter() - begin)
+            check_path(reference, "compiled")
+            out["reachable_states"] = len(reference.states)
+            actual = jax.block_until_ready(run(spec["threads"]))
+            check_path(actual, "compiled")
             out["compiled_kernel"] = "compiled"
-            out["max_error_fraction"] = largest_difference(compiled, generic)
-            times_generic, times_compiled = paired(run, budget)
+            out["max_error_fraction"] = largest_difference(actual, reference)
+            times_base, times_compiled = paired(run, budget, threads_pair=(1, spec["threads"]))
         except Exception as error:  # noqa: BLE001 - recorded per model
             out["error"] = f"{type(error).__name__}: {error}"
             return out
@@ -431,28 +415,28 @@ def measure(spec: dict, budget: float) -> dict:
     if fallbacks:
         out["fallback"] = fallbacks
         return out
-    out["generic_ms"] = 1e3 * float(np.median(times_generic))
+    out["single_ms"] = 1e3 * float(np.median(times_base))
     out["compiled_ms"] = 1e3 * float(np.median(times_compiled))
-    out["generic_min_ms"] = 1e3 * min(times_generic)
+    out["single_min_ms"] = 1e3 * min(times_base)
     out["compiled_min_ms"] = 1e3 * min(times_compiled)
-    out["ratio"] = out["compiled_ms"] / out["generic_ms"]
-    out["rounds"] = len(times_generic)
+    out["ratio"] = out["compiled_ms"] / out["single_ms"]
+    out["rounds"] = len(times_base)
     out["warm_pairs_ms"] = [
-        [1e3 * generic, 1e3 * compiled]
-        for generic, compiled in zip(times_generic, times_compiled, strict=True)
+        [1e3 * base, 1e3 * compiled]
+        for base, compiled in zip(times_base, times_compiled, strict=True)
     ]
     return out
 
 
 def loses(row: dict, ratio: float, margin_ms: float) -> bool:
-    """The compiled kernel is slower beyond the noise: by median and by minimum."""
+    """The multi-thread solve is slower beyond the noise: by median and by minimum."""
     if "ratio" not in row:
         return False
-    slower = row["compiled_ms"] - row["generic_ms"]
+    slower = row["compiled_ms"] - row["single_ms"]
     return (
         row["ratio"] > ratio
         and slower > margin_ms
-        and row["compiled_min_ms"] > row["generic_min_ms"] * ratio
+        and row["compiled_min_ms"] > row["single_min_ms"] * ratio
     )
 
 
@@ -522,10 +506,9 @@ def main() -> int:
                 row.get("error")
                 or row.get("fallback")
                 or (
-                    f"generic {row['generic_ms']:9.2f} ms  compiled {row['compiled_ms']:9.2f} ms  "
+                    f"1t {row['single_ms']:9.2f} ms  compiled {row['compiled_ms']:9.2f} ms  "
                     f"x{row['ratio']:.2f}  error/tolerance {row['max_error_fraction']:.1e}  "
-                    f"first generic {row['first_generic_ms']:.2f} ms  "
-                    f"compiled ready {row['ready_s']:.2f} s"
+                    f"first {row['first_ms']:.2f} ms"
                 )
             )
             print(
@@ -552,7 +535,7 @@ def main() -> int:
         spec = r["spec"]
         print(
             f"  seed {spec['seed']}: x{r['ratio']:.2f} "
-            f"({r['generic_ms']:.3f} -> {r['compiled_ms']:.3f} ms)"
+            f"({r['single_ms']:.3f} -> {r['compiled_ms']:.3f} ms)"
             f" rates {spec['rates']} payments {spec['payments']} limits {spec['limits']}"
         )
     return int(bool(incomplete or (args.strict and bad)))

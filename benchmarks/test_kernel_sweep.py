@@ -31,28 +31,27 @@ def test_parity_checks_states_shapes_and_individual_numbers():
         sweep.largest_difference(np.array([-0.0]), np.array([0.0]))
     with pytest.raises(ValueError, match="empty output"):
         sweep.largest_difference(np.array([]), np.array([]))
-    with pytest.raises(ValueError, match="compiled .* generic"):
+    with pytest.raises(ValueError, match="actual .* reference"):
         sweep.largest_difference(result(("a", "b"), [[0.25, 0.75]]), expected)
 
 
 def test_each_timed_call_checks_the_executed_kernel(monkeypatch):
     order = []
 
-    def run(kernel):
-        order.append(kernel)
-        return kernel
+    def run(threads):
+        order.append(threads)
+        return threads
 
-    def report(kernel):
-        expected = "compiled" if kernel == "auto" and len(order) < 6 else "generic"
+    def report(_result):
+        expected = "compiled" if len(order) < 6 else "gpu"
         return SimpleNamespace(
             kernel=expected, device="cpu", precision="float64", fallback_reason=""
         )
 
     monkeypatch.setattr(sweep.smkov, "report", report)
-    monkeypatch.setattr(sweep.smkov, "kernels", tuple)
     with pytest.raises(RuntimeError, match="expected compiled on CPU"):
         sweep.paired(run, budget=0, least=3)
-    assert order == ["generic", "auto", "auto", "generic", "generic", "auto"]
+    assert order == [1, 4, 4, 1, 1, 4]
 
 
 @pytest.mark.parametrize(
@@ -73,7 +72,6 @@ def test_benchmark_rejects_an_unverified_execution(monkeypatch, report, message)
     }
     actual = None if report is None else SimpleNamespace(**(defaults | report))
     monkeypatch.setattr(sweep.smkov, "report", lambda result: actual)
-    monkeypatch.setattr(sweep.smkov, "kernels", tuple)
     with pytest.raises(RuntimeError, match=message):
         sweep.check_path(object(), "compiled")
 
@@ -98,12 +96,11 @@ def test_replay_exit_status(monkeypatch, tmp_path, measurements, strict, status)
         row = {"spec": actual} | measurements
         if "compiled_ms" in row:
             row.update(
-                generic_ms=2,
-                generic_min_ms=1.99,
+                single_ms=2,
+                single_min_ms=1.99,
                 ratio=2,
                 max_error_fraction=0,
-                first_generic_ms=3,
-                ready_s=1,
+                first_ms=3,
             )
         return row
 
